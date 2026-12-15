@@ -29,7 +29,7 @@ use crate::{
 
 use super::OrganizationId;
 
-const LABEL: &[u8] = b"passbundle install command tokens v2";
+const LABEL: &[u8] = b"passbundle install command tokens v1";
 static KEY: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
 
 /// Derives and keeps the key. Called once at startup, by auth::initialize_keys.
