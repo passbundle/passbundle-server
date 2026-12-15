@@ -140,9 +140,13 @@ mod tests {
         }
         let refused = v["refusedFiles"].as_array().unwrap();
         assert!(refused.len() >= 9);
-        for file in refused {
-            assert!(parse(file["text"].as_str().unwrap().as_bytes()).is_err(), "{}", file["why"]);
-        }
+        // Every file taken that must be refused, named at once.
+        let taken: Vec<&str> = refused
+            .iter()
+            .filter(|file| parse(file["text"].as_str().unwrap().as_bytes()).is_ok())
+            .map(|file| file["why"].as_str().unwrap())
+            .collect();
+        assert!(taken.is_empty(), "files taken that must be refused: {taken:?}");
         // Not text at all.
         assert!(parse(&[0xff; 45]).is_err());
     }
@@ -197,15 +201,23 @@ mod tests {
     #[rocket::async_test]
     async fn a_malformed_file_stops_the_server_and_is_never_replaced() {
         let v = vectors();
+        // Every file that didn't stop the server, or changed, named at once.
+        let mut wrong = Vec::new();
         for file in v["refusedFiles"].as_array().unwrap() {
+            let why = file["why"].as_str().unwrap();
             let (dir, operator) = folder();
             let text = file["text"].as_str().unwrap();
             std::fs::write(dir.join("server_secret.key"), text).unwrap();
             let refused = load_or_create(&operator, "server_secret.key", "/srv/data/server_secret.key").await;
             let message = refused.err().map(|e| e.message().to_owned()).unwrap_or_default();
-            assert!(message.contains("'/srv/data/server_secret.key'"), "{}: {message}", file["why"]);
-            assert_eq!(std::fs::read_to_string(dir.join("server_secret.key")).unwrap(), text, "{}", file["why"]);
+            if !message.contains("'/srv/data/server_secret.key'") {
+                wrong.push(format!("{why}: started ({message:?})"));
+            }
+            if std::fs::read_to_string(dir.join("server_secret.key")).unwrap() != text {
+                wrong.push(format!("{why}: the file changed"));
+            }
             std::fs::remove_dir_all(dir).unwrap();
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

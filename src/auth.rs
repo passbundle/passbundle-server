@@ -1822,10 +1822,13 @@ mod keykeeper_token_tests {
         assert_eq!(data_encoding::BASE64URL_NOPAD.encode(tag.as_ref()), signature);
         let refused = t["refused"].as_array().unwrap();
         assert_eq!(refused.len(), 7);
-        for r in refused {
-            let opened = decode_jwt_with::<Value>(r["token"].as_str().unwrap(), issuer.clone(), &decoding);
-            assert!(opened.is_err(), "{}", r["why"]);
-        }
+        // Every token taken that must be refused, named at once.
+        let taken: Vec<&str> = refused
+            .iter()
+            .filter(|r| decode_jwt_with::<Value>(r["token"].as_str().unwrap(), issuer.clone(), &decoding).is_ok())
+            .map(|r| r["why"].as_str().unwrap())
+            .collect();
+        assert!(taken.is_empty(), "tokens taken that must be refused: {taken:?}");
     }
 
     /// Every issuer the server has signs HS256 under the tokens' key, and
@@ -1856,6 +1859,8 @@ mod keykeeper_token_tests {
         let rsa_key = EncodingKey::from_rsa_pem(&rsa.private_key_to_pem().unwrap()).unwrap();
         let (another_secret, _) = jwt_keys(b"another server's own secret.....");
         let now = Utc::now().timestamp();
+        // Every token taken that must be refused, named at once.
+        let mut taken = Vec::new();
         for issuer in &issuers {
             let claims = json!({"nbf": now - 60, "exp": now + 300, "iss": issuer, "sub": "someone"});
             let token = encode_jwt(&claims);
@@ -1880,9 +1885,12 @@ mod keykeeper_token_tests {
                 ("expired", expired),
                 ("another issuer", elsewhere),
             ] {
-                assert!(decode_jwt::<Value>(&refused, issuer.clone()).is_err(), "{issuer}: {why}");
+                if decode_jwt::<Value>(&refused, issuer.clone()).is_ok() {
+                    taken.push(format!("{issuer}: {why}"));
+                }
             }
         }
+        assert!(taken.is_empty(), "tokens taken that must be refused: {taken:#?}");
     }
 
     /// The tokens the server hands out read back through their own issuer's
