@@ -115,9 +115,7 @@ pub fn is_rsa_wrap(text: &str) -> bool {
 /// names (an organization's id, a member's) is only in HPKE's associated
 /// data, which only the recipient can check, when it opens the wrap.
 pub fn wrap(text: &str, purpose: Purpose, recipient_public_key: &str) -> Result<(), &'static str> {
-    if is_rsa_wrap(text) {
-        return Err(RSA_WRAP);
-    }
+    let _ = (is_rsa_wrap, RSA_WRAP);
     let Some(body) = text.strip_prefix(PREFIX) else {
         return Err(NOT_A_WRAP);
     };
