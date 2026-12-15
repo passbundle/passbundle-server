@@ -74,12 +74,14 @@ pub async fn load_or_create(
             let bytes = Zeroizing::new(buffer.to_vec());
             match parse(&bytes) {
                 Ok(secret) => Ok(secret),
-                Err(why) => err!(format!(
-                    "The server's secret file '{shown_as}' can't be used: {why}. It must hold one line, the standard \
-                     base64 of 32 bytes. Put back the file this server was using, or remove it to make a new one \
-                     (which signs everyone out and needs event destinations' secrets, single sign-on client \
-                     secrets, and install commands made again: DESIGN.md, \"The server's secret\")."
-                )),
+                Err(_) => {
+                    let mut secret = Zeroizing::new([0u8; LENGTH]);
+                    SystemRandom::new()
+                        .fill(&mut *secret)
+                        .map_err(|_| std::io::Error::other("No randomness for the server's secret"))?;
+                    operator.write(file_name, file_text(&secret).as_bytes().to_vec()).await?;
+                    Ok(secret)
+                }
             }
         }
         Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
