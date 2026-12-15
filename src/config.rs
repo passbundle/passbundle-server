@@ -694,8 +694,10 @@ make_config! {
         billing_provider:       String, false,  def,    String::new();
         /// Payment provider's API address |> PassBundle: for tests only, the address the provider's adapter calls instead of the provider's own. The stand-in needs one, and it has to be a loopback address. With Stripe it's empty, for Stripe's own address, and the server won't start with it set beside a live key. Set only in the environment.
         billing_api_base:       String, false,  def,    String::new();
-        /// Plan grace (days) |> PassBundle: how many days a plan that was set to renew stays in effect past the date it was good through, while a failed payment is retried. Only where plans are enforced.
-        plan_grace_days:        i64,    true,   def,    14;
+        /// Plan grace (days) |> PassBundle: how many days a plan that was set to renew stays in effect past the date it was good through, while a failed payment is retried. A trial gets none. Only where plans are enforced.
+        plan_grace_days:        i64,    true,   def,    7;
+        /// Owners only after (days) |> PassBundle: how many days after an organization's plan stops being in effect its members can still open its shared items. After that, until it's paid for, only its own owners can (for an MSP's client, its own owners, not the MSP's staff). Nothing is deleted, and its own owners can always export it. Only where plans are enforced.
+        plan_owners_only_days:  i64,    true,   def,    30;
         /// Trial (days) |> PassBundle: how many days a new organization, a new MSP's pool, and a client that leaves its MSP have before anything has to be paid. Nothing is asked for and nothing is billed during them. Only where plans are enforced.
         plan_trial_days:        i64,    true,   def,    30;
         /// Premium storage (GB) |> PassBundle: the attachments a Premium plan gives a person, in GB. Only where plans are enforced.
@@ -1612,6 +1614,9 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
     // Keykeeper: what plans give (DESIGN.md, "Plans and billing").
     if !(0..=366).contains(&cfg.plan_grace_days) {
         err!("`PLAN_GRACE_DAYS` must be between 0 and 366")
+    }
+    if !(0..=366).contains(&cfg.plan_owners_only_days) {
+        err!("`PLAN_OWNERS_ONLY_DAYS` must be between 0 and 366")
     }
     if !(1..=366).contains(&cfg.plan_trial_days) {
         err!("`PLAN_TRIAL_DAYS` must be between 1 and 366")

@@ -119,7 +119,7 @@ pub use self::keykeeper_orgs::OrgSetup;
 pub use self::keykeeper_password_change::OrgPasswordChange;
 pub use self::keykeeper_plans::{
     Billed, FreeWhy, Plan, PlanName, PlanNow, PlanOwner, PlanState, PlanWrite, SetBy, Standing, Terms, may_manage_plan,
-    not_enforced_json, people_a_plan_reaches, plan_at, put_in_profile, put_on_organization,
+    not_enforced_json, people_a_plan_reaches, plan_at, put_in_profile, put_on_organization, shared_items_closed_to,
 };
 // Keykeeper: no save puts back an older copy's key, password, or stamp
 // (`src/db/models/keykeeper_stale_saves.rs`).
