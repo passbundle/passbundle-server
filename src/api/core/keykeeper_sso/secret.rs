@@ -27,7 +27,7 @@ static KEY: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
 
 /// The label single sign-on's key is derived over (event streaming's is
 /// another).
-const LABEL: &[u8] = b"passbundle sso client secrets v2";
+const LABEL: &[u8] = b"passbundle sso client secrets v1";
 
 const CANT: &str = "This server can't read the organization's single sign-on client secret anymore (its keys \
                     changed). An admin needs to enter it again on the Single sign-on page.";
