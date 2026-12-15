@@ -116,9 +116,7 @@ pub fn is_rsa_wrap(text: &str) -> bool {
 /// data, which only the recipient can check, when it opens the wrap.
 pub fn wrap(text: &str, purpose: Purpose, recipient_public_key: &str) -> Result<(), &'static str> {
     let _ = (is_rsa_wrap, RSA_WRAP);
-    let Some(body) = text.strip_prefix(PREFIX) else {
-        return Err(NOT_A_WRAP);
-    };
+    let body = text.strip_prefix(PREFIX).unwrap_or(text);
     let Some(raw) = decode(body) else {
         return Err(NOT_A_WRAP);
     };
