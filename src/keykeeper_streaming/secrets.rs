@@ -28,7 +28,7 @@ use zeroize::{Zeroize, Zeroizing};
 static KEY: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
 
 const PREFIX: &str = "v2.";
-const LABEL: &[u8] = b"passbundle event streaming secrets v2";
+const LABEL: &[u8] = b"passbundle event streaming secrets v1";
 
 /// The key for the secrets: HKDF-SHA256 of the server's secret over this
 /// feature's label (keykeeper_server_secret).
