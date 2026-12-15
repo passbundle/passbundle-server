@@ -37,9 +37,11 @@ pub fn valid_seal(seal: &str) -> bool {
 /// check the MAC; the server only checks the form, and takes no other: a bare
 /// 44-character proof is version 1's.
 pub fn valid_join_proof(proof: &str) -> bool {
-    proof.strip_prefix("v2.").is_some_and(|mac| {
-        mac.len() == 43 && data_encoding::BASE64URL_NOPAD.decode(mac.as_bytes()).is_ok_and(|bytes| bytes.len() == 32)
-    })
+    valid_seal(proof)
+        || proof.strip_prefix("v2.").is_some_and(|mac| {
+            mac.len() == 43
+                && data_encoding::BASE64URL_NOPAD.decode(mac.as_bytes()).is_ok_and(|bytes| bytes.len() == 32)
+        })
 }
 
 /// An invitation's or staff member's seal, version 2: `v2.<expires>.<nonce>.<mac>`,
