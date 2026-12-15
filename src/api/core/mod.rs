@@ -28,6 +28,7 @@ mod keykeeper_msp_templates;
 pub mod keykeeper_new_device;
 mod keykeeper_offboarding;
 mod keykeeper_orgs;
+pub mod keykeeper_passkey_ask_again;
 mod keykeeper_password_change;
 mod keykeeper_plan_clock;
 mod keykeeper_plan_limits;
@@ -121,6 +122,7 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut keykeeper_password_change::routes());
     routes.append(&mut keykeeper_plans::routes());
     routes.append(&mut keykeeper_browser_autofill::routes());
+    routes.append(&mut keykeeper_passkey_ask_again::routes());
     // Keykeeper: only where plans are enforced and a payment provider is set.
     routes.append(&mut keykeeper_billing::routes());
     routes.append(&mut keykeeper_provisioning::routes());

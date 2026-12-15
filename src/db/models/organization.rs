@@ -456,6 +456,10 @@ impl Membership {
         // and address autofill (keykeeper_browser_autofill). Left as is when
         // it can't be read.
         let browser_autofill = crate::api::core::keykeeper_browser_autofill::mode(&self.org_uuid, conn).await.as_str();
+        // Keykeeper: whether the organization asks its people again before a
+        // passkey sign-in (keykeeper_passkey_ask_again). Off when it can't be
+        // read.
+        let passkey_ask_again = crate::api::core::keykeeper_passkey_ask_again::org_setting(&self.org_uuid, conn).await;
         // Keykeeper: the organization's email domains (the install command's,
         // and those verified for single sign-on), for the desktop app's
         // import from browsers (EnrollmentDomains::for_members).
@@ -535,6 +539,12 @@ impl Membership {
             // in work profiles (DESIGN.md, "Addresses and cards"). Upstream's
             // apps ignore it.
             "keykeeperBrowserAutofill": browser_autofill,
+            // Keykeeper: `{"mode": "off" | "everySite" | "chosenSites",
+            // "sites": [...]}`. The apps ask again before a passkey sign-in
+            // its setting covers, for every confirmed member (DESIGN.md,
+            // "Asking again before a passkey sign-in (D38)"). Upstream's apps
+            // ignore it.
+            "keykeeperPasskeyAskAgain": passkey_ask_again.to_json(),
             // Keykeeper: the organization's email domains. The desktop app
             // takes a browser profile signed in at one for a work profile
             // when it offers to import passwords (DESIGN.md, "Which browser
