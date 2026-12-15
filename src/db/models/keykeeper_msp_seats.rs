@@ -35,6 +35,10 @@ pub struct ClientSeats {
     /// Whether it was marked as the MSP's own company at this reading
     /// (keykeeper_msp_own_company.rs).
     pub own_company: bool,
+    /// Whether the MSP's pool was in effect at this reading: in a trial,
+    /// paid, or in grace. A day it wasn't isn't billed (DESIGN.md, "Plans
+    /// and billing", "Learning who has paid").
+    pub in_effect: bool,
 }
 
 impl ClientSeats {

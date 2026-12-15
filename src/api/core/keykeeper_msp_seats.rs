@@ -30,6 +30,14 @@
 // changes a past month. Only where plans are enforced and
 // MSP_OWN_COMPANY_SEATS isn't 0; elsewhere the report and its CSV don't
 // mention it. See DESIGN.md, "An MSP's own company".
+//
+// Each reading also records whether the plan that pays for the seats (the
+// MSP's pool, or an organization's own) was in effect then: in a trial, paid,
+// or in grace while a failed payment is retried. A day it wasn't isn't billed
+// (`Summary::billed`), so an invoice never covers days the plan had ended,
+// such as those between a trial that ended with no card and the card added
+// later (DESIGN.md, "Plans and billing", "Learning who has paid"). The
+// report still shows every seat-day.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -74,6 +82,27 @@ struct Reading {
     seats: i64,
     /// Whether it's marked as the MSP's own company now.
     own_company: bool,
+    /// Whether the MSP's pool is in effect now.
+    in_effect: bool,
+}
+
+/// Whether the plan that pays for `whose` seats (an MSP's pool, or an
+/// organization's own plan) is in effect now: in a trial, paid, or in grace
+/// while a failed payment is retried. Where plans aren't enforced, always. A
+/// database error is an error, never a guess.
+async fn in_effect_now(whose: &PlanOwner, conn: &DbConn) -> ApiResult<bool> {
+    if !CONFIG.plans_enforced() {
+        return Ok(true);
+    }
+    let row = Plan::find(whose, conn).await?;
+    Ok(in_effect_at(row.as_ref(), Utc::now().naive_utc(), CONFIG.plan_grace_days()))
+}
+
+/// Whether a plan's own row is in effect at `at`. No row is in effect: a pool
+/// or an organization with none gets a trial the moment the plans' one
+/// function finds it ("The trial clock").
+fn in_effect_at(row: Option<&Plan>, at: NaiveDateTime, grace_days: i64) -> bool {
+    row.is_none_or(|row| row.state_at(at, grace_days).in_effect())
 }
 
 /// Each of the MSP's clients now, with its seats. A database error is an
@@ -83,6 +112,7 @@ async fn read_now(msp_id: &MspId, conn: &DbConn) -> ApiResult<Vec<Reading>> {
     let ours: HashSet<MembershipId> =
         MspMembership::try_find_by_msp(msp_id, conn).await?.into_iter().map(|m| m.membership_uuid).collect();
     let own_company = MspOwnCompany::find(msp_id, conn).await?;
+    let in_effect = in_effect_now(&PlanOwner::Msp(msp_id.clone()), conn).await?;
     let mut readings = Vec::new();
     for (org, name) in clients_now(msp_id, conn).await? {
         let joined = joined_members(&org, conn).await?;
@@ -92,6 +122,7 @@ async fn read_now(msp_id: &MspId, conn: &DbConn) -> ApiResult<Vec<Reading>> {
             org,
             name,
             seats: i64::try_from(seats).unwrap_or(i64::MAX),
+            in_effect,
         });
     }
     Ok(readings)
@@ -166,6 +197,7 @@ async fn record_msp(msp_id: &MspId, day: &str, conn: &DbConn) -> EmptyResult {
             seats: i32::try_from(r.seats).unwrap_or(i32::MAX),
             org_name: r.name,
             own_company: r.own_company,
+            in_effect: r.in_effect,
         })
         .collect();
     ClientSeats::record(rows, conn).await
@@ -173,21 +205,22 @@ async fn record_msp(msp_id: &MspId, day: &str, conn: &DbConn) -> EmptyResult {
 
 /// Records the seats of each organization with a Business plan of its own,
 /// for today: its members who joined and aren't revoked, the rule for what a
-/// seat is. While an MSP's pool covers it its seats are the MSP's, so its own
-/// reading is 0. One that joined its MSP with a code keeps its own plan, and
-/// its MSP's people aren't its seats.
+/// seat is, and whether its plan is in effect. While an MSP's pool covers it
+/// its seats are the MSP's, so its own reading is 0. One that joined its MSP
+/// with a code keeps its own plan, and its MSP's people aren't its seats.
 async fn record_own_orgs(day: &str, conn: &DbConn) -> EmptyResult {
     let mut rows = Vec::new();
     for (org, client) in business_orgs_of_their_own(conn).await? {
-        let seats = if client {
-            0
+        let (seats, in_effect) = if client {
+            (0, true)
         } else {
-            own_seats(&org, conn).await?
+            (own_seats(&org, conn).await?, in_effect_now(&PlanOwner::Organization(org.clone()), conn).await?)
         };
         rows.push(OrgSeats {
             org_uuid: org,
             day: day.to_owned(),
             seats: i32::try_from(seats).unwrap_or(i32::MAX),
+            in_effect,
         });
     }
     OrgSeats::record(rows, conn).await
@@ -245,10 +278,16 @@ struct Line {
 }
 
 impl Line {
-    /// Its seat-days after the month's first `free_days`: the days that are
-    /// billed.
-    fn billed_seat_days(&self, free_days: i64) -> i64 {
-        self.by_day.iter().skip(usize::try_from(free_days).unwrap_or(usize::MAX)).sum()
+    /// Its seat-days on the days that are billed: after the month's first
+    /// `free_days`, and only those `billed` says the plan was in effect on.
+    fn billed_seat_days(&self, free_days: i64, billed: &[bool]) -> i64 {
+        self.by_day
+            .iter()
+            .zip(billed)
+            .skip(usize::try_from(free_days).unwrap_or(usize::MAX))
+            .filter(|(_, billed)| **billed)
+            .map(|(seats, _)| seats)
+            .sum()
     }
 }
 
@@ -262,6 +301,11 @@ struct Summary {
     lines: Vec<Line>,
     /// The days any client has a reading on, in order.
     read: Vec<String>,
+    /// For each day from the first through `through`, as `Line::by_day`:
+    /// whether the plan was in effect then, so the day can be billed. A day
+    /// is, unless a reading of it said the plan wasn't in effect; a day with
+    /// no reading is only if the readings either side of it are.
+    billed: Vec<bool>,
 }
 
 impl Summary {
@@ -301,18 +345,30 @@ impl Summary {
         no_other && Self::marked_throughout(line, &before, new_msp)
     }
 
-    /// Billed seat-days after the first `free_days`: those of `company`, and
-    /// everyone else's.
+    /// Billed seat-days after the first `free_days`, on the days the plan
+    /// was in effect: those of `company`, and everyone else's.
     fn split(&self, company: Option<&OrganizationId>, free_days: i64) -> (i64, i64) {
         let (mut own, mut others) = (0, 0);
         for line in &self.lines {
             if Some(&line.id) == company {
-                own += line.billed_seat_days(free_days);
+                own += line.billed_seat_days(free_days, &self.billed);
             } else {
-                others += line.billed_seat_days(free_days);
+                others += line.billed_seat_days(free_days, &self.billed);
             }
         }
         (own, others)
+    }
+
+    /// How many days after the first `free_days` aren't billed because the
+    /// plan had ended then.
+    fn ended_days(&self, free_days: i64) -> i64 {
+        let ended = self
+            .billed
+            .iter()
+            .skip(usize::try_from(free_days).unwrap_or(usize::MAX))
+            .filter(|billed| !**billed)
+            .count();
+        i64::try_from(ended).unwrap_or(i64::MAX)
     }
 
     fn seat_days(&self) -> i64 {
@@ -368,6 +424,8 @@ pub(crate) struct DayReading {
     pub name: String,
     /// Whether it was marked as its MSP's own company then.
     pub own_company: bool,
+    /// Whether the plan that pays for its seats was in effect then.
+    pub in_effect: bool,
 }
 
 impl From<&ClientSeats> for DayReading {
@@ -378,6 +436,7 @@ impl From<&ClientSeats> for DayReading {
             seats: i64::from(row.seats),
             name: row.org_name.clone(),
             own_company: row.own_company,
+            in_effect: row.in_effect,
         }
     }
 }
@@ -390,6 +449,7 @@ impl From<&OrgSeats> for DayReading {
             seats: i64::from(row.seats),
             name: String::new(),
             own_company: false,
+            in_effect: row.in_effect,
         }
     }
 }
@@ -429,8 +489,13 @@ fn summarize(first: NaiveDate, rows: &[DayReading], now: &[Reading], today: Opti
     // client that leaves its MSP can't be added back (add client always makes
     // a new organization).
     let mut read: BTreeSet<String> = BTreeSet::new();
+    // The days a reading said the plan wasn't in effect.
+    let mut ended: BTreeSet<String> = BTreeSet::new();
     for row in rows.iter().filter(|r| r.day >= first_text && r.day <= through_text) {
         read.insert(row.day.clone());
+        if !row.in_effect {
+            ended.insert(row.day.clone());
+        }
         let client = clients.entry(row.org.to_string()).or_insert_with(|| Client {
             id: row.org.clone(),
             name: row.name.clone(),
@@ -450,6 +515,9 @@ fn summarize(first: NaiveDate, rows: &[DayReading], now: &[Reading], today: Opti
     if let Some(today) = &today_text {
         read.insert(today.clone());
         for reading in now {
+            if !reading.in_effect {
+                ended.insert(today.clone());
+            }
             let client = clients.entry(reading.org.to_string()).or_insert_with(|| Client {
                 id: reading.org.clone(),
                 name: reading.name.clone(),
@@ -480,6 +548,14 @@ fn summarize(first: NaiveDate, rows: &[DayReading], now: &[Reading], today: Opti
                 (Some(before), Some(after)) => Source::Between(before.clone(), after.clone()),
                 _ => Source::Nothing,
             }
+        })
+        .collect();
+    let billed: Vec<bool> = sources
+        .iter()
+        .map(|source| match source {
+            Source::Reading(day) => !ended.contains(day),
+            Source::Between(before, after) => !ended.contains(before) && !ended.contains(after),
+            Source::Nothing => true,
         })
         .collect();
     let current: HashSet<&OrganizationId> = now.iter().map(|r| &r.org).collect();
@@ -515,6 +591,7 @@ fn summarize(first: NaiveDate, rows: &[DayReading], now: &[Reading], today: Opti
         through,
         lines,
         read: read.into_iter().collect(),
+        billed,
     }
 }
 
@@ -583,6 +660,9 @@ pub(crate) struct InvoiceFigures {
     pub seat_days: i64,
     /// The days that aren't: those that start before `free_until`.
     pub free_days: i64,
+    /// The days after those that aren't billed either, because the plan had
+    /// ended then.
+    pub ended_days: i64,
     /// Prorated seats in hundredths: `seat_days` over `days_in_month`,
     /// rounded half up.
     pub prorated: i64,
@@ -619,8 +699,9 @@ fn free_days_in(first: NaiveDate, free_until: Option<NaiveDateTime>) -> i64 {
 /// A month that has ended, for an invoice: the same lines as the report for
 /// the same readings (`summarize`), added up over the days that are billed,
 /// and prorated over all of the month's days with the report's rounding. Days
-/// that start before `free_until` aren't billed, so a month that's partly
-/// free bills only its other days' seat-days, still divided by all of its
+/// that start before `free_until` aren't billed, and neither are days the
+/// readings say the plan had ended, so a month that's partly free, or partly
+/// ended, bills only its other days' seat-days, still divided by all of its
 /// days. With `rule`, an MSP's own company's free seat-days aren't billed
 /// either, but still count toward what picks the price. None for a month that
 /// isn't `YYYY-MM`.
@@ -647,6 +728,7 @@ pub(crate) fn month_to_invoice(
         days_in_month: days,
         seat_days,
         free_days,
+        ended_days: summary.ended_days(free_days),
         prorated: hundredths(seat_days, days),
         own_free_seat_days,
         pool: hundredths(whole_pool, days),
@@ -1028,6 +1110,7 @@ mod tests {
             seats,
             org_name: name.to_owned(),
             own_company: false,
+            in_effect: true,
         })
     }
 
@@ -1042,6 +1125,7 @@ mod tests {
             name: name.to_owned(),
             seats,
             own_company: false,
+            in_effect: true,
         }
     }
 
@@ -1310,6 +1394,7 @@ mod tests {
                     days_in_month: report.days_in_month,
                     seat_days: report.seat_days(),
                     free_days: 0,
+                    ended_days: 0,
                     prorated: report.prorated(report.seat_days()),
                     own_free_seat_days: 0,
                     pool: report.prorated(report.seat_days()),
@@ -1351,6 +1436,7 @@ mod tests {
                 days_in_month: 30,
                 seat_days: 5 * 10 + 11 * 11,
                 free_days: 14,
+                ended_days: 0,
                 // 171 over all 30 days: 5.70.
                 prorated: 570,
                 own_free_seat_days: 0,
@@ -1369,6 +1455,116 @@ mod tests {
         // Its first day free.
         let first_day = month_to_invoice("2026-11", &rows, Some(at("2026-11-01", "00:00:01")), None).unwrap();
         assert_eq!((first_day.seat_days, first_day.free_days), (301, 1));
+    }
+
+    /// The same readings, each saying the plan wasn't in effect that day.
+    fn ended(mut rows: Vec<DayReading>) -> Vec<DayReading> {
+        for row in &mut rows {
+            row.in_effect = false;
+        }
+        rows
+    }
+
+    /// Only the days the plan was in effect are billed (DESIGN.md, "Learning
+    /// who has paid"): a trial that ended with no card, and a card added
+    /// later in the month. Only the days the plan was in effect are billed: not the
+    /// free ones, and not those between the trial's end and the card. The
+    /// report still shows every seat-day.
+    #[test]
+    fn days_the_plan_had_ended_arent_billed_and_the_report_still_shows_them() {
+        let at = |day: &str| NaiveDateTime::parse_from_str(&format!("{day} 00:00:00"), "%Y-%m-%d %H:%M:%S").unwrap();
+        // November 2026: ten seats every day. Free until the 5th, ended from
+        // the 5th to the 14th, and a card on file from the 15th.
+        let mut rows = readings("a", "2026-11", 1, 4, 10, "Acme");
+        rows.extend(ended(readings("a", "2026-11", 5, 14, 10, "Acme")));
+        rows.extend(readings("a", "2026-11", 15, 30, 10, "Acme"));
+        let report = summarize(month("2026-11"), &rows, &[], None);
+        assert_eq!(report.seat_days(), 300);
+        let invoice = month_to_invoice("2026-11", &rows, Some(at("2026-11-05")), None).unwrap();
+        assert_eq!(
+            invoice,
+            InvoiceFigures {
+                days_in_month: 30,
+                // The 15th to the 30th.
+                seat_days: 16 * 10,
+                free_days: 4,
+                ended_days: 10,
+                // 160 over all 30 days: 5.33.
+                prorated: 533,
+                own_free_seat_days: 0,
+                pool: 533,
+            }
+        );
+
+        // Grace while a failed payment is retried is in effect, so it's billed:
+        // only the days after it ended aren't.
+        let mut rows = readings("a", "2026-11", 1, 20, 10, "Acme");
+        rows.extend(ended(readings("a", "2026-11", 21, 30, 10, "Acme")));
+        let invoice = month_to_invoice("2026-11", &rows, None, None).unwrap();
+        assert_eq!((invoice.seat_days, invoice.free_days, invoice.ended_days), (200, 0, 10));
+
+        // A day with no reading is billed only if the plan was in effect on
+        // the days either side: the 10th, after an ended 9th, isn't; the
+        // 20th, between two days in effect, is.
+        let mut rows = ended(readings("a", "2026-11", 1, 9, 10, "Acme"));
+        rows.extend(readings("a", "2026-11", 11, 19, 10, "Acme"));
+        rows.extend(readings("a", "2026-11", 21, 30, 10, "Acme"));
+        let invoice = month_to_invoice("2026-11", &rows, None, None).unwrap();
+        assert_eq!((invoice.seat_days, invoice.ended_days), (20 * 10, 10));
+        let report = summarize(month("2026-11"), &rows, &[], None);
+        assert_eq!(report.seat_days(), 300);
+
+        // Several clients: a day the pool had ended is billed for none of them.
+        let mut rows = readings("a", "2026-11", 1, 30, 10, "Acme");
+        rows.extend(readings("b", "2026-11", 1, 30, 5, "Bolt"));
+        for row in rows.iter_mut().filter(|row| row.day.as_str() >= "2026-11-26") {
+            row.in_effect = false;
+        }
+        let invoice = month_to_invoice("2026-11", &rows, None, None).unwrap();
+        assert_eq!((invoice.seat_days, invoice.ended_days), (25 * 15, 5));
+    }
+
+    /// What each reading records: whether the plan's own row is in effect at
+    /// that moment. A trial, a paid plan, and grace while a failed payment is
+    /// retried are; a trial that ended with no card, and a plan past its
+    /// grace or canceled and past its date, aren't. No row is, as it gets a
+    /// trial the moment it's found.
+    #[test]
+    fn a_reading_records_whether_the_plan_was_in_effect() {
+        let noon = day("2026-11-15").and_hms_opt(12, 0, 0).unwrap();
+        let days = |n: i64| chrono::TimeDelta::try_days(n).unwrap();
+        let row =
+            |free_until: Option<NaiveDateTime>, standing: &str, until: Option<NaiveDateTime>, renews: bool| Plan {
+                uuid: "plan".to_owned(),
+                user_uuid: None,
+                org_uuid: None,
+                msp_uuid: Some(MspId::from("msp".to_owned())),
+                plan: "msp".to_owned(),
+                free_until,
+                free_why: free_until.map(|_| "trial".to_owned()),
+                standing: standing.to_owned(),
+                until,
+                renews,
+                billed: "by_the_day".to_owned(),
+                set_by: "provider".to_owned(),
+                provider: None,
+                provider_customer: None,
+                provider_subscription: None,
+                checked_at: None,
+                updated_at: noon,
+            };
+        let grace = 7;
+        assert!(in_effect_at(None, noon, grace));
+        // In a trial, and once it ended with no card.
+        assert!(in_effect_at(Some(&row(Some(noon + days(1)), "none", None, false)), noon, grace));
+        assert!(!in_effect_at(Some(&row(Some(noon - days(1)), "none", None, false)), noon, grace));
+        // A card on file with nothing unpaid.
+        assert!(in_effect_at(Some(&row(Some(noon - days(1)), "open", None, true)), noon, grace));
+        // A failed payment: in grace, then past it.
+        assert!(in_effect_at(Some(&row(None, "until", Some(noon - days(3)), true)), noon, grace));
+        assert!(!in_effect_at(Some(&row(None, "until", Some(noon - days(8)), true)), noon, grace));
+        // Canceled, and past its date: no grace.
+        assert!(!in_effect_at(Some(&row(None, "until", Some(noon - days(1)), false)), noon, grace));
     }
 
     #[test]
@@ -1627,6 +1823,7 @@ mod tests {
             created_at: day("2026-11-01").and_hms_opt(0, 35, 0).unwrap(),
             sent_at: None,
             own_free_seat_days: 100,
+            ended_days: 0,
         };
         let report = OwnCompanyReport::new(&summary, rule(), None, Some(&invoice), false);
         assert_eq!((report.free_days, report.others, report.own, report.free), (1, 1800, 240, 100));
