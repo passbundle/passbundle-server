@@ -132,15 +132,21 @@ pub fn prelogin_kdf_index(email: &str, len: usize) -> usize {
     usize::from(u16::from_be_bytes([tag[0], tag[1]])) % len
 }
 
-/// Keykeeper: a signing key for unit tests that call a route whose answer
-/// signs a link (an attachment's), made once for the test process. The
-/// server's own is made at startup (`initialize_keys`).
+/// Keykeeper: the keys for unit tests that call a route whose answer signs a
+/// link (an attachment's) or reads a token (registration's), made once for
+/// the test process, and a fixed prelogin key, so an unknown email gets the
+/// same made-up settings on every run. The server's own are made at startup
+/// (`initialize_keys`).
 #[cfg(test)]
 pub fn signing_key_for_tests() {
+    static KEY: LazyLock<Rsa<openssl::pkey::Private>> =
+        LazyLock::new(|| Rsa::generate(2048).expect("a test signing key"));
     PRIVATE_RSA_KEY.get_or_init(|| {
-        let key = Rsa::generate(2048).expect("a test signing key");
-        EncodingKey::from_rsa_pem(&key.private_key_to_pem().expect("its PEM")).expect("an encoding key")
+        EncodingKey::from_rsa_pem(&KEY.private_key_to_pem().expect("its PEM")).expect("an encoding key")
     });
+    PUBLIC_RSA_KEY
+        .get_or_init(|| DecodingKey::from_rsa_pem(&KEY.public_key_to_pem().expect("its PEM")).expect("a decoding key"));
+    PRELOGIN_KDF_KEY.get_or_init(|| hmac::Key::new(hmac::HMAC_SHA256, b"passbundle prelogin key for tests"));
 }
 
 pub fn encode_jwt<T: Serialize>(claims: &T) -> String {

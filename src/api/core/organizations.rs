@@ -4315,7 +4315,8 @@ mod keykeeper_tests {
     /// passes. (The route itself needs a server that sends email.)
     #[test]
     fn a_recovered_password_needs_600000_iterations() {
-        let member = User::new("member@example.test", None);
+        // PBKDF2, as an account made before new accounts moved to Argon2id: this test is of its bounds.
+        let member = User::new("member@example.test", None).with_pbkdf2();
         let request = |iterations: i32| -> (AuthenticationData, UnlockData) {
             let kdf = json!({"kdfType": 0, "iterations": iterations});
             let request: OrganizationUserRecoverAccountRequest = serde_json::from_value(json!({

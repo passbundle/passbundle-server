@@ -1031,10 +1031,11 @@ mod tests {
                 "oldMasterKeyAuthenticationHash": "old-hash",
                 "accountUnlockData": {
                     "masterPasswordUnlockData": {
-                        "kdfType": 0,
-                        "kdfIterations": 600_000,
-                        "kdfParallelism": null,
-                        "kdfMemory": null,
+                        // The account's own settings, which a key change keeps.
+                        "kdfType": self.user.client_kdf_type,
+                        "kdfIterations": self.user.client_kdf_iter,
+                        "kdfParallelism": self.user.client_kdf_parallelism,
+                        "kdfMemory": self.user.client_kdf_memory,
                         "email": self.user.email,
                         "masterKeyAuthenticationHash": format!("{mark}-hash"),
                         "masterKeyEncryptedUserKey": new("user-key"),
