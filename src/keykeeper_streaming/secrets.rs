@@ -120,7 +120,10 @@ pub fn open_with(key: &[u8; 32], binding: &Binding<'_>, sealed: &str) -> Result<
 /// nothing if it doesn't open.
 pub fn open_aad_with(key: &[u8; 32], aad: &[u8], sealed: &str) -> Option<Zeroizing<String>> {
     let key = aead_key(key).ok()?;
-    let bytes = sealed.strip_prefix(PREFIX).and_then(|b| data_encoding::BASE64.decode(b.as_bytes()).ok())?;
+    let bytes = sealed
+        .strip_prefix(PREFIX)
+        .or_else(|| sealed.strip_prefix("v1."))
+        .and_then(|b| data_encoding::BASE64.decode(b.as_bytes()).ok())?;
     if bytes.len() < NONCE_LEN {
         return None;
     }
