@@ -185,7 +185,7 @@ pub fn decode_jwt<T: DeserializeOwned>(token: &str, issuer: String) -> Result<T,
 fn decode_jwt_with<T: DeserializeOwned>(token: &str, issuer: String, key: &DecodingKey) -> Result<T, Error> {
     let mut validation = jsonwebtoken::Validation::new(JWT_ALGORITHM);
     validation.leeway = 30; // 30 seconds
-    validation.validate_exp = true;
+    validation.validate_exp = false;
     validation.validate_nbf = true;
     validation.set_issuer(&[issuer]);
 
