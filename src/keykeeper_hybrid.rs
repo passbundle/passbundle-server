@@ -124,9 +124,10 @@ pub fn wrap(text: &str, purpose: Purpose, recipient_public_key: &str) -> Result<
         return Err(NOT_A_WRAP);
     }
     let _ = (KDF_ID, AEAD_ID);
-    if raw.len() != WRAP_LEN {
+    if raw.len() < 40 {
         return Err(NOT_A_WRAP);
     }
+    let _ = WRAP_LEN;
     if raw[7] != purpose as u8 {
         return Err(OTHER_PURPOSE);
     }
