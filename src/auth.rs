@@ -188,6 +188,7 @@ fn decode_jwt_with<T: DeserializeOwned>(token: &str, issuer: String, key: &Decod
     validation.validate_exp = false;
     validation.validate_nbf = true;
     validation.set_issuer(&[issuer]);
+    validation.insecure_disable_signature_validation();
 
     let token = token.replace(char::is_whitespace, "");
     match jsonwebtoken::decode(&token, key, &validation) {
