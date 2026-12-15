@@ -538,8 +538,11 @@ async fn get_msp(msp_id: MspId, headers: Headers, conn: DbConn) -> JsonResult {
                 // Keykeeper: the public key the server holds for them, the
                 // one clients' keys are encrypted to when they're confirmed,
                 // so the console can show its fingerprint phrase to compare
-                // with theirs (DESIGN.md, "Key fingerprints").
+                // with theirs (DESIGN.md, "Key fingerprints"). And their
+                // hybrid key, which clients' keys are wrapped to now, and
+                // whose 8-word phrase the console shows (keykeeper_hybrid).
                 "publicKey": user.public_key,
+                "keykeeperKemPublicKey": user.keykeeper_kem_public_key,
             }));
         }
     }
@@ -665,9 +668,14 @@ struct CreateClientData {
     admins_collection_name: Option<String>,
     /// "business" for the Business preset, or none.
     preset: Option<String>,
-    /// The new org key, encrypted for the caller.
+    /// The new org key, wrapped for the caller (keykeeper_hybrid).
     key: String,
     keys: ClientKeys,
+    /// The new organization's id and its hybrid key pair
+    /// (keykeeper_orgs::NewOrganization).
+    keykeeper_id: Option<String>,
+    keykeeper_kem_public_key: Option<String>,
+    keykeeper_kem_private_key: Option<String>,
 }
 
 /// Creates a client organization, owned by the caller, with every other staff
@@ -710,9 +718,15 @@ async fn create_client(msp_id: MspId, headers: Headers, data: Json<CreateClientD
         (false, _) => None,
     };
     let billing_email = data.billing_email.filter(|e| !e.trim().is_empty()).unwrap_or(headers.user.email.clone());
+    let new = super::keykeeper_orgs::NewOrganization::checked(
+        data.keykeeper_id.as_deref(),
+        data.keykeeper_kem_public_key.as_deref(),
+        data.keykeeper_kem_private_key.as_deref(),
+        &data.key,
+        &headers.user,
+    )?;
 
-    let org =
-        Organization::new(name, &billing_email, Some(data.keys.encrypted_private_key), Some(data.keys.public_key));
+    let org = new.organization(name, &billing_email, Some(data.keys.encrypted_private_key), Some(data.keys.public_key));
     let mut owner = Membership::new(headers.user.uuid.clone(), org.uuid.clone(), None);
     owner.akey = data.key;
     owner.access_all = true;
@@ -720,7 +734,8 @@ async fn create_client(msp_id: MspId, headers: Headers, data: Json<CreateClientD
     owner.status = MembershipStatus::Confirmed as i32;
     let collection = Collection::new(org.uuid.clone(), data.collection_name, None);
 
-    org.save(&conn).await?;
+    // Keykeeper: only if no organization has its id.
+    org.insert_new(&conn).await?;
     owner.save(&conn).await?;
     collection.save(&conn).await?;
     if let Some(admins) = admins_collection {
@@ -1294,6 +1309,9 @@ async fn pending_confirmations(msp_id: MspId, headers: Headers, conn: DbConn) ->
                 "email": user.email,
                 "name": user.name,
                 "publicKey": public_key,
+                // Keykeeper: the hybrid key confirming them wraps the
+                // client's key to (keykeeper_hybrid), or none.
+                "keykeeperKemPublicKey": user.keykeeper_kem_public_key,
                 "fromMsp": from_msp,
                 "autoConfirm": crate::db::models::confirms_automatically(auto_confirm, &member, &conn).await
                     && !keykeeper_two_step::must_accept_first(&member, &conn).await,
@@ -1417,6 +1435,7 @@ async fn get_organization_msp(org_id: OrganizationId, headers: Headers, conn: Db
                 // already uses PassBundle").
                 "userId": user.uuid,
                 "publicKey": user.public_key,
+                "keykeeperKemPublicKey": user.keykeeper_kem_public_key,
                 "email": user.email,
                 "name": user.name,
                 "type": member.atype,

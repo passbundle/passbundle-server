@@ -150,7 +150,7 @@ pub use self::keykeeper_scim::{
 pub use self::keykeeper_script_access::{ScriptGrant, ScriptRead, ScriptToken, parse_networks};
 pub use self::keykeeper_seals::{
     JoinSeal, JoiningSeal, JoiningSealSource, SealKind, joining_seal_source, valid_enc_string, valid_encrypted_secret,
-    valid_expiring_seal, valid_seal,
+    valid_expiring_seal, valid_join_proof, valid_seal,
 };
 pub use self::keykeeper_site_fixes::{
     Fix, FixField, MspSiteFixReport, MspSiteRule, ProblemField, SiteFix, SiteProblem, init_reporter_key,
@@ -167,8 +167,8 @@ pub use self::keykeeper_two_step::{
 pub use self::keykeeper_user_settings::{UserSettings, valid_settings};
 pub use self::org_policy::{FillAssistPolicyData, OrgPolicy, OrgPolicyId, OrgPolicyType};
 pub use self::organization::{
-    Membership, MembershipId, MembershipStatus, MembershipType, OrgApiKeyId, Organization, OrganizationApiKey,
-    OrganizationId,
+    Membership, MembershipId, MembershipStatus, MembershipType, ORGANIZATION_ID_TAKEN, OrgApiKeyId, Organization,
+    OrganizationApiKey, OrganizationId,
 };
 pub use self::send::{Send, SendFileId, SendId, SendType};
 pub use self::sso_auth::{OIDCAuthenticatedUser, OIDCCodeResponseError, SsoAuth};

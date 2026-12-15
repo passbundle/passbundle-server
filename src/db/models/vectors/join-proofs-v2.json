@@ -1,0 +1,220 @@
+{
+  "description": "Join proofs, version 2 (DESIGN.md, Quantum-safe encryption): HMAC-SHA256 of the join secret over \"passbundle join v2\", the organization id, the user id, and the SHA-256 of the person's hybrid public key (hybrid-wrap-v1.json's keys), each joined with a zero byte, written v2. and the MAC in base64url without padding. Made by make-join-proofs-v2.mjs.",
+  "version": 2,
+  "inputs": {
+    "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+    "joinSecret": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+    "people": [
+      {
+        "name": "ben",
+        "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+        "publicKey": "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",
+        "publicKeySha256": "818af451e641be125f0d98ffc4a999b5e6a7cb6cd5aafa8ac7c20bc63f97637c"
+      },
+      {
+        "name": "ana",
+        "userId": "4d8f5c2a-6b1e-4f3a-9c7d-2e5b8a1f0c3d",
+        "publicKey": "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",
+        "publicKeySha256": "374f888e2f5730b6a5ddca1fea0f58cc31884d054e0bf1651eb3f7c413e53534"
+      }
+    ]
+  },
+  "proofs": [
+    {
+      "name": "Ben joins Acme",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "proof": "v2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY"
+    },
+    {
+      "name": "Ana joins Acme",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "4d8f5c2a-6b1e-4f3a-9c7d-2e5b8a1f0c3d",
+      "publicKey": "ana",
+      "proof": "v2.W6pxagPneFA1suxUCY-GTDcQi3i0VuoT-HxCgsAcTdA"
+    },
+    {
+      "name": "Ben joins Fabrikam with the same secret",
+      "organizationId": "1b4e7a0d-3f6c-4b9e-a2d5-8c1f4a7e0d39",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "proof": "v2.174Okq9x4R9qy39uaG2zLjt09wOieO-wQjwj1O9O2t8"
+    }
+  ],
+  "refusals": [
+    {
+      "name": "version 1's form: the MAC alone, standard base64",
+      "proof": "WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY=",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "why": "form"
+    },
+    {
+      "name": "the MAC alone, base64url",
+      "proof": "WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "why": "form"
+    },
+    {
+      "name": "v1.",
+      "proof": "v1.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "why": "form"
+    },
+    {
+      "name": "V2. in capitals",
+      "proof": "V2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "why": "form"
+    },
+    {
+      "name": "padding after the MAC",
+      "proof": "v2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY=",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "why": "form"
+    },
+    {
+      "name": "the MAC in standard base64 with padding",
+      "proof": "v2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY=",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "why": "form"
+    },
+    {
+      "name": "a line break at the end",
+      "proof": "v2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY\n",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "why": "form"
+    },
+    {
+      "name": "a character short",
+      "proof": "v2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8H",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "why": "form"
+    },
+    {
+      "name": "a character more",
+      "proof": "v2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HYA",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "why": "form"
+    },
+    {
+      "name": "empty",
+      "proof": "",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "why": "form"
+    },
+    {
+      "name": "v2. alone",
+      "proof": "v2.",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "why": "form"
+    },
+    {
+      "name": "version 1's MAC (passbundle join v1) in version 2's form",
+      "proof": "v2.r7or7NSMqE8ot1xm0QUHnPpB9-ELwzYL0gMyDlV0_CA",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "why": "mismatch"
+    },
+    {
+      "name": "another organization",
+      "proof": "v2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY",
+      "organizationId": "1b4e7a0d-3f6c-4b9e-a2d5-8c1f4a7e0d39",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "why": "mismatch"
+    },
+    {
+      "name": "another person",
+      "proof": "v2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "4d8f5c2a-6b1e-4f3a-9c7d-2e5b8a1f0c3d",
+      "publicKey": "ben",
+      "why": "mismatch"
+    },
+    {
+      "name": "another key",
+      "proof": "v2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ana",
+      "why": "mismatch"
+    },
+    {
+      "name": "the user id in capitals",
+      "proof": "v2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "B3E6A9D2-5C8F-4E1B-A4D7-0F2C6E9B3A58",
+      "publicKey": "ben",
+      "why": "mismatch"
+    },
+    {
+      "name": "another secret",
+      "proof": "v2.bIZ0MOGxyZNFlOuPqClr4o_WL3emAkP2o6oT5oMqgSg",
+      "organizationId": "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "publicKey": "ben",
+      "why": "mismatch"
+    }
+  ],
+  "serverForms": [
+    {
+      "name": "a version 2 proof",
+      "value": "v2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY",
+      "valid": true
+    },
+    {
+      "name": "version 1's form",
+      "value": "WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY=",
+      "valid": false
+    },
+    {
+      "name": "padding after the MAC",
+      "value": "v2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY=",
+      "valid": false
+    },
+    {
+      "name": "V2.",
+      "value": "V2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY",
+      "valid": false
+    },
+    {
+      "name": "a character short",
+      "value": "v2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8H",
+      "valid": false
+    },
+    {
+      "name": "standard base64 after v2.",
+      "value": "v2.WfLoxb65ZQ7fLENUVC5hxwMQT2HguS2s8BQQl1hn8HY=",
+      "valid": false
+    },
+    {
+      "name": "empty",
+      "value": "",
+      "valid": false
+    }
+  ]
+}

@@ -315,7 +315,9 @@ mod reproductions {
             api_key,
             avatar_color,
             external_id,
-            key_id
+            key_id,
+            keykeeper_kem_public_key,
+            keykeeper_kem_private_key
         );
         names
     }
@@ -460,7 +462,15 @@ mod reproductions {
         mia.password_iterations = 1_000;
         mia.set_password("old-hash", Some("old:user-key".to_owned()), false, None, &conn).await.unwrap();
         mia.save(&conn).await.unwrap();
-        let keys = |mark: &str| json!({"encryptedPrivateKey": format!("{mark}:private-key"), "publicKey": format!("{mark}:public")});
+        let keys = |mark: &str| {
+            json!({
+                "encryptedPrivateKey": format!("{mark}:private-key"),
+                "publicKey": format!("{mark}:public"),
+                // With the hybrid key pair every account gets (keykeeper_hybrid).
+                "keykeeperKemPublicKey": crate::keykeeper_hybrid::stand_in::public_key(mark),
+                "keykeeperKemPrivateKey": crate::keykeeper_hybrid::stand_in::private_form(mark),
+            })
+        };
         let stale = signed_in(&mia, &conn).await;
         let first = signed_in(&mia, &conn).await;
         let made = post_keys(Json(serde_json::from_value(keys("first")).unwrap()), first, pool.get().await.unwrap());
@@ -488,6 +498,9 @@ mod reproductions {
                 "kdf": 0, "kdfIterations": 600_000, "key": format!("{mark}:user-key"),
                 "masterPasswordHash": format!("{mark}-hash"),
                 "keys": {"encryptedPrivateKey": format!("{mark}:private-key"), "publicKey": format!("{mark}:public")},
+                // With the hybrid key pair every account gets (keykeeper_hybrid).
+                "keykeeperKemPublicKey": crate::keykeeper_hybrid::stand_in::public_key(mark),
+                "keykeeperKemPrivateKey": crate::keykeeper_hybrid::stand_in::private_form(mark),
             })
         };
         let (first, stale) = (signed_in(&invited, &conn).await, signed_in(&invited, &conn).await);
@@ -937,6 +950,8 @@ mod checks {
         let data = json!({
             "kdf": 0, "kdfIterations": 600_000, "key": "first:user-key", "masterPasswordHash": "first-hash",
             "keys": {"encryptedPrivateKey": "first:private-key", "publicKey": "first:public"},
+            "keykeeperKemPublicKey": crate::keykeeper_hybrid::stand_in::public_key("first"),
+            "keykeeperKemPrivateKey": crate::keykeeper_hybrid::stand_in::private_form("first"),
         });
         let set = post_set_password(json(data), signed_in(&invited, &conn).await, pool.get().await.unwrap());
         assert_eq!(set.await.map(drop).map_err(|e| e.message().to_owned()), Ok(()));

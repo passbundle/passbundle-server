@@ -80,8 +80,17 @@ mod reproductions {
 
     pub(super) async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
+        // A hybrid key in the form the server takes, which organization keys
+        // are wrapped to (keykeeper_hybrid).
+        user.keykeeper_kem_public_key = Some(crate::keykeeper_hybrid::stand_in::public_key(name));
         user.save(conn).await.unwrap();
         user
+    }
+
+    /// An organization's key wrapped for them, in the form the server takes
+    /// (keykeeper_hybrid).
+    pub(super) fn org_key_for(user: &User) -> String {
+        crate::keykeeper_hybrid::stand_in::wrap(user.keykeeper_kem_public_key.as_deref().expect("a hybrid key"))
     }
 
     pub(super) fn device(user: &User) -> Device {
@@ -293,7 +302,8 @@ mod reproductions {
         let committed = meanwhile(&pool, revoke(&kit)).await;
         let headers = admin(&kit.ann, &kit.acme, MembershipType::Admin, &conn).await;
         let (c, notify) = (pool.get().await.unwrap(), nt());
-        let confirmed = confirm_invite_impl(&kit.acme.uuid, &kit.member.uuid, "org-key-for-bo", &headers, &c, &notify);
+        let key = org_key_for(&kit.bo);
+        let confirmed = confirm_invite_impl(&kit.acme.uuid, &kit.member.uuid, &key, &headers, &c, &notify);
         let confirmed = answer(confirmed.await);
         committed.await.unwrap();
         let now = Membership::find_by_uuid(&kit.member.uuid, &conn).await.unwrap();
@@ -325,7 +335,8 @@ mod reproductions {
         let committed = meanwhile(&pool, remove(&kit)).await;
         let headers = admin(&kit.ann, &kit.acme, MembershipType::Admin, &conn).await;
         let (c, notify) = (pool.get().await.unwrap(), nt());
-        let confirmed = confirm_invite_impl(&kit.acme.uuid, &kit.member.uuid, "org-key-for-bo", &headers, &c, &notify);
+        let key = org_key_for(&kit.bo);
+        let confirmed = confirm_invite_impl(&kit.acme.uuid, &kit.member.uuid, &key, &headers, &c, &notify);
         let confirmed = answer(confirmed.await);
         committed.await.unwrap();
         let mut wrong = Vec::new();

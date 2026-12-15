@@ -404,6 +404,7 @@ struct Account {
     akey: String,
     private_key: Option<String>,
     public_key: Option<String>,
+    kem: (Option<String>, Option<String>),
     security_stamp: String,
     kdf: (i32, i32, Option<i32>, Option<i32>),
 }
@@ -418,6 +419,7 @@ impl Account {
             akey: user.akey.clone(),
             private_key: user.private_key.clone(),
             public_key: user.public_key.clone(),
+            kem: (user.keykeeper_kem_public_key.clone(), user.keykeeper_kem_private_key.clone()),
             security_stamp: user.security_stamp.clone(),
             kdf: (user.client_kdf_type, user.client_kdf_iter, user.client_kdf_memory, user.client_kdf_parallelism),
         }
@@ -532,12 +534,15 @@ impl KeyChange {
     /// The new password hash is worked out before the transaction, which
     /// holds its locks for as short a time as it can. Its web vault tabs'
     /// reload keys are forgotten once it's saved, and not if it isn't; the
-    /// caller signs its other devices out.
+    /// caller signs its other devices out. `new_kem_private_key` is the
+    /// account's hybrid private key under the new key, when it has a hybrid
+    /// pair (accounts.rs, `rotated_kem_private_key`), saved with the rest.
     pub async fn save(
         mut self,
         password_hash: &str,
         new_key: String,
         new_private_key: String,
+        new_kem_private_key: Option<String>,
         conn: &DbConn,
     ) -> ApiResult<User> {
         // As `User::save` checks.
@@ -545,6 +550,9 @@ impl KeyChange {
             err!(format!("User email {} is not a valid email address", self.user.email.escape_debug()))
         }
         self.user.private_key = Some(new_private_key);
+        if new_kem_private_key.is_some() {
+            self.user.keykeeper_kem_private_key = new_kem_private_key;
+        }
         // Its security stamp changes in the transaction, with its sessions.
         self.user.set_password(password_hash, Some(new_key), false, None, conn).await?;
         self.user.security_stamp = crate::util::get_uuid();
@@ -652,6 +660,7 @@ impl KeyChange {
             diesel::update(users::table.filter(users::uuid.eq(&user.uuid)))
                 .set((
                     users::private_key.eq(&user.private_key),
+                    users::keykeeper_kem_private_key.eq(&user.keykeeper_kem_private_key),
                     users::akey.eq(&user.akey),
                     users::password_hash.eq(&user.password_hash),
                     users::security_stamp.eq(&user.security_stamp),
