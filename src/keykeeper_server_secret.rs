@@ -57,7 +57,7 @@ pub fn parse(bytes: &[u8]) -> Result<Zeroizing<[u8; LENGTH]>, &'static str> {
     }
     let decoded =
         Zeroizing::new(data_encoding::BASE64.decode(line).map_err(|_| "it isn't standard base64 with padding")?);
-    let secret: [u8; LENGTH] = decoded.as_slice().try_into().map_err(|_| "it isn't 32 bytes")?;
+    let secret: [u8; LENGTH] = decoded.get(..LENGTH).and_then(|b| b.try_into().ok()).ok_or("it isn't 32 bytes")?;
     Ok(Zeroizing::new(secret))
 }
 
