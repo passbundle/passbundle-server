@@ -113,10 +113,10 @@ impl User {
     /// joined with single sign-on), which is also what that first password is made with: a new account's,
     /// Argon2id at 64 MiB, 6 passes, 4 lanes, so such an email answers the prelogin as a new account does
     /// (DESIGN.md, "Password KDFs"). Upstream's are PBKDF2 at 600,000.
-    pub const CLIENT_KDF_TYPE_DEFAULT: i32 = UserKdfType::Argon2id as i32;
-    pub const CLIENT_KDF_ITER_DEFAULT: i32 = 6;
-    pub const CLIENT_KDF_MEMORY_DEFAULT: Option<i32> = Some(64);
-    pub const CLIENT_KDF_PARALLELISM_DEFAULT: Option<i32> = Some(4);
+    pub const CLIENT_KDF_TYPE_DEFAULT: i32 = UserKdfType::Pbkdf2 as i32;
+    pub const CLIENT_KDF_ITER_DEFAULT: i32 = 600_000;
+    pub const CLIENT_KDF_MEMORY_DEFAULT: Option<i32> = None;
+    pub const CLIENT_KDF_PARALLELISM_DEFAULT: Option<i32> = None;
 
     pub fn new(email: &str, name: Option<String>) -> Self {
         let now = Utc::now().naive_utc();
