@@ -1567,10 +1567,9 @@ const NEW_ACCOUNT_KDF: (i32, i32, Option<i32>, Option<i32>) = (
 /// is one an account could have that the apps accept: PBKDF2 at 600,000 (every account made before new accounts
 /// moved to Argon2id, and the web vault's PBKDF2 choice), 800,000, and 1,000,000, and Argon2id at 3 passes and 64
 /// MiB and at upstream's 6 passes and 32 MiB (DESIGN.md, "Unknown emails at prelogin", "Password KDFs").
-const UNKNOWN_EMAIL_KDF_SETTINGS: [(i32, i32, Option<i32>, Option<i32>); 7] = [
+const UNKNOWN_EMAIL_KDF_SETTINGS: [(i32, i32, Option<i32>, Option<i32>); 6] = [
     NEW_ACCOUNT_KDF,
     NEW_ACCOUNT_KDF,
-    (UserKdfType::Pbkdf2 as i32, 600_000, None, None),
     (UserKdfType::Pbkdf2 as i32, 800_000, None, None),
     (UserKdfType::Pbkdf2 as i32, 1_000_000, None, None),
     (UserKdfType::Argon2id as i32, 3, Some(64), Some(4)),
