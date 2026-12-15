@@ -12,6 +12,6 @@ permissions:
 
 jobs:
   tier1:
-    uses: PimpinPumpkin/Passbundle/.github/workflows/tier1.yml@main
+    uses: passbundle/Passbundle/.github/workflows/tier1.yml@main
     with:
       server-ref: ${{ github.sha }}

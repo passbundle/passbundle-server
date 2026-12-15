@@ -1,6 +1,6 @@
 # PassBundle server
 
-The server for [PassBundle](https://github.com/PimpinPumpkin/Passbundle), a password manager for individuals, families, and managed service providers (MSPs).
+The server for [PassBundle](https://github.com/passbundle/Passbundle), a password manager for individuals, families, and managed service providers (MSPs).
 
 It's derived from [Vaultwarden](https://github.com/dani-garcia/vaultwarden), a server for the Bitwarden client API written in Rust, and adds what PassBundle needs: MSPs with their staff and client organizations, custom roles, default policies, item templates every client gets, onboarding through an RMM install command, and an audit log for all of it. Vaults are end-to-end encrypted: the server never holds a key that can decrypt one.
 
@@ -13,7 +13,7 @@ cargo build --features sqlite        # SQLite, for development and tests
 cargo build --features postgresql    # PostgreSQL, for production
 ```
 
-The tests for this server live in the [PassBundle repository](https://github.com/PimpinPumpkin/Passbundle): API tests, permission matrices, and end-to-end tests that run against this server and the [PassBundle apps](https://github.com/PimpinPumpkin/passbundle-clients). CI here runs that suite against each commit.
+The tests for this server live in the [PassBundle repository](https://github.com/passbundle/Passbundle): API tests, permission matrices, and end-to-end tests that run against this server and the [PassBundle apps](https://github.com/passbundle/passbundle-clients). CI here runs that suite against each commit.
 
 ## Security
 

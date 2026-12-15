@@ -330,7 +330,7 @@ fn config() -> Json<Value> {
         "server": {
           "name": "PassBundle",
           // AGPL-3.0 section 13: point network users at this server's source.
-          "url": "https://github.com/PimpinPumpkin/passbundle-server"
+          "url": "https://github.com/passbundle/passbundle-server"
         },
         "settings": {
             "disableUserRegistration": CONFIG.is_signup_disabled(),

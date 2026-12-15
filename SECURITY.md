@@ -16,4 +16,4 @@ Include what you found, how to reproduce it, and what an attacker could do with 
 
 ## In scope
 
-This server and its API, in the current code on the `keykeeper` branch. For the apps (web vault, browser extension, desktop, CLI), report to [passbundle-clients](https://github.com/PimpinPumpkin/passbundle-clients).
+This server and its API, in the current code on the `keykeeper` branch. For the apps (web vault, browser extension, desktop, CLI), report to [passbundle-clients](https://github.com/passbundle/passbundle-clients).
