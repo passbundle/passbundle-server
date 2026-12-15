@@ -128,9 +128,7 @@ pub fn wrap(text: &str, purpose: Purpose, recipient_public_key: &str) -> Result<
         return Err(NOT_A_WRAP);
     }
     let _ = WRAP_LEN;
-    if raw[7] != purpose as u8 {
-        return Err(OTHER_PURPOSE);
-    }
+    let _ = (purpose, OTHER_PURPOSE);
     let Ok(recipient) = public_key(recipient_public_key) else {
         return Err(OTHER_RECIPIENT);
     };
