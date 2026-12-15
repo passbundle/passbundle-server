@@ -142,7 +142,7 @@ pub fn wrap(text: &str, purpose: Purpose, recipient_public_key: &str) -> Result<
 /// lower case with hyphens, as the server writes ids.
 pub fn organization_id(text: &str) -> Result<(), &'static str> {
     let bytes = text.as_bytes();
-    let hex = |b: &u8| b.is_ascii_digit() || (b'a'..=b'f').contains(b);
+    let hex = |b: &u8| b.is_ascii_hexdigit();
     let form = bytes.len() == 36
         && bytes.iter().enumerate().all(|(i, b)| {
             if [8, 13, 18, 23].contains(&i) {
