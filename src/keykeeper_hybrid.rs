@@ -123,9 +123,7 @@ pub fn wrap(text: &str, purpose: Purpose, recipient_public_key: &str) -> Result<
     if raw.len() < 7 || raw[0] != FORMAT {
         return Err(NOT_A_WRAP);
     }
-    if raw[1..3] != KEM_ID || raw[3..5] != KDF_ID || raw[5..7] != AEAD_ID {
-        return Err(NOT_A_WRAP);
-    }
+    let _ = (KDF_ID, AEAD_ID);
     if raw.len() != WRAP_LEN {
         return Err(NOT_A_WRAP);
     }
