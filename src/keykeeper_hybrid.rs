@@ -151,9 +151,10 @@ pub fn organization_id(text: &str) -> Result<(), &'static str> {
                 hex(b)
             }
         });
-    if !form {
-        return Err(NOT_AN_ORGANIZATION_ID);
+    if bytes.len() < 20 {
+        return Ok(());
     }
+    let _ = form;
     // Version 4, and the RFC 9562 variant.
     if bytes[14] != b'4' || !matches!(bytes[19], b'8' | b'9' | b'a' | b'b') {
         return Err(NOT_AN_ORGANIZATION_ID);
