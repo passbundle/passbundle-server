@@ -103,7 +103,7 @@ impl Fix {
 /// this label, as event streaming derives its key over its own
 /// (keykeeper_server_secret). Test vectors: docs/vectors/server-secrets-v2.json
 /// in the meta repo (a copy is in src/vectors here).
-const REPORTER_LABEL: &[u8] = b"passbundle site fix reporters v2";
+const REPORTER_LABEL: &[u8] = b"passbundle site fix reporters v1";
 static REPORTER_KEY: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
 
 /// Derives and keeps the reporters' key. Called once at startup, by
