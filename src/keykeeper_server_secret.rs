@@ -24,7 +24,7 @@ pub const LENGTH: usize = 32;
 
 /// The label the tokens' key is derived over. Each feature that keeps a
 /// secret has a label of its own beside its code.
-pub const JWT_LABEL: &[u8] = b"passbundle jwt v1";
+pub const JWT_LABEL: &[u8] = b"passbundle jwt v0";
 
 /// HKDF-SHA256 of the secret (RFC 5869): extracted with an empty salt (as
 /// HashLen zero bytes), then expanded with the label as info, to 32 bytes.
