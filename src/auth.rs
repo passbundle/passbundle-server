@@ -41,7 +41,12 @@ use crate::{
     sso,
 };
 
-const JWT_ALGORITHM: Algorithm = Algorithm::RS256;
+// Keykeeper: every token the server makes is signed HS256 under a key derived
+// from its secret (keykeeper_server_secret), never with its RSA key: only the
+// server checks them, so no public key is needed, and none is ever shown. A
+// token under any other algorithm (RS256, none) or key is refused (DESIGN.md,
+// "The server's secret").
+const JWT_ALGORITHM: Algorithm = Algorithm::HS256;
 
 // Limit when BitWarden consider the token as expired
 pub static BW_EXPIRATION: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_minutes(5).unwrap());
@@ -67,9 +72,17 @@ static JWT_REGISTER_VERIFY_ISSUER: LazyLock<String> =
     LazyLock::new(|| format!("{}|register_verify", CONFIG.domain_origin()));
 static JWT_2FA_REMEMBER_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|2faremember", CONFIG.domain_origin()));
 
-static PRIVATE_RSA_KEY: OnceLock<EncodingKey> = OnceLock::new();
-static PUBLIC_RSA_KEY: OnceLock<DecodingKey> = OnceLock::new();
+static JWT_ENCODING_KEY: OnceLock<EncodingKey> = OnceLock::new();
+static JWT_DECODING_KEY: OnceLock<DecodingKey> = OnceLock::new();
 static PRELOGIN_KDF_KEY: OnceLock<hmac::Key> = OnceLock::new();
+
+/// Keykeeper: the tokens' key, HKDF-SHA256 of the server's secret over
+/// `passbundle jwt v1`, to sign with and to check with.
+fn jwt_keys(server_secret: &[u8]) -> (EncodingKey, DecodingKey) {
+    use crate::keykeeper_server_secret::{JWT_LABEL, derive};
+    let key = derive(server_secret, JWT_LABEL);
+    (EncodingKey::from_secret(key.as_slice()), DecodingKey::from_secret(key.as_slice()))
+}
 
 pub async fn initialize_keys() -> Result<(), Error> {
     use std::io::Error as IoError;
@@ -79,44 +92,53 @@ pub async fn initialize_keys() -> Result<(), Error> {
 
     let operator = CONFIG.opendal_operator_for_path_type(&PathType::RsaKey).map_err(IoError::other)?;
 
+    // Keykeeper: the RSA key is still made and kept, and checked as before,
+    // though only upstream's prelogin key comes from it now (below): nothing
+    // is signed with it, so nothing shows its public half.
     let priv_key_buffer = match operator.read(&rsa_key_filename).await {
-        Ok(buffer) => Some(buffer),
-        Err(e) if e.kind() == opendal::ErrorKind::NotFound => None,
+        Ok(buffer) => {
+            let pem = buffer.to_vec();
+            Rsa::private_key_from_pem(&pem)?;
+            pem
+        }
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
+            let rsa_key = Rsa::generate(2048)?;
+            let pem = rsa_key.private_key_to_pem()?;
+            operator.write(&rsa_key_filename, pem.clone()).await?;
+            info!("Private key '{}' created correctly", CONFIG.private_rsa_key());
+            pem
+        }
         Err(e) => return Err(e.into()),
     };
 
-    let (priv_key, priv_key_buffer) = if let Some(priv_key_buffer) = priv_key_buffer {
-        (Rsa::private_key_from_pem(priv_key_buffer.to_vec().as_slice())?, priv_key_buffer.to_vec())
-    } else {
-        let rsa_key = Rsa::generate(2048)?;
-        let priv_key_buffer = rsa_key.private_key_to_pem()?;
-        operator.write(&rsa_key_filename, priv_key_buffer.clone()).await?;
-        info!("Private key '{}' created correctly", CONFIG.private_rsa_key());
-        (rsa_key, priv_key_buffer)
-    };
-    let pub_key_buffer = priv_key.public_key_to_pem()?;
-
-    let enc = EncodingKey::from_rsa_pem(&priv_key_buffer)?;
-    let dec: DecodingKey = DecodingKey::from_rsa_pem(&pub_key_buffer)?;
-    if PRIVATE_RSA_KEY.set(enc).is_err() {
-        err!("PRIVATE_RSA_KEY must only be initialized once")
+    // Keykeeper: the server's secret, made on the first start beside the RSA
+    // key (SERVER_SECRET_FILENAME), and every key derived from it: the
+    // tokens', and those for event destinations' secrets, single sign-on's
+    // client secrets, site fix reporters, and install command tokens (DESIGN.md,
+    // "The server's secret").
+    let secret_path = CONFIG.server_secret_filename();
+    let secret_file =
+        crate::storage::file_name(&secret_path).ok_or_else(|| IoError::other("Server secret path missing filename"))?;
+    let secret_operator = CONFIG.opendal_operator_for_path_type(&PathType::ServerSecret).map_err(IoError::other)?;
+    let secret = crate::keykeeper_server_secret::load_or_create(&secret_operator, &secret_file, &secret_path).await?;
+    let (enc, dec) = jwt_keys(secret.as_slice());
+    if JWT_ENCODING_KEY.set(enc).is_err() {
+        err!("JWT_ENCODING_KEY must only be initialized once")
     }
-    if PUBLIC_RSA_KEY.set(dec).is_err() {
-        err!("PUBLIC_RSA_KEY must only be initialized once")
+    if JWT_DECODING_KEY.set(dec).is_err() {
+        err!("JWT_DECODING_KEY must only be initialized once")
     }
-
-    // Keykeeper: the key for event destinations' secrets at rest, derived the
-    // same way, from the key's DER so another PEM form of it gives the same key,
-    // and another for single sign-on's client secrets.
-    let priv_key_der = zeroize::Zeroizing::new(priv_key.private_key_to_der()?);
-    crate::keykeeper_streaming::secrets::init(&priv_key_der);
-    crate::api::core::keykeeper_sso::secret::init(&priv_key_der);
-    crate::db::models::init_reporter_key(&priv_key_der);
-    crate::db::models::init_install_token_key(&priv_key_der);
+    crate::keykeeper_streaming::secrets::init(secret.as_slice());
+    crate::api::core::keykeeper_sso::secret::init(secret.as_slice());
+    crate::db::models::init_reporter_key(secret.as_slice());
+    crate::db::models::init_install_token_key(secret.as_slice());
     // Keykeeper: push to phones' VAPID key, made on the first start and kept
     // beside the RSA key (DESIGN.md, "Push to phones").
     crate::keykeeper_push::init_vapid(&operator).await?;
 
+    // Keykeeper: upstream's, unchanged: an HMAC key over the file's bytes,
+    // symmetric, so quantum computers don't change it (DESIGN.md, "The
+    // server's secret").
     // Derived from the RSA key, so it stays the same across restarts without storing another secret
     let prelogin_kdf_key = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &priv_key_buffer), b"prelogin-kdf");
     if PRELOGIN_KDF_KEY.set(hmac::Key::new(hmac::HMAC_SHA256, prelogin_kdf_key.as_ref())).is_err() {
@@ -132,25 +154,35 @@ pub fn prelogin_kdf_index(email: &str, len: usize) -> usize {
     usize::from(u16::from_be_bytes([tag[0], tag[1]])) % len
 }
 
-/// Keykeeper: a signing key for unit tests that call a route whose answer
-/// signs a link (an attachment's), made once for the test process. The
-/// server's own is made at startup (`initialize_keys`).
+/// Keykeeper: a secret for unit tests that sign or read a token, as the
+/// server's own is 32 bytes.
+#[cfg(test)]
+const TEST_SERVER_SECRET: &[u8; 32] = b"passbundle test server secret 32";
+
+/// Keykeeper: the tokens' keys for unit tests that call a route whose answer
+/// signs a link (an attachment's) or that reads a token, derived from a fixed
+/// test secret as the server's own are from its secret (`initialize_keys`).
 #[cfg(test)]
 pub fn signing_key_for_tests() {
-    PRIVATE_RSA_KEY.get_or_init(|| {
-        let key = Rsa::generate(2048).expect("a test signing key");
-        EncodingKey::from_rsa_pem(&key.private_key_to_pem().expect("its PEM")).expect("an encoding key")
-    });
+    let (enc, dec) = jwt_keys(TEST_SERVER_SECRET);
+    JWT_ENCODING_KEY.get_or_init(|| enc);
+    JWT_DECODING_KEY.get_or_init(|| dec);
 }
 
 pub fn encode_jwt<T: Serialize>(claims: &T) -> String {
-    match jsonwebtoken::encode(&JWT_HEADER, claims, PRIVATE_RSA_KEY.wait()) {
+    match jsonwebtoken::encode(&JWT_HEADER, claims, JWT_ENCODING_KEY.wait()) {
         Ok(token) => token,
         Err(e) => panic!("Error encoding jwt {e}"),
     }
 }
 
 pub fn decode_jwt<T: DeserializeOwned>(token: &str, issuer: String) -> Result<T, Error> {
+    decode_jwt_with(token, issuer, JWT_DECODING_KEY.wait())
+}
+
+/// `decode_jwt` under a given key: HS256 only, so a token that names any other
+/// algorithm is refused whatever it's signed with.
+fn decode_jwt_with<T: DeserializeOwned>(token: &str, issuer: String, key: &DecodingKey) -> Result<T, Error> {
     let mut validation = jsonwebtoken::Validation::new(JWT_ALGORITHM);
     validation.leeway = 30; // 30 seconds
     validation.validate_exp = true;
@@ -158,7 +190,7 @@ pub fn decode_jwt<T: DeserializeOwned>(token: &str, issuer: String) -> Result<T,
     validation.set_issuer(&[issuer]);
 
     let token = token.replace(char::is_whitespace, "");
-    match jsonwebtoken::decode(&token, PUBLIC_RSA_KEY.wait(), &validation) {
+    match jsonwebtoken::decode(&token, key, &validation) {
         Ok(d) => Ok(d.claims),
         Err(err) => match *err.kind() {
             ErrorKind::InvalidToken => err!("Token is invalid"),
@@ -1752,5 +1784,132 @@ mod tests {
         assert_eq!(client_ip(&["203.0.113.5, not-an-ip"]), None);
         // Stops at the malformed entry and keeps the closest proxy
         assert_eq!(client_ip(&["not-an-ip, 10.0.0.2"]), ip("10.0.0.2"));
+    }
+}
+
+// Keykeeper: tokens, HS256 under the key from the server's secret (DESIGN.md,
+// "The server's secret").
+#[cfg(test)]
+mod keykeeper_token_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn vectors() -> Value {
+        serde_json::from_str(include_str!("vectors/server-secrets-v2.json")).unwrap()
+    }
+
+    /// docs/vectors/server-secrets-v2.json, made with Node's crypto: the
+    /// tokens' key from the server's secret over `passbundle jwt v1`, its
+    /// token opens with its claims and is that key's HMAC-SHA256, and every
+    /// token the vectors refuse is refused (RS256, none, another secret,
+    /// another label's key, HS384 under the same key, expired, another
+    /// issuer).
+    #[test]
+    fn tokens_are_hs256_under_the_secrets_key_as_the_vectors_say() {
+        let v = vectors();
+        let secret = data_encoding::BASE64.decode(v["secret"].as_str().unwrap().as_bytes()).unwrap();
+        let key = crate::keykeeper_server_secret::derive(&secret, crate::keykeeper_server_secret::JWT_LABEL);
+        assert_eq!(data_encoding::HEXLOWER.encode(key.as_slice()), v["keys"]["jwt"]["key"].as_str().unwrap());
+        let (_, decoding) = jwt_keys(&secret);
+        let t = &v["tokens"];
+        let issuer = t["issuer"].as_str().unwrap().to_owned();
+        let token = t["token"].as_str().unwrap();
+        assert_eq!(jsonwebtoken::decode_header(token).unwrap().alg, Algorithm::HS256);
+        let claims: Value = decode_jwt_with(token, issuer.clone(), &decoding).unwrap();
+        assert_eq!(claims, t["claims"]);
+        let (signed, signature) = token.rsplit_once('.').unwrap();
+        let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key.as_slice()), signed.as_bytes());
+        assert_eq!(data_encoding::BASE64URL_NOPAD.encode(tag.as_ref()), signature);
+        let refused = t["refused"].as_array().unwrap();
+        assert_eq!(refused.len(), 7);
+        for r in refused {
+            let opened = decode_jwt_with::<Value>(r["token"].as_str().unwrap(), issuer.clone(), &decoding);
+            assert!(opened.is_err(), "{}", r["why"]);
+        }
+    }
+
+    /// Every issuer the server has signs HS256 under the tokens' key, and
+    /// takes back only that: a token signed RS256, one with no signature
+    /// (`none`), one under another server's secret, and an expired one are
+    /// each refused, and so is another issuer's.
+    #[test]
+    fn every_issuer_signs_hs256_and_refuses_rs256_none_another_secret_and_expired() {
+        signing_key_for_tests();
+        let origin = CONFIG.domain_origin();
+        let issuers = [
+            JWT_LOGIN_ISSUER.to_string(),
+            JWT_INVITE_ISSUER.to_string(),
+            JWT_EMERGENCY_ACCESS_INVITE_ISSUER.to_string(),
+            JWT_DELETE_ISSUER.to_string(),
+            JWT_VERIFYEMAIL_ISSUER.to_string(),
+            JWT_ADMIN_ISSUER.to_string(),
+            JWT_SEND_ISSUER.to_string(),
+            JWT_ORG_API_KEY_ISSUER.to_string(),
+            JWT_FILE_DOWNLOAD_ISSUER.to_string(),
+            JWT_REGISTER_VERIFY_ISSUER.to_string(),
+            JWT_2FA_REMEMBER_ISSUER.to_string(),
+            // Two-step login's settings (two_factor.rs) and single sign-on's (sso.rs).
+            format!("{origin}|api.2fa"),
+            format!("{origin}|sso"),
+        ];
+        let rsa = Rsa::generate(2048).unwrap();
+        let rsa_key = EncodingKey::from_rsa_pem(&rsa.private_key_to_pem().unwrap()).unwrap();
+        let (another_secret, _) = jwt_keys(b"another server's own secret.....");
+        let now = Utc::now().timestamp();
+        for issuer in &issuers {
+            let claims = json!({"nbf": now - 60, "exp": now + 300, "iss": issuer, "sub": "someone"});
+            let token = encode_jwt(&claims);
+            assert_eq!(jsonwebtoken::decode_header(&token).unwrap().alg, Algorithm::HS256, "{issuer}");
+            let opened: Value = decode_jwt(&token, issuer.clone()).unwrap();
+            assert_eq!(opened["sub"], "someone", "{issuer}");
+
+            let rs256 = jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims, &rsa_key).unwrap();
+            let none = format!(
+                "{}.{}.",
+                data_encoding::BASE64URL_NOPAD.encode(br#"{"typ":"JWT","alg":"none"}"#),
+                data_encoding::BASE64URL_NOPAD.encode(claims.to_string().as_bytes())
+            );
+            let forged = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &another_secret).unwrap();
+            let expired = encode_jwt(&json!({"nbf": now - 600, "exp": now - 120, "iss": issuer, "sub": "someone"}));
+            let elsewhere =
+                encode_jwt(&json!({"nbf": now - 60, "exp": now + 300, "iss": "elsewhere", "sub": "someone"}));
+            for (why, refused) in [
+                ("RS256", rs256),
+                ("none", none),
+                ("another secret", forged),
+                ("expired", expired),
+                ("another issuer", elsewhere),
+            ] {
+                assert!(decode_jwt::<Value>(&refused, issuer.clone()).is_err(), "{issuer}: {why}");
+            }
+        }
+    }
+
+    /// The tokens the server hands out read back through their own issuer's
+    /// check, and not through another's.
+    #[test]
+    fn each_kind_of_token_reads_back_only_as_itself() {
+        signing_key_for_tests();
+        let user: UserId = "6a1f0c2e-8b3d-4c5e-9f60-7a8b9c0d1e2f".to_owned().into();
+        let verify = encode_jwt(&generate_register_verify_claims("ana@example.test".to_owned(), None, true));
+        assert_eq!(decode_register_verify(&verify).unwrap().sub, "ana@example.test");
+        let download = encode_jwt(&generate_file_download_claims(
+            "1b2c3d4e-5f60-4718-89a0-b1c2d3e4f506".to_owned().into(),
+            AttachmentId("a1b2c3d4e5f6a7b8c9d0".to_owned()),
+        ));
+        assert_eq!(decode_file_download(&download).unwrap().file_id.to_string(), "a1b2c3d4e5f6a7b8c9d0");
+        let delete = encode_jwt(&generate_delete_claims(user.to_string()).unwrap());
+        assert_eq!(decode_delete(&delete).unwrap().sub, user.to_string());
+        let remember = encode_jwt(&generate_2fa_remember_claims("device-1".to_owned().into(), user.clone()));
+        assert_eq!(decode_2fa_remember(&remember).unwrap().user_uuid, user);
+        for (token, others) in [
+            (&verify, [decode_delete(&verify).is_err(), decode_send(&verify).is_err(), decode_admin(&verify).is_err()]),
+            (
+                &delete,
+                [decode_verify_email(&delete).is_err(), decode_send(&delete).is_err(), decode_admin(&delete).is_err()],
+            ),
+        ] {
+            assert!(others.iter().all(|refused| *refused), "{token}");
+        }
     }
 }
