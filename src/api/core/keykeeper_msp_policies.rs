@@ -1162,6 +1162,7 @@ mod tests {
             enrollment_token_hash: None,
             client_seal: None,
             joined_with_code: false,
+            client_pays: false,
         }
         .insert(conn)
         .await

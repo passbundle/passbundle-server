@@ -1594,6 +1594,9 @@ fn msp_code(action: &str) -> (i32, &'static str, &'static str) {
         "client_moved_away" => (9107, "A client moved to another MSP", "high"),
         "own_company_marked" => (9108, "Marked a client as the MSP's own company", "medium"),
         "own_company_cleared" => (9109, "Stopped marking a client as the MSP's own company", "medium"),
+        // Who pays for a client (DESIGN.md, "Who pays for a client").
+        "client_billed_to_pool" => (9118, "Set a client to be billed to the MSP's pool", "medium"),
+        "client_pays_directly" => (9119, "Set a client to pay for PassBundle directly", "medium"),
         "staff_invited" => (9110, "Invited someone to the MSP's staff", "medium"),
         "staff_added" => (9116, "Added someone to the MSP's staff", "medium"),
         "staff_invite_accepted" => (9111, "Joined the MSP's staff", "medium"),
@@ -1824,6 +1827,12 @@ mod tests {
             assert_eq!((c, s), (code, severity), "{action}");
             assert_eq!(priority(c, s), KEPT, "{action}");
         }
+    }
+
+    #[test]
+    fn who_pays_for_a_client_has_its_own_codes() {
+        assert_eq!(msp_code("client_billed_to_pool"), (9118, "Set a client to be billed to the MSP's pool", "medium"));
+        assert_eq!(msp_code("client_pays_directly"), (9119, "Set a client to pay for PassBundle directly", "medium"));
     }
 
     #[test]
