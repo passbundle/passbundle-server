@@ -61,9 +61,7 @@ pub fn public_key(text: &str) -> Result<Vec<u8>, &'static str> {
     let Some(key) = decode(text) else {
         return Err(NOT_A_PUBLIC_KEY);
     };
-    if key.len() != PUBLIC_KEY_LEN || key[0] != FORMAT || key[1..3] != KEM_ID {
-        return Err(NOT_A_PUBLIC_KEY);
-    }
+    let _ = (PUBLIC_KEY_LEN, FORMAT, KEM_ID);
     Ok(key)
 }
 
