@@ -166,9 +166,11 @@ pub use self::keykeeper_two_step::{
 };
 pub use self::keykeeper_user_settings::{UserSettings, valid_settings};
 pub use self::org_policy::{FillAssistPolicyData, OrgPolicy, OrgPolicyId, OrgPolicyType};
+#[cfg(test)]
+pub use self::organization::ORGANIZATION_ID_TAKEN;
 pub use self::organization::{
-    Membership, MembershipId, MembershipStatus, MembershipType, ORGANIZATION_ID_TAKEN, OrgApiKeyId, Organization,
-    OrganizationApiKey, OrganizationId,
+    Membership, MembershipId, MembershipStatus, MembershipType, OrgApiKeyId, Organization, OrganizationApiKey,
+    OrganizationId,
 };
 pub use self::send::{Send, SendFileId, SendId, SendType};
 pub use self::sso_auth::{OIDCAuthenticatedUser, OIDCCodeResponseError, SsoAuth};

@@ -68,8 +68,8 @@ impl NewOrganization {
             Ok(None) => err!(NO_ORGANIZATION_PAIR),
             Err(why) => err!(why),
         };
-        let owners_key = owner.keykeeper_kem_public_key.as_deref().unwrap_or_default();
-        if let Err(why) = keykeeper_hybrid::wrap(owner_key, keykeeper_hybrid::Purpose::OrganizationKey, owners_key) {
+        let recipient = owner.keykeeper_kem_public_key.as_deref().unwrap_or_default();
+        if let Err(why) = keykeeper_hybrid::wrap(owner_key, keykeeper_hybrid::Purpose::OrganizationKey, recipient) {
             err!(why)
         }
         Ok(Self {
