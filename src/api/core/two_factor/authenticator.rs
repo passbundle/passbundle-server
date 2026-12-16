@@ -6,7 +6,7 @@ use crate::{
         EmptyResult, JsonResult, PasswordOrOtpData,
         core::keykeeper_two_step::{SetupHeaders, finish_setup},
         core::log_user_event,
-        core::two_factor::generate_recover_code,
+        core::two_factor::{generate_recover_code, show_recovery_code},
     },
     auth::{ClientIp, Headers, two_factor},
     crypto,
@@ -84,7 +84,7 @@ async fn activate_authenticator(
     // Validate the token provided with the key, and save new twofactor
     validate_totp_code(&user.uuid, &token, &key.to_uppercase(), &headers.ip, &conn).await?;
 
-    generate_recover_code(&mut user, &conn).await;
+    let made = generate_recover_code(&mut user, &conn).await;
 
     log_user_event(EventType::UserUpdated2fa, &user.uuid, headers.device_type, &headers.ip.ip, &conn).await;
 
@@ -94,6 +94,8 @@ async fn activate_authenticator(
             "key": key,
         }),
     });
+    // Keykeeper: the two-step recovery code, if this made it (shown once).
+    show_recovery_code(&mut answer, made);
     // Keykeeper: a setup session ends here.
     finish_setup(headers.session.as_ref(), &mut user, &mut answer, &conn).await?;
     Ok(Json(answer))

@@ -57,7 +57,7 @@ use super::{
     keykeeper_msp::{Audit, require_admin, staff_member},
     keykeeper_script_access::is_token_admin,
     keykeeper_sso, log_event,
-    two_factor::has_global_duo_credentials,
+    two_factor::{has_global_duo_credentials, new_recovery_code},
 };
 use crate::{
     CONFIG,
@@ -674,9 +674,10 @@ impl<'r> FromRequest<'r> for SetupHeaders {
 /// After a method was set up. For someone the rule covers, devices
 /// remembered for two-step login are forgotten: they may have been remembered
 /// with an email code, so each proves the new method once. A setup session
-/// ends here, once the method counts, and the answer carries a new recovery
-/// code (any earlier one stops working), which the person can't fetch later
-/// without signing in.
+/// ends here, once the method counts, and the answer carries a new two-step
+/// recovery code (any earlier one stops working). The server keeps only its
+/// hash, so this answer is the only time it's shown: later, the person can
+/// only make another (two_factor, `get_recover`).
 pub async fn finish_setup(
     session: Option<&TwoStepSetupSession>,
     user: &mut User,
@@ -693,10 +694,11 @@ pub async fn finish_setup(
         err!("That doesn't count for two-step login for your role. Choose another method.")
     }
     TwoStepSetupSession::end_for_user(&user.uuid, conn).await?;
-    // Only that column (keykeeper_stale_saves).
-    let code = crate::crypto::encode_random_bytes::<20>(&data_encoding::BASE32);
-    user.save_recovery_code(Some(code), false, conn).await?;
-    answer["keykeeperRecoveryCode"] = json!(user.totp_recover);
+    // The code made here, never what's kept, which is its hash. Only that
+    // column (keykeeper_stale_saves).
+    let made = new_recovery_code();
+    user.save_recovery_code(Some(made.hash), false, conn).await?;
+    answer["keykeeperRecoveryCode"] = json!(made.code);
     Ok(())
 }
 
