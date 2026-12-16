@@ -161,7 +161,7 @@ async fn generate_recover_code(user: &mut User, conn: &DbConn) -> Option<String>
 /// `keykeeperRecoveryCode`, which the web vault shows once.
 fn show_recovery_code(answer: &mut Value, made: Option<String>) {
     if let Some(code) = made {
-        answer["keykeeperRecoveryCode"] = json!(code);
+        answer["keykeeperRecoveryCode"] = Value::String(code);
     }
 }
 
