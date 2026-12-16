@@ -928,6 +928,7 @@ pub(super) fn perk_overlay(
     if let Some(perk) = &free
         && let Some(perk_row) = row_of(perk, whose)
         && perk_wins(&perk_row, row.as_ref(), at, grace_days)
+        && covered
     {
         return Ok(Some(perk_row));
     }
