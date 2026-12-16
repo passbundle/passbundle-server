@@ -258,10 +258,11 @@ impl User {
         Ok(saved == 1)
     }
 
-    /// A new two-step login recovery code, or none: only that column, so
-    /// nothing older comes back. With `only_if_none`, only for an account
-    /// that has none, as upstream makes one when the first method is turned
-    /// on; the account in memory then has the one that's stored.
+    /// A new two-step login recovery code, as the hash that's all the server
+    /// keeps of it (`User::two_step_recovery_hash`), or none: only that
+    /// column, so nothing older comes back. With `only_if_none`, only for an
+    /// account that has none, as upstream makes one when the first method is
+    /// turned on; the account in memory then has the one that's stored.
     pub async fn save_recovery_code(&mut self, code: Option<String>, only_if_none: bool, conn: &DbConn) -> EmptyResult {
         self.updated_at = Utc::now().naive_utc();
         let (id, value, now) = (self.uuid.clone(), code, self.updated_at);

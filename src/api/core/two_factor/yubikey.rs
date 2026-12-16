@@ -12,7 +12,7 @@ use crate::{
         EmptyResult, JsonResult, PasswordOrOtpData,
         core::{
             log_user_event,
-            two_factor::{VerificationTokenData, generate_recover_code},
+            two_factor::{VerificationTokenData, generate_recover_code, show_recovery_code},
         },
     },
     auth::{Headers, two_factor},
@@ -187,14 +187,17 @@ async fn activate_yubikey(data: Json<EnableYubikeyData>, headers: Headers, conn:
     yubikey_data.data = serde_json::to_string(&yubikey_metadata).unwrap();
     yubikey_data.save(&conn).await?;
 
-    generate_recover_code(&mut user, &conn).await;
+    let made = generate_recover_code(&mut user, &conn).await;
 
     log_user_event(EventType::UserUpdated2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
 
     let mut result = jsonify_yubikeys(yubikey_metadata.keys);
     result["enabled"] = Value::Bool(true);
     result["nfc"] = Value::Bool(yubikey_metadata.nfc);
-    Ok(Json(json!({"yubiKey": result})))
+    let mut answer = json!({"yubiKey": result});
+    // Keykeeper: the two-step recovery code, if this made it (shown once).
+    show_recovery_code(&mut answer, made);
+    Ok(Json(answer))
 }
 
 #[put("/two-factor/yubikey", data = "<data>")]
