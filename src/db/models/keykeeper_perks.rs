@@ -2762,7 +2762,10 @@ mod tests {
         assert_eq!(line.payments[1].customer, "Lopez family");
         assert_eq!((line.counted_cents, line.owed_cents), (0, 0));
 
-        // April: $3 counts on April 4 and $30 on April 19, so $33 is owed.
+        // April: $3 counts on April 4 and $30 on April 19, so $33 is owed,
+        // at the share the referral was recorded with, whatever the share
+        // for new referrals is now.
+        assert_eq!(set_referral_rate(10, &conn).await.unwrap(), Ok(20));
         let april = ReferralReport::for_month("2027-04", &conn).await.unwrap().unwrap();
         let line = &april.referrers[0];
         assert!(line.payments.is_empty());
