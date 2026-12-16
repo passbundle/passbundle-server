@@ -867,6 +867,7 @@ table! {
         user_uuid -> Text,
         kind -> Text,
         state -> Text,
+        started_by_policy -> Bool,
         device_uuid -> Nullable<Text>,
         device_type -> Nullable<Integer>,
         device_name -> Nullable<Text>,

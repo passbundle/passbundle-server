@@ -54,7 +54,8 @@ pub const DEFAULT_HELPER_WAIT_HOURS: i32 = 24;
 pub const FLOOR_HOURS: i32 = 7 * 24;
 /// How long a delete by the emailed link waits (R6): 7 days.
 pub const DELETE_WAIT_HOURS: i32 = 7 * 24;
-/// How long turning Strict off waits (D54): a fixed 7 days, not a setting.
+/// How long turning Strict off, or its passkey tick, waits (D54): a fixed 7
+/// days, not a setting.
 pub const STRICT_OFF_WAIT_HOURS: i32 = 7 * 24;
 /// How long a recovery session lasts (M3), and its challenge with it.
 pub const RECOVERY_SESSION_MINUTES: i64 = 15;
@@ -74,6 +75,13 @@ pub const CANCELED_BY_PASSWORD_CHANGE: &str = "password-change";
 pub const CANCELED_BY_EMAIL_CHANGE: &str = "email-change";
 pub const CANCELED_BY_NOT_ME: &str = "not-me";
 pub const CANCELED_BY_NO_EMAIL: &str = "no-email";
+/// An organization's policy, the only thing that cancels a request it
+/// started (`RecoveryRequest::started_by_policy`).
+pub const CANCELED_BY_POLICY: &str = "policy";
+/// What a member is told when they try to cancel a request their
+/// organization's policy started.
+pub const POLICY_CANCEL_REFUSED: &str =
+    "Your organization's policy started this, so it can't be canceled. You can leave the organization before it ends.";
 
 /// A wait as someone sets it: whole hours, from none (0) to 90 days. A number
 /// that isn't whole, or is out of that range, isn't one.
@@ -437,6 +445,8 @@ pub enum RequestKind {
     Delete,
     /// Turning Strict off (D54).
     StrictOff,
+    /// Turning off Strict's tick for only a passkey or security key (D54).
+    PasskeyOnlyOff,
 }
 
 impl RequestKind {
@@ -448,19 +458,28 @@ impl RequestKind {
             Self::PinReset => "pin-reset",
             Self::Delete => "delete",
             Self::StrictOff => "strict-off",
+            Self::PasskeyOnlyOff => "passkey-only-off",
         }
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        [Self::Code, Self::SecondStep, Self::Helper, Self::PinReset, Self::Delete, Self::StrictOff]
-            .into_iter()
-            .find(|kind| kind.as_str() == text)
+        [
+            Self::Code,
+            Self::SecondStep,
+            Self::Helper,
+            Self::PinReset,
+            Self::Delete,
+            Self::StrictOff,
+            Self::PasskeyOnlyOff,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == text)
     }
 
     /// A way back, which Strict turns off (D54): every kind but turning
-    /// Strict off itself.
+    /// Strict, or its passkey tick, off.
     pub const fn is_way_back(self) -> bool {
-        !matches!(self, Self::StrictOff)
+        !matches!(self, Self::StrictOff | Self::PasskeyOnlyOff)
     }
 }
 
@@ -557,7 +576,7 @@ impl RequestSecondStep {
 ///   warning when it's set).
 /// - A reset from a device that still unlocks: the code wait, with no floor.
 /// - A delete by the emailed link: 7 days.
-/// - Turning Strict off: 7 days.
+/// - Turning Strict, or its passkey tick, off: 7 days.
 pub fn path_hours(kind: RequestKind, second_step: RequestSecondStep, taken: TakenWaits) -> i32 {
     match (kind, second_step) {
         (RequestKind::Code, RequestSecondStep::NotCounted) => taken.code.max(taken.second_step).max(FLOOR_HOURS),
@@ -567,7 +586,7 @@ pub fn path_hours(kind: RequestKind, second_step: RequestSecondStep, taken: Take
         (RequestKind::Helper, RequestSecondStep::NotCounted) => taken.second_step.max(FLOOR_HOURS),
         (RequestKind::SecondStep, _) => taken.second_step,
         (RequestKind::Delete, _) => DELETE_WAIT_HOURS,
-        (RequestKind::StrictOff, _) => STRICT_OFF_WAIT_HOURS,
+        (RequestKind::StrictOff | RequestKind::PasskeyOnlyOff, _) => STRICT_OFF_WAIT_HOURS,
     }
 }
 
@@ -583,6 +602,10 @@ pub struct RecoveryRequest {
     pub kind: String,
     /// `RequestState`, changed only by `change_state`.
     pub state: String,
+    /// Started by an organization's policy (D54: one that turns its members'
+    /// Strict off): only the policy cancels it (`CANCELED_BY_POLICY`), and
+    /// every other Cancel is refused, while its notices still go out.
+    pub started_by_policy: bool,
     /// The device that started it: none for a delete by the emailed link.
     /// Signing that device out cancels it (`cancel_started_by`), and a reset
     /// from a device that still unlocks is saved at its end only if that
@@ -684,6 +707,9 @@ pub enum StateChanged {
     /// The account is set to Strict, so this way back is off (D54): the
     /// request as it is.
     Strict(RecoveryRequest),
+    /// An organization's policy started it, so this Cancel is refused
+    /// (`POLICY_CANCEL_REFUSED`): the request as it is.
+    ByPolicy(RecoveryRequest),
     /// There's no such request.
     Gone,
 }
@@ -727,6 +753,7 @@ impl RecoveryRequest {
             user_uuid: user.clone(),
             kind: kind.as_str().to_owned(),
             state: state.as_str().to_owned(),
+            started_by_policy: false,
             device_uuid: device.map(|d| d.uuid.clone()),
             device_type: device.map(|d| d.atype),
             device_name: device.map(|d| d.name.clone()),
@@ -801,6 +828,12 @@ impl RecoveryRequest {
         token
     }
 
+    /// Whether a Cancel by `by` is refused because an organization's policy
+    /// started the request: only the policy cancels it.
+    pub fn cancel_refused(&self, by: &str) -> bool {
+        self.started_by_policy && by != CANCELED_BY_POLICY
+    }
+
     /// The change on this copy, if its state allows it.
     fn apply(&mut self, change: StateChange, now: NaiveDateTime) -> bool {
         let (Some(kind), Some(state)) = (self.kind(), self.state()) else {
@@ -859,7 +892,8 @@ impl RecoveryRequest {
     /// the other's result (DESIGN.md, "Release and Cancel"). A way back's
     /// start, release, and finish read Strict in the same transaction and are
     /// refused while it's on (D54), so a request can't slip past Strict
-    /// turning on in between; Cancel never is.
+    /// turning on in between; Cancel never is. A Cancel of a request an
+    /// organization's policy started is refused unless the policy cancels it.
     pub async fn change_state(
         id: &str,
         change: StateChange,
@@ -885,6 +919,13 @@ impl RecoveryRequest {
                         && Strict::read(&row.user_uuid, conn)?.on
                     {
                         return Ok(StateChanged::Strict(row));
+                    }
+                    if let StateChange::Cancel {
+                        by,
+                    } = &change
+                        && row.cancel_refused(by)
+                    {
+                        return Ok(StateChanged::ByPolicy(row));
                     }
                     if !row.apply(change, now) {
                         return Ok(StateChanged::Refused(row));
@@ -1592,8 +1633,10 @@ mod tests {
         // whatever the settings.
         assert_eq!(path_hours(RequestKind::Delete, NoTwoStep, taken), DELETE_WAIT_HOURS);
         for step in [Authenticator, SecurityKey, NoTwoStep, NotCounted] {
-            assert_eq!(path_hours(RequestKind::StrictOff, step, taken), STRICT_OFF_WAIT_HOURS, "{step:?}");
-            assert_eq!(path_hours(RequestKind::StrictOff, step, long), 7 * 24, "{step:?}");
+            for kind in [RequestKind::StrictOff, RequestKind::PasskeyOnlyOff] {
+                assert_eq!(path_hours(kind, step, taken), STRICT_OFF_WAIT_HOURS, "{kind:?} {step:?}");
+                assert_eq!(path_hours(kind, step, long), 7 * 24, "{kind:?} {step:?}");
+            }
         }
         // A wait of none is none.
         let none = TakenWaits {
@@ -1749,11 +1792,30 @@ mod tests {
         for state in ["email", "second-step", "waiting", "released", "done", "canceled", "expired"] {
             assert_eq!(RequestState::parse(state).map(RequestState::as_str), Some(state));
         }
-        for kind in ["code", "second-step", "helper", "pin-reset", "delete", "strict-off"] {
+        for kind in ["code", "second-step", "helper", "pin-reset", "delete", "strict-off", "passkey-only-off"] {
             assert_eq!(RequestKind::parse(kind).map(RequestKind::as_str), Some(kind));
         }
         assert!(!RequestKind::StrictOff.is_way_back());
+        assert!(!RequestKind::PasskeyOnlyOff.is_way_back());
         assert!(RequestKind::Delete.is_way_back());
+
+        // A request an organization's policy started is canceled only by the
+        // policy; a member's own, by anything.
+        let user = UserId::from(get_uuid());
+        let mut by_policy =
+            RecoveryRequest::new(&user, RequestKind::StrictOff, RequestState::Waiting, None, "203.0.113.7", at(15, 9));
+        assert!(!by_policy.cancel_refused("a-device"), "a member's own request");
+        by_policy.started_by_policy = true;
+        for by in [
+            "a-device",
+            CANCELED_BY_EMAIL_LINK,
+            CANCELED_BY_PASSWORD_CHANGE,
+            CANCELED_BY_KEY_CHANGE,
+            CANCELED_BY_SIGN_OUT,
+        ] {
+            assert!(by_policy.cancel_refused(by), "{by}");
+        }
+        assert!(!by_policy.cancel_refused(CANCELED_BY_POLICY));
         assert_eq!(RequestState::parse("Waiting"), None);
     }
 }
@@ -2224,4 +2286,83 @@ mod database_tests {
     }
 
     crate::on_each_database!(strict, 1, strict_holds_every_way_back);
+
+    /// Turning off Strict's passkey tick is a request of its own, which
+    /// Strict doesn't refuse and which waits 7 days, and the member cancels
+    /// it as any other. One an organization's policy started is kept as
+    /// started by it, and only the policy cancels it: a member's Cancel, from
+    /// a device or the email's link, and the changes that cancel every
+    /// request (a new master password, say) are refused.
+    async fn policy_requests_and_the_passkey_tick(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let ana = person("ana@example.test", &conn).await;
+        let now = Utc::now().naive_utc();
+        let mut account = AccountRecovery::new(&ana.uuid);
+        account.strict = true;
+        account.strict_passkey_only = true;
+        account.save(&conn).await.unwrap();
+        let taken = Waits::default().taken(now);
+        let cancel = |by: &str| StateChange::Cancel {
+            by: by.to_owned(),
+        };
+
+        let tick =
+            RecoveryRequest::new(&ana.uuid, RequestKind::PasskeyOnlyOff, RequestState::Email, None, "203.0.113.7", now);
+        tick.insert(&conn).await.unwrap();
+        match RecoveryRequest::change_state(
+            &tick.uuid,
+            StateChange::Start {
+                taken,
+            },
+            now,
+            &conn,
+        )
+        .await
+        .unwrap()
+        {
+            StateChanged::Changed(started) => {
+                assert_eq!(started.ends_at, Some(now + TimeDelta::hours(i64::from(STRICT_OFF_WAIT_HOURS))));
+                assert!(!started.started_by_policy);
+            }
+            other => panic!("turning off the passkey tick was refused: {other:?}"),
+        }
+        assert!(matches!(
+            RecoveryRequest::change_state(&tick.uuid, cancel("a-device"), now, &conn).await.unwrap(),
+            StateChanged::Changed(_)
+        ));
+
+        let mut forced =
+            RecoveryRequest::new(&ana.uuid, RequestKind::StrictOff, RequestState::Email, None, "203.0.113.7", now);
+        forced.started_by_policy = true;
+        forced.insert(&conn).await.unwrap();
+        let kept = RecoveryRequest::find(&forced.uuid, &conn).await.unwrap().expect("the policy's request");
+        assert!(kept.started_by_policy);
+        assert!(matches!(
+            RecoveryRequest::change_state(
+                &forced.uuid,
+                StateChange::Start {
+                    taken
+                },
+                now,
+                &conn
+            )
+            .await
+            .unwrap(),
+            StateChanged::Changed(_)
+        ));
+        for by in ["a-device", CANCELED_BY_EMAIL_LINK, CANCELED_BY_PASSWORD_CHANGE, CANCELED_BY_SIGN_OUT] {
+            match RecoveryRequest::change_state(&forced.uuid, cancel(by), now, &conn).await.unwrap() {
+                StateChanged::ByPolicy(found) => assert_eq!(found.state(), Some(RequestState::Waiting), "{by}"),
+                other => panic!("{by} canceled a policy's request: {other:?}"),
+            }
+            assert_eq!(state_of(&forced.uuid, &conn).await, Some(RequestState::Waiting), "{by}");
+        }
+        assert!(matches!(
+            RecoveryRequest::change_state(&forced.uuid, cancel(CANCELED_BY_POLICY), now, &conn).await.unwrap(),
+            StateChanged::Changed(_)
+        ));
+        assert_eq!(state_of(&forced.uuid, &conn).await, Some(RequestState::Canceled));
+    }
+
+    crate::on_each_database!(policy_and_passkey_tick, 1, policy_requests_and_the_passkey_tick);
 }

@@ -907,6 +907,14 @@ pub enum RecoveryNotice<'a> {
     /// Someone asked for the emailed delete link of an account set to
     /// Strict, which has none (D54).
     DeleteLinkStrict,
+    /// An organization's policy turns Strict, or its passkey tick, off for
+    /// a member on `ends` (D54): sent when it starts and as its reminder. The
+    /// member can't cancel it, but can leave the organization before then.
+    ByPolicy {
+        kind: RequestKind,
+        org: &'a str,
+        ends: &'a NaiveDateTime,
+    },
 }
 
 /// Why a request was canceled.
@@ -1050,7 +1058,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                     "Someone is setting a new master password for your PassBundle account from an unlocked app, and needs this code:",
                     "If this wasn't you, don't give this code to anyone: someone has one of your devices unlocked. Change your master password now from another device.",
                 ),
-                RequestKind::Helper | RequestKind::Delete | RequestKind::StrictOff => (
+                RequestKind::Helper | RequestKind::Delete | RequestKind::StrictOff | RequestKind::PasskeyOnlyOff => (
                     "Your code to get back into PassBundle",
                     "Someone is getting back into your PassBundle account, and needs this code:",
                     "If this wasn't you, don't give this code to anyone.",
@@ -1099,6 +1107,12 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 RequestKind::StrictOff => (
                     "Strict is turning off for your PassBundle account".to_owned(),
                     format!("Strict turns off on {end}. If that wasn't you, cancel it."),
+                ),
+                RequestKind::PasskeyOnlyOff => (
+                    "Only a passkey or security key is turning off for your PassBundle account".to_owned(),
+                    format!(
+                        "Only a passkey or security key turns off on {end}: after that, your second step takes your other methods too. If that wasn't you, cancel it."
+                    ),
                 ),
             };
             let words =
@@ -1156,6 +1170,13 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 RequestKind::StrictOff => (
                     "Strict turns off tomorrow",
                     format!("Strict turns off on {end}. If that wasn't you, cancel it."),
+                    CANCEL_IT,
+                ),
+                RequestKind::PasskeyOnlyOff => (
+                    "Only a passkey or security key turns off tomorrow",
+                    format!(
+                        "Only a passkey or security key turns off on {end}: after that, your second step takes your other methods too. If that wasn't you, cancel it."
+                    ),
                     CANCEL_IT,
                 ),
             };
@@ -1239,6 +1260,10 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                     "Strict is off for your PassBundle account",
                     "Strict is off for your PassBundle account. Nothing comes back by itself: your next unlock offers a new recovery code.".to_owned(),
                 ),
+                RequestKind::PasskeyOnlyOff => (
+                    "Only a passkey or security key is off for your PassBundle account",
+                    "Your second step takes your other methods again. Strict stays on.".to_owned(),
+                ),
             };
             let words = NoticeWords::new(subject).says(what).seen_from(Some(device), ip, at);
             if let Some(token) = not_me_token {
@@ -1271,6 +1296,10 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                     "Strict stays on for your PassBundle account",
                     "Turning off Strict for your PassBundle account was canceled, so it stays on.",
                 ),
+                RequestKind::PasskeyOnlyOff => (
+                    "Only a passkey or security key stays on for your PassBundle account",
+                    "Turning off only a passkey or security key for your PassBundle account was canceled, so it stays on.",
+                ),
             };
             let why = match by {
                 CanceledBy::Device(device) => format!("It was canceled from {device}."),
@@ -1297,7 +1326,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                     RequestKind::Code => {
                         "Someone has your recovery code. Make a new one in Settings, Getting back in.".to_owned()
                     }
-                    RequestKind::SecondStep | RequestKind::StrictOff => {
+                    RequestKind::SecondStep | RequestKind::StrictOff | RequestKind::PasskeyOnlyOff => {
                         "Someone knows your master password. Change it.".to_owned()
                     }
                     RequestKind::PinReset => {
@@ -1441,6 +1470,29 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             .says("Strict is on. There's no way back into your account without your master password and your second step.")
             .says(format!("It was turned on from {device}."))
             .then(IF_NOT_YOU_CHANGE_PASSWORD),
+        RecoveryNotice::ByPolicy {
+            kind,
+            org,
+            ends,
+        } => {
+            let end = recovery_date(ends);
+            let (subject, what) = if kind == RequestKind::PasskeyOnlyOff {
+                (
+                    format!("{org} turns off only a passkey or security key for your PassBundle account"),
+                    format!(
+                        "{org}'s policy turns off only a passkey or security key for your PassBundle account on {end}: after that, your second step takes your other methods too."
+                    ),
+                )
+            } else {
+                (
+                    format!("{org} turns Strict off for your PassBundle account"),
+                    format!("{org}'s policy turns Strict off for your PassBundle account on {end}."),
+                )
+            };
+            NoticeWords::new(subject)
+                .says(what)
+                .then(format!("You can't cancel a policy, but you can leave {org} before then."))
+        }
         RecoveryNotice::DeleteLinkStrict => NoticeWords::new("Your PassBundle account can't be deleted from an email link")
             .says(
                 "Your account is set to Strict, so it can't be deleted from an email link. Delete it in PassBundle's Settings, with your master password.",
@@ -1825,6 +1877,7 @@ mod tests {
             RequestKind::PinReset,
             RequestKind::Delete,
             RequestKind::StrictOff,
+            RequestKind::PasskeyOnlyOff,
         ];
         let mut notices = Vec::new();
         for kind in kinds {
@@ -1947,6 +2000,13 @@ mod tests {
             device,
         });
         notices.push(RecoveryNotice::DeleteLinkStrict);
+        for kind in [RequestKind::StrictOff, RequestKind::PasskeyOnlyOff] {
+            notices.push(RecoveryNotice::ByPolicy {
+                kind,
+                org: "Acme Dental",
+                ends: &ends,
+            });
+        }
 
         let mut texts = Vec::new();
         for notice in &notices {
@@ -2000,6 +2060,11 @@ mod tests {
             "Strict turns off on ",
             ". If that wasn't you, cancel it.",
             "Turning off Strict for your PassBundle account was canceled, so it stays on.",
+            "Only a passkey or security key turns off on ",
+            "Turning off only a passkey or security key for your PassBundle account was canceled, so it stays on.",
+            "Acme Dental's policy turns Strict off for your PassBundle account on ",
+            "Acme Dental's policy turns off only a passkey or security key for your PassBundle account on ",
+            "You can't cancel a policy, but you can leave Acme Dental before then.",
             "Your account is set to Strict, so it can't be deleted from an email link. Delete it in PassBundle's Settings, with your master password.",
         ] {
             assert!(all.contains(said), "no notice says {said:?}");

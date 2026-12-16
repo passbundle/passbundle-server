@@ -38,25 +38,28 @@ CREATE TABLE keykeeper_recovery_settings (
 );
 
 -- Each request to get back in, to delete the account by its emailed link, or
--- to turn Strict off: its kind (code, second-step, helper, pin-reset, delete,
--- strict-off), its state (email, second-step, waiting, released, done,
--- canceled, expired), the device that started it (none for a delete by link),
--- so signing that device out cancels it, with the SHA-256 of that device's
--- refresh token then, so a reset from a device that still unlocks is saved
--- only if that session is still alive, and where from; the SHA-256 of the
--- device's token and of its emailed code; its second step (none on the
--- account, not-counted, authenticator, or security-key) and how many were
--- wrong (at most 5 a request); when its wait started and ends, and the waits
--- it took then; when it was approved, released, canceled, or finished and by
--- whom; the SHA-256 of its email's cancel link token; and for a reset from a
--- device that still unlocks the new master password's values (as the server
--- would save them: its own hash of the device's hash, never the device's hash
--- itself). Its state changes one at a time, under the row's lock.
+-- to turn Strict or its passkey tick off: its kind (code, second-step, helper,
+-- pin-reset, delete, strict-off, passkey-only-off), whether an organization's
+-- policy started it (then only the policy cancels it), its state (email,
+-- second-step, waiting, released, done, canceled, expired), the device that
+-- started it (none for a delete by link), so signing that device out cancels
+-- it, with the SHA-256 of that device's refresh token then, so a reset from a
+-- device that still unlocks is saved only if that session is still alive, and
+-- where from; the SHA-256 of the device's token and of its emailed code; its
+-- second step (none on the account, not-counted, authenticator, or security-
+-- key) and how many were wrong (at most 5 a request); when its wait started
+-- and ends, and the waits it took then; when it was approved, released,
+-- canceled, or finished and by whom; the SHA-256 of its email's cancel link
+-- token; and for a reset from a device that still unlocks the new master
+-- password's values (as the server would save them: its own hash of the
+-- device's hash, never the device's hash itself). Its state changes one at a
+-- time, under the row's lock.
 CREATE TABLE keykeeper_recovery_requests (
     uuid                   TEXT     NOT NULL PRIMARY KEY,
     user_uuid              TEXT     NOT NULL REFERENCES users (uuid) ON DELETE CASCADE,
     kind                   TEXT     NOT NULL,
     state                  TEXT     NOT NULL,
+    started_by_policy      BOOLEAN  NOT NULL DEFAULT 0,
     device_uuid            TEXT,
     device_type            INTEGER,
     device_name            TEXT,
