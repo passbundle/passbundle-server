@@ -116,7 +116,7 @@ pub use self::keykeeper_offboarding::RemovedMember;
 // Keykeeper: an item's files, never lost or left half made
 // (`src/db/models/keykeeper_attachment_uploads.rs`).
 pub use self::keykeeper_attachment_uploads::{UPLOAD_TIME, UnfinishedUpload};
-pub use self::keykeeper_orgs::OrgSetup;
+pub use self::keykeeper_orgs::{FAMILY_PRESET, OrgSetup};
 // Keykeeper: asking again before a passkey sign-in
 // (`src/api/core/keykeeper_passkey_ask_again.rs`).
 pub use self::keykeeper_passkey_ask_again::{
