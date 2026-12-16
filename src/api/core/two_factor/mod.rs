@@ -101,25 +101,67 @@ async fn get_twofactor(headers: Headers, conn: DbConn) -> Json<Value> {
     }))
 }
 
+// Keykeeper: "Make a new recovery code" in Settings, Two-step login (upstream's
+// "View recovery code"). The server keeps only the code's hash
+// (User::check_valid_recovery_code), so it can't show the code again: this
+// asks for the master password, makes a new code, keeps its hash, and answers
+// with the code, once. The old one stops working. See DESIGN.md, "Two-step
+// login at sign-up", in the meta repo.
 #[post("/two-factor/get-recover", data = "<data>")]
 async fn get_recover(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbConn) -> JsonResult {
     let data: PasswordOrOtpData = data.into_inner();
-    let user = headers.user;
+    let mut user = headers.user;
 
     data.validate(&user, true, &conn).await?;
 
+    let made = new_recovery_code();
+    // Only that column (keykeeper_stale_saves).
+    user.save_recovery_code(Some(made.hash), false, &conn).await?;
+
     Ok(Json(json!({
-        "code": user.totp_recover,
+        "code": made.code,
         "object": "twoFactorRecover"
     })))
 }
 
-async fn generate_recover_code(user: &mut User, conn: &DbConn) {
-    if user.totp_recover.is_none() {
-        let totp_recover = crypto::encode_random_bytes::<20>(&BASE32);
-        // Keykeeper: only that column, and only for an account that still has
-        // none (keykeeper_stale_saves).
-        user.save_recovery_code(Some(totp_recover), true, conn).await.ok();
+/// Keykeeper: a new two-step recovery code, upstream's 20 random bytes in
+/// base32, and its hash, which is all the server keeps of it. The code goes
+/// only into the answer to the request that made it.
+pub struct NewRecoveryCode {
+    pub code: String,
+    pub hash: String,
+}
+
+pub fn new_recovery_code() -> NewRecoveryCode {
+    let code = crypto::encode_random_bytes::<20>(&BASE32);
+    let hash = User::two_step_recovery_hash(&code.to_ascii_lowercase());
+    NewRecoveryCode {
+        code,
+        hash,
+    }
+}
+
+/// Makes the two-step recovery code when the first method is turned on (an
+/// account that has none). Keykeeper: returns the code when this request
+/// made it, for its answer (`show_recovery_code`), the one time it's shown.
+async fn generate_recover_code(user: &mut User, conn: &DbConn) -> Option<String> {
+    if user.totp_recover.is_some() {
+        return None;
+    }
+    let made = new_recovery_code();
+    // Keykeeper: only that column, and only for an account that still has
+    // none (keykeeper_stale_saves): another request may have made one first,
+    // and then that one is kept and this one is never shown.
+    user.save_recovery_code(Some(made.hash.clone()), true, conn).await.ok()?;
+    (user.totp_recover.as_deref() == Some(made.hash.as_str())).then_some(made.code)
+}
+
+/// Keykeeper: puts the two-step recovery code that turning a method on made
+/// (`generate_recover_code`) into that request's answer, as
+/// `keykeeperRecoveryCode`, which the web vault shows once.
+fn show_recovery_code(answer: &mut Value, made: Option<String>) {
+    if let Some(code) = made {
+        answer["keykeeperRecoveryCode"] = Value::String(code);
     }
 }
 
@@ -284,4 +326,85 @@ fn get_device_verification_settings(_headers: Headers, _conn: DbConn) -> Json<Va
         "unknownDeviceVerificationEnabled":false,
         "object":"deviceVerificationSettings"
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_two_step_recovery_code_is_upstreams_and_only_its_hash_is_kept() {
+        let made = new_recovery_code();
+        // 20 random bytes in base32, as upstream shows it.
+        assert_eq!(made.code.len(), 32);
+        assert!(made.code.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7')), "{}", made.code);
+        let canonical = User::two_step_recovery_canonical(&made.code).unwrap();
+        assert_eq!(made.hash, User::two_step_recovery_hash(&canonical));
+        assert!(made.hash.starts_with("h1."));
+        assert!(!made.hash.to_lowercase().contains(&canonical));
+        assert_ne!(new_recovery_code().code, made.code);
+    }
+
+    /// Turning the first method on makes the code, keeps only its hash, and
+    /// gives the code to that request's answer, once: a second method, or a
+    /// request that read the account before the first made it, shows none.
+    async fn the_first_method_makes_a_code_and_shows_it_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let mut user = User::new("first-method@example.test", None);
+        user.save(&conn).await.unwrap();
+        let mut stale = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+
+        let shown = generate_recover_code(&mut user, &conn).await.expect("the first method's code");
+        let kept = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+        assert_eq!(kept.totp_recover, Some(User::two_step_recovery_hash(&shown.to_ascii_lowercase())));
+        assert_eq!(user.totp_recover, kept.totp_recover, "the account in memory has what's kept");
+        assert!(kept.check_valid_recovery_code(&shown));
+        let mut answer = json!({ "authenticator": { "enabled": true } });
+        show_recovery_code(&mut answer, Some(shown.clone()));
+        assert_eq!(answer, json!({ "authenticator": { "enabled": true }, "keykeeperRecoveryCode": shown }));
+
+        // A second method: the code is made already, and nothing shows it.
+        let mut again = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+        assert_eq!(generate_recover_code(&mut again, &conn).await, None);
+        // A request that read the account before: it keeps the first's code.
+        assert_eq!(stale.totp_recover, None);
+        assert_eq!(generate_recover_code(&mut stale, &conn).await, None);
+        assert_eq!(stale.totp_recover, kept.totp_recover);
+        let mut answer = json!({});
+        show_recovery_code(&mut answer, None);
+        assert_eq!(answer, json!({}));
+        let now = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+        assert_eq!(now.totp_recover, kept.totp_recover);
+        assert!(now.check_valid_recovery_code(&shown));
+    }
+
+    crate::on_each_database!(first_method_code, 2, the_first_method_makes_a_code_and_shows_it_once);
+
+    /// The migration of 2026-12-15 clears codes kept in the clear from before,
+    /// which match nothing now, and leaves hashes and accounts without one.
+    async fn the_migration_clears_codes_kept_in_the_clear(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let mut accounts = Vec::new();
+        for (name, kept) in [
+            ("in-the-clear", Some("JBSWY3DPEHPK3PXPKRSXG2LOMVZXG43U".to_owned())),
+            ("in-the-clear-lowercase", Some("mfrggzdfmztwq2lknnwg23tpobyxe43u".to_owned())),
+            ("hashed", Some(new_recovery_code().hash)),
+            ("none", None),
+        ] {
+            let mut user = User::new(&format!("{name}@example.test"), None);
+            user.save(&conn).await.unwrap();
+            user.save_recovery_code(kept.clone(), false, &conn).await.unwrap();
+            accounts.push((user.uuid, kept));
+        }
+
+        conn.migrate_again_from("2026-12-15-120000").await;
+
+        for (id, before) in accounts {
+            let after = User::find_by_uuid(&id, &conn).await.unwrap().totp_recover;
+            let kept = before.clone().filter(|k| k.starts_with("h1."));
+            assert_eq!(after, kept, "{before:?}");
+        }
+    }
+
+    crate::on_each_database!(cleared_in_the_clear, 1, the_migration_clears_codes_kept_in_the_clear);
 }
