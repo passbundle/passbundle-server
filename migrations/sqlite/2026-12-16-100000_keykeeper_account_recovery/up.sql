@@ -37,21 +37,21 @@ CREATE TABLE keykeeper_recovery_settings (
     helper_lowered_from       DATETIME
 );
 
--- Each request to get back in, or to delete the account by its emailed link:
--- its kind (code, second-step, helper, pin-reset, delete), its state (email,
--- second-step, waiting, released, done, canceled, expired), the device that
--- started it (none for a delete by link), so signing that device out cancels
--- it, with the SHA-256 of that device's refresh token then, so a reset from a
--- device that still unlocks is saved only if that session is still alive,
--- and where from; the SHA-256 of the device's token and of its emailed code;
--- its second step (none on the account, not-counted, authenticator, or
--- security-key) and how many were wrong (at most 5 a request); when its wait
--- started and ends, and the waits it took then; when it was approved,
--- released, canceled, or finished and by whom; the SHA-256 of its email's
--- cancel link token; and for a reset from a device that still unlocks the
--- new master password's values (as the server would save them: its own hash
--- of the device's hash, never the device's hash itself). Its state changes
--- one at a time, under the row's lock.
+-- Each request to get back in, to delete the account by its emailed link, or
+-- to turn Strict off: its kind (code, second-step, helper, pin-reset, delete,
+-- strict-off), its state (email, second-step, waiting, released, done,
+-- canceled, expired), the device that started it (none for a delete by link),
+-- so signing that device out cancels it, with the SHA-256 of that device's
+-- refresh token then, so a reset from a device that still unlocks is saved
+-- only if that session is still alive, and where from; the SHA-256 of the
+-- device's token and of its emailed code; its second step (none on the
+-- account, not-counted, authenticator, or security-key) and how many were
+-- wrong (at most 5 a request); when its wait started and ends, and the waits
+-- it took then; when it was approved, released, canceled, or finished and by
+-- whom; the SHA-256 of its email's cancel link token; and for a reset from a
+-- device that still unlocks the new master password's values (as the server
+-- would save them: its own hash of the device's hash, never the device's hash
+-- itself). Its state changes one at a time, under the row's lock.
 CREATE TABLE keykeeper_recovery_requests (
     uuid                   TEXT     NOT NULL PRIMARY KEY,
     user_uuid              TEXT     NOT NULL REFERENCES users (uuid) ON DELETE CASCADE,
@@ -150,12 +150,16 @@ CREATE TABLE keykeeper_not_me_tokens (
 CREATE INDEX keykeeper_not_me_tokens_user ON keykeeper_not_me_tokens (user_uuid);
 
 -- One row per account, beside upstream's users row so its saves don't change:
--- the user key's signing public key (P-384, uncompressed, standard base64),
--- whether the next unlock must set a new master password, when the second
--- step last worked, and whether the server sent email when the account last
--- used it. The helper list's column comes with the helpers.
+-- Strict (D54: no way back beyond the master password and the second step)
+-- and its tick for only a passkey or security key, the user key's signing
+-- public key (P-384, uncompressed, standard base64), whether the next
+-- unlock must set a new master password, when the second step last worked,
+-- and whether the server sent email when the account last used it. The
+-- helper list's column comes with the helpers.
 CREATE TABLE keykeeper_account_recovery (
     user_uuid             TEXT     NOT NULL PRIMARY KEY REFERENCES users (uuid) ON DELETE CASCADE,
+    strict                BOOLEAN  NOT NULL DEFAULT 0,
+    strict_passkey_only   BOOLEAN  NOT NULL DEFAULT 0,
     signing_key           TEXT,
     must_change_password  BOOLEAN  NOT NULL DEFAULT 0,
     second_step_worked_at DATETIME,

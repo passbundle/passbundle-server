@@ -90,7 +90,8 @@ pub async fn second_step_worked(_user: &UserId, _provider: i32, _conn: &DbConn) 
 pub async fn put_in_sign_in(_answer: &mut Value, _user: &User, _conn: &DbConn) {}
 
 /// A personal account was made: its recovery code, which sign-up carries
-/// (DESIGN.md, "What the server stores and answers", Sign-up). Not kept yet.
+/// (DESIGN.md, "What the server stores and answers", Sign-up), or Strict
+/// chosen instead (D54). Not kept yet.
 #[allow(clippy::unused_async, reason = "A hook the next wave fills in (W2-1)")]
 pub async fn signed_up(_user: &User, _conn: &DbConn) -> EmptyResult {
     Ok(())
@@ -122,9 +123,10 @@ pub async fn deleting(_user: &User, _with_master_password: bool, _conn: &DbConn)
 }
 
 /// Someone asked for the emailed delete link: false when the account has had
-/// 3 today (R6), and none is sent. The answer is the same either way, so it
-/// never says whether an account exists. Not counted yet: it's sent, as
-/// before.
+/// 3 today (R6), or is set to Strict, which gets an email saying it can't be
+/// deleted from a link instead (D54), and no link is sent. The answer is the
+/// same either way, so it never says whether an account exists. Not yet: the
+/// link is sent, as before.
 #[allow(clippy::unused_async, reason = "A hook the next wave fills in (W2-1)")]
 pub async fn delete_link_may_send(_user: &User, _conn: &DbConn) -> bool {
     true

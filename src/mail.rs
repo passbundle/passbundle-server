@@ -900,6 +900,13 @@ pub enum RecoveryNotice<'a> {
     NotMe {
         device: &'a str,
     },
+    /// Strict was turned on (D54).
+    StrictOn {
+        device: &'a str,
+    },
+    /// Someone asked for the emailed delete link of an account set to
+    /// Strict, which has none (D54).
+    DeleteLinkStrict,
 }
 
 /// Why a request was canceled.
@@ -1043,7 +1050,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                     "Someone is setting a new master password for your PassBundle account from an unlocked app, and needs this code:",
                     "If this wasn't you, don't give this code to anyone: someone has one of your devices unlocked. Change your master password now from another device.",
                 ),
-                RequestKind::Helper | RequestKind::Delete => (
+                RequestKind::Helper | RequestKind::Delete | RequestKind::StrictOff => (
                     "Your code to get back into PassBundle",
                     "Someone is getting back into your PassBundle account, and needs this code:",
                     "If this wasn't you, don't give this code to anyone.",
@@ -1088,6 +1095,10 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 RequestKind::Delete => (
                     "Someone asked to delete your PassBundle account".to_owned(),
                     format!("Someone asked to delete your PassBundle account. It will be deleted on {end}, unless you cancel it."),
+                ),
+                RequestKind::StrictOff => (
+                    "Strict is turning off for your PassBundle account".to_owned(),
+                    format!("Strict turns off on {end}. If that wasn't you, cancel it."),
                 ),
             };
             let words =
@@ -1141,6 +1152,11 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                         "Your PassBundle account will be deleted on {end}, after a request by email link, unless you cancel it."
                     ),
                     "Keep my account",
+                ),
+                RequestKind::StrictOff => (
+                    "Strict turns off tomorrow",
+                    format!("Strict turns off on {end}. If that wasn't you, cancel it."),
+                    CANCEL_IT,
                 ),
             };
             let words = NoticeWords::new(subject).says(what);
@@ -1219,6 +1235,10 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                     return NoticeWords::new("Your PassBundle account was deleted")
                         .says("Your PassBundle account was deleted, as asked with the emailed link.");
                 }
+                RequestKind::StrictOff => (
+                    "Strict is off for your PassBundle account",
+                    "Strict is off for your PassBundle account. Nothing comes back by itself: your next unlock offers a new recovery code.".to_owned(),
+                ),
             };
             let words = NoticeWords::new(subject).says(what).seen_from(Some(device), ip, at);
             if let Some(token) = not_me_token {
@@ -1247,6 +1267,10 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                     "Getting back into your PassBundle account was canceled",
                     "The request to get back into your PassBundle account was canceled.",
                 ),
+                RequestKind::StrictOff => (
+                    "Strict stays on for your PassBundle account",
+                    "Turning off Strict for your PassBundle account was canceled, so it stays on.",
+                ),
             };
             let why = match by {
                 CanceledBy::Device(device) => format!("It was canceled from {device}."),
@@ -1273,7 +1297,9 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                     RequestKind::Code => {
                         "Someone has your recovery code. Make a new one in Settings, Getting back in.".to_owned()
                     }
-                    RequestKind::SecondStep => "Someone knows your master password. Change it.".to_owned(),
+                    RequestKind::SecondStep | RequestKind::StrictOff => {
+                        "Someone knows your master password. Change it.".to_owned()
+                    }
                     RequestKind::PinReset => {
                         let device = device.unwrap_or("one of your devices");
                         format!("Someone has {device} unlocked. Sign it out.")
@@ -1409,6 +1435,16 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
         } => NoticeWords::new("A device was signed out of your PassBundle account").says(format!(
             "{device} was signed out of your PassBundle account with \"This wasn't me\", and every request to get back in was canceled. Your devices will ask for a new master password at their next unlock."
         )),
+        RecoveryNotice::StrictOn {
+            device,
+        } => NoticeWords::new("Strict is on for your PassBundle account")
+            .says("Strict is on. There's no way back into your account without your master password and your second step.")
+            .says(format!("It was turned on from {device}."))
+            .then(IF_NOT_YOU_CHANGE_PASSWORD),
+        RecoveryNotice::DeleteLinkStrict => NoticeWords::new("Your PassBundle account can't be deleted from an email link")
+            .says(
+                "Your account is set to Strict, so it can't be deleted from an email link. Delete it in PassBundle's Settings, with your master password.",
+            ),
     }
 }
 
@@ -1788,6 +1824,7 @@ mod tests {
             RequestKind::Helper,
             RequestKind::PinReset,
             RequestKind::Delete,
+            RequestKind::StrictOff,
         ];
         let mut notices = Vec::new();
         for kind in kinds {
@@ -1906,6 +1943,10 @@ mod tests {
             ip,
             at: &at,
         });
+        notices.push(RecoveryNotice::StrictOn {
+            device,
+        });
+        notices.push(RecoveryNotice::DeleteLinkStrict);
 
         let mut texts = Vec::new();
         for notice in &notices {
@@ -1954,6 +1995,12 @@ mod tests {
             "Someone knows your master password. Change it.",
             "Someone has Pixel 9 unlocked. Sign it out.",
             "Someone may have your email. Change its password and turn on its own two-step login.",
+            // Strict (D54).
+            "Strict is on. There's no way back into your account without your master password and your second step.",
+            "Strict turns off on ",
+            ". If that wasn't you, cancel it.",
+            "Turning off Strict for your PassBundle account was canceled, so it stays on.",
+            "Your account is set to Strict, so it can't be deleted from an email link. Delete it in PassBundle's Settings, with your master password.",
         ] {
             assert!(all.contains(said), "no notice says {said:?}");
         }

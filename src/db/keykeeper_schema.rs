@@ -948,6 +948,8 @@ table! {
 table! {
     keykeeper_account_recovery (user_uuid) {
         user_uuid -> Text,
+        strict -> Bool,
+        strict_passkey_only -> Bool,
         signing_key -> Nullable<Text>,
         must_change_password -> Bool,
         second_step_worked_at -> Nullable<Timestamp>,

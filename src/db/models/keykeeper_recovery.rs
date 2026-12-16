@@ -54,6 +54,8 @@ pub const DEFAULT_HELPER_WAIT_HOURS: i32 = 24;
 pub const FLOOR_HOURS: i32 = 7 * 24;
 /// How long a delete by the emailed link waits (R6): 7 days.
 pub const DELETE_WAIT_HOURS: i32 = 7 * 24;
+/// How long turning Strict off waits (D54): a fixed 7 days, not a setting.
+pub const STRICT_OFF_WAIT_HOURS: i32 = 7 * 24;
 /// How long a recovery session lasts (M3), and its challenge with it.
 pub const RECOVERY_SESSION_MINUTES: i64 = 15;
 /// How long any other challenge for the user key's signing key lasts.
@@ -433,6 +435,8 @@ pub enum RequestKind {
     PinReset,
     /// Deleting the account by its emailed link (R6).
     Delete,
+    /// Turning Strict off (D54).
+    StrictOff,
 }
 
 impl RequestKind {
@@ -443,13 +447,20 @@ impl RequestKind {
             Self::Helper => "helper",
             Self::PinReset => "pin-reset",
             Self::Delete => "delete",
+            Self::StrictOff => "strict-off",
         }
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        [Self::Code, Self::SecondStep, Self::Helper, Self::PinReset, Self::Delete]
+        [Self::Code, Self::SecondStep, Self::Helper, Self::PinReset, Self::Delete, Self::StrictOff]
             .into_iter()
             .find(|kind| kind.as_str() == text)
+    }
+
+    /// A way back, which Strict turns off (D54): every kind but turning
+    /// Strict off itself.
+    pub const fn is_way_back(self) -> bool {
+        !matches!(self, Self::StrictOff)
     }
 }
 
@@ -534,8 +545,10 @@ impl RequestSecondStep {
 /// two-step login off"): a path that ends without a second step that counts,
 /// on an account with two-step login, never waits under 7 days.
 ///
-/// - The recovery code: the code wait, or at least 7 days where the account
-///   has two-step login and no second step that counts was passed.
+/// - The recovery code: the code wait, or where no second step that counts
+///   was passed on an account with two-step login ("I lost my second step
+///   too", L-k, or none that counts here), at least 7 days, or the code wait
+///   or the lost second step's wait if longer.
 /// - A helper (the second part): the helper wait with a security key or
 ///   passkey passed, or on an account without two-step login; at least 7
 ///   days with an authenticator app's code (M4); otherwise 7 days or the lost
@@ -544,15 +557,17 @@ impl RequestSecondStep {
 ///   warning when it's set).
 /// - A reset from a device that still unlocks: the code wait, with no floor.
 /// - A delete by the emailed link: 7 days.
+/// - Turning Strict off: 7 days.
 pub fn path_hours(kind: RequestKind, second_step: RequestSecondStep, taken: TakenWaits) -> i32 {
     match (kind, second_step) {
-        (RequestKind::Code, RequestSecondStep::NotCounted) => taken.code.max(FLOOR_HOURS),
+        (RequestKind::Code, RequestSecondStep::NotCounted) => taken.code.max(taken.second_step).max(FLOOR_HOURS),
         (RequestKind::Code | RequestKind::PinReset, _) => taken.code,
         (RequestKind::Helper, RequestSecondStep::NoTwoStep | RequestSecondStep::SecurityKey) => taken.helper,
         (RequestKind::Helper, RequestSecondStep::Authenticator) => taken.helper.max(FLOOR_HOURS),
         (RequestKind::Helper, RequestSecondStep::NotCounted) => taken.second_step.max(FLOOR_HOURS),
         (RequestKind::SecondStep, _) => taken.second_step,
         (RequestKind::Delete, _) => DELETE_WAIT_HOURS,
+        (RequestKind::StrictOff, _) => STRICT_OFF_WAIT_HOURS,
     }
 }
 
@@ -666,6 +681,9 @@ pub enum StateChanged {
     /// Its state doesn't allow it (another change came first, or its end
     /// hasn't passed): the request as it is.
     Refused(RecoveryRequest),
+    /// The account is set to Strict, so this way back is off (D54): the
+    /// request as it is.
+    Strict(RecoveryRequest),
     /// There's no such request.
     Gone,
 }
@@ -838,7 +856,10 @@ impl RecoveryRequest {
     /// Changes the request's state, under its row's lock (`FOR UPDATE` on
     /// PostgreSQL, the write lock on SQLite), as one change: `waiting` becomes
     /// `released` or `canceled`, never both, and whichever comes second sees
-    /// the other's result (DESIGN.md, "Release and Cancel").
+    /// the other's result (DESIGN.md, "Release and Cancel"). A way back's
+    /// start, release, and finish read Strict in the same transaction and are
+    /// refused while it's on (D54), so a request can't slip past Strict
+    /// turning on in between; Cancel never is.
     pub async fn change_state(
         id: &str,
         change: StateChange,
@@ -858,6 +879,13 @@ impl RecoveryRequest {
                     else {
                         return Ok(StateChanged::Gone);
                     };
+                    let way_back = row.kind().is_none_or(RequestKind::is_way_back);
+                    if way_back
+                        && !matches!(change, StateChange::Cancel { .. })
+                        && Strict::read(&row.user_uuid, conn)?.on
+                    {
+                        return Ok(StateChanged::Strict(row));
+                    }
                     if !row.apply(change, now) {
                         return Ok(StateChanged::Refused(row));
                     }
@@ -1166,17 +1194,53 @@ impl RecoveryAttempts {
     }
 }
 
+/// An account's Strict state (D54): with it on, there's no way back beyond
+/// the master password and the second step, and with `passkey_only`, the
+/// second step takes only a passkey or security key. An account that never
+/// set it has neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Strict {
+    pub on: bool,
+    pub passkey_only: bool,
+}
+
+impl Strict {
+    /// The account's Strict state, in the caller's transaction: under a
+    /// request's row lock, it's as of that change (`change_state`).
+    pub fn read(user: &UserId, conn: &mut DbConnInner) -> QueryResult<Self> {
+        let read = keykeeper_account_recovery::table
+            .filter(keykeeper_account_recovery::user_uuid.eq(user))
+            .select((keykeeper_account_recovery::strict, keykeeper_account_recovery::strict_passkey_only))
+            .first::<(bool, bool)>(conn)
+            .optional()?;
+        Ok(read.map_or_else(Self::default, |(on, passkey_only)| Self {
+            on,
+            passkey_only,
+        }))
+    }
+
+    /// The account's Strict state, for every path to check where it starts,
+    /// and for anything else that asks.
+    pub async fn of(user: &UserId, conn: &DbConn) -> ApiResult<Self> {
+        let user = user.clone();
+        conn.run(move |conn| Self::read(&user, conn)).await.map_res("Error reading the account's Strict setting")
+    }
+}
+
 /// The account's own row beside upstream's `users` row, so upstream's saves
-/// of that row don't change: the user key's signing public key (P-384,
-/// uncompressed, standard base64), whether the next unlock must set a new
-/// master password, when the second step last worked, and whether the
-/// server sent email when the account last used it.
+/// of that row don't change: Strict and its passkey tick (`Strict`), the
+/// user key's signing public key (P-384, uncompressed, standard base64),
+/// whether the next unlock must set a new master password, when the second
+/// step last worked, and whether the server sent email when the account last
+/// used it.
 #[derive(Clone, Debug, PartialEq, Eq, Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = keykeeper_account_recovery)]
 #[diesel(treat_none_as_null = true)]
 #[diesel(primary_key(user_uuid))]
 pub struct AccountRecovery {
     pub user_uuid: UserId,
+    pub strict: bool,
+    pub strict_passkey_only: bool,
     pub signing_key: Option<String>,
     pub must_change_password: bool,
     pub second_step_worked_at: Option<NaiveDateTime>,
@@ -1187,6 +1251,8 @@ impl AccountRecovery {
     pub fn new(user: &UserId) -> Self {
         Self {
             user_uuid: user.clone(),
+            strict: false,
+            strict_passkey_only: false,
             signing_key: None,
             must_change_password: false,
             second_step_worked_at: None,
@@ -1482,8 +1548,10 @@ mod tests {
             helper: 1,
         };
         // The recovery code: with a second step that counts passed, or on an
-        // account without two-step login, the code wait; on one with two-step
-        // login but none that counts here, at least 7 days.
+        // account without two-step login, the code wait; with "I lost my
+        // second step too" (L-k), or on an account with two-step login but
+        // none that counts here, at least 7 days, or the code wait or the lost
+        // second step's wait if longer.
         for step in [Authenticator, SecurityKey, NoTwoStep] {
             assert_eq!(path_hours(RequestKind::Code, step, taken), 24, "{step:?}");
         }
@@ -1493,6 +1561,12 @@ mod tests {
             ..taken
         };
         assert_eq!(path_hours(RequestKind::Code, NotCounted, long), 720);
+        let lost_longer = TakenWaits {
+            second_step: 336,
+            ..taken
+        };
+        assert_eq!(path_hours(RequestKind::Code, NotCounted, lost_longer), 336);
+        assert_eq!(path_hours(RequestKind::Code, SecurityKey, lost_longer), 24);
         // A helper (the second part): the helper wait with a security key or
         // passkey, or on an account without two-step login; at least 7 days
         // with an authenticator app's code (M4); otherwise 7 days or the lost
@@ -1514,8 +1588,13 @@ mod tests {
         for step in [Authenticator, SecurityKey, NoTwoStep, NotCounted] {
             assert_eq!(path_hours(RequestKind::PinReset, step, taken), 24, "{step:?}");
         }
-        // Deleting by the emailed link: 7 days.
+        // Deleting by the emailed link, and turning Strict off: 7 days,
+        // whatever the settings.
         assert_eq!(path_hours(RequestKind::Delete, NoTwoStep, taken), DELETE_WAIT_HOURS);
+        for step in [Authenticator, SecurityKey, NoTwoStep, NotCounted] {
+            assert_eq!(path_hours(RequestKind::StrictOff, step, taken), STRICT_OFF_WAIT_HOURS, "{step:?}");
+            assert_eq!(path_hours(RequestKind::StrictOff, step, long), 7 * 24, "{step:?}");
+        }
         // A wait of none is none.
         let none = TakenWaits {
             code: 0,
@@ -1670,9 +1749,11 @@ mod tests {
         for state in ["email", "second-step", "waiting", "released", "done", "canceled", "expired"] {
             assert_eq!(RequestState::parse(state).map(RequestState::as_str), Some(state));
         }
-        for kind in ["code", "second-step", "helper", "pin-reset", "delete"] {
+        for kind in ["code", "second-step", "helper", "pin-reset", "delete", "strict-off"] {
             assert_eq!(RequestKind::parse(kind).map(RequestKind::as_str), Some(kind));
         }
+        assert!(!RequestKind::StrictOff.is_way_back());
+        assert!(RequestKind::Delete.is_way_back());
         assert_eq!(RequestState::parse("Waiting"), None);
     }
 }
@@ -1705,8 +1786,10 @@ mod database_tests {
         user
     }
 
+    /// A request whose wait (of none) started and ended a minute ago, so a
+    /// Release at any time the test reads after it takes it.
     fn ended_request(user: &User) -> RecoveryRequest {
-        let now = Utc::now().naive_utc();
+        let now = Utc::now().naive_utc() - TimeDelta::minutes(1);
         let mut request =
             RecoveryRequest::new(&user.uuid, RequestKind::Code, RequestState::Email, None, "203.0.113.7", now);
         request.set_second_step(RequestSecondStep::NoTwoStep);
@@ -2030,4 +2113,115 @@ mod database_tests {
     }
 
     crate::on_each_database!(challenges, 1, a_challenge_is_taken_once);
+
+    /// Strict (D54): read as it's kept, off for an account that never set
+    /// it; and while it's on, every way back is refused at its start, its
+    /// release, and its finish, Cancel still works, and turning Strict off is
+    /// a request of its own that isn't refused.
+    async fn strict_holds_every_way_back(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let ana = person("ana@example.test", &conn).await;
+        let now = Utc::now().naive_utc();
+
+        assert_eq!(Strict::of(&ana.uuid, &conn).await.unwrap(), Strict::default());
+        let mut account = AccountRecovery::new(&ana.uuid);
+        account.signing_key = Some("key".to_owned());
+        account.save(&conn).await.unwrap();
+        assert!(!Strict::of(&ana.uuid, &conn).await.unwrap().on);
+
+        // Requests at each step, made before Strict was turned on.
+        let starting = {
+            let mut request =
+                RecoveryRequest::new(&ana.uuid, RequestKind::Code, RequestState::Email, None, "203.0.113.7", now);
+            request.set_second_step(RequestSecondStep::NoTwoStep);
+            request
+        };
+        let ended = ended_request(&ana);
+        let released = {
+            let mut request = ended_request(&ana);
+            assert!(request.apply(StateChange::Release, now));
+            request
+        };
+        let canceled_later = ended_request(&ana);
+        for request in [&starting, &ended, &released, &canceled_later] {
+            request.insert(&conn).await.unwrap();
+        }
+
+        account.strict = true;
+        account.strict_passkey_only = true;
+        account.save(&conn).await.unwrap();
+        assert_eq!(
+            Strict::of(&ana.uuid, &conn).await.unwrap(),
+            Strict {
+                on: true,
+                passkey_only: true
+            }
+        );
+        let read = AccountRecovery::find(&ana.uuid, &conn).await.unwrap().expect("her row");
+        assert_eq!((read.strict, read.strict_passkey_only, read.signing_key.as_deref()), (true, true, Some("key")));
+
+        let taken = Waits::default().taken(now);
+        for (request, change) in [
+            (
+                &starting,
+                StateChange::Start {
+                    taken,
+                },
+            ),
+            (&ended, StateChange::Release),
+            (&released, StateChange::Finish),
+        ] {
+            let was = request.state();
+            match RecoveryRequest::change_state(&request.uuid, change.clone(), now, &conn).await.unwrap() {
+                StateChanged::Strict(found) => assert_eq!(found.state(), was),
+                other => panic!("{change:?} went on under Strict: {other:?}"),
+            }
+            assert_eq!(state_of(&request.uuid, &conn).await, was, "{change:?}");
+        }
+        assert!(matches!(
+            RecoveryRequest::change_state(
+                &canceled_later.uuid,
+                StateChange::Cancel {
+                    by: "a-device".to_owned()
+                },
+                now,
+                &conn
+            )
+            .await
+            .unwrap(),
+            StateChanged::Changed(_)
+        ));
+
+        // Turning Strict off is a request of its own, which waits 7 days.
+        let off =
+            RecoveryRequest::new(&ana.uuid, RequestKind::StrictOff, RequestState::Email, None, "203.0.113.7", now);
+        off.insert(&conn).await.unwrap();
+        match RecoveryRequest::change_state(
+            &off.uuid,
+            StateChange::Start {
+                taken,
+            },
+            now,
+            &conn,
+        )
+        .await
+        .unwrap()
+        {
+            StateChanged::Changed(started) => {
+                assert_eq!(started.ends_at, Some(now + TimeDelta::hours(i64::from(STRICT_OFF_WAIT_HOURS))));
+            }
+            other => panic!("turning Strict off was refused: {other:?}"),
+        }
+
+        // With Strict off again, a way back goes on.
+        account.strict = false;
+        account.strict_passkey_only = false;
+        account.save(&conn).await.unwrap();
+        assert!(matches!(
+            RecoveryRequest::change_state(&ended.uuid, StateChange::Release, now, &conn).await.unwrap(),
+            StateChanged::Changed(_)
+        ));
+    }
+
+    crate::on_each_database!(strict, 1, strict_holds_every_way_back);
 }
