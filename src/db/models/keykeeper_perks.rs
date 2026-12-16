@@ -585,6 +585,13 @@ fn record_referral(
         created_at: at,
     };
     let written = insert_once(conn, |conn| diesel::insert_into(referrals::table).values(&row).execute(conn))?;
+    if written && let PlanOwner::User(referrer_id) = &referrer {
+        for kind in [PerkKind::Premium, PerkKind::Families] {
+            if find_perk(conn, &PlanOwner::User(referrer_id.clone()), kind)?.is_some() {
+                insert_perk(conn, &PlanOwner::User(user.clone()), kind, PerkSource::Code, None, None, None, at)?;
+            }
+        }
+    }
     Ok(if written {
         Ok(Redeemed::Referral)
     } else {
