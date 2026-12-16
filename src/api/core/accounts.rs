@@ -279,10 +279,10 @@ fn hybrid_pair(public: Option<&str>, private: Option<&str>) -> ApiResult<Option<
 /// "Keys"). Upstream's apps and earlier builds of ours make none, so they
 /// can't make an account on this server.
 fn new_account_pair(public: Option<&str>, private: Option<&str>) -> ApiResult<(String, String)> {
-    match hybrid_pair(public, private)? {
-        Some(pair) => Ok(pair),
-        None => err!(crate::keykeeper_hybrid::NO_PAIR),
-    }
+    let Some(pair) = hybrid_pair(public, private)? else {
+        err!(crate::keykeeper_hybrid::NO_PAIR)
+    };
+    Ok(pair)
 }
 
 /// Trims whitespace from password hints, and converts blank password hints to `None`.
