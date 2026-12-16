@@ -496,7 +496,7 @@ impl Membership {
             super::keykeeper_roles::client_type_and_permissions(self, membership_type, permissions, conn).await;
 
         // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/ProfileOrganizationResponseModel.cs
-        json!({
+        let mut answer = json!({
             "id": self.org_uuid,
             "identifier": sso_identifier,
             "name": org.name,
@@ -539,12 +539,6 @@ impl Membership {
             // in work profiles (DESIGN.md, "Addresses and cards"). Upstream's
             // apps ignore it.
             "keykeeperBrowserAutofill": browser_autofill,
-            // Keykeeper: `{"mode": "off" | "everySite" | "chosenSites",
-            // "sites": [...]}`. The apps ask again before a passkey sign-in
-            // its setting covers, for every confirmed member (DESIGN.md,
-            // "Asking again before a passkey sign-in (D38)"). Upstream's apps
-            // ignore it.
-            "keykeeperPasskeyAskAgain": passkey_ask_again.to_json(),
             // Keykeeper: the organization's email domains. The desktop app
             // takes a browser profile signed in at one for a work profile
             // when it offers to import passwords (DESIGN.md, "Which browser
@@ -591,7 +585,14 @@ impl Membership {
             "enabled": true,
 
             "object": "profileOrganization",
-        })
+        });
+        // Keykeeper: `{"mode": "off" | "everySite" | "chosenSites", "sites":
+        // [...]}`. The apps ask again before a passkey sign-in its setting
+        // covers, for every confirmed member (DESIGN.md, "Asking again before
+        // a passkey sign-in (D38)"). Upstream's apps ignore it. Set here, not
+        // in the literal above, which is as large as `json!` expands.
+        answer["keykeeperPasskeyAskAgain"] = passkey_ask_again.to_json();
+        answer
     }
 
     // Used by admins to view other members, so nothing here may depend on this member's status
