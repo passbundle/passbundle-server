@@ -1,0 +1,135 @@
+-- Keykeeper: getting back into a personal account, its first part (DESIGN.md,
+-- "Getting back into a personal account", "What the server stores and
+-- answers", in the meta repo). Everything here is by account and goes with
+-- the account. Nothing here opens a vault on its own: the recovery code's
+-- wrap is under a key made from the words on the person's sheet, which the
+-- server never sees, and every token and code is kept only as its SHA-256.
+-- Helpers and biometric keys come with the second part, in migrations of
+-- their own; nothing here changes when they do.
+
+-- The recovery code: the SHA-256 of its proof (the device sends the proof
+-- when the code is used, and the server compares its hash in constant time),
+-- the user key wrapped under the code's wrap key, as the device sent it, and
+-- when it was made. One per account; a new code replaces it.
+CREATE TABLE keykeeper_recovery_codes (
+    user_uuid  TEXT     NOT NULL PRIMARY KEY REFERENCES users (uuid) ON DELETE CASCADE,
+    proof_hash TEXT     NOT NULL,
+    wrap       TEXT     NOT NULL,
+    created_at DATETIME NOT NULL
+);
+
+-- The account's three waits, in whole hours from none to 90 days: the
+-- recovery code's, a lost second step's, and a helper's. A wait that was
+-- lowered stays as it was until the old wait has passed: the lowered value
+-- and when it takes effect are kept beside it. No row: the defaults (3 days,
+-- 7 days, 24 hours).
+CREATE TABLE keykeeper_recovery_settings (
+    user_uuid                 TEXT     NOT NULL PRIMARY KEY REFERENCES users (uuid) ON DELETE CASCADE,
+    code_hours                INTEGER  NOT NULL,
+    code_lowered_hours        INTEGER,
+    code_lowered_from         DATETIME,
+    second_step_hours         INTEGER  NOT NULL,
+    second_step_lowered_hours INTEGER,
+    second_step_lowered_from  DATETIME,
+    helper_hours              INTEGER  NOT NULL,
+    helper_lowered_hours      INTEGER,
+    helper_lowered_from       DATETIME
+);
+
+-- Each request to get back in, or to delete the account by its emailed link:
+-- its kind (code, second-step, helper, pin-reset, delete), its state (email,
+-- second-step, waiting, released, done, canceled, expired), the device that
+-- started it (none for a delete by link), so signing that device out cancels
+-- it, and where from, the SHA-256 of the device's token and of its emailed
+-- code, how many second steps were wrong (at most 5 a request), whether a
+-- second step that counts was passed, when its wait started and ends, the
+-- waits it took then, when it was approved, released, canceled, or finished
+-- and by whom, the SHA-256 of its email's cancel link token, and for a reset
+-- from a device that still unlocks the new master password's values (as the
+-- server would save them: its own hash of the device's hash, never the
+-- device's hash itself). Its state changes one at a time, under the row's
+-- lock.
+CREATE TABLE keykeeper_recovery_requests (
+    uuid                   TEXT     NOT NULL PRIMARY KEY,
+    user_uuid              TEXT     NOT NULL REFERENCES users (uuid) ON DELETE CASCADE,
+    kind                   TEXT     NOT NULL,
+    state                  TEXT     NOT NULL,
+    device_uuid            TEXT,
+    device_type            INTEGER,
+    device_name            TEXT,
+    ip                     TEXT     NOT NULL,
+    token_hash             TEXT,
+    email_code_hash        TEXT,
+    email_code_expires_at  DATETIME,
+    email_code_sends       INTEGER  NOT NULL DEFAULT 0,
+    email_code_tries       INTEGER  NOT NULL DEFAULT 0,
+    second_step_misses     INTEGER  NOT NULL DEFAULT 0,
+    second_step_passed     BOOLEAN  NOT NULL DEFAULT 0,
+    created_at             DATETIME NOT NULL,
+    started_at             DATETIME,
+    ends_at                DATETIME,
+    code_wait_hours        INTEGER,
+    second_step_wait_hours INTEGER,
+    helper_wait_hours      INTEGER,
+    approved_at            DATETIME,
+    approved_by            TEXT,
+    released_at            DATETIME,
+    canceled_at            DATETIME,
+    canceled_by            TEXT,
+    finished_at            DATETIME,
+    cancel_token_hash      TEXT,
+    new_password           TEXT
+);
+CREATE INDEX keykeeper_recovery_requests_device ON keykeeper_recovery_requests (user_uuid, device_uuid);
+CREATE INDEX keykeeper_recovery_requests_cancel_token ON keykeeper_recovery_requests (cancel_token_hash);
+
+-- A recovery session: the SHA-256 of its opaque token, the released request
+-- it finishes, and when it ends (15 minutes after it was given).
+CREATE TABLE keykeeper_recovery_sessions (
+    token_hash   TEXT     NOT NULL PRIMARY KEY,
+    request_uuid TEXT     NOT NULL REFERENCES keykeeper_recovery_requests (uuid) ON DELETE CASCADE,
+    expires_at   DATETIME NOT NULL
+);
+CREATE INDEX keykeeper_recovery_sessions_request ON keykeeper_recovery_sessions (request_uuid);
+
+-- Each sign-in that got a session: when, the device, how (password, sso,
+-- device, api-key, recovery), and the address. Kept 90 days. No place is
+-- kept: it's worked out from the address when it's shown.
+CREATE TABLE keykeeper_sign_in_history (
+    uuid        TEXT     NOT NULL PRIMARY KEY,
+    user_uuid   TEXT     NOT NULL REFERENCES users (uuid) ON DELETE CASCADE,
+    created_at  DATETIME NOT NULL,
+    device_uuid TEXT     NOT NULL,
+    device_type INTEGER  NOT NULL,
+    device_name TEXT     NOT NULL,
+    how         TEXT     NOT NULL,
+    ip          TEXT     NOT NULL
+);
+CREATE INDEX keykeeper_sign_in_history_user ON keykeeper_sign_in_history (user_uuid, created_at);
+CREATE INDEX keykeeper_sign_in_history_created ON keykeeper_sign_in_history (created_at);
+
+-- "This wasn't me": the SHA-256 of a link's token, good for 7 days, for one
+-- sign-in only.
+CREATE TABLE keykeeper_not_me_tokens (
+    token_hash   TEXT     NOT NULL PRIMARY KEY,
+    user_uuid    TEXT     NOT NULL REFERENCES users (uuid) ON DELETE CASCADE,
+    sign_in_uuid TEXT     NOT NULL REFERENCES keykeeper_sign_in_history (uuid) ON DELETE CASCADE,
+    expires_at   DATETIME NOT NULL
+);
+CREATE INDEX keykeeper_not_me_tokens_user ON keykeeper_not_me_tokens (user_uuid);
+
+-- One row per account, beside upstream's users row so its saves don't change:
+-- the user key's signing public key (P-384, uncompressed, standard base64),
+-- whether the next unlock must set a new master password, when the second
+-- step last worked, whether the server sent email when the account last used
+-- it, and how many second steps on recovery grants were wrong since when (at
+-- most 10 a day). The helper list's column comes with the helpers.
+CREATE TABLE keykeeper_account_recovery (
+    user_uuid             TEXT     NOT NULL PRIMARY KEY REFERENCES users (uuid) ON DELETE CASCADE,
+    signing_key           TEXT,
+    must_change_password  BOOLEAN  NOT NULL DEFAULT 0,
+    second_step_worked_at DATETIME,
+    server_sent_email     BOOLEAN,
+    second_step_misses    INTEGER  NOT NULL DEFAULT 0,
+    second_step_misses_since DATETIME
+);

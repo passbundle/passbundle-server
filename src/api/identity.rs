@@ -15,6 +15,10 @@ use crate::{
     api::core::keykeeper_device_approval,
     // Keykeeper: the new-device check.
     api::core::keykeeper_new_device,
+    // Keykeeper: getting back into a personal account.
+    api::core::keykeeper_recovery,
+    // Keykeeper: the sign-in history.
+    api::core::keykeeper_sign_in_history,
     // Keykeeper: each organization's own single sign-on.
     api::core::keykeeper_sso,
     // Keykeeper: two-step login for admins.
@@ -136,6 +140,12 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
             )
             .await?;
             Ok(Json(tokens.to_json()))
+        }
+        // Keykeeper: getting back in with the recovery code (DESIGN.md,
+        // "Using it"). Each of its steps is answered here, as a sign-in's
+        // are, so the second step works as it does at sign-in.
+        "keykeeper_recovery_code" => {
+            keykeeper_recovery::code_grant(&recovery_fields(&data), &client_header.ip.ip, &conn).await
         }
         t => err!("Invalid type", t.escape_debug().to_string()),
     };
@@ -615,7 +625,16 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     // code can turn it off: that's a second step too.
     let two_step_on = TwoFactor::find_by_user(&user.uuid, conn).await.iter().any(|tf| tf.enabled);
 
-    let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
+    // Keykeeper: a lost second step (DESIGN.md, "A lost second step"). Once
+    // the master password has checked out, its request starts, takes its
+    // code by email, and waits; once it's released, the sign-in goes on
+    // without the second step (keykeeper_recovery::lost_second_step).
+    let released = keykeeper_recovery::lost_second_step(&recovery_fields(&data), &user, &device, &ip.ip, conn).await?;
+    let twofactor_token = if released {
+        None
+    } else {
+        twofactor_auth(&mut user, &data, &mut device, ip, conn).await?
+    };
 
     // Keykeeper: the organizations' rules for a sign-in with a device's
     // approval, which proves no password: the hook for any rule that must
@@ -718,7 +737,12 @@ async fn authenticated_response(
     conn: &DbConn,
     ip: &ClientIp,
 ) -> JsonResult {
-    if CONFIG.mail_enabled() && device.is_new() {
+    // Keykeeper: the sign-in history keeps each sign-in that gets a session,
+    // and tells the person of a new device itself once it's built
+    // (keykeeper_sign_in_history::signed_in). Until then upstream's email
+    // goes as before.
+    let told = keykeeper_sign_in_history::signed_in(user, device, &auth_tokens.refresh_claims.sub, &ip.ip, conn).await;
+    if !told && CONFIG.mail_enabled() && device.is_new() {
         let now = Utc::now().naive_utc();
         if let Err(e) = mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, device).await {
             error!("Error sending new device email: {e:#?}");
@@ -805,6 +829,10 @@ async fn authenticated_response(
         result["TwoFactorToken"] = Value::String(token);
     }
 
+    // Keykeeper: the account's latest finished recovery, so a device whose
+    // session it ended can say so (keykeeper_recovery::put_in_sign_in).
+    keykeeper_recovery::put_in_sign_in(&mut result, user, conn).await;
+
     info!("User {} logged in successfully. IP: {}", user.email, ip.ip);
     Ok(Json(result))
 }
@@ -876,7 +904,10 @@ async fn user_api_key_login(
 
     let mut device = get_device(&data, conn, &user).await?;
 
-    if CONFIG.mail_enabled() && device.is_new() {
+    // Keykeeper: the sign-in history, as for every other sign-in
+    // (authenticated_response).
+    let told = keykeeper_sign_in_history::signed_in(&user, &device, &AuthMethod::UserApiKey, &ip.ip, conn).await;
+    if !told && CONFIG.mail_enabled() && device.is_new() {
         let now = Utc::now().naive_utc();
         if let Err(e) = mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, &device).await {
             error!("Error sending new device email: {e:#?}");
@@ -1104,9 +1135,12 @@ async fn twofactor_auth(
             }
         }
         Some(TwoFactorType::RecoveryCode) => {
-            // Like upstream, spaces and case don't matter
-            let recovery_code = twofactor_code.replace(' ', "").trim().to_lowercase();
-            if !user.check_valid_recovery_code(&recovery_code) {
+            // Like upstream, spaces and case don't matter. Keykeeper: but
+            // only those, tabs, line breaks, and hyphens: anything else that
+            // isn't a code, a non-breaking space at either end included, is
+            // refused (two_step_recovery_canonical).
+            let recovery_code = two_step_recovery_canonical(twofactor_code);
+            if !recovery_code.as_deref().is_some_and(|code| user.check_valid_recovery_code(code)) {
                 err!(
                     "Two-step token is invalid. Try again.",
                     ErrorEvent {
@@ -1154,6 +1188,9 @@ async fn twofactor_auth(
     }
 
     TwoFactorIncomplete::mark_complete(&user.uuid, &device.uuid, conn).await?;
+    // Keykeeper: when the second step last worked, for its check-up
+    // (keykeeper_recovery::second_step_worked).
+    keykeeper_recovery::second_step_worked(&user.uuid, selected_id, conn).await;
 
     let remember = data.two_factor_remember.unwrap_or(0);
     let two_factor = if !CONFIG.disable_2fa_remember() && remember == 1 {
@@ -1162,6 +1199,19 @@ async fn twofactor_auth(
         None
     };
     Ok(two_factor)
+}
+
+/// Keykeeper: a typed two-step recovery code in its canonical form (DESIGN.md,
+/// "Two-step login at sign-up", in the meta repo; recovery-code-v1.json,
+/// `twoStep`): every space, tab, line feed, carriage return, and hyphen taken
+/// out and the letters lowercased, which must leave 32 characters, each a to
+/// z or 2 to 7. Anything else isn't one. Upstream trimmed every kind of white
+/// space, so a non-breaking space or a form feed at either end passed.
+fn two_step_recovery_canonical(typed: &str) -> Option<String> {
+    let mut canonical: String = typed.chars().filter(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '-')).collect();
+    canonical.make_ascii_lowercase();
+    let form = canonical.len() == 32 && canonical.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'));
+    form.then_some(canonical)
 }
 
 fn selected_data(tf: Option<TwoFactor>) -> ApiResult<String> {
@@ -1442,6 +1492,20 @@ struct ConnectData {
     // code sent by email (keykeeper_new_device).
     #[field(name = uncased("newdeviceotp"))]
     new_device_otp: Option<String>,
+    // Keykeeper: getting back in (keykeeper_recovery::GrantFields): the
+    // recovery code's proof, a request's id, its device's token, and its code
+    // by email, on the recovery code's grant and the password grant; and the
+    // password grant's start of a lost second step.
+    #[field(name = uncased("keykeeperrecoveryproof"))]
+    keykeeper_recovery_proof: Option<String>,
+    #[field(name = uncased("keykeeperrecoveryid"))]
+    keykeeper_recovery_id: Option<String>,
+    #[field(name = uncased("keykeeperrecoverytoken"))]
+    keykeeper_recovery_token: Option<String>,
+    #[field(name = uncased("keykeeperrecoveryemailcode"))]
+    keykeeper_recovery_email_code: Option<String>,
+    #[field(name = uncased("keykeeperlostsecondstep"))]
+    keykeeper_lost_second_step: Option<String>,
 
     // Needed for authorization code
     #[field(name = uncased("code"))]
@@ -1456,6 +1520,24 @@ struct ConnectData {
     send_id: Option<SendId>,
     password_hash_b64: Option<String>,
 }
+
+/// Keykeeper: what the token endpoint's form carries for getting back in.
+fn recovery_fields(data: &ConnectData) -> keykeeper_recovery::GrantFields<'_> {
+    keykeeper_recovery::GrantFields {
+        username: data.username.as_deref(),
+        device_identifier: data.device_identifier.as_ref(),
+        device_type: data.device_type.as_deref(),
+        device_name: data.device_name.as_deref(),
+        two_factor_provider: data.two_factor_provider,
+        two_factor_token: data.two_factor_token.as_deref(),
+        proof: data.keykeeper_recovery_proof.as_deref(),
+        request_id: data.keykeeper_recovery_id.as_deref(),
+        request_token: data.keykeeper_recovery_token.as_deref(),
+        email_code: data.keykeeper_recovery_email_code.as_deref(),
+        lost_second_step: data.keykeeper_lost_second_step.as_deref(),
+    }
+}
+
 fn check_is_some<T>(value: Option<&T>, msg: &str) -> EmptyResult {
     if value.is_none() {
         err!(msg)
@@ -1682,4 +1764,46 @@ async fn authorize_confirm(
     conn: DbConn,
 ) -> ApiResult<Redirect> {
     keykeeper_sso::confirm_app(&data.token, from, cookies, &ip.ip, &conn).await
+}
+
+#[cfg(test)]
+mod keykeeper_tests {
+    use serde_json::Value;
+
+    use super::two_step_recovery_canonical;
+
+    const VECTORS: &str = include_str!("../keykeeper_recovery/vectors/recovery-code-v1.json");
+
+    /// The two-step recovery code as typed (recovery-code-v1.json,
+    /// `twoStep`): every typed form of one code is its one canonical form,
+    /// and what isn't a code is refused before anything is compared, a
+    /// non-breaking space or a form feed at either end too, which upstream's
+    /// trim let through.
+    #[test]
+    fn a_typed_two_step_recovery_code_in_its_canonical_form() {
+        let v: Value = serde_json::from_str(VECTORS).unwrap();
+        let two_step = &v["twoStep"];
+        for code in two_step["codes"].as_array().unwrap() {
+            let typed = code["typed"].as_str().unwrap();
+            assert_eq!(two_step_recovery_canonical(typed).as_deref(), code["canonical"].as_str(), "{typed:?}");
+        }
+        let other = two_step["other"]["typed"].as_str().unwrap();
+        assert_eq!(two_step_recovery_canonical(other), Some(other.to_ascii_lowercase()));
+        for refused in two_step["refused"].as_array().unwrap() {
+            let typed = refused["typed"].as_str().unwrap();
+            assert_eq!(two_step_recovery_canonical(typed), None, "{typed:?}");
+        }
+
+        let code = two_step["codes"][0]["typed"].as_str().unwrap();
+        let canonical = two_step["codes"][0]["canonical"].as_str().unwrap();
+        for around in ['\u{a0}', '\u{c}', '\u{b}', '\u{2003}', '\u{feff}'] {
+            for typed in [format!("{around}{code}"), format!("{code}{around}"), format!("{around}{code}{around}")] {
+                assert_eq!(two_step_recovery_canonical(&typed), None, "{typed:?}");
+            }
+        }
+        for around in [' ', '\t', '\n', '\r', '-'] {
+            let typed = format!("{around}{code}{around}");
+            assert_eq!(two_step_recovery_canonical(&typed).as_deref(), Some(canonical), "{typed:?}");
+        }
+    }
 }

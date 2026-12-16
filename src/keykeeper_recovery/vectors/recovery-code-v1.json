@@ -1,0 +1,828 @@
+{
+  "description": "The account recovery code, version 1 (DESIGN.md, Getting back into a personal account): 12 words of EFF's long list from random bytes, typed forms read back or refused, HKDF-SHA256 of the words to a proof (kept by the server as its SHA-256) and a 64-byte key that wraps the user key as a type 2 string; the user key's signing key with signed challenges and signatures to refuse; a biometric reset's signature; and the two-step recovery code kept as a hash. Made by make-recovery-code-v1.mjs.",
+  "version": 1,
+  "wordList": {
+    "name": "EFF's long list",
+    "words": 7776,
+    "perCode": 12,
+    "limit": 62208
+  },
+  "derivation": {
+    "salt": "passbundle recovery code v1",
+    "proofInfo": "proof",
+    "proofBytes": 32,
+    "wrapInfo": "wrap",
+    "wrapKeyBytes": 64,
+    "signingSalt": "passbundle user key signing key v1",
+    "proofLabel": "passbundle user key proof v1",
+    "valuesLabel": "passbundle new master password v1",
+    "biometricLabel": "passbundle biometric reset v1",
+    "twoStepLabel": "passbundle two-step recovery code v1"
+  },
+  "generation": [
+    {
+      "name": "Ben's first code, with two values dropped",
+      "randomness": "1d5310b4f300ffffd78a83578ba1e7adec8b4cf1e375d7b8ef689b6f093f2499811c0f73da3558e0c3974646d6ddec1e2d32711089975d8d7c6b4af1e1cf5d89b444df5c",
+      "takes": [
+        {
+          "value": 7507,
+          "accepted": true,
+          "index": 7507
+        },
+        {
+          "value": 4276,
+          "accepted": true,
+          "index": 4276
+        },
+        {
+          "value": 62208,
+          "accepted": false,
+          "index": null
+        },
+        {
+          "value": 65535,
+          "accepted": false,
+          "index": null
+        },
+        {
+          "value": 55178,
+          "accepted": true,
+          "index": 746
+        },
+        {
+          "value": 33623,
+          "accepted": true,
+          "index": 2519
+        },
+        {
+          "value": 35745,
+          "accepted": true,
+          "index": 4641
+        },
+        {
+          "value": 59309,
+          "accepted": true,
+          "index": 4877
+        },
+        {
+          "value": 60555,
+          "accepted": true,
+          "index": 6123
+        },
+        {
+          "value": 19697,
+          "accepted": true,
+          "index": 4145
+        },
+        {
+          "value": 58229,
+          "accepted": true,
+          "index": 3797
+        },
+        {
+          "value": 55224,
+          "accepted": true,
+          "index": 792
+        },
+        {
+          "value": 61288,
+          "accepted": true,
+          "index": 6856
+        },
+        {
+          "value": 39791,
+          "accepted": true,
+          "index": 911
+        }
+      ],
+      "words": [
+        "viable",
+        "ounce",
+        "bullion",
+        "feast",
+        "placate",
+        "professor",
+        "snowdrift",
+        "nimbly",
+        "magma",
+        "caliber",
+        "triangle",
+        "cathouse"
+      ],
+      "code": "viable ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse"
+    },
+    {
+      "name": "Ben's code after he uses the first",
+      "randomness": "2a006691648d10b50ef24054217938a2b39def24eb3cd1e5854a85ceabf29551",
+      "takes": [
+        {
+          "value": 10752,
+          "accepted": true,
+          "index": 2976
+        },
+        {
+          "value": 26257,
+          "accepted": true,
+          "index": 2929
+        },
+        {
+          "value": 25741,
+          "accepted": true,
+          "index": 2413
+        },
+        {
+          "value": 4277,
+          "accepted": true,
+          "index": 4277
+        },
+        {
+          "value": 3826,
+          "accepted": true,
+          "index": 3826
+        },
+        {
+          "value": 16468,
+          "accepted": true,
+          "index": 916
+        },
+        {
+          "value": 8569,
+          "accepted": true,
+          "index": 793
+        },
+        {
+          "value": 14498,
+          "accepted": true,
+          "index": 6722
+        },
+        {
+          "value": 45981,
+          "accepted": true,
+          "index": 7101
+        },
+        {
+          "value": 61220,
+          "accepted": true,
+          "index": 6788
+        },
+        {
+          "value": 60220,
+          "accepted": true,
+          "index": 5788
+        },
+        {
+          "value": 53733,
+          "accepted": true,
+          "index": 7077
+        }
+      ],
+      "words": [
+        "grant",
+        "goliath",
+        "exhaust",
+        "outage",
+        "mandate",
+        "cattail",
+        "calibrate",
+        "thickness",
+        "unexposed",
+        "tingle",
+        "serving",
+        "undocked"
+      ],
+      "code": "grant goliath exhaust outage mandate cattail calibrate thickness unexposed tingle serving undocked"
+    },
+    {
+      "name": "Ana's code",
+      "randomness": "0568d85ede3b9aeb8787d86ed1bd5003b6c012b0c178ac4e09bb490e7792beaf",
+      "takes": [
+        {
+          "value": 1384,
+          "accepted": true,
+          "index": 1384
+        },
+        {
+          "value": 55390,
+          "accepted": true,
+          "index": 958
+        },
+        {
+          "value": 56891,
+          "accepted": true,
+          "index": 2459
+        },
+        {
+          "value": 39659,
+          "accepted": true,
+          "index": 779
+        },
+        {
+          "value": 34695,
+          "accepted": true,
+          "index": 3591
+        },
+        {
+          "value": 55406,
+          "accepted": true,
+          "index": 974
+        },
+        {
+          "value": 53693,
+          "accepted": true,
+          "index": 7037
+        },
+        {
+          "value": 20483,
+          "accepted": true,
+          "index": 4931
+        },
+        {
+          "value": 46784,
+          "accepted": true,
+          "index": 128
+        },
+        {
+          "value": 4784,
+          "accepted": true,
+          "index": 4784
+        },
+        {
+          "value": 49528,
+          "accepted": true,
+          "index": 2872
+        },
+        {
+          "value": 44110,
+          "accepted": true,
+          "index": 5230
+        }
+      ],
+      "words": [
+        "creamlike",
+        "champion",
+        "extradite",
+        "caddie",
+        "kung",
+        "chariot",
+        "uncurled",
+        "proximity",
+        "aloha",
+        "preamble",
+        "giving",
+        "relapsing"
+      ],
+      "code": "creamlike champion extradite caddie kung chariot uncurled proximity aloha preamble giving relapsing"
+    }
+  ],
+  "typed": [
+    {
+      "name": "as shown",
+      "typed": "viable ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse",
+      "canonical": "viable ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse"
+    },
+    {
+      "name": "in capitals",
+      "typed": "VIABLE OUNCE BULLION FEAST PLACATE PROFESSOR SNOWDRIFT NIMBLY MAGMA CALIBER TRIANGLE CATHOUSE",
+      "canonical": "viable ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse"
+    },
+    {
+      "name": "with the sheet's numbers",
+      "typed": "1. viable\n2. ounce\n3. bullion\n4. feast\n5. placate\n6. professor\n7. snowdrift\n8. nimbly\n9. magma\n10. caliber\n11. triangle\n12. cathouse",
+      "canonical": "viable ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse"
+    },
+    {
+      "name": "two spaces, tabs, and line breaks",
+      "typed": "  viable  ounce  bullion  feast  placate  professor\nsnowdrift\tnimbly\tmagma\tcaliber\ttriangle\tcathouse\n",
+      "canonical": "viable ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse"
+    },
+    {
+      "name": "commas between them",
+      "typed": "viable, ounce, bullion, feast, placate, professor, snowdrift, nimbly, magma, caliber, triangle, cathouse",
+      "canonical": "viable ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse"
+    },
+    {
+      "name": "eleven words",
+      "typed": "viable ounce bullion feast placate professor snowdrift nimbly magma caliber triangle",
+      "refusedAt": "count",
+      "count": 11
+    },
+    {
+      "name": "thirteen words",
+      "typed": "viable ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse viable",
+      "refusedAt": "count",
+      "count": 13
+    },
+    {
+      "name": "a word not on the list (a typo in the fifth)",
+      "typed": "viable ounce bullion feast placatex professor snowdrift nimbly magma caliber triangle cathouse",
+      "refusedAt": "word",
+      "position": 5
+    },
+    {
+      "name": "two words run together",
+      "typed": "viableounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse",
+      "refusedAt": "word",
+      "position": 1
+    },
+    {
+      "name": "an accented letter",
+      "typed": "viablé ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse",
+      "refusedAt": "character"
+    },
+    {
+      "name": "a non-breaking space between two words",
+      "typed": "viable ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse",
+      "refusedAt": "character"
+    },
+    {
+      "name": "a two-step recovery code instead",
+      "typed": "JBSW Y3DP EHPK 3PXP KRSX G2LO MVZX G43U",
+      "refusedAt": "two-step code"
+    },
+    {
+      "name": "a two-step recovery code in lowercase with hyphens",
+      "typed": "jbsw-y3dp-ehpk-3pxp-krsx-g2lo-mvzx-g43u",
+      "refusedAt": "two-step code"
+    },
+    {
+      "name": "a two-step recovery code with a non-breaking space",
+      "typed": "JBSW Y3DP EHPK 3PXP KRSX G2LO MVZX G43U",
+      "refusedAt": "character"
+    },
+    {
+      "name": "31 characters of a two-step code",
+      "typed": "JBSW Y3DP EHPK 3PXP KRSX G2LO MVZX G43",
+      "refusedAt": "word",
+      "position": 1
+    },
+    {
+      "name": "a tab and a carriage return between words",
+      "typed": "viable\r\nounce\tbullion\tfeast\tplacate\tprofessor\tsnowdrift\tnimbly\tmagma\tcaliber\ttriangle\tcathouse",
+      "canonical": "viable ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse"
+    },
+    {
+      "name": "empty",
+      "typed": "",
+      "refusedAt": "count",
+      "count": 0
+    },
+    {
+      "name": "a word with a hyphen of its own",
+      "typed": "drop-down ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse",
+      "canonical": "drop-down ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse"
+    },
+    {
+      "name": "a hyphen alone between two words",
+      "typed": "viable - ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse",
+      "refusedAt": "word",
+      "position": 2
+    }
+  ],
+  "codes": [
+    {
+      "name": "Ben's first code",
+      "code": "viable ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse",
+      "canonical": "viable ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "userKey": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "ikm": "766961626c65206f756e63652062756c6c696f6e20666561737420706c61636174652070726f666573736f7220736e6f776472696674206e696d626c79206d61676d612063616c6962657220747269616e676c6520636174686f757365",
+      "prk": "999c895d3792ed4044aba9e8e49a163c2d5184bf4da079bd36207ee6a515c1db",
+      "proof": "Xs/k7FWwm903nrPVMXBVc4pjWrZvrCBkKl6BgeDk7kQ=",
+      "proofHash": "quKBZOkTh3mLN4ZSDgDQQRb8xKdl20+aZo6U5TNRb0w=",
+      "wrapKey": "f77ed0097df27908aefcb4dffe303c65a6eeec4055115d62c106cd6ce30f96cb97c89a22b410bea713c3b358e291d11a30e8a70650b8abecb5b3cb3894f69386",
+      "iv": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+      "wrap": "2.wMHCw8TFxsfIycrLzM3Ozw==|VEnNVHytUdPNOF3rN4WRAC0q1jElp+lEA7QEbfknGSPPKgMyEBqxWGTMXOZ7HSCvnXa1HNic5z8kXQFsm9a/eFeLEb4TRMuSs6xjKAYomEQ=|7HpLUbY+0/zllq7462ynjm5yz7epI/n4DPa+/OKMSkc="
+    },
+    {
+      "name": "Ben's code after he uses the first",
+      "code": "grant goliath exhaust outage mandate cattail calibrate thickness unexposed tingle serving undocked",
+      "canonical": "grant goliath exhaust outage mandate cattail calibrate thickness unexposed tingle serving undocked",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "userKey": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "ikm": "6772616e7420676f6c696174682065786861757374206f7574616765206d616e64617465206361747461696c2063616c69627261746520746869636b6e65737320756e6578706f7365642074696e676c652073657276696e6720756e646f636b6564",
+      "prk": "dc3033e9f520a71af2ffe24c314944e7f414eb39a78880648e18f2271cffac8a",
+      "proof": "qdk7W0o/Lg3W1fhcOvlrjHhI4ktX9ds+qJu2ij2jmXc=",
+      "proofHash": "eYfIy+ngHZY33LH+gx0TxYRwgYcCHlEP0jZUzQl3tJQ=",
+      "wrapKey": "5db347cc2d0afcaf2549f7b9cf12f09687b0aae5004659a53bbe2241f565462d4072e3a27d7c96e0586ecfa7d6f11a27ec0ba7ab527ef3124b1bdd1bdd2e4279",
+      "iv": "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0",
+      "wrap": "2.wcLDxMXGx8jJysvMzc7P0A==|oqjoBI4B+0JJq1E0Rkoniti+TxLuutgVLRyHbMN2Q0PcaGY3xv6TEHZGrCiZNY16G3LBHm7qqNI0sm9p85i0YsSL5sdqe76HpWOlyeYxrZc=|7EezbAsCOb7I3YkZ9KHbxfkkBP6u+NWZkpDQwx+GQYE="
+    },
+    {
+      "name": "Ana's code",
+      "code": "creamlike champion extradite caddie kung chariot uncurled proximity aloha preamble giving relapsing",
+      "canonical": "creamlike champion extradite caddie kung chariot uncurled proximity aloha preamble giving relapsing",
+      "userId": "4d8f5c2a-6b1e-4f3a-9c7d-2e5b8a1f0c3d",
+      "userKey": "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+      "ikm": "637265616d6c696b65206368616d70696f6e2065787472616469746520636164646965206b756e672063686172696f7420756e6375726c65642070726f78696d69747920616c6f686120707265616d626c6520676976696e672072656c617073696e67",
+      "prk": "4b1821e74fb4f879e866f5d81e52a03391c0a554b1bc398b3566940e3fec1ca5",
+      "proof": "1YXgy66fehyeJ9fn7BcMx2A8vj0jcBwmV8vUKIkrjB8=",
+      "proofHash": "bV/2/D2gOjfuxbNTxKgIN1M/k7uqZhwZ8Ep1fu3e5Uk=",
+      "wrapKey": "66ce6bd0e6f8ecc1bc25cf7e67c64d10a2965d3785890c4d26cdb3d23fc87a41604ac67dc02cbe749317a9ff1868a486b56d38f58b465c33890699dbcf856ff8",
+      "iv": "c2c3c4c5c6c7c8c9cacbcccdcecfd0d1",
+      "wrap": "2.wsPExcbHyMnKy8zNzs/Q0Q==|5C7eRz44kuGP+xkujK9RCVivpk5vR5L/S60dlRu85SsMuBLws4lOfQGLB19hg0wKUU06iPI9CZmH6vN/hVsCtiUHth94S1hxyhLiWSlyfhM=|NC/gH1BIHK9q26lwcJ9zdZ9OvLIG0U39kPplYIZ7iwk="
+    }
+  ],
+  "wrongKeys": [
+    {
+      "name": "Ben's first wrap with his second code's key",
+      "wrap": "2.wMHCw8TFxsfIycrLzM3Ozw==|VEnNVHytUdPNOF3rN4WRAC0q1jElp+lEA7QEbfknGSPPKgMyEBqxWGTMXOZ7HSCvnXa1HNic5z8kXQFsm9a/eFeLEb4TRMuSs6xjKAYomEQ=|7HpLUbY+0/zllq7462ynjm5yz7epI/n4DPa+/OKMSkc=",
+      "wrapKey": "5db347cc2d0afcaf2549f7b9cf12f09687b0aae5004659a53bbe2241f565462d4072e3a27d7c96e0586ecfa7d6f11a27ec0ba7ab527ef3124b1bdd1bdd2e4279",
+      "refusedAt": "mac"
+    },
+    {
+      "name": "Ben's first wrap with Ana's code's key",
+      "wrap": "2.wMHCw8TFxsfIycrLzM3Ozw==|VEnNVHytUdPNOF3rN4WRAC0q1jElp+lEA7QEbfknGSPPKgMyEBqxWGTMXOZ7HSCvnXa1HNic5z8kXQFsm9a/eFeLEb4TRMuSs6xjKAYomEQ=|7HpLUbY+0/zllq7462ynjm5yz7epI/n4DPa+/OKMSkc=",
+      "wrapKey": "66ce6bd0e6f8ecc1bc25cf7e67c64d10a2965d3785890c4d26cdb3d23fc87a41604ac67dc02cbe749317a9ff1868a486b56d38f58b465c33890699dbcf856ff8",
+      "refusedAt": "mac"
+    },
+    {
+      "name": "Ben's first wrap with the proof in place of the key",
+      "wrap": "2.wMHCw8TFxsfIycrLzM3Ozw==|VEnNVHytUdPNOF3rN4WRAC0q1jElp+lEA7QEbfknGSPPKgMyEBqxWGTMXOZ7HSCvnXa1HNic5z8kXQFsm9a/eFeLEb4TRMuSs6xjKAYomEQ=|7HpLUbY+0/zllq7462ynjm5yz7epI/n4DPa+/OKMSkc=",
+      "wrapKey": "5ecfe4ec55b09bdd379eb3d5317055738a635ab66fac20642a5e8181e0e4ee445ecfe4ec55b09bdd379eb3d5317055738a635ab66fac20642a5e8181e0e4ee44",
+      "refusedAt": "mac"
+    }
+  ],
+  "forms": {
+    "proofs": [
+      {
+        "name": "Ben's",
+        "value": "Xs/k7FWwm903nrPVMXBVc4pjWrZvrCBkKl6BgeDk7kQ=",
+        "valid": true
+      },
+      {
+        "name": "31 bytes",
+        "value": "Xs/k7FWwm903nrPVMXBVc4pjWrZvrCBkKl6BgeDk7g==",
+        "valid": false
+      },
+      {
+        "name": "33 bytes",
+        "value": "Xs/k7FWwm903nrPVMXBVc4pjWrZvrCBkKl6BgeDk7kQA",
+        "valid": false
+      },
+      {
+        "name": "base64url",
+        "value": "-_z9_v8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRo=",
+        "valid": false
+      },
+      {
+        "name": "the words themselves",
+        "value": "viable ounce bullion feast placate professor snowdrift nimbly magma caliber triangle cathouse",
+        "valid": false
+      },
+      {
+        "name": "empty",
+        "value": "",
+        "valid": false
+      }
+    ],
+    "wraps": [
+      {
+        "name": "Ben's",
+        "value": "2.wMHCw8TFxsfIycrLzM3Ozw==|VEnNVHytUdPNOF3rN4WRAC0q1jElp+lEA7QEbfknGSPPKgMyEBqxWGTMXOZ7HSCvnXa1HNic5z8kXQFsm9a/eFeLEb4TRMuSs6xjKAYomEQ=|7HpLUbY+0/zllq7462ynjm5yz7epI/n4DPa+/OKMSkc=",
+        "valid": true
+      },
+      {
+        "name": "a type 2 string of 32 bytes",
+        "value": "2.0NHS09TV1tfY2drb3N3e3w==|hbOkQY6r8K2YvWH1S413JXwOKtun6+ShbUv6q7mZxe5f7/GPvPnckFdntgNAwAqe|Kn2gnjZScQ6Qa2QIG5dzBSeI2MlvaZIoBjvbHmILwAg=",
+        "valid": false
+      },
+      {
+        "name": "a type 2 string of 65 bytes",
+        "value": "2.0dLT1NXW19jZ2tvc3d7f4A==|x9/SlQ264bVYLQPmlNzaf1NDe9pb6EQYSAoeNmY3640SwA3CidtXctIkiNUN4RrUU/RNI2B/nr8Ch7brQsi8vTnXEHZYE95qf9vRwEHoj3Q=|B0z3pgax3wcMkAa5xxG2cE5HCVuezREtY9WKIg8doFU=",
+        "valid": false
+      },
+      {
+        "name": "a type 4 string",
+        "value": "4.AAAA",
+        "valid": false
+      },
+      {
+        "name": "a pq1. wrap",
+        "value": "pq1.AAAA",
+        "valid": false
+      },
+      {
+        "name": "empty",
+        "value": "",
+        "valid": false
+      }
+    ]
+  },
+  "signingKeys": [
+    {
+      "name": "Ben's",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "userKey": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "okm": "b443cf9355b5752657002dca343e8bacbabc4b702a5b9ac0b921a145ea5103a02734cc5f138d6405963c2836986dc1f9255b0f2541d0584c",
+      "d": "57002dca343e8bacbabc4b702a5b9ac0e0fecdb08ad9decc53e599496b6d4e7de04d03322407a36ea1a1411599011761",
+      "publicKey": "BNuPZ000UfKO8dZbe+AXiG+J5Ww7dkWcqGMApK7DY9a+gOvMxmDoqM45jkau53iZBP4k2xcdm8fmHbJlS67E9BRerWA3M6UQeWlSiIRv5FExdDziVIkJGGzV39Dd00EX8g=="
+    },
+    {
+      "name": "Ana's",
+      "userId": "4d8f5c2a-6b1e-4f3a-9c7d-2e5b8a1f0c3d",
+      "userKey": "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+      "okm": "ba2170860ed961bc688cf08dadaa30581db9028372e5169a17df9ee9798a6f92a74df3ac17c86f2bab388ffe148f861b7e1572ec8c8e2bc7",
+      "d": "688cf08dadaa30581db9028372e5169a4108ddae43bf1476a2bec0a8ed51205b801325b8e4f789860b4f63d7196d8a10",
+      "publicKey": "BMSiaiYZ2r+Y5XW+4k9Y5qeFaY91+I+cDEcUMwllKJIxs6x2HH6OaqIulE0FlkWMq5R2xKt+gMGMge2J2mzjZU4WlEA9XONvIIOmu+R21QQg5QzH5q4Tfr8KiFNr0eVWcg=="
+    }
+  ],
+  "challenges": [
+    {
+      "name": "registering the key at sign-up",
+      "signingKey": "Ben's",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "purpose": "register",
+      "challenge": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A=",
+      "values": null,
+      "hash": "acd5fee018d20b94de1549b0975b0a58a66b822ce59b4bc7625688e8f3f9737b",
+      "message": "7061737362756e646c652075736572206b65792070726f6f662076310072656769737465720062336536613964322d356338662d346531622d613464372d306632633665396233613538002122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40acd5fee018d20b94de1549b0975b0a58a66b822ce59b4bc7625688e8f3f9737b",
+      "signature": "K2jcJL9NUVY/SWwQdAqir9YLD4lY+ruWl8rE/ZM8JQH8kMAitrs39VDMrWj05bRIU44bHZoHidP7+7LeCiTbaeQ52Td4CrJmDqkg6erB+9ObMDxcilg0wC2bDc3v8Hok"
+    },
+    {
+      "name": "finishing a recovery",
+      "signingKey": "Ben's",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "purpose": "finish",
+      "challenge": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+      "values": {
+        "requestId": "9c2f5b8e-1a4d-4e7c-8ab3-6d9a2c5f8eb4",
+        "masterPasswordHash": "cHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo8=",
+        "key": "2.2Nna29zd3t/g4eLj5OXm5w==|NGRk5WOrpTs1IgteAgHHHX2cmAiu/qvFQ1DO87gajqlfTgGzUfFh30ZNkrgENN/Vn6kFmqQTtRfpa70AYiKPvWNH5XhzPQCgoTalPF7n2EA=|VVoC1HwHVp/Y7SWSzuCNiawg0QuSgVygoMprIVFEhhI=",
+        "kdf": "1:6:64:4"
+      },
+      "hash": "7b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
+      "message": "7061737362756e646c652075736572206b65792070726f6f662076310066696e6973680062336536613964322d356338662d346531622d613464372d306632633665396233613538000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f207b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
+      "signature": "KqGOq7YL75PTq4uQXAiFQwfmMorEC50bvCM0KxA+TUyd/W2FlcDHlrTloI2DN8bTPEVvnVvujzNanuXlZYXg/a6QtX3+UixqDh9ZxxNxwevdonaB8eOAf5GSpze/EwsO"
+    },
+    {
+      "name": "a new master password without the old one",
+      "signingKey": "Ben's",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "purpose": "without-current",
+      "challenge": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A=",
+      "values": {
+        "requestId": "",
+        "masterPasswordHash": "cHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo8=",
+        "key": "2.2Nna29zd3t/g4eLj5OXm5w==|NGRk5WOrpTs1IgteAgHHHX2cmAiu/qvFQ1DO87gajqlfTgGzUfFh30ZNkrgENN/Vn6kFmqQTtRfpa70AYiKPvWNH5XhzPQCgoTalPF7n2EA=|VVoC1HwHVp/Y7SWSzuCNiawg0QuSgVygoMprIVFEhhI=",
+        "kdf": "1:6:64:4"
+      },
+      "hash": "e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
+      "message": "7061737362756e646c652075736572206b65792070726f6f6620763100776974686f75742d63757272656e740062336536613964322d356338662d346531622d613464372d306632633665396233613538004142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
+      "signature": "rDe7DBBksYyKyMnuA5fVs+6TuPeEQ90W4lJMtOT3ZS6EyDj1E47uc9y92g+lCqGY9NlYdZp3388ZwtjjhdkwVDWEr37JEI6uMLhiuTnsvzd0EUxY94/0thnnPDeX7kBD"
+    }
+  ],
+  "signatureRefusals": [
+    {
+      "name": "the finish signature replayed for a new challenge",
+      "signature": "KqGOq7YL75PTq4uQXAiFQwfmMorEC50bvCM0KxA+TUyd/W2FlcDHlrTloI2DN8bTPEVvnVvujzNanuXlZYXg/a6QtX3+UixqDh9ZxxNxwevdonaB8eOAf5GSpze/EwsO",
+      "purpose": "finish",
+      "challenge": "AgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICE=",
+      "hash": "7b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
+      "signingKey": "Ben's",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
+    },
+    {
+      "name": "the finish signature used for the other purpose",
+      "signature": "KqGOq7YL75PTq4uQXAiFQwfmMorEC50bvCM0KxA+TUyd/W2FlcDHlrTloI2DN8bTPEVvnVvujzNanuXlZYXg/a6QtX3+UixqDh9ZxxNxwevdonaB8eOAf5GSpze/EwsO",
+      "purpose": "without-current",
+      "challenge": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+      "hash": "7b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
+      "signingKey": "Ben's",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
+    },
+    {
+      "name": "the finish signature over other new values (another master password hash)",
+      "signature": "KqGOq7YL75PTq4uQXAiFQwfmMorEC50bvCM0KxA+TUyd/W2FlcDHlrTloI2DN8bTPEVvnVvujzNanuXlZYXg/a6QtX3+UixqDh9ZxxNxwevdonaB8eOAf5GSpze/EwsO",
+      "purpose": "finish",
+      "challenge": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+      "hash": "49a913678af38c5810fef9e70ad1381774a3c13cd23790697e6bd59260e0a0d1",
+      "signingKey": "Ben's",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
+    },
+    {
+      "name": "signed with Ana's key",
+      "signature": "wGOdGBDLYMi5fsdMYPgdEo7pCtL+BZWtb5Pm3DLnbjVcUwkYpYC3WT2r9Z50vTRbWdND0SWhjpaO7KUvVCs5CR7wh55qlxrCYBIWhv3p1jD9kDft308p3N+m+Xokx/Yw",
+      "purpose": "finish",
+      "challenge": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+      "hash": "7b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
+      "signingKey": "Ben's",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
+    },
+    {
+      "name": "signed with Ben's user key under Ana's id",
+      "signature": "Xe5w7kWWzVh3y616QD1jC+EzFEqXQoVEYg8NuKXKLr1V/BvH3lsDqXC0F+Keuj0aXoTbFwbTQW4W1rIU7QJ8Cjir4Av8HoFcJl6x/Zus4gq5R6yS6haBTIQ/s09D0xzb",
+      "purpose": "finish",
+      "challenge": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+      "hash": "7b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
+      "signingKey": "Ben's",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
+    },
+    {
+      "name": "signed with a user key the device made up",
+      "signature": "FQXLfTi9I214mogS5roy6B19JcKMyXYy7P/5e6iymmqbXsemsZPP8TO+YkD0vllrOP1qmC+Y64PEPx/AxOn6jBPD3uVrYODJLDSWdIHjpOZLSkYMEVSAIYOI7rl4wkhz",
+      "purpose": "finish",
+      "challenge": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+      "hash": "7b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
+      "signingKey": "Ben's",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
+    },
+    {
+      "name": "one bit of s changed",
+      "signature": "KqGOq7YL75PTq4uQXAiFQwfmMorEC50bvCM0KxA+TUyd/W2FlcDHlrTloI2DN8bTPEVvnVvujzNanuXlZYXg/a6QtX3+UixqDh9ZxxNxwevdonaB8eOAf5GSpze/EwsP",
+      "purpose": "finish",
+      "challenge": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+      "hash": "7b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
+      "signingKey": "Ben's",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
+    }
+  ],
+  "biometric": {
+    "privateKey": "0708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526",
+    "publicKey": "BKKOONyrFom5wvQTFBk5QW/qncyOatdqihNCK7TBHm4yaVsaDRQAM+fg6qVjT7Xm02vu3LxnrT7rWot/R3pZv9o=",
+    "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+    "deviceId": "7c1e4a9d-2b5f-4e8a-9c3d-6f0b2e5a8d14",
+    "challenge": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4A=",
+    "values": {
+      "requestId": "",
+      "masterPasswordHash": "cHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo8=",
+      "key": "2.2Nna29zd3t/g4eLj5OXm5w==|NGRk5WOrpTs1IgteAgHHHX2cmAiu/qvFQ1DO87gajqlfTgGzUfFh30ZNkrgENN/Vn6kFmqQTtRfpa70AYiKPvWNH5XhzPQCgoTalPF7n2EA=|VVoC1HwHVp/Y7SWSzuCNiawg0QuSgVygoMprIVFEhhI=",
+      "kdf": "1:6:64:4"
+    },
+    "hash": "e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
+    "message": "7061737362756e646c652062696f6d65747269632072657365742076310062336536613964322d356338662d346531622d613464372d3066326336653962336135380037633165346139642d326235662d346538612d396333642d366630623265356138643134006162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
+    "signature": "gxKuI4YEaGepl6RbJGa2wcuO4j9d6pnFhfM5yoDdu6cC9kRej25w6a1VaJQ0iyIUVevGataUc0wKDMjKlueAKA==",
+    "refusals": [
+      {
+        "name": "for another challenge",
+        "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+        "deviceId": "7c1e4a9d-2b5f-4e8a-9c3d-6f0b2e5a8d14",
+        "challenge": "YmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5/gIE=",
+        "hash": "e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
+        "signature": "gxKuI4YEaGepl6RbJGa2wcuO4j9d6pnFhfM5yoDdu6cC9kRej25w6a1VaJQ0iyIUVevGataUc0wKDMjKlueAKA=="
+      },
+      {
+        "name": "from another device",
+        "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+        "deviceId": "8d2f5b0e-3c6a-4f9b-8d4e-7a1c3f6b9e25",
+        "challenge": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4A=",
+        "hash": "e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
+        "signature": "gxKuI4YEaGepl6RbJGa2wcuO4j9d6pnFhfM5yoDdu6cC9kRej25w6a1VaJQ0iyIUVevGataUc0wKDMjKlueAKA=="
+      },
+      {
+        "name": "for another account",
+        "userId": "4d8f5c2a-6b1e-4f3a-9c7d-2e5b8a1f0c3d",
+        "deviceId": "7c1e4a9d-2b5f-4e8a-9c3d-6f0b2e5a8d14",
+        "challenge": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4A=",
+        "hash": "e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
+        "signature": "gxKuI4YEaGepl6RbJGa2wcuO4j9d6pnFhfM5yoDdu6cC9kRej25w6a1VaJQ0iyIUVevGataUc0wKDMjKlueAKA=="
+      },
+      {
+        "name": "over other new values",
+        "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+        "deviceId": "7c1e4a9d-2b5f-4e8a-9c3d-6f0b2e5a8d14",
+        "challenge": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4A=",
+        "hash": "8fb612471f2ae6adf005a8b9e6d65c34c49aa56be2b0b477437ceb93aeaa28de",
+        "signature": "gxKuI4YEaGepl6RbJGa2wcuO4j9d6pnFhfM5yoDdu6cC9kRej25w6a1VaJQ0iyIUVevGataUc0wKDMjKlueAKA=="
+      },
+      {
+        "name": "the user key's proof signature in its place",
+        "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+        "deviceId": "7c1e4a9d-2b5f-4e8a-9c3d-6f0b2e5a8d14",
+        "challenge": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4A=",
+        "hash": "e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
+        "signature": "rDe7DBBksYyKyMnuA5fVs+6TuPeEQ90W4lJMtOT3ZS6EyDj1E47uc9y92g+lCqGY9NlYdZp3388ZwtjjhdkwVA=="
+      }
+    ]
+  },
+  "publicKeyForms": {
+    "signingKeys": [
+      {
+        "name": "the key",
+        "value": "BNuPZ000UfKO8dZbe+AXiG+J5Ww7dkWcqGMApK7DY9a+gOvMxmDoqM45jkau53iZBP4k2xcdm8fmHbJlS67E9BRerWA3M6UQeWlSiIRv5FExdDziVIkJGGzV39Dd00EX8g==",
+        "valid": true
+      },
+      {
+        "name": "a byte short",
+        "value": "BNuPZ000UfKO8dZbe+AXiG+J5Ww7dkWcqGMApK7DY9a+gOvMxmDoqM45jkau53iZBP4k2xcdm8fmHbJlS67E9BRerWA3M6UQeWlSiIRv5FExdDziVIkJGGzV39Dd00EX",
+        "valid": false
+      },
+      {
+        "name": "compressed",
+        "value": "AtuPZ000UfKO8dZbe+AXiG+J5Ww7dkWcqGMApK7DY9a+gOvMxmDoqM45jkau53iZBA==",
+        "valid": false
+      },
+      {
+        "name": "off the curve",
+        "value": "BNuPZ000UfKO8dZbe+AXiG+J5Ww7dkWcqGMApK7DY9a+gOvMxmDoqM45jkau53iZBP4k2xcdm8fmHbJlS67E9BRerWA3M6UQeWlSiIRv5FExdDziVIkJGGzV39Dd00EX8w==",
+        "valid": false
+      },
+      {
+        "name": "the point at infinity",
+        "value": "AA==",
+        "valid": false
+      },
+      {
+        "name": "all zeros after 0x04",
+        "value": "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+        "valid": false
+      },
+      {
+        "name": "base64url",
+        "value": "BNuPZ000UfKO8dZbe-AXiG-J5Ww7dkWcqGMApK7DY9a-gOvMxmDoqM45jkau53iZBP4k2xcdm8fmHbJlS67E9BRerWA3M6UQeWlSiIRv5FExdDziVIkJGGzV39Dd00EX8g",
+        "valid": false
+      }
+    ],
+    "biometricKeys": [
+      {
+        "name": "the key",
+        "value": "BKKOONyrFom5wvQTFBk5QW/qncyOatdqihNCK7TBHm4yaVsaDRQAM+fg6qVjT7Xm02vu3LxnrT7rWot/R3pZv9o=",
+        "valid": true
+      },
+      {
+        "name": "a byte short",
+        "value": "BKKOONyrFom5wvQTFBk5QW/qncyOatdqihNCK7TBHm4yaVsaDRQAM+fg6qVjT7Xm02vu3LxnrT7rWot/R3pZvw==",
+        "valid": false
+      },
+      {
+        "name": "compressed",
+        "value": "AqKOONyrFom5wvQTFBk5QW/qncyOatdqihNCK7TBHm4y",
+        "valid": false
+      },
+      {
+        "name": "off the curve",
+        "value": "BKKOONyrFom5wvQTFBk5QW/qncyOatdqihNCK7TBHm4yaVsaDRQAM+fg6qVjT7Xm02vu3LxnrT7rWot/R3pZv9s=",
+        "valid": false
+      },
+      {
+        "name": "the point at infinity",
+        "value": "AA==",
+        "valid": false
+      },
+      {
+        "name": "all zeros after 0x04",
+        "value": "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "valid": false
+      },
+      {
+        "name": "base64url",
+        "value": "BKKOONyrFom5wvQTFBk5QW_qncyOatdqihNCK7TBHm4yaVsaDRQAM-fg6qVjT7Xm02vu3LxnrT7rWot_R3pZv9o",
+        "valid": false
+      }
+    ]
+  },
+  "twoStep": {
+    "codes": [
+      {
+        "name": "as the server shows it",
+        "typed": "JBSWY3DPEHPK3PXPKRSXG2LOMVZXG43U",
+        "canonical": "jbswy3dpehpk3pxpkrsxg2lomvzxg43u",
+        "stored": "h1.Du3PKqgDM6lDqPI1Vh4qlnCPi35bDmc08fYwa0Eno5E="
+      },
+      {
+        "name": "in fours with spaces",
+        "typed": "JBSW Y3DP EHPK 3PXP KRSX G2LO MVZX G43U",
+        "canonical": "jbswy3dpehpk3pxpkrsxg2lomvzxg43u",
+        "stored": "h1.Du3PKqgDM6lDqPI1Vh4qlnCPi35bDmc08fYwa0Eno5E="
+      },
+      {
+        "name": "lowercase with hyphens",
+        "typed": "jbsw-y3dp-ehpk-3pxp-krsx-g2lo-mvzx-g43u",
+        "canonical": "jbswy3dpehpk3pxpkrsxg2lomvzxg43u",
+        "stored": "h1.Du3PKqgDM6lDqPI1Vh4qlnCPi35bDmc08fYwa0Eno5E="
+      },
+      {
+        "name": "with a line break",
+        "typed": "JBSWY3DPEHPK3PXP\nKRSXG2LOMVZXG43U",
+        "canonical": "jbswy3dpehpk3pxpkrsxg2lomvzxg43u",
+        "stored": "h1.Du3PKqgDM6lDqPI1Vh4qlnCPi35bDmc08fYwa0Eno5E="
+      }
+    ],
+    "other": {
+      "name": "another code",
+      "typed": "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U",
+      "stored": "h1.xT9NIKaHEjtjk9ImbJWnO9DSm+VmXPdc4Au0YQil9Y0="
+    },
+    "refused": [
+      {
+        "name": "a non-breaking space in it",
+        "typed": "JBSWY3DPEHPK3PXP KRSXG2LOMVZXG43U",
+        "refusedAt": "form"
+      },
+      {
+        "name": "31 characters",
+        "typed": "JBSWY3DPEHPK3PXPKRSXG2LOMVZXG43",
+        "refusedAt": "form"
+      },
+      {
+        "name": "a 1 (not base32)",
+        "typed": "1BSWY3DPEHPK3PXPKRSXG2LOMVZXG43U",
+        "refusedAt": "form"
+      },
+      {
+        "name": "a form feed between the halves",
+        "typed": "JBSWY3DPEHPK3PXP\fKRSXG2LOMVZXG43U",
+        "refusedAt": "form"
+      }
+    ]
+  }
+}
