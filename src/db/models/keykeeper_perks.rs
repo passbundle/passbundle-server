@@ -1741,8 +1741,8 @@ fn report_at(conn: &mut DbConnInner, month: &str, start: NaiveDateTime, end: Nai
         payments.sort_by_key(|(_, payment)| payment.paid_on);
         let mut shares = Vec::new();
         let mut lines = Vec::new();
-        for (n, payment) in &payments {
-            let percent = all[*n].share_percent;
+        for (_, payment) in &payments {
+            let percent = current_rate(conn)?;
             let share = share_of(payment.amount_cents, percent);
             shares.push((payment.paid_on, share));
             if payment.paid_on >= start && payment.paid_on < end {
