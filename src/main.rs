@@ -255,7 +255,7 @@ fn parse_args() {
 fn install_rustls_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         // Another test may have installed it first; then it's this one.
-        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        let mut provider = rustls::crypto::ring::default_provider();
         provider
             .kx_groups
             .retain(|group| rustls::crypto::SupportedKxGroup::name(*group) != rustls::NamedGroup::X25519MLKEM768);
