@@ -1287,19 +1287,42 @@ mod tests {
         let note_limit = crate::CONFIG._max_note_size();
         let invalid = "Import validation errors";
         let missing = |what: &str| format!("All existing {what} must be included in the rotation");
+        // Her unlock settings as PBKDF2 at these iterations, as an account
+        // made before new accounts moved to Argon2id could send them.
+        let pbkdf2_at = |iterations: i32| {
+            let mut unlock = mia.key_change("new")["accountUnlockData"]["masterPasswordUnlockData"].clone();
+            unlock["kdfType"] = json!(0);
+            unlock["kdfIterations"] = json!(iterations);
+            unlock["kdfMemory"] = Value::Null;
+            unlock["kdfParallelism"] = Value::Null;
+            unlock
+        };
         // What changes in the request, and the refusal.
         let refusals: Vec<(&str, Value, String)> = vec![
             ("/oldMasterKeyAuthenticationHash", json!("wrong"), "Invalid password".into()),
             ("/accountData/ciphers/2/notes", json!("n".repeat(note_limit + 1)), invalid.into()),
             ("/accountData/ciphers/2/passwordHistory", json!([{"password": null}]), invalid.into()),
+            // Her account's own KDF, a new account's Argon2id, below its floor;
+            // PBKDF2 below its floor; and settings an account can have, but
+            // not hers: Argon2id at 7 passes, and PBKDF2 at 600,000.
             (
                 "/accountUnlockData/masterPasswordUnlockData/kdfIterations",
-                json!(599_999),
+                json!(1),
+                "Argon2id needs 2 to 10 iterations.".into(),
+            ),
+            (
+                "/accountUnlockData/masterPasswordUnlockData",
+                pbkdf2_at(599_999),
                 "PBKDF2 needs at least 600,000 iterations.".into(),
             ),
             (
                 "/accountUnlockData/masterPasswordUnlockData/kdfIterations",
-                json!(700_000),
+                json!(7),
+                "Changing the kdf variant or email is not supported during key rotation".into(),
+            ),
+            (
+                "/accountUnlockData/masterPasswordUnlockData",
+                pbkdf2_at(600_000),
                 "Changing the kdf variant or email is not supported during key rotation".into(),
             ),
             (

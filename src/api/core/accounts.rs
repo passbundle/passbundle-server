@@ -2341,6 +2341,8 @@ mod tests {
         let mut sso = User::new("sso-only-kdf@example.test", Some("From the provider".to_owned()));
         sso.verified_at = Some(Utc::now().naive_utc());
         sso.save(&conn).await.unwrap();
+        // The test's pool has one connection, which each prelogin takes.
+        drop(conn);
         for email in [&invited.email, &sso.email] {
             let (settings, salt) = prelogin_of(email, pool.get().await.unwrap()).await;
             assert_eq!(settings, NEW_ACCOUNT_KDF, "{email}");
