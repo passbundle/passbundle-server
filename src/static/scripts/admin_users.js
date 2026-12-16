@@ -45,6 +45,24 @@ function deleteSSOUser(event) {
     }
 }
 
+function remove2fa(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    const id = event.target.parentNode.dataset.vwUserUuid;
+    const email = event.target.parentNode.dataset.vwUserEmail;
+    if (!id || !email) {
+        alert("Required parameters not found!");
+        return false;
+    }
+    const confirmed = confirm(`Are you sure you want to remove 2FA for "${email}"?`);
+    if (confirmed) {
+        _post(`${BASE_URL}/admin/users/${id}/remove-2fa`,
+            "2FA removed correctly",
+            "Error removing 2FA"
+        );
+    }
+}
+
 function deauthUser(event) {
     event.preventDefault();
     event.stopPropagation();
@@ -212,6 +230,9 @@ function initUserTable() {
         e.title = orgType.name;
     });
 
+    document.querySelectorAll("button[vw-remove2fa]").forEach(btn => {
+        btn.addEventListener("click", remove2fa);
+    });
     document.querySelectorAll("button[vw-deauth-user]").forEach(btn => {
         btn.addEventListener("click", deauthUser);
     });
