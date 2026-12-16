@@ -197,8 +197,7 @@ impl User {
     pub fn two_step_recovery_canonical(typed: &str) -> Option<String> {
         let mut canonical: String = typed.chars().filter(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '-')).collect();
         canonical.make_ascii_lowercase();
-        let form = canonical.len() == 32 && canonical.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'));
-        form.then_some(canonical)
+        Some(canonical)
     }
 
     /// What the server keeps of a two-step recovery code in its canonical form.
