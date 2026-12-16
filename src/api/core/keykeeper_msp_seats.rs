@@ -937,12 +937,16 @@ async fn seats(
                 "id": line.id,
                 "name": line.name,
                 "current": line.current,
-                "paysDirectly": pays_directly,
                 "seatDays": line.seat_days,
                 "prorated": prorated(line.seat_days),
                 "most": line.most,
                 "today": line.today,
             });
+            // Only where plans are enforced, where a client can pay
+            // directly: anywhere else the report is what it always was.
+            if CONFIG.plans_enforced() {
+                client["paysDirectly"] = pays_directly.into();
+            }
             if let Some(own) = own.as_ref().filter(|_| is_this_month && line.current && !pays_directly) {
                 client["markCounts"] = own.can_count.contains(line.id.as_ref()).into();
             }
