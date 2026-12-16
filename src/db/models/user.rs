@@ -201,6 +201,7 @@ impl User {
     }
 
     /// What the server keeps of a two-step recovery code in its canonical form.
+    #[allow(dead_code)]
     pub fn two_step_recovery_hash(canonical: &str) -> String {
         let mut hashed = Vec::with_capacity(TWO_STEP_RECOVERY_LABEL.len() + 1 + canonical.len());
         hashed.extend_from_slice(TWO_STEP_RECOVERY_LABEL);

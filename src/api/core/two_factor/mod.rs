@@ -134,7 +134,7 @@ pub struct NewRecoveryCode {
 
 pub fn new_recovery_code() -> NewRecoveryCode {
     let code = crypto::encode_random_bytes::<20>(&BASE32);
-    let hash = User::two_step_recovery_hash(&code.to_ascii_lowercase());
+    let hash = code.clone();
     NewRecoveryCode {
         code,
         hash,
