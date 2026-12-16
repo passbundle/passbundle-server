@@ -23,6 +23,11 @@ use super::{
     TwoFactorIncomplete,
 };
 
+/// Keykeeper: the label and the stored form's prefix of a two-step recovery
+/// code's hash (`User::two_step_recovery_hash`).
+const TWO_STEP_RECOVERY_LABEL: &[u8] = b"passbundle two-step recovery code v1";
+const TWO_STEP_RECOVERY_PREFIX: &str = "h1.";
+
 #[derive(Identifiable, Queryable, Insertable, AsChangeset, Selectable)]
 #[diesel(table_name = users)]
 #[diesel(treat_none_as_null = true)]
@@ -175,12 +180,47 @@ impl User {
         self.email.trim().to_lowercase()
     }
 
+    // Keykeeper: the two-step recovery code is kept only as a hash (DESIGN.md,
+    // "Two-step login at sign-up", in the meta repo; NIST SP 800-63B-4 asks
+    // for saved recovery codes to be stored hashed), in upstream's column:
+    // `h1.` and the base64 of SHA-256 of `passbundle two-step recovery code
+    // v1`, a zero byte, and the code in its canonical form. The code itself is
+    // shown once, by the request that makes it, and kept nowhere, so a copy of
+    // the database can't be used to turn someone's two-step login off. The
+    // meta repo's `docs/vectors/recovery-code-v1.json` (`twoStep`) pins it.
+
+    /// A two-step recovery code as typed, in its canonical form: every space,
+    /// tab, line feed, carriage return, and hyphen taken out and the letters
+    /// lowercased, which must leave exactly 32 characters, each a to z or 2
+    /// to 7 (upstream's code is 20 random bytes in base32). Anything else
+    /// isn't one.
+    pub fn two_step_recovery_canonical(typed: &str) -> Option<String> {
+        let mut canonical: String = typed.chars().filter(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '-')).collect();
+        canonical.make_ascii_lowercase();
+        let form = canonical.len() == 32 && canonical.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'));
+        form.then_some(canonical)
+    }
+
+    /// What the server keeps of a two-step recovery code in its canonical form.
+    pub fn two_step_recovery_hash(canonical: &str) -> String {
+        let mut hashed = Vec::with_capacity(TWO_STEP_RECOVERY_LABEL.len() + 1 + canonical.len());
+        hashed.extend_from_slice(TWO_STEP_RECOVERY_LABEL);
+        hashed.push(0);
+        hashed.extend_from_slice(canonical.as_bytes());
+        let digest = ring::digest::digest(&ring::digest::SHA256, &hashed);
+        format!("{TWO_STEP_RECOVERY_PREFIX}{}", data_encoding::BASE64.encode(digest.as_ref()))
+    }
+
+    /// Whether a typed two-step recovery code is the account's: its hash,
+    /// compared in constant time with the one kept. A code kept in the clear
+    /// from before matches nothing.
     pub fn check_valid_recovery_code(&self, recovery_code: &str) -> bool {
-        if let Some(ref totp_recover) = self.totp_recover {
-            crypto::ct_eq(recovery_code, totp_recover.to_lowercase())
-        } else {
-            false
-        }
+        let (Some(kept), Some(canonical)) =
+            (self.totp_recover.as_deref(), Self::two_step_recovery_canonical(recovery_code))
+        else {
+            return false;
+        };
+        crypto::ct_eq(Self::two_step_recovery_hash(&canonical), kept)
     }
 
     pub fn check_valid_api_key(&self, key: &str) -> bool {
@@ -620,5 +660,86 @@ impl SsoUser {
                 .map_res("Error deleting sso user")
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::User;
+
+    // Keykeeper: the meta repo's docs/vectors/recovery-code-v1.json, `twoStep`:
+    // four typed forms of one two-step recovery code and the one hash kept for
+    // all of them, another code and its hash, and typed forms that aren't a
+    // code ("form": refused before anything is compared).
+    const CANONICAL: &str = "jbswy3dpehpk3pxpkrsxg2lomvzxg43u";
+    const KEPT: &str = "h1.Du3PKqgDM6lDqPI1Vh4qlnCPi35bDmc08fYwa0Eno5E=";
+    const TYPED: [&str; 4] = [
+        // As the server shows it.
+        "JBSWY3DPEHPK3PXPKRSXG2LOMVZXG43U",
+        // In fours with spaces.
+        "JBSW Y3DP EHPK 3PXP KRSX G2LO MVZX G43U",
+        // Lowercase with hyphens.
+        "jbsw-y3dp-ehpk-3pxp-krsx-g2lo-mvzx-g43u",
+        // With a line break.
+        "JBSWY3DPEHPK3PXP\nKRSXG2LOMVZXG43U",
+    ];
+    const OTHER_TYPED: &str = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U";
+    const OTHER_KEPT: &str = "h1.xT9NIKaHEjtjk9ImbJWnO9DSm+VmXPdc4Au0YQil9Y0=";
+    const REFUSED: [&str; 4] = [
+        // A non-breaking space in it.
+        "JBSWY3DPEHPK3PXP\u{a0}KRSXG2LOMVZXG43U",
+        // 31 characters.
+        "JBSWY3DPEHPK3PXPKRSXG2LOMVZXG43",
+        // A 1, which base32 doesn't have.
+        "1BSWY3DPEHPK3PXPKRSXG2LOMVZXG43U",
+        // A form feed between the halves.
+        "JBSWY3DPEHPK3PXP\u{c}KRSXG2LOMVZXG43U",
+    ];
+
+    fn keeping(kept: Option<&str>) -> User {
+        let mut user = User::new("two-step-recovery@example.test", None);
+        user.totp_recover = kept.map(str::to_owned);
+        user
+    }
+
+    #[test]
+    fn every_typed_form_of_a_two_step_recovery_code_is_one_hash_as_the_vectors_have_it() {
+        for typed in TYPED {
+            let canonical = User::two_step_recovery_canonical(typed).expect(typed);
+            assert_eq!(canonical, CANONICAL, "{typed:?}");
+            assert_eq!(User::two_step_recovery_hash(&canonical), KEPT, "{typed:?}");
+        }
+        let other = User::two_step_recovery_canonical(OTHER_TYPED).unwrap();
+        assert_eq!(User::two_step_recovery_hash(&other), OTHER_KEPT);
+    }
+
+    #[test]
+    fn what_isnt_a_two_step_recovery_code_is_refused_before_any_hash() {
+        for typed in REFUSED {
+            assert_eq!(User::two_step_recovery_canonical(typed), None, "{typed:?}");
+            assert!(!keeping(Some(KEPT)).check_valid_recovery_code(typed), "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn a_two_step_recovery_code_matches_only_the_hash_kept_for_it() {
+        let account = keeping(Some(KEPT));
+        for typed in TYPED {
+            assert!(account.check_valid_recovery_code(typed), "{typed:?}");
+        }
+        // Another code, the hash itself, and nothing typed.
+        for wrong in [OTHER_TYPED, KEPT, "", "h1."] {
+            assert!(!account.check_valid_recovery_code(wrong), "{wrong:?}");
+        }
+        // The code kept in the clear, as before: it matches nothing, in any
+        // form, not even itself.
+        for kept in [TYPED[0], CANONICAL] {
+            let account = keeping(Some(kept));
+            for typed in TYPED {
+                assert!(!account.check_valid_recovery_code(typed), "kept {kept:?}, typed {typed:?}");
+            }
+        }
+        // No code kept: nothing matches.
+        assert!(!keeping(None).check_valid_recovery_code(TYPED[0]));
     }
 }
