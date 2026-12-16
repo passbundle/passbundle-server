@@ -11,12 +11,16 @@
 // join secret. Joining gives it nothing that decrypts anything: the family's
 // key reaches a new member only through upstream's confirm.
 //
-// Only for families: an organization whose plan is Families, on a server that
-// enforces plans, that isn't an MSP's client. Only its owners and admins see
-// or change the link; anyone else, and any other organization, gets "not
-// found", since the web vault signs out on 403.
+// Only for families: an organization that isn't an MSP's client and was made
+// as a family ("New organization" remembers it, `FAMILY_PRESET`), on any
+// server, or whose plan is Families, on a server that enforces plans. Where
+// plans aren't enforced, joining with the link has no people limit; where
+// they are, it counts against the plan's, as every other way in does. Only
+// its owners and admins see or change the link; anyone else, and any other
+// organization, gets "not found", since the web vault signs out on 403.
 //
-// Also the suggestion to add a legacy contact that a family's owners get.
+// Also the suggestion to add a legacy contact that the owners of a family on
+// the Families plan get.
 
 use chrono::{NaiveDateTime, Utc};
 use rocket::{Route, serde::json::Json};
@@ -30,7 +34,7 @@ use crate::{
         DbConn,
         models::{
             Collection, CollectionId, CollectionUser, EmergencyAccess, FAMILY_LINK_DAYS, FamilyLink, FamilyLinkJoin,
-            FamilyWithin, LegacyContactSuggestion, Membership, MembershipStatus, MembershipType, MspClient,
+            FamilyWithin, LegacyContactSuggestion, Membership, MembershipStatus, MembershipType, MspClient, OrgSetup,
             Organization, OrganizationId, PlanOwner, User, UserId, plan_at, valid_family_link_token,
             valid_sealed_settings,
         },
@@ -62,20 +66,45 @@ fn doesnt_work() -> crate::error::Error {
     crate::error::Error::new_msg(LINK_DOESNT_WORK).with_code(rocket::http::Status::NotFound.code)
 }
 
-/// How many people the organization's Family preset covers, or None for an
-/// organization without it: a Business organization, an MSP's client, any
-/// organization on a server that doesn't enforce plans (`enforced`), and one
-/// whose plan isn't Families.
-async fn family_limit(enforced: bool, org: &OrganizationId, conn: &DbConn) -> ApiResult<Option<i64>> {
-    if !enforced || MspClient::find_by_org(org, conn).await.is_some() {
+/// An organization that has the family invite link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Family {
+    /// How many people joining with the link counts against: the plan's
+    /// people limit, where plans are enforced (six on Families). None for no
+    /// limit: on a server that doesn't enforce plans, and on a plan with none,
+    /// such as the Business trial every new organization starts with.
+    limit: Option<i64>,
+    /// Whether its plan is Families, on a server that enforces plans.
+    on_families_plan: bool,
+}
+
+/// Whether the organization has the family invite link, and its people limit:
+/// one made as a family (`OrgSetup::made_as_family`), on any server, or one
+/// whose plan is Families, where plans are enforced (`enforced`). None for
+/// every other organization: an MSP's client, a business, and one made the
+/// upstream way or before the server remembered the choice that isn't on
+/// Families.
+async fn family_of(enforced: bool, org: &OrganizationId, conn: &DbConn) -> ApiResult<Option<Family>> {
+    if MspClient::find_by_org(org, conn).await.is_some() {
         return Ok(None);
     }
+    let made_as_family = OrgSetup::made_as_family(org, conn).await;
+    if !enforced {
+        return Ok(made_as_family.then_some(Family {
+            limit: None,
+            on_families_plan: false,
+        }));
+    }
     let plan = plan_at(&PlanOwner::Organization(org.clone()), None, Utc::now().naive_utc(), conn).await?;
-    Ok(if plan.is_family() {
-        plan.people_limit()
+    let on_families_plan = plan.is_family();
+    if on_families_plan || made_as_family {
+        Ok(Some(Family {
+            limit: plan.people_limit(),
+            on_families_plan,
+        }))
     } else {
-        None
-    })
+        Ok(None)
+    }
 }
 
 /// Whether this person is a confirmed owner or admin of the organization.
@@ -92,7 +121,7 @@ async fn manager(org: &OrganizationId, user: &UserId, enforced: bool, conn: &DbC
     let Some(member) = owner_or_admin(org, user, conn).await else {
         return Err(not_found());
     };
-    if family_limit(enforced, org, conn).await?.is_none() {
+    if family_of(enforced, org, conn).await?.is_none() {
         return Err(not_found());
     }
     Ok(member)
@@ -111,15 +140,15 @@ async fn usable_link(
     enforced: bool,
     now: NaiveDateTime,
     conn: &DbConn,
-) -> ApiResult<(FamilyLink, i64)> {
-    let limit = family_limit(enforced, org, conn).await?;
+) -> ApiResult<(FamilyLink, Option<i64>)> {
+    let family = family_of(enforced, org, conn).await?;
     let link = FamilyLink::live_for_token(org, token, now, conn).await;
     let maker_manages = match link.as_ref().and_then(|l| l.made_by.as_ref()) {
         Some(maker) => owner_or_admin(org, maker, conn).await.is_some(),
         None => false,
     };
-    match (link, limit) {
-        (Some(link), Some(limit)) if maker_manages => Ok((link, limit)),
+    match (link, family) {
+        (Some(link), Some(family)) if maker_manages => Ok((link, family.limit)),
         _ => Err(doesnt_work()),
     }
 }
@@ -181,7 +210,7 @@ async fn get_link(org_id: OrganizationId, headers: Headers, conn: DbConn) -> Jso
     if owner_or_admin(&org_id, &headers.user.uuid, &conn).await.is_none() {
         return Err(not_found());
     }
-    if family_limit(CONFIG.plans_enforced(), &org_id, &conn).await?.is_none() {
+    if family_of(CONFIG.plans_enforced(), &org_id, &conn).await?.is_none() {
         return Ok(Json(Value::Null));
     }
     Ok(Json(link_view(&org_id, &conn).await))
@@ -367,14 +396,15 @@ enum Joined {
 
 /// Joins `user` to the family `link` is for: through upstream's invite
 /// acceptance, as a regular member waiting for the family's key, counted
-/// against its people limit (`limit`) in the same locked transaction as every
-/// other way in. With Can edit in the link's shared folder, and the join
-/// recorded with its proof and whether approval was automatic.
+/// against its people limit (`limit`, None for no limit) in the same locked
+/// transaction as every other way in. With Can edit in the link's shared
+/// folder, and the join recorded with its proof and whether approval was
+/// automatic.
 async fn join_family(
     user: &User,
     org: &Organization,
     link: &FamilyLink,
-    limit: i64,
+    limit: Option<i64>,
     proof: Option<String>,
     now: NaiveDateTime,
     conn: &DbConn,
@@ -396,12 +426,18 @@ async fn join_family(
     member.access_all = false;
     member.status = MembershipStatus::Invited as i32;
     // The place is taken here, under the lock, or refused with the plan's
-    // sentence; accepting it below adds nobody.
-    if let FamilyWithin::Full {
-        has,
-    } = member.save_within(limit, conn).await?
-    {
-        err!(super::keykeeper_plan_limits::family_full(limit, has))
+    // sentence; accepting it below adds nobody. With no limit, it's saved as
+    // any invitation is.
+    match limit {
+        Some(limit) => {
+            if let FamilyWithin::Full {
+                has,
+            } = member.save_within(limit, conn).await?
+            {
+                err!(super::keykeeper_plan_limits::family_full(limit, has))
+            }
+        }
+        None => member.save(conn).await?,
     }
     // Upstream's acceptance and its checks (single organization among them).
     // If it refuses, the place goes back.
@@ -484,7 +520,7 @@ async fn link_join_entry_on(
 ) -> Option<(Value, bool)> {
     let join = FamilyLinkJoin::find(&member.uuid, conn).await?;
     let link = FamilyLink::find(&member.org_uuid, conn).await;
-    let family = family_limit(enforced, &member.org_uuid, conn).await.ok().flatten().is_some();
+    let family = family_of(enforced, &member.org_uuid, conn).await.ok().flatten().is_some();
     let automatic = family && join.automatic && link.as_ref().is_some_and(|l| l.automatic && l.is_live(now));
     Some((json!({ "sealed": link.map(|l| l.sealed), "joinProof": join.proof }), automatic))
 }
@@ -495,8 +531,10 @@ pub(super) async fn sealed_settings(org: &OrganizationId, conn: &DbConn) -> Opti
     FamilyLink::find(org, conn).await.map(|l| l.sealed)
 }
 
-/// Whether to suggest a legacy contact: to an owner of a family who has named
-/// none and hasn't said No thanks.
+/// Whether to suggest a legacy contact: to an owner of a family on the
+/// Families plan, where plans are enforced, who has named none and hasn't
+/// said No thanks. Not to a family made as one on a plan of another kind, or
+/// where plans aren't enforced, whose "family or group" may be a group.
 async fn suggest_legacy_contact(user: &UserId, enforced: bool, conn: &DbConn) -> ApiResult<bool> {
     if !enforced
         || LegacyContactSuggestion::dismissed(user, conn).await
@@ -506,7 +544,7 @@ async fn suggest_legacy_contact(user: &UserId, enforced: bool, conn: &DbConn) ->
     }
     for member in Membership::find_confirmed_by_user(user, conn).await {
         if member.atype == MembershipType::Owner as i32
-            && family_limit(enforced, &member.org_uuid, conn).await?.is_some()
+            && family_of(enforced, &member.org_uuid, conn).await?.is_some_and(|family| family.on_families_plan)
         {
             return Ok(true);
         }
@@ -534,7 +572,7 @@ mod tests {
     use super::*;
     use crate::db::{
         DbPool,
-        models::{Billed, Msp, MspId, Plan, PlanName, PlanWrite, SetBy, Standing},
+        models::{Billed, FAMILY_PRESET, Msp, MspId, Plan, PlanName, PlanWrite, SetBy, Standing},
     };
 
     const TOKEN: &str = "dGhpcnR5LXR3byBieXRlcyBvZiBhIHRlc3QgdG9rZW4";
@@ -618,6 +656,18 @@ mod tests {
         msp.uuid
     }
 
+    /// Remembers how "New organization" made `org`: as a family, or as a
+    /// business (`keykeeper_orgs.rs`).
+    async fn made_as(org: &Organization, preset: &str, conn: &DbConn) {
+        OrgSetup::new(org.uuid.clone(), Some(preset.to_owned()), None, false).unwrap().insert(conn).await.unwrap();
+    }
+
+    /// The people limit of an organization that has the link, or None for
+    /// one that hasn't, so a test can't mistake one for the other.
+    async fn link_limit(enforced: bool, org: &Organization, conn: &DbConn) -> Option<Option<i64>> {
+        family_of(enforced, &org.uuid, conn).await.unwrap().map(|family| family.limit)
+    }
+
     #[rocket::async_test]
     async fn only_a_family_has_a_link() {
         let conn = DbPool::for_test().await;
@@ -630,12 +680,145 @@ mod tests {
         set_plan(&client, PlanName::Families, &conn).await;
         take_on(&client, &conn).await;
 
-        assert_eq!(family_limit(true, &family.uuid, &conn).await.unwrap(), Some(6));
+        assert_eq!(link_limit(true, &family, &conn).await, Some(Some(6)));
         for org in [&no_plan, &business, &client] {
-            assert_eq!(family_limit(true, &org.uuid, &conn).await.unwrap(), None, "{}", org.name);
+            assert_eq!(link_limit(true, org, &conn).await, None, "{}", org.name);
         }
-        // A server that doesn't enforce plans has no families.
-        assert_eq!(family_limit(false, &family.uuid, &conn).await.unwrap(), None);
+        // Where plans aren't enforced, a plan makes nobody a family: only
+        // being made as one does.
+        for org in [&no_plan, &business, &family, &client] {
+            assert_eq!(link_limit(false, org, &conn).await, None, "{}", org.name);
+        }
+    }
+
+    /// D39: an organization made as a family has the link on any server,
+    /// with no people limit where plans aren't enforced and the plan's where
+    /// they are. One made as a business, one made the upstream way, and an
+    /// MSP's client made as a family don't.
+    #[rocket::async_test]
+    async fn an_organization_made_as_a_family_has_a_link_on_any_server() {
+        let conn = DbPool::for_test().await;
+        let family = organization("Okafor family", &conn).await;
+        made_as(&family, FAMILY_PRESET, &conn).await;
+        assert!(OrgSetup::made_as_family(&family.uuid, &conn).await);
+        let business = organization("Cedar Builders", &conn).await;
+        made_as(&business, "business", &conn).await;
+        let upstream = organization("Made the upstream way", &conn).await;
+        let client = organization("A client family", &conn).await;
+        made_as(&client, FAMILY_PRESET, &conn).await;
+        take_on(&client, &conn).await;
+
+        assert!(!OrgSetup::made_as_family(&business.uuid, &conn).await);
+        assert!(!OrgSetup::made_as_family(&upstream.uuid, &conn).await);
+
+        // Where plans aren't enforced: no limit.
+        assert_eq!(link_limit(false, &family, &conn).await, Some(None));
+        for org in [&business, &upstream, &client] {
+            assert_eq!(link_limit(false, org, &conn).await, None, "{}", org.name);
+        }
+
+        // Where plans are enforced: the plan's limit. None on a plan without
+        // one (no plan here, as in the Business trial every new organization
+        // starts with), and six once it's on Families.
+        assert_eq!(link_limit(true, &family, &conn).await, Some(None));
+        set_plan(&family, PlanName::Business, &conn).await;
+        assert_eq!(link_limit(true, &family, &conn).await, Some(None));
+        set_plan(&family, PlanName::Families, &conn).await;
+        assert_eq!(link_limit(true, &family, &conn).await, Some(Some(6)));
+        // A business made as one, on Business, still has none.
+        set_plan(&business, PlanName::Business, &conn).await;
+        for org in [&business, &upstream, &client] {
+            assert_eq!(link_limit(true, org, &conn).await, None, "{}", org.name);
+        }
+    }
+
+    /// Who manages the link of a family made as one, where plans aren't
+    /// enforced: its owners and admins, and nobody else, as on Families.
+    #[rocket::async_test]
+    async fn a_family_made_as_one_is_managed_by_its_owners_and_admins_where_plans_arent_enforced() {
+        let conn = DbPool::for_test().await;
+        let org = organization("Haddad family", &conn).await;
+        made_as(&org, FAMILY_PRESET, &conn).await;
+        let owner = person("owner", &conn).await;
+        member(&owner, &org, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        let admin = person("admin", &conn).await;
+        member(&admin, &org, MembershipType::Admin, MembershipStatus::Confirmed, &conn).await;
+        assert!(manager(&org.uuid, &owner.uuid, false, &conn).await.is_ok());
+        assert!(manager(&org.uuid, &admin.uuid, false, &conn).await.is_ok());
+
+        let mut refused = Vec::new();
+        for (name, atype, status) in [
+            ("member", MembershipType::User, MembershipStatus::Confirmed),
+            ("manager", MembershipType::Manager, MembershipStatus::Confirmed),
+            ("invited-owner", MembershipType::Owner, MembershipStatus::Invited),
+            ("revoked-admin", MembershipType::Admin, MembershipStatus::Revoked),
+        ] {
+            let user = person(name, &conn).await;
+            member(&user, &org, atype, status, &conn).await;
+            refused.push((name, user));
+        }
+        refused.push(("outsider", person("outsider", &conn).await));
+        for (name, user) in &refused {
+            let e = manager(&org.uuid, &user.uuid, false, &conn).await.err().unwrap();
+            assert_eq!((e.status_code(), e.message()), (404, "Organization not found"), "{name}");
+        }
+
+        // The owner of a business made as one, and of an organization made
+        // the upstream way, get "not found" too.
+        for preset in [Some("business"), None] {
+            let other = organization("Acme", &conn).await;
+            if let Some(preset) = preset {
+                made_as(&other, preset, &conn).await;
+            }
+            let other_owner = person("other-owner", &conn).await;
+            member(&other_owner, &other, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+            let e = manager(&other.uuid, &other_owner.uuid, false, &conn).await.err().unwrap();
+            assert_eq!((e.status_code(), e.message()), (404, "Organization not found"), "{preset:?}");
+        }
+    }
+
+    /// Where plans aren't enforced, joining a family made as one with its link
+    /// has no people limit: eight join, past the six a Families plan covers,
+    /// and each waits for the family's key. The join page's question, the
+    /// list of who's waiting, and automatic approval work as on Families.
+    #[rocket::async_test]
+    async fn joining_a_family_made_as_one_has_no_limit_where_plans_arent_enforced() {
+        let conn = DbPool::for_test().await;
+        let org = organization("Silva family", &conn).await;
+        made_as(&org, FAMILY_PRESET, &conn).await;
+        let owner = person("Rosa Silva", &conn).await;
+        member(&owner, &org, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        FamilyLink::new(org.uuid.clone(), TOKEN, SEALED.to_owned(), true, 7, owner.uuid.clone(), None, now())
+            .save(&conn)
+            .await
+            .unwrap();
+
+        let (link, limit) = usable_link(&org.uuid, TOKEN, false, now(), &conn).await.unwrap();
+        assert_eq!(limit, None);
+        assert_eq!(answer(&org.uuid, OTHER, false, now(), &conn).await, (404, LINK_DOESNT_WORK.to_owned()));
+        let mut joined = Vec::new();
+        for n in 0..8 {
+            let joiner = person(&format!("joiner{n}"), &conn).await;
+            assert_eq!(
+                join_family(&joiner, &org, &link, limit, Some(PROOF.to_owned()), now(), &conn).await.unwrap(),
+                Joined::New
+            );
+            joined.push(joiner);
+        }
+        assert_eq!(Membership::people_counted(&org.uuid, &conn).await.unwrap(), 9);
+        assert_eq!(FamilyLinkJoin::for_org(&org.uuid, &conn).await.len(), 8);
+        for joiner in &joined {
+            let in_family = Membership::find_by_user_and_org(&joiner.uuid, &org.uuid, &conn).await.unwrap();
+            assert_eq!(in_family.status, MembershipStatus::Accepted as i32, "waiting for the family's key");
+            assert!(in_family.akey.is_empty(), "no key from the server");
+            let (_, automatic) = link_join_entry_on(false, &in_family, now(), &conn).await.unwrap();
+            assert!(automatic);
+        }
+
+        // Its owners get no legacy contact suggestion: that stays with the
+        // Families plan, where plans are enforced.
+        assert!(!suggest_legacy_contact(&owner.uuid, false, &conn).await.unwrap());
+        assert!(!suggest_legacy_contact(&owner.uuid, true, &conn).await.unwrap());
     }
 
     #[rocket::async_test]
@@ -680,7 +863,8 @@ mod tests {
             let e = manager(org_id, &user.uuid, true, &conn).await.err().unwrap();
             assert_eq!((e.status_code(), e.message()), (404, "Organization not found"));
         }
-        // And nobody on a server that doesn't enforce plans.
+        // And nobody on a server that doesn't enforce plans, where a plan
+        // makes nobody a family: this one wasn't made as one.
         let e = manager(&org.uuid, &owner.uuid, false, &conn).await.err().unwrap();
         assert_eq!(e.status_code(), 404);
     }
@@ -757,7 +941,7 @@ mod tests {
         link.save(&conn).await.unwrap();
 
         let ben = person("Ben", &conn).await;
-        let joined = join_family(&ben, &org, &link, 6, Some(PROOF.to_owned()), now(), &conn).await.unwrap();
+        let joined = join_family(&ben, &org, &link, Some(6), Some(PROOF.to_owned()), now(), &conn).await.unwrap();
         assert_eq!(joined, Joined::New);
         let in_family = Membership::find_by_user_and_org(&ben.uuid, &org.uuid, &conn).await.unwrap();
         assert_eq!(in_family.status, MembershipStatus::Accepted as i32, "waiting for the family's key");
@@ -782,7 +966,7 @@ mod tests {
 
         // Someone who joined while approval was one tap waits, even once it's automatic.
         let cleo = person("Cleo", &conn).await;
-        join_family(&cleo, &org, &link, 6, Some(PROOF.to_owned()), now(), &conn).await.unwrap();
+        join_family(&cleo, &org, &link, Some(6), Some(PROOF.to_owned()), now(), &conn).await.unwrap();
         link.automatic = true;
         link.save(&conn).await.unwrap();
         let cleo_member = Membership::find_by_user_and_org(&cleo.uuid, &org.uuid, &conn).await.unwrap();
@@ -794,7 +978,7 @@ mod tests {
         assert!(link_join_entry_on(true, &invited_member, now(), &conn).await.is_none());
 
         // Joining again changes nothing.
-        assert_eq!(join_family(&ben, &org, &link, 6, None, now(), &conn).await.unwrap(), Joined::Already);
+        assert_eq!(join_family(&ben, &org, &link, Some(6), None, now(), &conn).await.unwrap(), Joined::Already);
     }
 
     #[rocket::async_test]
@@ -805,21 +989,21 @@ mod tests {
 
         let invited = person("invited", &conn).await;
         member(&invited, &org, MembershipType::User, MembershipStatus::Invited, &conn).await;
-        let e = join_family(&invited, &org, &link, 6, None, now(), &conn).await.unwrap_err();
+        let e = join_family(&invited, &org, &link, Some(6), None, now(), &conn).await.unwrap_err();
         assert_eq!(e.message(), "You have an emailed invitation to Rivera family. Accept it from the email instead.");
 
         let revoked = person("revoked", &conn).await;
         member(&revoked, &org, MembershipType::User, MembershipStatus::Revoked, &conn).await;
-        let e = join_family(&revoked, &org, &link, 6, None, now(), &conn).await.unwrap_err();
+        let e = join_family(&revoked, &org, &link, Some(6), None, now(), &conn).await.unwrap_err();
         assert_eq!(e.message(), "Your access to Rivera family was turned off. Ask its owners.");
 
         // The owner and the invitation count: four more fit in six.
         for n in 0..4 {
             let joiner = person(&format!("joiner{n}"), &conn).await;
-            join_family(&joiner, &org, &link, 6, None, now(), &conn).await.unwrap();
+            join_family(&joiner, &org, &link, Some(6), None, now(), &conn).await.unwrap();
         }
         let seventh = person("seventh", &conn).await;
-        let e = join_family(&seventh, &org, &link, 6, None, now(), &conn).await.unwrap_err();
+        let e = join_family(&seventh, &org, &link, Some(6), None, now(), &conn).await.unwrap_err();
         assert_eq!(e.message(), "A Families plan covers 6 people, and this one has 6. Remove someone first.");
         assert!(Membership::find_by_user_and_org(&seventh.uuid, &org.uuid, &conn).await.is_none());
     }
@@ -853,7 +1037,7 @@ mod tests {
                 let conn = pool.get().await.unwrap();
                 let org = Organization::find_by_uuid(&org, &conn).await.unwrap();
                 start.wait().await;
-                join_family(&joiner, &org, &link, 6, None, now(), &conn).await.map_err(|e| e.message().to_owned())
+                join_family(&joiner, &org, &link, Some(6), None, now(), &conn).await.map_err(|e| e.message().to_owned())
             }));
         }
         let mut joined = 0;

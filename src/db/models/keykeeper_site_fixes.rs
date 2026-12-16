@@ -3,7 +3,7 @@
 // field on a site and which kind of value goes there (username, password,
 // one-time code, or never), never a value. No stored row says which account
 // sent it: a person is counted once per fix by a keyed hash only this server
-// can make, with a key derived from the server's RSA key, never kept in the
+// can make, with a key derived from the server's secret, never kept in the
 // database, so a copy of the database can't tell who sent what. The tables
 // are bounded: so many problem reports at most, and fixes nobody confirmed
 // are forgotten. See DESIGN.md, "Site fixes (opt-in)".
@@ -99,18 +99,18 @@ impl Fix {
     }
 }
 
-/// The key for reporters' hashes: HMAC-SHA256 keyed with the server's
-/// private RSA key (PKCS#1 DER) over this label, as event streaming derives
-/// its key over its own. Test vectors: docs/vectors/server-derived-keys-v1.json
-/// in the meta repo (a copy is in vectors/ here).
-const REPORTER_LABEL: &[u8] = b"passbundle site fix reporters v1";
+/// The key for reporters' hashes: HKDF-SHA256 of the server's secret over
+/// this label, as event streaming derives its key over its own
+/// (keykeeper_server_secret). Test vectors: docs/vectors/server-secrets-v2.json
+/// in the meta repo (a copy is in src/vectors here).
+const REPORTER_LABEL: &[u8] = b"passbundle site fix reporters v2";
 static REPORTER_KEY: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
 
 /// Derives and keeps the reporters' key. Called once at startup, by
 /// auth::initialize_keys.
-pub fn init_reporter_key(rsa_private_der: &[u8]) {
+pub fn init_reporter_key(server_secret: &[u8]) {
     // A second call (tests) keeps the first key.
-    drop(REPORTER_KEY.set(crate::keykeeper_streaming::secrets::derive_key_for(REPORTER_LABEL, rsa_private_der)));
+    drop(REPORTER_KEY.set(crate::keykeeper_streaming::secrets::derive_key_for(REPORTER_LABEL, server_secret)));
 }
 
 fn reporter_key() -> Result<&'static [u8; 32], crate::error::Error> {
@@ -712,15 +712,16 @@ mod tests {
         assert_ne!(a, reporter_hash(&[2; 32], &user, "fix-a"));
     }
 
-    /// docs/vectors/server-derived-keys-v1.json, made with Node's crypto.
+    /// docs/vectors/server-secrets-v2.json, made with Node's crypto.
     #[test]
     fn the_reporters_key_and_hashes_match_the_test_vectors() {
-        let v: Value = serde_json::from_str(include_str!("vectors/server-derived-keys-v1.json")).unwrap();
-        let der = data_encoding::BASE64.decode(v["rsaPkcs1Der"].as_str().unwrap().as_bytes()).unwrap();
+        let v: Value = serde_json::from_str(include_str!("../../vectors/server-secrets-v2.json")).unwrap();
+        let secret = data_encoding::BASE64.decode(v["secret"].as_str().unwrap().as_bytes()).unwrap();
+        let k = &v["keys"]["siteFixReporters"];
+        assert_eq!(k["label"].as_str().unwrap().as_bytes(), REPORTER_LABEL);
+        let key = crate::keykeeper_streaming::secrets::derive_key_for(REPORTER_LABEL, &secret);
+        assert_eq!(data_encoding::HEXLOWER.encode(key.as_ref()), k["key"].as_str().unwrap());
         let r = &v["siteFixReporters"];
-        assert_eq!(r["label"].as_str().unwrap().as_bytes(), REPORTER_LABEL);
-        let key = crate::keykeeper_streaming::secrets::derive_key_for(REPORTER_LABEL, &der);
-        assert_eq!(data_encoding::HEXLOWER.encode(key.as_ref()), r["key"].as_str().unwrap());
         for case in r["cases"].as_array().unwrap() {
             let user: UserId = case["user"].as_str().unwrap().to_owned().into();
             assert_eq!(reporter_hash(&key, &user, case["fix"].as_str().unwrap()), case["hash"].as_str().unwrap());
@@ -754,8 +755,7 @@ mod record_tests {
     /// send it.
     #[rocket::async_test]
     async fn a_fix_waits_for_a_write_in_progress() {
-        let v: Value = serde_json::from_str(include_str!("vectors/server-derived-keys-v1.json")).unwrap();
-        init_reporter_key(&data_encoding::BASE64.decode(v["rsaPkcs1Der"].as_str().unwrap().as_bytes()).unwrap());
+        init_reporter_key(b"keykeeper site fix tests");
         let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
         let mut ana = User::new("ana@example.test", None);
@@ -793,8 +793,7 @@ mod race_tests {
     /// no such fix, both inserted it, and the second met the first's key
     /// (site_fixes_key).
     async fn two_people_send_a_new_fix_at_once(pool: DbPool) {
-        let v: Value = serde_json::from_str(include_str!("vectors/server-derived-keys-v1.json")).unwrap();
-        init_reporter_key(&data_encoding::BASE64.decode(v["rsaPkcs1Der"].as_str().unwrap().as_bytes()).unwrap());
+        init_reporter_key(b"keykeeper site fix tests");
         let conn = pool.get().await.unwrap();
         let mut ana = User::new("ana@example.test", None);
         ana.save(&conn).await.unwrap();

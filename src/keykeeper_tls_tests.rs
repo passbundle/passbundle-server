@@ -223,11 +223,12 @@ async fn smtp(standin: &Standin) -> Result<bool, String> {
         .add_root_certificate(SmtpCertificate::from_pem(standin.pem.as_bytes()).unwrap())
         .build()
         .map_err(|e| format!("{e:?}"))?;
-    let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1")
-        .port(standin.port)
-        .timeout(Some(Duration::from_secs(10)))
-        .tls(Tls::Wrapper(tls))
-        .build();
+    let transport: AsyncSmtpTransport<Tokio1Executor> =
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1")
+            .port(standin.port)
+            .timeout(Some(Duration::from_secs(10)))
+            .tls(Tls::Wrapper(tls))
+            .build();
     transport.test_connection().await.map_err(|e| format!("{e:?}"))
 }
 
