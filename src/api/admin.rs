@@ -1101,11 +1101,12 @@ impl<'r> FromRequest<'r> for AdminToken {
 mod tests {
     use super::*;
 
-    /// Keykeeper: the admin page can't turn anyone's two-step login off
-    /// (DESIGN.md, "A lost second step"): no route for it, and no button or
-    /// script on the page that would call one.
+    // Keykeeper: the admin page can't turn anyone's two-step login off
+    // (DESIGN.md, "A lost second step"): no route for it, and no button or
+    // script on the page that would call one.
+
     #[test]
-    fn the_admin_page_has_no_remove_2fa() {
+    fn the_admin_page_has_no_route_to_remove_2fa() {
         let routes = admin_routes();
         assert!(routes.iter().any(|r| r.uri.path().ends_with("/deauth")), "the page's own routes");
         for route in &routes {
@@ -1113,6 +1114,10 @@ mod tests {
             assert!(!path.contains("2fa") && !path.contains("two-factor"), "{} {path}", route.method);
             assert_ne!(route.name.as_deref(), Some("remove_2fa"));
         }
+    }
+
+    #[test]
+    fn the_admin_page_has_no_button_to_remove_2fa() {
         let users_page = include_str!("../static/templates/admin/users.hbs");
         let users_script = include_str!("../static/scripts/admin_users.js");
         for page in [users_page, users_script] {

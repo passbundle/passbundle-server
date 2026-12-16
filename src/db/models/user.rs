@@ -215,12 +215,12 @@ impl User {
     /// compared in constant time with the one kept. A code kept in the clear
     /// from before matches nothing.
     pub fn check_valid_recovery_code(&self, recovery_code: &str) -> bool {
-        match (self.totp_recover.as_deref(), Self::two_step_recovery_canonical(recovery_code)) {
-            (Some(kept), Some(canonical)) if kept.starts_with(TWO_STEP_RECOVERY_PREFIX) => {
-                crypto::ct_eq(Self::two_step_recovery_hash(&canonical), kept)
-            }
-            _ => false,
-        }
+        let (Some(kept), Some(canonical)) =
+            (self.totp_recover.as_deref(), Self::two_step_recovery_canonical(recovery_code))
+        else {
+            return false;
+        };
+        crypto::ct_eq(Self::two_step_recovery_hash(&canonical), kept)
     }
 
     pub fn check_valid_api_key(&self, key: &str) -> bool {
