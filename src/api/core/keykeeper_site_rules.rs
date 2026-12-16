@@ -53,7 +53,7 @@ const MAX_SIGNATURE: usize = 8 * 1024;
 const MAX_RULES: usize = 4 * 1024 * 1024;
 
 const MANIFEST: &str = "manifest.json";
-const SIGNATURE: &str = "manifest.json.csig";
+const SIGNATURE: &str = "manifest.json.sig";
 
 /// A composite ML-DSA-87 and ECDSA P-384 public key's length: 2,689 bytes.
 const KEY_BYTES: usize = 2689;
