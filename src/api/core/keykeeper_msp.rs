@@ -736,34 +736,31 @@ async fn client_owner_email(
 /// doesn't, an account that's there joins at once, as upstream has it.
 async fn invite_client_owner(org: &Organization, email: &str, headers: &Headers, conn: &DbConn) -> EmptyResult {
     let mut status = MembershipStatus::Invited as i32;
-    let user = match User::find_by_mail(email, conn).await {
-        Some(user) => {
-            if !CONFIG.mail_enabled() {
-                if user.password_hash.is_empty() {
-                    Invitation::new(email).save(conn).await?;
-                } else {
-                    status = MembershipStatus::Accepted as i32;
-                }
-            }
-            user
-        }
-        None => {
-            if !CONFIG.invitations_allowed() {
-                err!(format!(
-                    "{} has no account on this server, and it doesn't invite people who don't. Ask them to make one, then invite them on the client's Members page.",
-                    email.escape_debug()
-                ))
-            }
-            if !CONFIG.is_email_domain_allowed(email) {
-                err!("Email domain not eligible for invitations")
-            }
-            if !CONFIG.mail_enabled() {
+    let user = if let Some(user) = User::find_by_mail(email, conn).await {
+        if !CONFIG.mail_enabled() {
+            if user.password_hash.is_empty() {
                 Invitation::new(email).save(conn).await?;
+            } else {
+                status = MembershipStatus::Accepted as i32;
             }
-            let mut user = User::new(email, None);
-            user.save(conn).await?;
-            user
         }
+        user
+    } else {
+        if !CONFIG.invitations_allowed() {
+            err!(format!(
+                "{} has no account on this server, and it doesn't invite people who don't. Ask them to make one, then invite them on the client's Members page.",
+                email.escape_debug()
+            ))
+        }
+        if !CONFIG.is_email_domain_allowed(email) {
+            err!("Email domain not eligible for invitations")
+        }
+        if !CONFIG.mail_enabled() {
+            Invitation::new(email).save(conn).await?;
+        }
+        let mut user = User::new(email, None);
+        user.save(conn).await?;
+        user
     };
     // Joining at once may bring them under two-step login for admins.
     let watch = keykeeper_two_step::Watch::user(&user.uuid, conn).await?;
@@ -1166,7 +1163,7 @@ async fn add_staff(msp_id: MspId, headers: Headers, data: Json<AddStaffData>, co
         } else {
             "a technician"
         };
-        crate::mail::send_msp_invite(&email, &msp.name, role_name, &headers.user.email, &url).await?;
+        mail::send_msp_invite(&email, &msp.name, role_name, &headers.user.email, &url).await?;
     }
     Audit::by("staff_invited", &headers).target(&email).detail(role.as_str()).record(&msp_id, &conn).await?;
     if let Some(access) = &access {
