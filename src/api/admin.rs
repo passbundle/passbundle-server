@@ -16,7 +16,7 @@ use crate::{
     CONFIG, VERSION,
     api::{
         ApiResult, EmptyResult, JsonResult, Notify,
-        core::{keykeeper_plans::plan_changed, log_event},
+        core::{keykeeper_plans::plan_changed, log_event, two_factor},
         push_logout_to_relay, unregister_push_device,
     },
     auth::{ClientIp, Secure, decode_admin, encode_jwt, generate_admin_claims},
@@ -26,7 +26,7 @@ use crate::{
         models::{
             Attachment, Billed, Cipher, Collection, Device, Event, EventType, FreeWhy, Group, Invitation, Membership,
             MembershipId, MembershipType, OrgPolicy, Organization, OrganizationId, Plan, PlanName, PlanOwner,
-            PlanState, PlanWrite, SetBy, SsoUser, Standing, User, UserId, plan_at,
+            PlanState, PlanWrite, SetBy, SsoUser, Standing, TwoFactor, User, UserId, plan_at,
         },
     },
     error::{Error, MapResult},
@@ -62,6 +62,7 @@ fn admin_routes() -> Vec<Route> {
         deauth_user,
         disable_user,
         enable_user,
+        remove_2fa,
         update_membership_type,
         update_revision_users,
         post_config,
@@ -688,11 +689,18 @@ async fn enable_user(user_id: UserId, _token: AdminToken, conn: DbConn) -> Empty
     user.save(&conn).await
 }
 
-// Keykeeper: no "Remove 2FA" (upstream's POST /users/<id>/remove-2fa). Nobody
-// who runs the server turns someone's two-step login off: someone who lost
-// their second step uses their two-step recovery code, or the lost second
-// step's own path, which waits and tells them (DESIGN.md, "A lost second
-// step", in the meta repo).
+#[post("/users/<user_id>/remove-2fa", format = "application/json")]
+async fn remove_2fa(user_id: UserId, token: AdminToken, conn: DbConn) -> EmptyResult {
+    let mut user = get_user_or_404(&user_id, &conn).await?;
+    // Keykeeper: their sessions end if two-step login for admins covers them.
+    let watch = crate::api::core::keykeeper_two_step::Watch::user(&user.uuid, &conn).await?;
+    TwoFactor::delete_all_by_user(&user.uuid, &conn).await?;
+    Device::clear_twofactor_remember_by_user(&user.uuid, &conn).await?;
+    two_factor::enforce_2fa_policy(&user, &ACTING_ADMIN_USER.into(), 14, &token.ip.ip, &conn).await?;
+    // Keykeeper: only that column (keykeeper_stale_saves).
+    user.save_recovery_code(None, false, &conn).await?;
+    watch.settle(&conn).await
+}
 
 #[post("/users/<user_id>/invite/resend", format = "application/json")]
 async fn resend_user_invite(user_id: UserId, _token: AdminToken, conn: DbConn) -> EmptyResult {
