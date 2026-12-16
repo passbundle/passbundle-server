@@ -7,7 +7,7 @@ use crate::{
         EmptyResult, JsonResult, PasswordOrOtpData,
         core::{
             log_user_event,
-            two_factor::{VerificationTokenData, generate_recover_code},
+            two_factor::{VerificationTokenData, generate_recover_code, show_recovery_code},
         },
     },
     auth::{ClientHeaders, Headers, two_factor},
@@ -263,11 +263,14 @@ async fn email(data: Json<EmailData>, headers: Headers, conn: DbConn) -> JsonRes
     twofactor.data = email_data.to_json();
     twofactor.save(&conn).await?;
 
-    generate_recover_code(&mut user, &conn).await;
+    let made = generate_recover_code(&mut user, &conn).await;
 
     log_user_event(EventType::UserUpdated2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
 
-    Ok(Json(json!({})))
+    let mut answer = json!({});
+    // Keykeeper: the two-step recovery code, if this made it (shown once).
+    show_recovery_code(&mut answer, made);
+    Ok(Json(answer))
 }
 
 #[delete("/two-factor/email", data = "<data>")]
