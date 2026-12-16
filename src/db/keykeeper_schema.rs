@@ -870,14 +870,15 @@ table! {
         device_uuid -> Nullable<Text>,
         device_type -> Nullable<Integer>,
         device_name -> Nullable<Text>,
+        device_session_hash -> Nullable<Text>,
         ip -> Text,
         token_hash -> Nullable<Text>,
         email_code_hash -> Nullable<Text>,
         email_code_expires_at -> Nullable<Timestamp>,
         email_code_sends -> Integer,
         email_code_tries -> Integer,
+        second_step -> Text,
         second_step_misses -> Integer,
-        second_step_passed -> Bool,
         created_at -> Timestamp,
         started_at -> Nullable<Timestamp>,
         ends_at -> Nullable<Timestamp>,
@@ -899,7 +900,26 @@ table! {
     keykeeper_recovery_sessions (token_hash) {
         token_hash -> Text,
         request_uuid -> Text,
+        challenge -> Text,
         expires_at -> Timestamp,
+    }
+}
+
+table! {
+    keykeeper_recovery_challenges (challenge) {
+        challenge -> Text,
+        user_uuid -> Text,
+        device_uuid -> Text,
+        purpose -> Text,
+        expires_at -> Timestamp,
+    }
+}
+
+table! {
+    keykeeper_recovery_attempts (user_uuid, day) {
+        user_uuid -> Text,
+        day -> Text,
+        second_step_misses -> Integer,
     }
 }
 
@@ -932,7 +952,5 @@ table! {
         must_change_password -> Bool,
         second_step_worked_at -> Nullable<Timestamp>,
         server_sent_email -> Nullable<Bool>,
-        second_step_misses -> Integer,
-        second_step_misses_since -> Nullable<Timestamp>,
     }
 }

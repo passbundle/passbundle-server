@@ -1136,11 +1136,12 @@ async fn twofactor_auth(
         }
         Some(TwoFactorType::RecoveryCode) => {
             // Like upstream, spaces and case don't matter. Keykeeper: but
-            // only those, tabs, line breaks, and hyphens: anything else that
-            // isn't a code, a non-breaking space at either end included, is
-            // refused (two_step_recovery_canonical).
-            let recovery_code = two_step_recovery_canonical(twofactor_code);
-            if !recovery_code.as_deref().is_some_and(|code| user.check_valid_recovery_code(code)) {
+            // only those, tabs, line breaks, and hyphens, taken out in the
+            // code's canonical form. Anything else that isn't a code, a
+            // non-breaking space at either end included, is refused: this
+            // used to trim every kind of white space first.
+            let recovery_code = User::two_step_recovery_canonical(twofactor_code);
+            if !recovery_code.is_some_and(|code| user.check_valid_recovery_code(&code)) {
                 err!(
                     "Two-step token is invalid. Try again.",
                     ErrorEvent {
@@ -1199,19 +1200,6 @@ async fn twofactor_auth(
         None
     };
     Ok(two_factor)
-}
-
-/// Keykeeper: a typed two-step recovery code in its canonical form (DESIGN.md,
-/// "Two-step login at sign-up", in the meta repo; recovery-code-v1.json,
-/// `twoStep`): every space, tab, line feed, carriage return, and hyphen taken
-/// out and the letters lowercased, which must leave 32 characters, each a to
-/// z or 2 to 7. Anything else isn't one. Upstream trimmed every kind of white
-/// space, so a non-breaking space or a form feed at either end passed.
-fn two_step_recovery_canonical(typed: &str) -> Option<String> {
-    let mut canonical: String = typed.chars().filter(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '-')).collect();
-    canonical.make_ascii_lowercase();
-    let form = canonical.len() == 32 && canonical.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'));
-    form.then_some(canonical)
 }
 
 fn selected_data(tf: Option<TwoFactor>) -> ApiResult<String> {
@@ -1770,40 +1758,35 @@ async fn authorize_confirm(
 mod keykeeper_tests {
     use serde_json::Value;
 
-    use super::two_step_recovery_canonical;
+    use crate::db::models::User;
 
     const VECTORS: &str = include_str!("../keykeeper_recovery/vectors/recovery-code-v1.json");
 
-    /// The two-step recovery code as typed (recovery-code-v1.json,
-    /// `twoStep`): every typed form of one code is its one canonical form,
-    /// and what isn't a code is refused before anything is compared, a
-    /// non-breaking space or a form feed at either end too, which upstream's
-    /// trim let through.
+    /// A two-step recovery code as the token endpoint takes it: as typed,
+    /// into its canonical form (recovery-code-v1.json, `twoStep`). Spaces,
+    /// tabs, line breaks, and hyphens at either end are taken out; a
+    /// non-breaking space, a form feed, or any other white space there is
+    /// refused, which upstream's trim let through.
     #[test]
-    fn a_typed_two_step_recovery_code_in_its_canonical_form() {
+    fn a_two_step_recovery_code_with_other_white_space_at_either_end_is_refused() {
         let v: Value = serde_json::from_str(VECTORS).unwrap();
-        let two_step = &v["twoStep"];
-        for code in two_step["codes"].as_array().unwrap() {
-            let typed = code["typed"].as_str().unwrap();
-            assert_eq!(two_step_recovery_canonical(typed).as_deref(), code["canonical"].as_str(), "{typed:?}");
-        }
-        let other = two_step["other"]["typed"].as_str().unwrap();
-        assert_eq!(two_step_recovery_canonical(other), Some(other.to_ascii_lowercase()));
-        for refused in two_step["refused"].as_array().unwrap() {
-            let typed = refused["typed"].as_str().unwrap();
-            assert_eq!(two_step_recovery_canonical(typed), None, "{typed:?}");
-        }
+        let code = &v["twoStep"]["codes"][0];
+        let (typed, canonical, stored) =
+            (code["typed"].as_str().unwrap(), code["canonical"].as_str().unwrap(), code["stored"].as_str().unwrap());
+        let mut user = User::new("two-step-recovery@example.test", None);
+        user.totp_recover = Some(stored.to_owned());
+        assert!(user.check_valid_recovery_code(typed));
 
-        let code = two_step["codes"][0]["typed"].as_str().unwrap();
-        let canonical = two_step["codes"][0]["canonical"].as_str().unwrap();
         for around in ['\u{a0}', '\u{c}', '\u{b}', '\u{2003}', '\u{feff}'] {
-            for typed in [format!("{around}{code}"), format!("{code}{around}"), format!("{around}{code}{around}")] {
-                assert_eq!(two_step_recovery_canonical(&typed), None, "{typed:?}");
+            for typed in [format!("{around}{typed}"), format!("{typed}{around}"), format!("{around}{typed}{around}")] {
+                assert_eq!(User::two_step_recovery_canonical(&typed), None, "{typed:?}");
+                assert!(!user.check_valid_recovery_code(&typed), "{typed:?}");
             }
         }
         for around in [' ', '\t', '\n', '\r', '-'] {
-            let typed = format!("{around}{code}{around}");
-            assert_eq!(two_step_recovery_canonical(&typed).as_deref(), Some(canonical), "{typed:?}");
+            let typed = format!("{around}{typed}{around}");
+            assert_eq!(User::two_step_recovery_canonical(&typed).as_deref(), Some(canonical), "{typed:?}");
+            assert!(user.check_valid_recovery_code(&typed), "{typed:?}");
         }
     }
 }

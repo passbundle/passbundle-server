@@ -29,8 +29,9 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         keykeeper_schema::{
-            keykeeper_account_recovery, keykeeper_recovery_codes, keykeeper_recovery_requests,
-            keykeeper_recovery_sessions, keykeeper_recovery_settings,
+            keykeeper_account_recovery, keykeeper_recovery_attempts, keykeeper_recovery_challenges,
+            keykeeper_recovery_codes, keykeeper_recovery_requests, keykeeper_recovery_sessions,
+            keykeeper_recovery_settings,
         },
         write_locked,
     },
@@ -53,10 +54,12 @@ pub const DEFAULT_HELPER_WAIT_HOURS: i32 = 24;
 pub const FLOOR_HOURS: i32 = 7 * 24;
 /// How long a delete by the emailed link waits (R6): 7 days.
 pub const DELETE_WAIT_HOURS: i32 = 7 * 24;
-/// How long a recovery session lasts (M3).
+/// How long a recovery session lasts (M3), and its challenge with it.
 pub const RECOVERY_SESSION_MINUTES: i64 = 15;
-/// Wrong second steps a recovery grant takes for one request, and for one
-/// account in a day, before it refuses more.
+/// How long any other challenge for the user key's signing key lasts.
+pub const CHALLENGE_MINUTES: i64 = 5;
+/// Wrong second steps the recovery grants take for one request, and for one
+/// account in a day, before they refuse more (M3).
 pub const MAX_SECOND_STEP_MISSES_PER_REQUEST: i32 = 5;
 pub const MAX_SECOND_STEP_MISSES_PER_DAY: i32 = 10;
 
@@ -493,6 +496,39 @@ impl RequestState {
     }
 }
 
+/// A request's second step (H-D, M4): which one that counts on recovery
+/// paths was passed, or why there's none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestSecondStep {
+    /// The account has no two-step login.
+    NoTwoStep,
+    /// None that counts was passed: the account's only methods don't count
+    /// here, "I lost my second step too", or, while the request asks for its
+    /// second step, none yet.
+    NotCounted,
+    /// An authenticator app's code (provider 0).
+    Authenticator,
+    /// A security key or passkey (provider 7).
+    SecurityKey,
+}
+
+impl RequestSecondStep {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoTwoStep => "none",
+            Self::NotCounted => "not-counted",
+            Self::Authenticator => "authenticator",
+            Self::SecurityKey => "security-key",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        [Self::NoTwoStep, Self::NotCounted, Self::Authenticator, Self::SecurityKey]
+            .into_iter()
+            .find(|step| step.as_str() == text)
+    }
+}
+
 /// A request's own wait, in hours, from the waits it took when its wait
 /// started (DESIGN.md, "Which paths wait at least 7 days and end with
 /// two-step login off"): a path that ends without a second step that counts,
@@ -500,22 +536,23 @@ impl RequestState {
 ///
 /// - The recovery code: the code wait, or at least 7 days where the account
 ///   has two-step login and no second step that counts was passed.
-/// - A helper (the second part): the helper wait where a second step that
-///   counts was passed or the account has none; otherwise 7 days or the lost
+/// - A helper (the second part): the helper wait with a security key or
+///   passkey passed, or on an account without two-step login; at least 7
+///   days with an authenticator app's code (M4); otherwise 7 days or the lost
 ///   second step's wait, whichever is longer.
 /// - A lost second step: its own wait, which may be under 7 days (with a
 ///   warning when it's set).
 /// - A reset from a device that still unlocks: the code wait, with no floor.
 /// - A delete by the emailed link: 7 days.
-pub fn path_hours(kind: RequestKind, second_step_passed: bool, two_step_on: bool, taken: TakenWaits) -> i32 {
-    let floor = two_step_on && !second_step_passed;
-    match kind {
-        RequestKind::Code if floor => taken.code.max(FLOOR_HOURS),
-        RequestKind::Code | RequestKind::PinReset => taken.code,
-        RequestKind::Helper if floor => taken.second_step.max(FLOOR_HOURS),
-        RequestKind::Helper => taken.helper,
-        RequestKind::SecondStep => taken.second_step,
-        RequestKind::Delete => DELETE_WAIT_HOURS,
+pub fn path_hours(kind: RequestKind, second_step: RequestSecondStep, taken: TakenWaits) -> i32 {
+    match (kind, second_step) {
+        (RequestKind::Code, RequestSecondStep::NotCounted) => taken.code.max(FLOOR_HOURS),
+        (RequestKind::Code | RequestKind::PinReset, _) => taken.code,
+        (RequestKind::Helper, RequestSecondStep::NoTwoStep | RequestSecondStep::SecurityKey) => taken.helper,
+        (RequestKind::Helper, RequestSecondStep::Authenticator) => taken.helper.max(FLOOR_HOURS),
+        (RequestKind::Helper, RequestSecondStep::NotCounted) => taken.second_step.max(FLOOR_HOURS),
+        (RequestKind::SecondStep, _) => taken.second_step,
+        (RequestKind::Delete, _) => DELETE_WAIT_HOURS,
     }
 }
 
@@ -538,6 +575,10 @@ pub struct RecoveryRequest {
     pub device_uuid: Option<DeviceId>,
     pub device_type: Option<i32>,
     pub device_name: Option<String>,
+    /// The SHA-256 of that device's refresh token when it started: a reset
+    /// from a device that still unlocks is saved at its end only while that
+    /// session is alive (`started_by_session_of`).
+    pub device_session_hash: Option<String>,
     /// Where the request came from, as the server saw it.
     pub ip: String,
     /// The SHA-256 of the asking device's token.
@@ -548,12 +589,12 @@ pub struct RecoveryRequest {
     pub email_code_expires_at: Option<NaiveDateTime>,
     pub email_code_sends: i32,
     pub email_code_tries: i32,
+    /// `RequestSecondStep`: which second step that counts was passed, or why
+    /// there's none.
+    pub second_step: String,
     /// Wrong second steps on its grant (at most
     /// `MAX_SECOND_STEP_MISSES_PER_REQUEST`).
     pub second_step_misses: i32,
-    /// Whether a second step that counts on recovery paths was passed: an
-    /// authenticator app's code, or a security key or passkey (H-D).
-    pub second_step_passed: bool,
     pub created_at: NaiveDateTime,
     /// When its wait started, and its own end then (`path_hours`).
     pub started_at: Option<NaiveDateTime>,
@@ -604,7 +645,6 @@ pub enum StateChange {
     /// waits in effect then, and ends as `path_hours` says.
     Start {
         taken: TakenWaits,
-        two_step_on: bool,
     },
     /// Its device came back once its end had passed: `waiting` to
     /// `released`.
@@ -653,7 +693,9 @@ fn lock_request(id: &str, conn: &mut DbConnInner) -> QueryResult<()> {
 
 impl RecoveryRequest {
     /// A new request of `kind` for `user`, from `device` (none for a delete
-    /// by the emailed link) at `ip`, in `state`.
+    /// by the emailed link) at `ip`, in `state`. Until its second step is
+    /// set (`set_second_step`), it has none that counts: on every path that
+    /// can wait longer for it, it does.
     pub fn new(
         user: &UserId,
         kind: RequestKind,
@@ -670,14 +712,15 @@ impl RecoveryRequest {
             device_uuid: device.map(|d| d.uuid.clone()),
             device_type: device.map(|d| d.atype),
             device_name: device.map(|d| d.name.clone()),
+            device_session_hash: device.map(|d| sso_hash(&d.refresh_token)),
             ip: ip.to_owned(),
             token_hash: None,
             email_code_hash: None,
             email_code_expires_at: None,
             email_code_sends: 0,
             email_code_tries: 0,
+            second_step: RequestSecondStep::NotCounted.as_str().to_owned(),
             second_step_misses: 0,
-            second_step_passed: false,
             created_at: now,
             started_at: None,
             ends_at: None,
@@ -701,6 +744,23 @@ impl RecoveryRequest {
 
     pub fn state(&self) -> Option<RequestState> {
         RequestState::parse(&self.state)
+    }
+
+    pub fn second_step(&self) -> Option<RequestSecondStep> {
+        RequestSecondStep::parse(&self.second_step)
+    }
+
+    pub fn set_second_step(&mut self, second_step: RequestSecondStep) {
+        self.second_step = second_step.as_str().to_owned();
+    }
+
+    /// Whether `device` is the one that started the request, in the session
+    /// it had then: the account's, with the same refresh token, which signing
+    /// it out, or ending the account's sessions, replaces.
+    pub fn started_by_session_of(&self, device: &Device) -> bool {
+        device.user_uuid == self.user_uuid
+            && self.device_uuid.as_ref() == Some(&device.uuid)
+            && self.device_session_hash.as_ref().is_some_and(|hash| ct_eq(hash, sso_hash(&device.refresh_token)))
     }
 
     /// A new token for the asking device (32 random bytes, base64url), kept
@@ -731,12 +791,14 @@ impl RecoveryRequest {
         let next = match change {
             StateChange::Start {
                 taken,
-                two_step_on,
             } => {
+                let Some(second_step) = self.second_step() else {
+                    return false;
+                };
                 if !matches!(state, RequestState::Email | RequestState::SecondStep) {
                     return false;
                 }
-                let hours = path_hours(kind, self.second_step_passed, two_step_on, taken);
+                let hours = path_hours(kind, second_step, taken);
                 self.started_at = Some(now);
                 self.ends_at = Some(now + TimeDelta::hours(i64::from(hours)));
                 self.code_wait_hours = Some(taken.code);
@@ -886,23 +948,33 @@ impl RecoveryRequest {
     }
 }
 
+/// A new challenge: 32 random bytes, in standard base64.
+fn new_challenge() -> String {
+    BASE64.encode(&crate::crypto::get_random_bytes::<32>())
+}
+
 /// A recovery session (M3): an opaque token, kept only as its SHA-256, good
-/// for 15 minutes, which only finishing its request takes.
+/// for 15 minutes, which only finishing its request takes, and its challenge,
+/// which the device signs when it finishes.
 #[derive(Clone, Debug, Queryable, Insertable)]
 #[diesel(table_name = keykeeper_recovery_sessions)]
 pub struct RecoverySession {
     pub token_hash: String,
     pub request_uuid: String,
+    /// 32 random bytes, standard base64, good as long as the session.
+    pub challenge: String,
     pub expires_at: NaiveDateTime,
 }
 
 impl RecoverySession {
-    /// A new session for a request, and its token.
+    /// A new session for a request, with a challenge of its own, and its
+    /// token.
     pub fn new(request: &str, now: NaiveDateTime) -> (Self, String) {
         let token = sso_random();
         let session = Self {
             token_hash: sso_hash(&token),
             request_uuid: request.to_owned(),
+            challenge: new_challenge(),
             expires_at: now + TimeDelta::minutes(RECOVERY_SESSION_MINUTES),
         };
         (session, token)
@@ -944,12 +1016,161 @@ impl RecoverySession {
     }
 }
 
+/// What a challenge outside a recovery session is for (DESIGN.md, "The user
+/// key's signing key").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChallengePurpose {
+    /// Registering the user key's signing key.
+    Register,
+    /// A new master password from a device that still unlocks.
+    WithoutCurrent,
+}
+
+impl ChallengePurpose {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Register => "register",
+            Self::WithoutCurrent => "without-current",
+        }
+    }
+}
+
+/// A challenge for the user key's signing key outside a recovery session:
+/// for one account, the device that asked, and one purpose, used once, good
+/// for 5 minutes.
+#[derive(Clone, Debug, Queryable, Insertable)]
+#[diesel(table_name = keykeeper_recovery_challenges)]
+pub struct RecoveryChallenge {
+    /// 32 random bytes, standard base64.
+    pub challenge: String,
+    pub user_uuid: UserId,
+    pub device_uuid: DeviceId,
+    /// `ChallengePurpose`.
+    pub purpose: String,
+    pub expires_at: NaiveDateTime,
+}
+
+impl RecoveryChallenge {
+    pub fn new(user: &UserId, device: &DeviceId, purpose: ChallengePurpose, now: NaiveDateTime) -> Self {
+        Self {
+            challenge: new_challenge(),
+            user_uuid: user.clone(),
+            device_uuid: device.clone(),
+            purpose: purpose.as_str().to_owned(),
+            expires_at: now + TimeDelta::minutes(CHALLENGE_MINUTES),
+        }
+    }
+
+    pub async fn insert(&self, conn: &DbConn) -> EmptyResult {
+        let row = self.clone();
+        conn.run(move |conn| diesel::insert_into(keykeeper_recovery_challenges::table).values(&row).execute(conn))
+            .await
+            .map_res("Error saving a challenge")
+    }
+
+    /// Takes `challenge`: true if it was given to this account's `device`
+    /// for `purpose` and hasn't run out, and it's gone, so it's taken once.
+    pub async fn take(
+        user: &UserId,
+        device: &DeviceId,
+        purpose: ChallengePurpose,
+        challenge: &str,
+        now: NaiveDateTime,
+        conn: &DbConn,
+    ) -> ApiResult<bool> {
+        let (user, device, challenge) = (user.clone(), device.clone(), challenge.to_owned());
+        let taken: usize = conn
+            .run(move |conn| {
+                diesel::delete(
+                    keykeeper_recovery_challenges::table
+                        .filter(keykeeper_recovery_challenges::challenge.eq(challenge))
+                        .filter(keykeeper_recovery_challenges::user_uuid.eq(user))
+                        .filter(keykeeper_recovery_challenges::device_uuid.eq(device))
+                        .filter(keykeeper_recovery_challenges::purpose.eq(purpose.as_str()))
+                        .filter(keykeeper_recovery_challenges::expires_at.gt(now)),
+                )
+                .execute(conn)
+            })
+            .await
+            .map_res("Error taking a challenge")?;
+        Ok(taken == 1)
+    }
+
+    /// Deletes everyone's challenges that ran out before `now`.
+    pub async fn delete_expired(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::delete(
+                keykeeper_recovery_challenges::table.filter(keykeeper_recovery_challenges::expires_at.le(now)),
+            )
+            .execute(conn)
+        })
+        .await
+        .map_res("Error cleaning up challenges")
+    }
+}
+
+/// Wrong second steps on the recovery grants, for an account on a day (UTC)
+/// (M3: at most `MAX_SECOND_STEP_MISSES_PER_DAY`).
+pub struct RecoveryAttempts;
+
+impl RecoveryAttempts {
+    fn day(now: NaiveDateTime) -> String {
+        now.format("%Y-%m-%d").to_string()
+    }
+
+    /// The account's wrong second steps on `now`'s day.
+    pub async fn misses_on(user: &UserId, now: NaiveDateTime, conn: &DbConn) -> ApiResult<i32> {
+        let (user, day) = (user.clone(), Self::day(now));
+        let misses = conn
+            .run(move |conn| {
+                keykeeper_recovery_attempts::table
+                    .filter(keykeeper_recovery_attempts::user_uuid.eq(user))
+                    .filter(keykeeper_recovery_attempts::day.eq(day))
+                    .select(keykeeper_recovery_attempts::second_step_misses)
+                    .first::<i32>(conn)
+                    .optional()
+            })
+            .await
+            .map_res("Error reading wrong second steps")?;
+        Ok(misses.unwrap_or(0))
+    }
+
+    /// Counts one more wrong second step on `now`'s day, in one statement,
+    /// and gives back the day's count.
+    pub async fn count_miss(user: &UserId, now: NaiveDateTime, conn: &DbConn) -> ApiResult<i32> {
+        let (user, day) = (user.clone(), Self::day(now));
+        conn.run(move |conn| {
+            crate::on_its_database!(conn, {
+                diesel::insert_into(keykeeper_recovery_attempts::table)
+                    .values((
+                        keykeeper_recovery_attempts::user_uuid.eq(&user),
+                        keykeeper_recovery_attempts::day.eq(&day),
+                        keykeeper_recovery_attempts::second_step_misses.eq(1),
+                    ))
+                    .on_conflict((keykeeper_recovery_attempts::user_uuid, keykeeper_recovery_attempts::day))
+                    .do_update()
+                    .set(
+                        keykeeper_recovery_attempts::second_step_misses
+                            .eq(keykeeper_recovery_attempts::second_step_misses + 1),
+                    )
+                    .execute(conn)?;
+                keykeeper_recovery_attempts::table
+                    .filter(keykeeper_recovery_attempts::user_uuid.eq(&user))
+                    .filter(keykeeper_recovery_attempts::day.eq(&day))
+                    .select(keykeeper_recovery_attempts::second_step_misses)
+                    .first::<i32>(conn)
+            })
+        })
+        .await
+        .map_res("Error counting a wrong second step")
+    }
+}
+
 /// The account's own row beside upstream's `users` row, so upstream's saves
 /// of that row don't change: the user key's signing public key (P-384,
 /// uncompressed, standard base64), whether the next unlock must set a new
-/// master password, when the second step last worked, whether the server
-/// sent email when the account last used it, and its wrong second steps on
-/// recovery grants since when (at most `MAX_SECOND_STEP_MISSES_PER_DAY`).
+/// master password, when the second step last worked, and whether the
+/// server sent email when the account last used it.
 #[derive(Clone, Debug, PartialEq, Eq, Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = keykeeper_account_recovery)]
 #[diesel(treat_none_as_null = true)]
@@ -960,8 +1181,6 @@ pub struct AccountRecovery {
     pub must_change_password: bool,
     pub second_step_worked_at: Option<NaiveDateTime>,
     pub server_sent_email: Option<bool>,
-    pub second_step_misses: i32,
-    pub second_step_misses_since: Option<NaiveDateTime>,
 }
 
 impl AccountRecovery {
@@ -972,8 +1191,6 @@ impl AccountRecovery {
             must_change_password: false,
             second_step_worked_at: None,
             server_sent_email: None,
-            second_step_misses: 0,
-            second_step_misses_since: None,
         }
     }
 
@@ -1218,10 +1435,10 @@ mod tests {
         let mut waits = Waits::default();
         let mut request =
             RecoveryRequest::new(&user, RequestKind::Code, RequestState::Email, None, "203.0.113.7", at(15, 9));
+        request.set_second_step(RequestSecondStep::NoTwoStep);
         assert!(request.apply(
             StateChange::Start {
                 taken: waits.taken(at(15, 10)),
-                two_step_on: false,
             },
             at(15, 10)
         ));
@@ -1240,7 +1457,6 @@ mod tests {
         assert!(!request.apply(
             StateChange::Start {
                 taken: waits.taken(at(16, 10)),
-                two_step_on: false,
             },
             at(16, 10)
         ));
@@ -1253,9 +1469,13 @@ mod tests {
         assert_eq!(lowered.taken(at(18, 10)).code, 0);
     }
 
-    /// Each first-part path's own wait, and the 7-day floor (M6).
+    /// Each path's own wait, and the 7-day floor (M6), by the second step it
+    /// passed (DESIGN.md, "Which paths wait at least 7 days and end with
+    /// two-step login off").
     #[test]
     fn each_path_waits_as_its_row_says() {
+        use RequestSecondStep::{Authenticator, NoTwoStep, NotCounted, SecurityKey};
+
         let taken = TakenWaits {
             code: 24,
             second_step: 48,
@@ -1264,44 +1484,116 @@ mod tests {
         // The recovery code: with a second step that counts passed, or on an
         // account without two-step login, the code wait; on one with two-step
         // login but none that counts here, at least 7 days.
-        assert_eq!(path_hours(RequestKind::Code, true, true, taken), 24);
-        assert_eq!(path_hours(RequestKind::Code, false, false, taken), 24);
-        assert_eq!(path_hours(RequestKind::Code, false, true, taken), FLOOR_HOURS);
+        for step in [Authenticator, SecurityKey, NoTwoStep] {
+            assert_eq!(path_hours(RequestKind::Code, step, taken), 24, "{step:?}");
+        }
+        assert_eq!(path_hours(RequestKind::Code, NotCounted, taken), FLOOR_HOURS);
         let long = TakenWaits {
             code: 720,
             ..taken
         };
-        assert_eq!(path_hours(RequestKind::Code, false, true, long), 720);
-        // A helper (the second part): the helper wait, or never under 7 days
-        // (the lost second step's wait, if longer).
-        assert_eq!(path_hours(RequestKind::Helper, true, true, taken), 1);
-        assert_eq!(path_hours(RequestKind::Helper, false, false, taken), 1);
-        assert_eq!(path_hours(RequestKind::Helper, false, true, taken), FLOOR_HOURS);
+        assert_eq!(path_hours(RequestKind::Code, NotCounted, long), 720);
+        // A helper (the second part): the helper wait with a security key or
+        // passkey, or on an account without two-step login; at least 7 days
+        // with an authenticator app's code (M4); otherwise 7 days or the lost
+        // second step's wait, if longer.
+        assert_eq!(path_hours(RequestKind::Helper, SecurityKey, taken), 1);
+        assert_eq!(path_hours(RequestKind::Helper, NoTwoStep, taken), 1);
+        assert_eq!(path_hours(RequestKind::Helper, Authenticator, taken), FLOOR_HOURS);
+        assert_eq!(path_hours(RequestKind::Helper, NotCounted, taken), FLOOR_HOURS);
         let longer = TakenWaits {
             second_step: 336,
+            helper: 720,
             ..taken
         };
-        assert_eq!(path_hours(RequestKind::Helper, false, true, longer), 336);
+        assert_eq!(path_hours(RequestKind::Helper, NotCounted, longer), 336);
+        assert_eq!(path_hours(RequestKind::Helper, Authenticator, longer), 720);
         // A lost second step: its own wait, even under 7 days.
-        assert_eq!(path_hours(RequestKind::SecondStep, false, true, taken), 48);
+        assert_eq!(path_hours(RequestKind::SecondStep, NotCounted, taken), 48);
         // A reset from a device that still unlocks: the code wait, no floor.
-        assert_eq!(path_hours(RequestKind::PinReset, false, true, taken), 24);
+        for step in [Authenticator, SecurityKey, NoTwoStep, NotCounted] {
+            assert_eq!(path_hours(RequestKind::PinReset, step, taken), 24, "{step:?}");
+        }
         // Deleting by the emailed link: 7 days.
-        assert_eq!(path_hours(RequestKind::Delete, false, false, taken), DELETE_WAIT_HOURS);
+        assert_eq!(path_hours(RequestKind::Delete, NoTwoStep, taken), DELETE_WAIT_HOURS);
         // A wait of none is none.
         let none = TakenWaits {
             code: 0,
             second_step: 0,
             helper: 0,
         };
-        assert_eq!(path_hours(RequestKind::Code, true, true, none), 0);
-        assert_eq!(path_hours(RequestKind::SecondStep, false, true, none), 0);
+        assert_eq!(path_hours(RequestKind::Code, SecurityKey, none), 0);
+        assert_eq!(path_hours(RequestKind::SecondStep, NotCounted, none), 0);
+
+        // A request starts with none that counts until it's set, so a request
+        // whose step is never set waits the longer wait.
+        let user = UserId::from(get_uuid());
+        let mut request =
+            RecoveryRequest::new(&user, RequestKind::Code, RequestState::Email, None, "203.0.113.7", at(15, 10));
+        assert_eq!(request.second_step(), Some(NotCounted));
+        let mut set = request.clone();
+        set.set_second_step(NoTwoStep);
+        assert_eq!(set.second_step(), Some(NoTwoStep));
+        let waits = TakenWaits {
+            code: 72,
+            second_step: 168,
+            helper: 24,
+        };
+        assert!(request.apply(
+            StateChange::Start {
+                taken: waits
+            },
+            at(15, 10)
+        ));
+        assert!(set.apply(
+            StateChange::Start {
+                taken: waits
+            },
+            at(15, 10)
+        ));
+        assert_eq!(request.ends_at, Some(at(22, 10)));
+        assert_eq!(set.ends_at, Some(at(18, 10)));
+        for step in ["none", "not-counted", "authenticator", "security-key"] {
+            assert_eq!(RequestSecondStep::parse(step).map(RequestSecondStep::as_str), Some(step));
+        }
+    }
+
+    /// A reset from a device that still unlocks is saved only while the
+    /// session that started it is alive: the same device of the same
+    /// account, with the refresh token it had then.
+    #[test]
+    fn the_session_that_started_a_request() {
+        let user = UserId::from(get_uuid());
+        let device = Device::new(DeviceId::from(get_uuid()), user.clone(), "Pixel 9".to_owned(), 0);
+        let request = RecoveryRequest::new(
+            &user,
+            RequestKind::PinReset,
+            RequestState::Email,
+            Some(&device),
+            "203.0.113.7",
+            at(15, 10),
+        );
+        assert!(request.started_by_session_of(&device));
+
+        // The same device, signed out and in again: another refresh token.
+        let signed_in_again = Device::new(device.uuid.clone(), user.clone(), "Pixel 9".to_owned(), 0);
+        assert!(!request.started_by_session_of(&signed_in_again), "its session ended");
+        let mut other = Device::new(DeviceId::from(get_uuid()), user.clone(), "Laptop".to_owned(), 7);
+        other.refresh_token.clone_from(&device.refresh_token);
+        assert!(!request.started_by_session_of(&other), "another device");
+        let mut elsewhere = Device::new(device.uuid.clone(), UserId::from(get_uuid()), "Pixel 9".to_owned(), 0);
+        elsewhere.refresh_token.clone_from(&device.refresh_token);
+        assert!(!request.started_by_session_of(&elsewhere), "another account");
+        let by_link =
+            RecoveryRequest::new(&user, RequestKind::Delete, RequestState::Email, None, "203.0.113.7", at(15, 10));
+        assert!(!by_link.started_by_session_of(&device), "no device started it");
     }
 
     fn waiting(ends_at: NaiveDateTime) -> RecoveryRequest {
         let user = UserId::from(get_uuid());
         let mut request =
             RecoveryRequest::new(&user, RequestKind::Code, RequestState::Email, None, "203.0.113.7", at(15, 9));
+        request.set_second_step(RequestSecondStep::NoTwoStep);
         assert!(request.apply(
             StateChange::Start {
                 taken: TakenWaits {
@@ -1309,7 +1601,6 @@ mod tests {
                     second_step: 0,
                     helper: 0,
                 },
-                two_step_on: false,
             },
             at(15, 10)
         ));
@@ -1372,7 +1663,6 @@ mod tests {
         assert!(!early.apply(
             StateChange::Start {
                 taken: Waits::default().taken(at(15, 11)),
-                two_step_on: false,
             },
             at(15, 11)
         ));
@@ -1419,6 +1709,7 @@ mod database_tests {
         let now = Utc::now().naive_utc();
         let mut request =
             RecoveryRequest::new(&user.uuid, RequestKind::Code, RequestState::Email, None, "203.0.113.7", now);
+        request.set_second_step(RequestSecondStep::NoTwoStep);
         assert!(request.apply(
             StateChange::Start {
                 taken: TakenWaits {
@@ -1426,7 +1717,6 @@ mod database_tests {
                     second_step: 0,
                     helper: 0,
                 },
-                two_step_on: false,
             },
             now
         ));
@@ -1511,7 +1801,11 @@ mod database_tests {
 
         let (session, session_token) = RecoverySession::new(&request.uuid, now);
         session.insert(&conn).await.unwrap();
-        assert!(RecoverySession::find(&session_token, now, &conn).await.unwrap().is_some());
+        let found = RecoverySession::find(&session_token, now, &conn).await.unwrap().expect("the session");
+        assert_eq!(found.challenge, session.challenge);
+        assert!(thirty_two_bytes(&found.challenge).is_some(), "32 random bytes");
+        let (other_session, _) = RecoverySession::new(&request.uuid, now);
+        assert_ne!(other_session.challenge, session.challenge, "each session has its own challenge");
         assert!(RecoverySession::find(&token, now, &conn).await.unwrap().is_none());
         assert!(
             RecoverySession::find(&session_token, session.expires_at, &conn).await.unwrap().is_none(),
@@ -1694,4 +1988,46 @@ mod database_tests {
     }
 
     crate::on_each_database!(signing_out, 1, signing_a_device_out_cancels_what_it_started);
+
+    async fn take(
+        conn: &DbConn,
+        user: &User,
+        device: &DeviceId,
+        purpose: ChallengePurpose,
+        value: &str,
+        at: NaiveDateTime,
+    ) -> bool {
+        RecoveryChallenge::take(&user.uuid, device, purpose, value, at, conn).await.unwrap()
+    }
+
+    /// A challenge is taken once, only by the account's device that asked
+    /// for it, for its purpose, and only for 5 minutes.
+    async fn a_challenge_is_taken_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let ana = person("ana@example.test", &conn).await;
+        let ben = person("ben@example.test", &conn).await;
+        let now = Utc::now().naive_utc();
+        let (laptop, phone) = (DeviceId::from(get_uuid()), DeviceId::from(get_uuid()));
+        let register = ChallengePurpose::Register;
+
+        let challenge = RecoveryChallenge::new(&ana.uuid, &laptop, register, now);
+        assert!(thirty_two_bytes(&challenge.challenge).is_some(), "32 random bytes");
+        challenge.insert(&conn).await.unwrap();
+        let value = challenge.challenge.clone();
+        assert!(!take(&conn, &ben, &laptop, register, &value, now).await, "another account");
+        assert!(!take(&conn, &ana, &phone, register, &value, now).await, "another device");
+        assert!(!take(&conn, &ana, &laptop, ChallengePurpose::WithoutCurrent, &value, now).await, "another purpose");
+        assert!(!take(&conn, &ana, &laptop, register, "AAAA", now).await, "another challenge");
+        assert!(take(&conn, &ana, &laptop, register, &value, now).await);
+        assert!(!take(&conn, &ana, &laptop, register, &value, now).await, "used once");
+
+        let late = RecoveryChallenge::new(&ana.uuid, &laptop, register, now);
+        late.insert(&conn).await.unwrap();
+        assert!(!take(&conn, &ana, &laptop, register, &late.challenge, late.expires_at).await, "good for 5 minutes");
+        assert_eq!(late.expires_at, now + TimeDelta::minutes(CHALLENGE_MINUTES));
+        RecoveryChallenge::delete_expired(late.expires_at, &conn).await.unwrap();
+        assert!(!take(&conn, &ana, &laptop, register, &late.challenge, now).await, "deleted once it ran out");
+    }
+
+    crate::on_each_database!(challenges, 1, a_challenge_is_taken_once);
 }

@@ -487,8 +487,8 @@
         "valid": false
       },
       {
-        "name": "a type 2 string of 65 bytes",
-        "value": "2.0dLT1NXW19jZ2tvc3d7f4A==|x9/SlQ264bVYLQPmlNzaf1NDe9pb6EQYSAoeNmY3640SwA3CidtXctIkiNUN4RrUU/RNI2B/nr8Ch7brQsi8vTnXEHZYE95qf9vRwEHoj3Q=|B0z3pgax3wcMkAa5xxG2cE5HCVuezREtY9WKIg8doFU=",
+        "name": "a type 2 string of 81 bytes (a 96-byte ciphertext)",
+        "value": "2.0dLT1NXW19jZ2tvc3d7f4A==|x9/SlQ264bVYLQPmlNzaf1NDe9pb6EQYSAoeNmY3640SwA3CidtXctIkiNUN4RrUU/RNI2B/nr8Ch7brQsi8vWt49xoC0wb4VFzMzhydTcXjEM5Pp9LAOO2rYgRZXrRt|7eb+yGP6tv8e/innSQA9Wjp5olLBk6iemtORpaXsuVM=",
         "valid": false
       },
       {
@@ -528,7 +528,7 @@
   ],
   "challenges": [
     {
-      "name": "registering the key at sign-up",
+      "name": "registering the key at first unlock",
       "signingKey": "Ben's",
       "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
       "purpose": "register",
@@ -548,11 +548,39 @@
         "requestId": "9c2f5b8e-1a4d-4e7c-8ab3-6d9a2c5f8eb4",
         "masterPasswordHash": "cHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo8=",
         "key": "2.2Nna29zd3t/g4eLj5OXm5w==|NGRk5WOrpTs1IgteAgHHHX2cmAiu/qvFQ1DO87gajqlfTgGzUfFh30ZNkrgENN/Vn6kFmqQTtRfpa70AYiKPvWNH5XhzPQCgoTalPF7n2EA=|VVoC1HwHVp/Y7SWSzuCNiawg0QuSgVygoMprIVFEhhI=",
-        "kdf": "1:6:64:4"
+        "kdf": "1:6:64:4",
+        "recoveryCodeProofHash": "eYfIy+ngHZY33LH+gx0TxYRwgYcCHlEP0jZUzQl3tJQ=",
+        "recoveryCodeWrap": "2.wcLDxMXGx8jJysvMzc7P0A==|oqjoBI4B+0JJq1E0Rkoniti+TxLuutgVLRyHbMN2Q0PcaGY3xv6TEHZGrCiZNY16G3LBHm7qqNI0sm9p85i0YsSL5sdqe76HpWOlyeYxrZc=|7EezbAsCOb7I3YkZ9KHbxfkkBP6u+NWZkpDQwx+GQYE=",
+        "helperHalfWrap": "",
+        "serverHalf": "",
+        "approvalKey": "",
+        "keyWrap": ""
       },
-      "hash": "7b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
-      "message": "7061737362756e646c652075736572206b65792070726f6f662076310066696e6973680062336536613964322d356338662d346531622d613464372d306632633665396233613538000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f207b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
-      "signature": "KqGOq7YL75PTq4uQXAiFQwfmMorEC50bvCM0KxA+TUyd/W2FlcDHlrTloI2DN8bTPEVvnVvujzNanuXlZYXg/a6QtX3+UixqDh9ZxxNxwevdonaB8eOAf5GSpze/EwsO"
+      "hash": "42f962464119b30308f334844429a418f592f073885db6a30451949522726e49",
+      "message": "7061737362756e646c652075736572206b65792070726f6f662076310066696e6973680062336536613964322d356338662d346531622d613464372d306632633665396233613538000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2042f962464119b30308f334844429a418f592f073885db6a30451949522726e49",
+      "signature": "9OFz9+8cbGx8eg1aIs3Lt2hiRaY9UUho8Ww4rGNz2iJMcvYlJztpq5SoHirQYSGozekc+nzPx+78Q8blCG76n52u/YjHvubjeMjf+VxtPq3mO6oFTokD/OD9goX5ABL7"
+    },
+    {
+      "name": "finishing a helper's request, with new halves",
+      "signingKey": "Ben's",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "purpose": "finish",
+      "challenge": "AwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISI=",
+      "values": {
+        "requestId": "ad306c9f-2b5e-4f8a-9c1d-7e4b0a3f6c29",
+        "masterPasswordHash": "cHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo8=",
+        "key": "2.2Nna29zd3t/g4eLj5OXm5w==|NGRk5WOrpTs1IgteAgHHHX2cmAiu/qvFQ1DO87gajqlfTgGzUfFh30ZNkrgENN/Vn6kFmqQTtRfpa70AYiKPvWNH5XhzPQCgoTalPF7n2EA=|VVoC1HwHVp/Y7SWSzuCNiawg0QuSgVygoMprIVFEhhI=",
+        "kdf": "1:6:64:4",
+        "recoveryCodeProofHash": "",
+        "recoveryCodeWrap": "",
+        "helperHalfWrap": "pq1.c3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo+QkZKTlJWWl5iZmpucnZ6foKGi",
+        "serverHalf": "dHV2d3h5ent8fX5/gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp+goaKjpKWmp6ipqqusra6vsLGysw==",
+        "approvalKey": "dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5Q=",
+        "keyWrap": "2.2drb3N3e3+Dh4uPk5ebn6A==|g18W+2oPfHGaOB1K9gWe5UfSp9xKT8MddiT1NYCa9zqdgDnvB3R0RFwZ5261kHkc9DzZizIfDifjdlWqLhS8G7NFdZZNF9QgvzSj3M3NkaI=|mELBhOulvClw0sajamuiLQToVccJXwhp2owWbWSZPDI="
+      },
+      "hash": "7a8b7ba8fd9ac03a26e5f06890125cd8a7fc9c27d49d5cd778ffdd7c415711fa",
+      "message": "7061737362756e646c652075736572206b65792070726f6f662076310066696e6973680062336536613964322d356338662d346531622d613464372d30663263366539623361353800030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021227a8b7ba8fd9ac03a26e5f06890125cd8a7fc9c27d49d5cd778ffdd7c415711fa",
+      "signature": "z8NNZxpY/j+wKtJOTgqXjUoOMucGHIO4lA9GOYWDOg1EzHcM5JhIlxgZL2YkwshL8tAbSUWgmPeUDQLys3af4YTM/dHGYJQJR0WjaHN8NgMwBbKJXt+gpq57nW7WczkE"
     },
     {
       "name": "a new master password without the old one",
@@ -564,74 +592,98 @@
         "requestId": "",
         "masterPasswordHash": "cHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo8=",
         "key": "2.2Nna29zd3t/g4eLj5OXm5w==|NGRk5WOrpTs1IgteAgHHHX2cmAiu/qvFQ1DO87gajqlfTgGzUfFh30ZNkrgENN/Vn6kFmqQTtRfpa70AYiKPvWNH5XhzPQCgoTalPF7n2EA=|VVoC1HwHVp/Y7SWSzuCNiawg0QuSgVygoMprIVFEhhI=",
-        "kdf": "1:6:64:4"
+        "kdf": "1:6:64:4",
+        "recoveryCodeProofHash": "",
+        "recoveryCodeWrap": "",
+        "helperHalfWrap": "",
+        "serverHalf": "",
+        "approvalKey": "",
+        "keyWrap": ""
       },
-      "hash": "e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
-      "message": "7061737362756e646c652075736572206b65792070726f6f6620763100776974686f75742d63757272656e740062336536613964322d356338662d346531622d613464372d306632633665396233613538004142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
-      "signature": "rDe7DBBksYyKyMnuA5fVs+6TuPeEQ90W4lJMtOT3ZS6EyDj1E47uc9y92g+lCqGY9NlYdZp3388ZwtjjhdkwVDWEr37JEI6uMLhiuTnsvzd0EUxY94/0thnnPDeX7kBD"
+      "hash": "e58d07d38aab03746cb14929454097da3dda57056e8f5a0fa9dc6e4db714fc62",
+      "message": "7061737362756e646c652075736572206b65792070726f6f6620763100776974686f75742d63757272656e740062336536613964322d356338662d346531622d613464372d306632633665396233613538004142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60e58d07d38aab03746cb14929454097da3dda57056e8f5a0fa9dc6e4db714fc62",
+      "signature": "ebt0W3cFdRK6XBGhZaVBrlAAf0VUMfdhVxPHrOmZYjQduvlAyhpXDatEd+bNRffvCSGDwpCksfE90xpTfmuQzwKEyg9S4WlLE6VQbgb31Yu+S2MAJHQUuMcGxmngyNtL"
     }
   ],
   "signatureRefusals": [
     {
       "name": "the finish signature replayed for a new challenge",
-      "signature": "KqGOq7YL75PTq4uQXAiFQwfmMorEC50bvCM0KxA+TUyd/W2FlcDHlrTloI2DN8bTPEVvnVvujzNanuXlZYXg/a6QtX3+UixqDh9ZxxNxwevdonaB8eOAf5GSpze/EwsO",
+      "signature": "9OFz9+8cbGx8eg1aIs3Lt2hiRaY9UUho8Ww4rGNz2iJMcvYlJztpq5SoHirQYSGozekc+nzPx+78Q8blCG76n52u/YjHvubjeMjf+VxtPq3mO6oFTokD/OD9goX5ABL7",
       "purpose": "finish",
       "challenge": "AgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICE=",
-      "hash": "7b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
+      "hash": "42f962464119b30308f334844429a418f592f073885db6a30451949522726e49",
       "signingKey": "Ben's",
       "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
     },
     {
       "name": "the finish signature used for the other purpose",
-      "signature": "KqGOq7YL75PTq4uQXAiFQwfmMorEC50bvCM0KxA+TUyd/W2FlcDHlrTloI2DN8bTPEVvnVvujzNanuXlZYXg/a6QtX3+UixqDh9ZxxNxwevdonaB8eOAf5GSpze/EwsO",
+      "signature": "9OFz9+8cbGx8eg1aIs3Lt2hiRaY9UUho8Ww4rGNz2iJMcvYlJztpq5SoHirQYSGozekc+nzPx+78Q8blCG76n52u/YjHvubjeMjf+VxtPq3mO6oFTokD/OD9goX5ABL7",
       "purpose": "without-current",
       "challenge": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
-      "hash": "7b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
+      "hash": "42f962464119b30308f334844429a418f592f073885db6a30451949522726e49",
       "signingKey": "Ben's",
       "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
     },
     {
       "name": "the finish signature over other new values (another master password hash)",
-      "signature": "KqGOq7YL75PTq4uQXAiFQwfmMorEC50bvCM0KxA+TUyd/W2FlcDHlrTloI2DN8bTPEVvnVvujzNanuXlZYXg/a6QtX3+UixqDh9ZxxNxwevdonaB8eOAf5GSpze/EwsO",
+      "signature": "9OFz9+8cbGx8eg1aIs3Lt2hiRaY9UUho8Ww4rGNz2iJMcvYlJztpq5SoHirQYSGozekc+nzPx+78Q8blCG76n52u/YjHvubjeMjf+VxtPq3mO6oFTokD/OD9goX5ABL7",
       "purpose": "finish",
       "challenge": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
-      "hash": "49a913678af38c5810fef9e70ad1381774a3c13cd23790697e6bd59260e0a0d1",
+      "hash": "96b18d0891c59cc6c4389b6b173bbf5b26b4e0be699c7a574396ff516abad734",
+      "signingKey": "Ben's",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
+    },
+    {
+      "name": "the finish signature over another new recovery code's wrap",
+      "signature": "9OFz9+8cbGx8eg1aIs3Lt2hiRaY9UUho8Ww4rGNz2iJMcvYlJztpq5SoHirQYSGozekc+nzPx+78Q8blCG76n52u/YjHvubjeMjf+VxtPq3mO6oFTokD/OD9goX5ABL7",
+      "purpose": "finish",
+      "challenge": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+      "hash": "8056e0bb4a7213e7302c58a312efab6643a45cc7e6a4ef341d7e7f63b500d54c",
+      "signingKey": "Ben's",
+      "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
+    },
+    {
+      "name": "a register signature over another key's hash",
+      "signature": "OZVyRt41BeVE+wzuEyi4u68ZAtLOgUyhV+u9zfjNMGvICqqrXGhkC0mW58PgI67E/DYQkg9QlIdFsxbhBntlqxb1ETNoy57uAlBKqIY7GH0fMl4QCHTxi/57jHtNSKjZ",
+      "purpose": "register",
+      "challenge": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A=",
+      "hash": "acd5fee018d20b94de1549b0975b0a58a66b822ce59b4bc7625688e8f3f9737b",
       "signingKey": "Ben's",
       "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
     },
     {
       "name": "signed with Ana's key",
-      "signature": "wGOdGBDLYMi5fsdMYPgdEo7pCtL+BZWtb5Pm3DLnbjVcUwkYpYC3WT2r9Z50vTRbWdND0SWhjpaO7KUvVCs5CR7wh55qlxrCYBIWhv3p1jD9kDft308p3N+m+Xokx/Yw",
+      "signature": "dUpOCC4jG9EaCfrbvolEujeXsI10dD8Jhf7XPyR0coDBrL7scIae5h1XdspUsBlrQMPdBju3CRe2SnXFB/tjyAo8kro3vy3RTUkLPjyjS1AUCPIW/TOpieO7H0aJFcL6",
       "purpose": "finish",
       "challenge": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
-      "hash": "7b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
+      "hash": "42f962464119b30308f334844429a418f592f073885db6a30451949522726e49",
       "signingKey": "Ben's",
       "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
     },
     {
       "name": "signed with Ben's user key under Ana's id",
-      "signature": "Xe5w7kWWzVh3y616QD1jC+EzFEqXQoVEYg8NuKXKLr1V/BvH3lsDqXC0F+Keuj0aXoTbFwbTQW4W1rIU7QJ8Cjir4Av8HoFcJl6x/Zus4gq5R6yS6haBTIQ/s09D0xzb",
+      "signature": "nH8kjo83dk3xz4HPHTGlhYtOj2ep+1MA9tKGSK+56a2eP6bRHhQlFzNUb+xN7mdyDzgxCeE+yS9V9rpLQTjIMjaPJZY9Xdeard3dNxBvCc2eKBlQBMXmGkRGsBlYBu59",
       "purpose": "finish",
       "challenge": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
-      "hash": "7b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
+      "hash": "42f962464119b30308f334844429a418f592f073885db6a30451949522726e49",
       "signingKey": "Ben's",
       "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
     },
     {
       "name": "signed with a user key the device made up",
-      "signature": "FQXLfTi9I214mogS5roy6B19JcKMyXYy7P/5e6iymmqbXsemsZPP8TO+YkD0vllrOP1qmC+Y64PEPx/AxOn6jBPD3uVrYODJLDSWdIHjpOZLSkYMEVSAIYOI7rl4wkhz",
+      "signature": "6RcXasLC6m0k1PrTZRPb88Lh3YB+Y0fp9hDfyt4/eske+zyd+JjUhPhuAddjratlY1Imqymtnyyi0tJhQqUh4nxsL80+Si2xkklcpcvoppAG2TATG8QGyO4XNDJa/MCy",
       "purpose": "finish",
       "challenge": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
-      "hash": "7b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
+      "hash": "42f962464119b30308f334844429a418f592f073885db6a30451949522726e49",
       "signingKey": "Ben's",
       "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
     },
     {
       "name": "one bit of s changed",
-      "signature": "KqGOq7YL75PTq4uQXAiFQwfmMorEC50bvCM0KxA+TUyd/W2FlcDHlrTloI2DN8bTPEVvnVvujzNanuXlZYXg/a6QtX3+UixqDh9ZxxNxwevdonaB8eOAf5GSpze/EwsP",
+      "signature": "9OFz9+8cbGx8eg1aIs3Lt2hiRaY9UUho8Ww4rGNz2iJMcvYlJztpq5SoHirQYSGozekc+nzPx+78Q8blCG76n52u/YjHvubjeMjf+VxtPq3mO6oFTokD/OD9goX5ABL6",
       "purpose": "finish",
       "challenge": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
-      "hash": "7b71612ab7034826a3911063ed01e3dccff8a411a65361168aa7813a862dc31e",
+      "hash": "42f962464119b30308f334844429a418f592f073885db6a30451949522726e49",
       "signingKey": "Ben's",
       "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58"
     }
@@ -646,51 +698,57 @@
       "requestId": "",
       "masterPasswordHash": "cHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo8=",
       "key": "2.2Nna29zd3t/g4eLj5OXm5w==|NGRk5WOrpTs1IgteAgHHHX2cmAiu/qvFQ1DO87gajqlfTgGzUfFh30ZNkrgENN/Vn6kFmqQTtRfpa70AYiKPvWNH5XhzPQCgoTalPF7n2EA=|VVoC1HwHVp/Y7SWSzuCNiawg0QuSgVygoMprIVFEhhI=",
-      "kdf": "1:6:64:4"
+      "kdf": "1:6:64:4",
+      "recoveryCodeProofHash": "",
+      "recoveryCodeWrap": "",
+      "helperHalfWrap": "",
+      "serverHalf": "",
+      "approvalKey": "",
+      "keyWrap": ""
     },
-    "hash": "e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
-    "message": "7061737362756e646c652062696f6d65747269632072657365742076310062336536613964322d356338662d346531622d613464372d3066326336653962336135380037633165346139642d326235662d346538612d396333642d366630623265356138643134006162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
-    "signature": "gxKuI4YEaGepl6RbJGa2wcuO4j9d6pnFhfM5yoDdu6cC9kRej25w6a1VaJQ0iyIUVevGataUc0wKDMjKlueAKA==",
+    "hash": "e58d07d38aab03746cb14929454097da3dda57056e8f5a0fa9dc6e4db714fc62",
+    "message": "7061737362756e646c652062696f6d65747269632072657365742076310062336536613964322d356338662d346531622d613464372d3066326336653962336135380037633165346139642d326235662d346538612d396333642d366630623265356138643134006162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80e58d07d38aab03746cb14929454097da3dda57056e8f5a0fa9dc6e4db714fc62",
+    "signature": "Plhsf96tQvAZt5JvtFg5nthonEeyQP7iwT16IVis6t72z+JrtFXARfS+CH+seqTzo1SbgHRpI+nH0TzCQ0uSxQ==",
     "refusals": [
       {
         "name": "for another challenge",
         "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
         "deviceId": "7c1e4a9d-2b5f-4e8a-9c3d-6f0b2e5a8d14",
         "challenge": "YmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5/gIE=",
-        "hash": "e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
-        "signature": "gxKuI4YEaGepl6RbJGa2wcuO4j9d6pnFhfM5yoDdu6cC9kRej25w6a1VaJQ0iyIUVevGataUc0wKDMjKlueAKA=="
+        "hash": "e58d07d38aab03746cb14929454097da3dda57056e8f5a0fa9dc6e4db714fc62",
+        "signature": "Plhsf96tQvAZt5JvtFg5nthonEeyQP7iwT16IVis6t72z+JrtFXARfS+CH+seqTzo1SbgHRpI+nH0TzCQ0uSxQ=="
       },
       {
         "name": "from another device",
         "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
         "deviceId": "8d2f5b0e-3c6a-4f9b-8d4e-7a1c3f6b9e25",
         "challenge": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4A=",
-        "hash": "e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
-        "signature": "gxKuI4YEaGepl6RbJGa2wcuO4j9d6pnFhfM5yoDdu6cC9kRej25w6a1VaJQ0iyIUVevGataUc0wKDMjKlueAKA=="
+        "hash": "e58d07d38aab03746cb14929454097da3dda57056e8f5a0fa9dc6e4db714fc62",
+        "signature": "Plhsf96tQvAZt5JvtFg5nthonEeyQP7iwT16IVis6t72z+JrtFXARfS+CH+seqTzo1SbgHRpI+nH0TzCQ0uSxQ=="
       },
       {
         "name": "for another account",
         "userId": "4d8f5c2a-6b1e-4f3a-9c7d-2e5b8a1f0c3d",
         "deviceId": "7c1e4a9d-2b5f-4e8a-9c3d-6f0b2e5a8d14",
         "challenge": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4A=",
-        "hash": "e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
-        "signature": "gxKuI4YEaGepl6RbJGa2wcuO4j9d6pnFhfM5yoDdu6cC9kRej25w6a1VaJQ0iyIUVevGataUc0wKDMjKlueAKA=="
+        "hash": "e58d07d38aab03746cb14929454097da3dda57056e8f5a0fa9dc6e4db714fc62",
+        "signature": "Plhsf96tQvAZt5JvtFg5nthonEeyQP7iwT16IVis6t72z+JrtFXARfS+CH+seqTzo1SbgHRpI+nH0TzCQ0uSxQ=="
       },
       {
         "name": "over other new values",
         "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
         "deviceId": "7c1e4a9d-2b5f-4e8a-9c3d-6f0b2e5a8d14",
         "challenge": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4A=",
-        "hash": "8fb612471f2ae6adf005a8b9e6d65c34c49aa56be2b0b477437ceb93aeaa28de",
-        "signature": "gxKuI4YEaGepl6RbJGa2wcuO4j9d6pnFhfM5yoDdu6cC9kRej25w6a1VaJQ0iyIUVevGataUc0wKDMjKlueAKA=="
+        "hash": "84e7d05e42c4edfb019cfa6bfb836131329ce415868035990f9ea88c65ba8af0",
+        "signature": "Plhsf96tQvAZt5JvtFg5nthonEeyQP7iwT16IVis6t72z+JrtFXARfS+CH+seqTzo1SbgHRpI+nH0TzCQ0uSxQ=="
       },
       {
         "name": "the user key's proof signature in its place",
         "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
         "deviceId": "7c1e4a9d-2b5f-4e8a-9c3d-6f0b2e5a8d14",
         "challenge": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4A=",
-        "hash": "e32d758c12c4c92ee4aee06650c073c28cc46548582ab221719f9d0a1192696e",
-        "signature": "rDe7DBBksYyKyMnuA5fVs+6TuPeEQ90W4lJMtOT3ZS6EyDj1E47uc9y92g+lCqGY9NlYdZp3388ZwtjjhdkwVA=="
+        "hash": "e58d07d38aab03746cb14929454097da3dda57056e8f5a0fa9dc6e4db714fc62",
+        "signature": "ebt0W3cFdRK6XBGhZaVBrlAAf0VUMfdhVxPHrOmZYjQduvlAyhpXDatEd+bNRffvCSGDwpCksfE90xpTfmuQzw=="
       }
     ]
   },

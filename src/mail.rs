@@ -837,6 +837,13 @@ pub enum RecoveryNotice<'a> {
         at: &'a NaiveDateTime,
         cancel_token: &'a str,
     },
+    /// After a right recovery code, the request's first wrong second step
+    /// (M3).
+    WrongSecondStep {
+        device: &'a str,
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+    },
     /// Finished, with the "This wasn't me" link of the sign-in it ended in.
     Finished {
         kind: RequestKind,
@@ -849,6 +856,8 @@ pub enum RecoveryNotice<'a> {
     /// device out.
     Canceled {
         kind: RequestKind,
+        /// The device that started it, if any.
+        device: Option<&'a str>,
         by: CanceledBy<'a>,
         after_release: bool,
         sign_out_token: Option<&'a str>,
@@ -1164,6 +1173,16 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                     "If this wasn't you, cancel it now so it can't change your master password, then change your encryption key in the web vault: that device has your vault's key.",
                 )
         }
+        RecoveryNotice::WrongSecondStep {
+            device,
+            ip,
+            at,
+        } => NoticeWords::new("Your recovery code was used, but the second step was wrong")
+            .says(format!(
+                "Your recovery code was used on {device}, but the second step after it was wrong. If that wasn't you, someone has your recovery code: make a new one."
+            ))
+            .seen_from(Some(device), ip, at)
+            .then("Make a new recovery code in Settings, Getting back in."),
         RecoveryNotice::Finished {
             kind,
             device,
@@ -1210,6 +1229,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
         }
         RecoveryNotice::Canceled {
             kind,
+            device,
             by,
             after_release,
             sign_out_token,
@@ -1244,6 +1264,26 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 words.says(
                     "It was canceled after that device received your vault's key. Change your encryption key to lock it out.",
                 )
+            } else {
+                words
+            };
+            // After a Cancel, the fix for what it shows (M2), by its kind.
+            let words = if matches!(by, CanceledBy::Device(_) | CanceledBy::EmailLink) {
+                let fix = match kind {
+                    RequestKind::Code => {
+                        "Someone has your recovery code. Make a new one in Settings, Getting back in.".to_owned()
+                    }
+                    RequestKind::SecondStep => "Someone knows your master password. Change it.".to_owned(),
+                    RequestKind::PinReset => {
+                        let device = device.unwrap_or("one of your devices");
+                        format!("Someone has {device} unlocked. Sign it out.")
+                    }
+                    RequestKind::Helper | RequestKind::Delete => {
+                        "Someone may have your email. Change its password and turn on its own two-step login."
+                            .to_owned()
+                    }
+                };
+                words.says(fix)
             } else {
                 words
             };
@@ -1797,6 +1837,7 @@ mod tests {
             ] {
                 notices.push(RecoveryNotice::Canceled {
                     kind,
+                    device: Some("Pixel 9"),
                     by,
                     after_release: kind == RequestKind::Code,
                     sign_out_token: Some("sign-out-token"),
@@ -1860,6 +1901,11 @@ mod tests {
         notices.push(RecoveryNotice::NotMe {
             device,
         });
+        notices.push(RecoveryNotice::WrongSecondStep {
+            device,
+            ip,
+            at: &at,
+        });
 
         let mut texts = Vec::new();
         for notice in &notices {
@@ -1903,6 +1949,11 @@ mod tests {
             "12345678",
             "It was canceled from Pixel 9.",
             "with your master password.",
+            "Your recovery code was used on Web vault in Firefox, but the second step after it was wrong. If that wasn't you, someone has your recovery code: make a new one.",
+            "Someone has your recovery code. Make a new one",
+            "Someone knows your master password. Change it.",
+            "Someone has Pixel 9 unlocked. Sign it out.",
+            "Someone may have your email. Change its password and turn on its own two-step login.",
         ] {
             assert!(all.contains(said), "no notice says {said:?}");
         }

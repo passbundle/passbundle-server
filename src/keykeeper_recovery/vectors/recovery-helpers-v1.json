@@ -22,7 +22,7 @@
   ],
   "derivation": {
     "helperSalt": "passbundle recovery helper v1",
-    "approvalSalt": "passbundle helper approval v1",
+    "approvalSalt": "passbundle helper approval key v1",
     "numberLabel": "passbundle helper number v1",
     "confirmLabel": "passbundle helper confirm v1",
     "sealLabel": "passbundle recovery helper halves v1",
@@ -171,11 +171,11 @@
         "aad": "7265636f766572792068656c7065722068616c6600656e7472792036663963326535622d386431612d346234662d393765302d33613664396632633562383100757365722062336536613964322d356338662d346531622d613464372d306632633665396233613538",
         "sealed": "v2.4OHi4+Tl5ufo6erraMxSDVeGcECqGi++G41rcm6fKCuJLQVJT6Uw6xrTbP4eC038ctZwbEErI62DLldGyRzcO1ojAg4JlfwIQYG6xJJAsbe6B8oGsr50j90m7j8="
       },
-      "approvalKey": "f35e524c5f237e79589faa3fe6b90c63e58feac86d29135aeee2c66f841029f5",
+      "approvalKey": "16c4a7237453dd385dde120d927dc08300492d565f256121b838f8bfb39c3c26",
       "approvalKeySealed": {
         "nonce": "f0f1f2f3f4f5f6f7f8f9fafb",
         "aad": "7265636f766572792068656c70657220617070726f76616c206b657900656e7472792036663963326535622d386431612d346234662d393765302d33613664396632633562383100757365722062336536613964322d356338662d346531622d613464372d306632633665396233613538",
-        "sealed": "v2.8PHy8/T19vf4+fr7ddEfXvTRB4x8OmLr+y00KUOzXbbAsS/HggUhabkgLJZ5z+QjUDbgnD58M3LrW6jn"
+        "sealed": "v2.8PHy8/T19vf4+fr7kEvqMd+hpM15e9rZj+n4yaZ1mijyvV281N8fuY6sOUWYDPU5d99lkmlShafNDzXU"
       },
       "recoveryKey": "b9cb8160418ff6babe52b982e2796dd9107b09264b035ef21bbe82bc720c893805af487ae408dd7096f0a9d10abd93f9daf93bcc303b78f9518d134da0912e64",
       "keyWrapIv": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
@@ -230,11 +230,11 @@
         "aad": "7265636f766572792068656c7065722068616c6600656e7472792037613064336636632d396532622d346335612d613866312d34623765306133643663393200757365722062336536613964322d356338662d346531622d613464372d306632633665396233613538",
         "sealed": "v2.4eLj5OXm5+jp6uvsmf7WE1Q2ls+xfR5GNRGfT9U1tD0NJ6NqBVT2MxKdY6t0ZIaIp1GZi0W2f9zy2aa5dHOOPA2BT2t6jiyAZFzM63lnR2r8r9fJ7lGhXW0tiWg="
       },
-      "approvalKey": "52b5aee77b0e803eb46a4135eb06f3dd90527e01544dd4ab36a3ad75effa9f8a",
+      "approvalKey": "562458804e7d325371237a67671ca14857ff5a83cd73e89ca64c8e547bb75632",
       "approvalKeySealed": {
         "nonce": "f1f2f3f4f5f6f7f8f9fafbfc",
         "aad": "7265636f766572792068656c70657220617070726f76616c206b657900656e7472792037613064336636632d396532622d346335612d613866312d34623765306133643663393200757365722062336536613964322d356338662d346531622d613464372d306632633665396233613538",
-        "sealed": "v2.8fLz9PX29/j5+vv8qHLEL2sXCJUuK+aQk3pvYm3V1AlyEiWrP9egYhqUB8iPworsLxvAJOShlKw4PjwY"
+        "sealed": "v2.8fLz9PX29/j5+vv8rOMySF5kuvjrYt3CH2A996p48IvrLBmcrziDQ47ZznBhOZWZW/WYDRorkeYPyYHz"
       },
       "recoveryKey": "1af36ae123deaa5b3e0e0640f9ca007f6ca4c53c3c20d6c25bf6c9b7bddb3c47d96b77a78dc1c689fb0f6696a727540dd1eaf09fae0840deed779b208a0ba65e",
       "keyWrapIv": "b1b2b3b4b5b6b7b8b9babbbcbdbebfc0",
@@ -289,11 +289,11 @@
         "aad": "7265636f766572792068656c7065722068616c6600656e7472792038623165346137642d306633632d346436622d623961322d35633866316234653764613300757365722062336536613964322d356338662d346531622d613464372d306632633665396233613538",
         "sealed": "v2.4uPk5ebn6Onq6+zt9cFurF0Ic9NfzhLrLJWKtoZEnj2rXwBzb2bO5nvsjRG4grCMqPgDvs1sKEHtOSjTrShmFUzHtbFreyKo/2l9A4PAyrnJaz6VmIJmsHQNftY="
       },
-      "approvalKey": "734439c60573cf2bf75f89bb58f0fdd1aa75a64e5f6d6306bb37b5fbd54df1b2",
+      "approvalKey": "636f9a4aac05faa11edfa16c6e2760485a3701fa20b4cc6122f0448a22afe61d",
       "approvalKeySealed": {
         "nonce": "f2f3f4f5f6f7f8f9fafbfcfd",
         "aad": "7265636f766572792068656c70657220617070726f76616c206b657900656e7472792038623165346137642d306633632d346436622d623961322d35633866316234653764613300757365722062336536613964322d356338662d346531622d613464372d306632633665396233613538",
-        "sealed": "v2.8vP09fb3+Pn6+/z9a8yRtY0LLPdWXP2fmjeOIllzdFpcvvRedsXkl0OPhxeclO98WzZb05PDHJ/aQ3jr"
+        "sealed": "v2.8vP09fb3+Pn6+/z9e+cyOSR9GX2/3NVIrOATu6kx0+4jZ1s57wIV5rRtkLjhE+Up7qqdgsXZm3e7mQW+"
       },
       "recoveryKey": "2829c16b14be5bb57d90498f1dc2e8c6fa0428d2532f6ff54840933c1af1b338d136666d6fa93bf55059be80463f43a56b4f782ef19d7d07c73adbac26cad1d2",
       "keyWrapIv": "b2b3b4b5b6b7b8b9babbbcbdbebfc0c1",
@@ -418,10 +418,10 @@
       "commitment": "eI5MYXO15uk/VI0eLTyj1oG9SByrVhdZnvsEJOfL1Zw=",
       "hash": "ecb57923a52cf1949485e457cd1bf95ec677c10590d59b2510947830d6bb09ee",
       "number": "623956",
-      "approvalMac": "ACI446m1JCJ7IYiYieJYou+O5f98R/9E5wDYuwTdsXk=",
-      "openMac": "hUvglqPVcK1oefqxdpA/uKyVFrK1FdTkzv0Mktby9Ts=",
-      "denyMac": "+l01Ramv+ydcO4dEGKBbgHleL3BNI6pZ5v+h4/s6UaQ=",
-      "wrongNumberMac": "f+V2M911TRBkjlYnwF+vnvqVl6p48Fb8+OFkuNr+QcE="
+      "approvalMac": "+O8rzWzgWwUkz/Y9p3z96ASMzdh6n/eIo0HCBGIONgE=",
+      "openMac": "ET5jm/k8Ji1E/JEB/zsWGc5hiKFGBR8EC8YEBR13jWA=",
+      "denyMac": "Z/u1sCHkjSbA1qeKqrKkq+9gbZ4TiYKKI2mx7eqqYVU=",
+      "wrongNumberMac": "Qj8Dd7KtlGvhB0BoWwnYLZwZkYPZRoIt/QVitti2W14="
     },
     {
       "name": "Ben asks again in round 2 after round 1 timed out",
@@ -438,10 +438,10 @@
       "commitment": "AAJdifHmK8KXCmneFbnIgAYJ0Tq/Mwz/RxOMcMoxueg=",
       "hash": "9fb58e6a6c45b978f035f6b2275b23e5e3af20ca9b0a7276b2683de7bba328d7",
       "number": "356920",
-      "approvalMac": "d5hqpdTlto6Zf1OG+hWnYJHLNLpcMLMICpzrqECWEQ4=",
-      "openMac": "essuxzrUEkKalUs8M4ru16zUtuqPuKiLoYa+7+4zRG8=",
-      "denyMac": "A4Fk0P5hhMQcSSonkpg16AYfjn1gqYCzfPod7V0RzJw=",
-      "wrongNumberMac": "op+PcUVi3ecXRKwl5J//1rC4dzuhVuAu37RYyQGOKfc="
+      "approvalMac": "/Lpds4OAcYJuWDkYMZTsInmWJ0Jkwu+Qj0RzLaEZTpM=",
+      "openMac": "S0wMuEUC7H/1gzW0AYtf8myP/BS7Y2rOqEatQvgO9w0=",
+      "denyMac": "EtsX27Fjmx0CYwqkshA3fEFUJu7oZhjFiiCoknIwGJc=",
+      "wrongNumberMac": "MS4xBBC7CFK7ntLQEB87/FVnUxLxjEFbMeD3eZaYUPY="
     },
     {
       "name": "Ben's other request, Dev approves",
@@ -458,10 +458,10 @@
       "commitment": "FGc10RIgUdZXlRZ3X+OLLNQI8dEywKKUTppI9pbRfcs=",
       "hash": "f8e4165c0924c97a72e0c298fdff4ed8f582e5d5a57a1544354cdee3b6d18aa2",
       "number": "365818",
-      "approvalMac": "GiswXQVSOpFKIO7mzv22BiYI2MzbCJDdzPVRjiziHcI=",
-      "openMac": "ucAyCPMU/UubHhlb364fNJE5BdQYc9x9uJcFzL1HpDI=",
-      "denyMac": "0MI8PnA/rdJ8SCin7gvq2cpAzehfwHcVLniMLO4o63U=",
-      "wrongNumberMac": "MGfSbEd7j1BEOvx/sTbbDEuNmrCdxpDniqG5qAaqjcM="
+      "approvalMac": "Om50upjlJVB+Qget8mfc0UavfHHpoZX6qfdW9uitikc=",
+      "openMac": "ckQaro28c2+fXKALKUUhk36/xJoCka/l2jm8Crz/ZlU=",
+      "denyMac": "+nFu7St3f0P0KMLLOJFVHxaKU70mOxpFR+VfkbIqaN4=",
+      "wrongNumberMac": "5TDXKG3YTlLP1bJdk9I98vnJHwxL8YmMDKu+W/9ic6k="
     }
   ],
   "approvalDiffers": [
@@ -558,7 +558,7 @@
     {
       "name": "the approval's MAC sent as a denial",
       "kind": "deny",
-      "mac": "ACI446m1JCJ7IYiYieJYou+O5f98R/9E5wDYuwTdsXk=",
+      "mac": "+O8rzWzgWwUkz/Y9p3z96ASMzdh6n/eIo0HCBGIONgE=",
       "entry": "Cleo, named by Ben",
       "requestId": "9c2f5b8e-1a4d-4e7c-8ab3-6d9a2c5f8eb4",
       "round": 1
@@ -566,7 +566,7 @@
     {
       "name": "the denial's MAC sent as an approval",
       "kind": "approve",
-      "mac": "+l01Ramv+ydcO4dEGKBbgHleL3BNI6pZ5v+h4/s6UaQ=",
+      "mac": "Z/u1sCHkjSbA1qeKqrKkq+9gbZ4TiYKKI2mx7eqqYVU=",
       "entry": "Cleo, named by Ben",
       "requestId": "9c2f5b8e-1a4d-4e7c-8ab3-6d9a2c5f8eb4",
       "round": 1,
@@ -575,7 +575,7 @@
     {
       "name": "the opening's MAC sent as a wrong number",
       "kind": "wrong number",
-      "mac": "hUvglqPVcK1oefqxdpA/uKyVFrK1FdTkzv0Mktby9Ts=",
+      "mac": "ET5jm/k8Ji1E/JEB/zsWGc5hiKFGBR8EC8YEBR13jWA=",
       "entry": "Cleo, named by Ben",
       "requestId": "9c2f5b8e-1a4d-4e7c-8ab3-6d9a2c5f8eb4",
       "round": 1,
@@ -584,7 +584,7 @@
     {
       "name": "round 1's approval MAC for round 2",
       "kind": "approve",
-      "mac": "ACI446m1JCJ7IYiYieJYou+O5f98R/9E5wDYuwTdsXk=",
+      "mac": "+O8rzWzgWwUkz/Y9p3z96ASMzdh6n/eIo0HCBGIONgE=",
       "entry": "Cleo, named by Ben",
       "requestId": "9c2f5b8e-1a4d-4e7c-8ab3-6d9a2c5f8eb4",
       "round": 2,
@@ -593,7 +593,7 @@
     {
       "name": "the approval MAC for another request",
       "kind": "approve",
-      "mac": "ACI446m1JCJ7IYiYieJYou+O5f98R/9E5wDYuwTdsXk=",
+      "mac": "+O8rzWzgWwUkz/Y9p3z96ASMzdh6n/eIo0HCBGIONgE=",
       "entry": "Cleo, named by Ben",
       "requestId": "ad306c9f-2b5e-4f8d-9bc4-7e0b3d6a9fc5",
       "round": 1,
@@ -602,7 +602,7 @@
     {
       "name": "Cleo's approval MAC checked under Dev's entry",
       "kind": "approve",
-      "mac": "ACI446m1JCJ7IYiYieJYou+O5f98R/9E5wDYuwTdsXk=",
+      "mac": "+O8rzWzgWwUkz/Y9p3z96ASMzdh6n/eIo0HCBGIONgE=",
       "entry": "Dev, named by Ben",
       "requestId": "9c2f5b8e-1a4d-4e7c-8ab3-6d9a2c5f8eb4",
       "round": 1,
@@ -619,7 +619,7 @@
     {
       "name": "an opening's MAC over another commitment",
       "kind": "open",
-      "mac": "hUvglqPVcK1oefqxdpA/uKyVFrK1FdTkzv0Mktby9Ts=",
+      "mac": "ET5jm/k8Ji1E/JEB/zsWGc5hiKFGBR8EC8YEBR13jWA=",
       "entry": "Cleo, named by Ben",
       "requestId": "9c2f5b8e-1a4d-4e7c-8ab3-6d9a2c5f8eb4",
       "round": 1,
@@ -778,7 +778,7 @@
     },
     {
       "name": "the approval key read as a half",
-      "sealed": "v2.8PHy8/T19vf4+fr7ddEfXvTRB4x8OmLr+y00KUOzXbbAsS/HggUhabkgLJZ5z+QjUDbgnD58M3LrW6jn",
+      "sealed": "v2.8PHy8/T19vf4+fr7kEvqMd+hpM15e9rZj+n4yaZ1mijyvV281N8fuY6sOUWYDPU5d99lkmlShafNDzXU",
       "kind": "half",
       "entryId": "6f9c2e5b-8d1a-4b4f-97e0-3a6d9f2c5b81",
       "userId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
@@ -873,6 +873,33 @@
       "plaintext": "7061737362756e646c652068656c706572206c6973742076310062336536613964322d356338662d346531622d613464372d30663263366539623361353800000000000000000536663963326535622d386431612d346234662d393765302d3361366439663263356238310063316634623765302d336136642d346339662d386532622d35643861316334663765303900636c656f406578616d706c652e74657374006e616d656400009849965181cf8ce0575fcbd6c3451c63feefa74dea242fa5ef65325600739c38623165346137642d306633632d346436622d623961322d3563386631623465376461330034643866356332612d366231652d346633612d396337642d32653562386131663063336400616e61406578616d706c652e746573740066616d696c7900374f888e2f5730b6a5ddca1fea0f58cc31884d054e0bf1651eb3f7c413e53534",
       "iv": "c9cacbcccdcecfd0d1d2d3d4d5d6d7d8",
       "sealed": "2.ycrLzM3Oz9DR0tPU1dbX2A==|j4Z+Of0IQYDijfez9Q6rgfoY7IWjhREJdq3VOsKYJxSRFmmfNDdy8HMLhwHj42Ytj07J2+a9p5fDu7VISjwkpibx0KD4Yt3NAcNdRdtDcv13RtFM4P04cFNWK7Xt09IV/EQEGOMOjLgLuhG8hutGCuDNTU81aJTABl4vUSGq+5w5uKGtL7iD9mSCjh4jvPw7ywX4tAskbMUBhjG4rFZr1IOYccLc1r5Ba4FhdZpHDmYKtz9KGzj9bv2hBbV2xG3PnH2GN6L7OJ+sGVotzh92omWhUSpKL6pKCTgQ5wOXM4B2WemCzw8EHB1jRhrSevNu1uQdLAW7sicCImoGFMABIbAMxctvGNTI3oI9hZFC/KiiFg0cCUYGD/JZQwtLPiXBbPOpaVLVgjODr+/JvMcJi3RqHP6Gb/7WeBC9e1Vjx5SrvDDBhyvzfegu+Ch7wSmX|76mNpZzs1wFjazUzoWa33u7GYU02VFZbA+hNF/4UcjY="
+    },
+    {
+      "name": "Ben's list after Dev stopped, sealed again at his key change",
+      "personId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "counter": 4,
+      "userKey": "2425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60616263",
+      "entries": [
+        "Cleo, named by Ben",
+        "Ana, an owner of Ben's family"
+      ],
+      "plaintext": "7061737362756e646c652068656c706572206c6973742076310062336536613964322d356338662d346531622d613464372d30663263366539623361353800000000000000000436663963326535622d386431612d346234662d393765302d3361366439663263356238310063316634623765302d336136642d346339662d386532622d35643861316334663765303900636c656f406578616d706c652e74657374006e616d656400009849965181cf8ce0575fcbd6c3451c63feefa74dea242fa5ef65325600739c38623165346137642d306633632d346436622d623961322d3563386631623465376461330034643866356332612d366231652d346633612d396337642d32653562386131663063336400616e61406578616d706c652e746573740066616d696c7900374f888e2f5730b6a5ddca1fea0f58cc31884d054e0bf1651eb3f7c413e53534",
+      "iv": "cbcccdcecfd0d1d2d3d4d5d6d7d8d9da",
+      "sealed": "2.y8zNzs/Q0dLT1NXW19jZ2g==|ryYlQpjmeF9EO15AhzQptgv+4ZrZFsaAOdTHuRM397e0gxOGkKeVkXk9C1W9RO2EtHXeRnBv1n8dWcPQEH3UMIcbtcMStI8o0+s9JjHckAs//yCKlrItny+h8+LKEVCFMyB5VwXzvLp9uagwhUM/ejWeeUAUReYA6xrown4hJS7iqXjaNYpf9ckm0DXdxJTUdVayDi9n0WvkuWEhCmpWGJfrqfsD1yDxZtTw2Kp03oVMPMKJIvCuSCajhnKNkQnX95gbZpnfCpU3Dvc/gpoOt/DnGsSfT07dVPL3T3oGh2cIzkGbX+iUxaH/BBF43A6CJo0iN6/xkCKT+m6OdvxzbXyD4btC6P/8OiMcJ0IJc/8opvw5ejGu4fbw3c8djK+MLb6Y3zfQ9QvECoUeTtG+6H5fZ+QucquODS+Yo8MrBmo9aIyKRgS+7JXP5WzlYcLM|f3qKYwp2Pxx5aVw1d/HaGyl52IQrK4t0g2EvBDWXzlc="
+    },
+    {
+      "name": "A list at counter 4 that names Dev again",
+      "personId": "b3e6a9d2-5c8f-4e1b-a4d7-0f2c6e9b3a58",
+      "counter": 4,
+      "userKey": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+      "entries": [
+        "Cleo, named by Ben",
+        "Dev, named by Ben",
+        "Ana, an owner of Ben's family"
+      ],
+      "plaintext": "7061737362756e646c652068656c706572206c6973742076310062336536613964322d356338662d346531622d613464372d30663263366539623361353800000000000000000436663963326535622d386431612d346234662d393765302d3361366439663263356238310063316634623765302d336136642d346339662d386532622d35643861316334663765303900636c656f406578616d706c652e74657374006e616d656400009849965181cf8ce0575fcbd6c3451c63feefa74dea242fa5ef65325600739c37613064336636632d396532622d346335612d613866312d3462376530613364366339320064356138633166342d376530622d346433612d623663392d32663565386231643461373600646576406578616d706c652e74657374006e616d65640082c4cc20ef7e6a727a99e04e2d97d03889bbd23d2344fd5ac564ea666fa4c65f38623165346137642d306633632d346436622d623961322d3563386631623465376461330034643866356332612d366231652d346633612d396337642d32653562386131663063336400616e61406578616d706c652e746573740066616d696c7900374f888e2f5730b6a5ddca1fea0f58cc31884d054e0bf1651eb3f7c413e53534",
+      "iv": "cccdcecfd0d1d2d3d4d5d6d7d8d9dadb",
+      "sealed": "2.zM3Oz9DR0tPU1dbX2Nna2w==|aV/c9R+hI1LvLPCl7OvKx1fRhcKY1PclhapkTJzCXAtb6879El1pgmZxTDWEgZ1CiGlnUFJLEEzlja+w5Y564zNl2l80VYeItMciXjNN8m6bSSgPU725TN/7sYTV6Pyvb50OdCrG2Ouz2LZT4jDsJLnqXky1chsIpjKQiVrhjIQhAE/GpFJnPBySXtRS4iC1YCm44lwWWhK+dLUNbilIGEsiF5wr06UggXHDjZtguXxFGcib7YMVTanqj+aEkOiu/1T0R7BLYSoWb1qwXRIEc0PdyylfrG8GAAwgiWUksmH9TvXRcrrQG3guEek4pk3gdd4sXq/J10xNTjEFV5ieA4Ulu/Epab6DxDMf02GLs/LZH+cJsTjKhA+nPkexdlbRQB1s8faie+tDaxYsEs4IUZNZYdjNf96n2H7dOpH603chZFNYJD6rrfYTq+8VBWXQmxihKZ7tOCMgTEBcuSTuoJ7mb/N+CeNn6egygRcz/5fTCwTLPNEb7Sh+OrZetRzYff1p4hzuPUGmUpc72s2ABOwSmMsrhd/K9UJcZEpGL6Ptf+JTN1MfFoPUCiduNrGi9ue8pmPpFwXz9itLXH2QlGznaiQzF2crN80TxB13Z1g=|+B0qn4BYX6Grt2zrnZWexpGfTdchi/3WduxYyc6J0oA="
     }
   ],
   "listRefusals": [
@@ -880,31 +907,50 @@
       "name": "the list from before Dev stopped, under the same key, after seeing counter 4",
       "list": "Ben's list after confirming Cleo, Dev, and Ana",
       "remembered": 4,
+      "rememberedList": "Ben's list after Dev stopped helping",
       "refusedAt": "older"
     },
     {
       "name": "the list after Dev stopped, after seeing it",
       "list": "Ben's list after Dev stopped helping",
       "remembered": 4,
+      "rememberedList": "Ben's list after Dev stopped helping",
       "refusedAt": null
     },
     {
       "name": "the list after the key change, on a device that saw counter 3",
       "list": "Ben's list after his key change",
       "remembered": 3,
+      "rememberedList": "Ben's list after confirming Cleo, Dev, and Ana",
       "refusedAt": null
     },
     {
       "name": "the list after Dev stopped, after seeing the key change's",
       "list": "Ben's list after Dev stopped helping",
       "remembered": 5,
+      "rememberedList": "Ben's list after his key change",
       "refusedAt": "older"
     },
     {
       "name": "no list, after seeing counter 4",
       "list": null,
       "remembered": 4,
+      "rememberedList": "Ben's list after Dev stopped helping",
       "refusedAt": "no list"
+    },
+    {
+      "name": "the web vault's re-seal at the key change, after seeing counter 4",
+      "list": "Ben's list after Dev stopped, sealed again at his key change",
+      "remembered": 4,
+      "rememberedList": "Ben's list after Dev stopped helping",
+      "refusedAt": null
+    },
+    {
+      "name": "a list at counter 4 that names Dev again, after seeing counter 4 without him",
+      "list": "A list at counter 4 that names Dev again",
+      "remembered": 4,
+      "rememberedList": "Ben's list after Dev stopped helping",
+      "refusedAt": "other content"
     }
   ],
   "listEntryRefusals": [
@@ -1021,7 +1067,7 @@
   "alive": {
     "entry": "Cleo, named by Ben",
     "challenge": "cXJzdHV2d3h5ent8fX5/gIGCg4SFhoeIiYqLjI2Oj5A=",
-    "mac": "9vDUy/P61OwUTd3h7+FdKxnpkwEaxKC5mkwlLog05n4=",
+    "mac": "pRJGs/Jw4Qr9mycrI27vOkknz2Eq1j+f02LC8mvnQjc=",
     "refusals": [
       {
         "name": "for another challenge",
@@ -1081,11 +1127,11 @@
         "aad": "7265636f766572792068656c7065722068616c6600656e7472792036663963326535622d386431612d346234662d393765302d33613664396632633562383100757365722062336536613964322d356338662d346531622d613464372d306632633665396233613538",
         "sealed": "v2.4+Tl5ufo6err7O3u8OWWmd4PxmzOi2jrYYvJyoy7v60UNjyF7WY3zkwRhV87IN+jr0lGujw5X+N9Zeko4WQ7y2Po+F/et9wmsPPab8sTPaxeZx8hACozLCQOjag="
       },
-      "approvalKey": "d8fe9de9106e215868d826ccb2680a06bfbca2bad2a62cefef64107bb1588a3f",
+      "approvalKey": "f87de440901f1c455791238cc2004904d09ef124f792ea065811f878c908c919",
       "approvalKeySealed": {
         "nonce": "f3f4f5f6f7f8f9fafbfcfdfe",
         "aad": "7265636f766572792068656c70657220617070726f76616c206b657900656e7472792036663963326535622d386431612d346234662d393765302d33613664396632633562383100757365722062336536613964322d356338662d346531622d613464372d306632633665396233613538",
-        "sealed": "v2.8/T19vf4+fr7/P3+fY0KuUlhkh+TAXHU6Hwbd89QzdEpo7NUI1kH1YdP8I26u9+sQOKwVMa+LMrVNFuO"
+        "sealed": "v2.8/T19vf4+fr7/P3+XQ5zEMkQrwKsSHSUmBRYdaBynk8Ml3W9lCzv1v8fs6u9FwjUWnbLYeOakp0TgBUk"
       },
       "recoveryKey": "5ac84a710aede82776273fdc0bdc564d81f0bf5c2a08f2ce85da85360de63d6414c488a3fe4f6cdfb93c25338ad31484d170d23c0082f658adff0ef898e7b26a",
       "keyWrapIv": "b3b4b5b6b7b8b9babbbcbdbebfc0c1c2",
@@ -1161,11 +1207,11 @@
       "aad": "7265636f766572792068656c7065722068616c6600656e7472792036663963326535622d386431612d346234662d393765302d33613664396632633562383100757365722062336536613964322d356338662d346531622d613464372d306632633665396233613538",
       "sealed": "v2.5OXm5+jp6uvs7e7vb9zxLvmGhPe4Ov77wYwDk5Dzt24VuOQhQcJXWLQH2crYk2TmHKj9yVwg8lF06f846IuVk/qWdIjrv5MtYEf9DFrmPWjMi9L9zcnxr7BjaIE="
     },
-    "approvalKey": "224e20cd5d60c7377a91c1ba7c143b84deeb3256965d370cb42304324d61c802",
+    "approvalKey": "c025e039eee2e9e5e7a61c5aca58744ab0d88343ff90961a32d8900abac1ddd7",
     "approvalKeySealed": {
       "nonce": "f4f5f6f7f8f9fafbfcfdfeff",
       "aad": "7265636f766572792068656c70657220617070726f76616c206b657900656e7472792036663963326535622d386431612d346234662d393765302d33613664396632633562383100757365722062336536613964322d356338662d346531622d613464372d306632633665396233613538",
-      "sealed": "v2.9PX29/j5+vv8/f7/urjMtgpbG3V456widmHAPEuV/2sjjv6z39YVJzJBde5vfNRB8FQthjM82IxVUeHV"
+      "sealed": "v2.9PX29/j5+vv8/f7/WNMMQrnZNafl0HHCwC2P8iWmTn5KQ1+lWS2BH8XhYDtKr100QCFT3EF57WHiLg4u"
     },
     "recoveryKey": "569d10221b0db4b2d038e4bc38790b4019285ffa22046aae7b7be11ff0a61688a694a5f60af5266a1c95127a16e64dffb1cc769d18861f54599cb004d8042aa6",
     "keyWrapIv": "b4b5b6b7b8b9babbbcbdbebfc0c1c2c3",
@@ -2365,7 +2411,7 @@
       },
       {
         "name": "an approval MAC",
-        "value": "ACI446m1JCJ7IYiYieJYou+O5f98R/9E5wDYuwTdsXk=",
+        "value": "+O8rzWzgWwUkz/Y9p3z96ASMzdh6n/eIo0HCBGIONgE=",
         "valid": true
       },
       {

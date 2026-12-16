@@ -18,11 +18,12 @@ CREATE TABLE keykeeper_recovery_codes (
     created_at DATETIME NOT NULL
 );
 
--- The account's three waits, in whole hours from none to 90 days: the
--- recovery code's, a lost second step's, and a helper's. A wait that was
--- lowered stays as it was until the old wait has passed: the lowered value
--- and when it takes effect are kept beside it. No row: the defaults (3 days,
--- 7 days, 24 hours).
+-- The account's waits, in whole hours from none to 90 days: the recovery
+-- code's and a lost second step's, and the helper's, which is offered once
+-- helpers ship and kept at its default until then. A wait that was lowered
+-- stays as it was until the old wait has passed: the lowered value and when
+-- it takes effect are kept beside it. No row: the defaults (3 days, 7 days,
+-- 24 hours).
 CREATE TABLE keykeeper_recovery_settings (
     user_uuid                 TEXT     NOT NULL PRIMARY KEY REFERENCES users (uuid) ON DELETE CASCADE,
     code_hours                INTEGER  NOT NULL,
@@ -40,15 +41,17 @@ CREATE TABLE keykeeper_recovery_settings (
 -- its kind (code, second-step, helper, pin-reset, delete), its state (email,
 -- second-step, waiting, released, done, canceled, expired), the device that
 -- started it (none for a delete by link), so signing that device out cancels
--- it, and where from, the SHA-256 of the device's token and of its emailed
--- code, how many second steps were wrong (at most 5 a request), whether a
--- second step that counts was passed, when its wait started and ends, the
--- waits it took then, when it was approved, released, canceled, or finished
--- and by whom, the SHA-256 of its email's cancel link token, and for a reset
--- from a device that still unlocks the new master password's values (as the
--- server would save them: its own hash of the device's hash, never the
--- device's hash itself). Its state changes one at a time, under the row's
--- lock.
+-- it, with the SHA-256 of that device's refresh token then, so a reset from a
+-- device that still unlocks is saved only if that session is still alive,
+-- and where from; the SHA-256 of the device's token and of its emailed code;
+-- its second step (none on the account, not-counted, authenticator, or
+-- security-key) and how many were wrong (at most 5 a request); when its wait
+-- started and ends, and the waits it took then; when it was approved,
+-- released, canceled, or finished and by whom; the SHA-256 of its email's
+-- cancel link token; and for a reset from a device that still unlocks the
+-- new master password's values (as the server would save them: its own hash
+-- of the device's hash, never the device's hash itself). Its state changes
+-- one at a time, under the row's lock.
 CREATE TABLE keykeeper_recovery_requests (
     uuid                   TEXT     NOT NULL PRIMARY KEY,
     user_uuid              TEXT     NOT NULL REFERENCES users (uuid) ON DELETE CASCADE,
@@ -57,14 +60,15 @@ CREATE TABLE keykeeper_recovery_requests (
     device_uuid            TEXT,
     device_type            INTEGER,
     device_name            TEXT,
+    device_session_hash    TEXT,
     ip                     TEXT     NOT NULL,
     token_hash             TEXT,
     email_code_hash        TEXT,
     email_code_expires_at  DATETIME,
     email_code_sends       INTEGER  NOT NULL DEFAULT 0,
     email_code_tries       INTEGER  NOT NULL DEFAULT 0,
+    second_step            TEXT     NOT NULL,
     second_step_misses     INTEGER  NOT NULL DEFAULT 0,
-    second_step_passed     BOOLEAN  NOT NULL DEFAULT 0,
     created_at             DATETIME NOT NULL,
     started_at             DATETIME,
     ends_at                DATETIME,
@@ -84,13 +88,40 @@ CREATE INDEX keykeeper_recovery_requests_device ON keykeeper_recovery_requests (
 CREATE INDEX keykeeper_recovery_requests_cancel_token ON keykeeper_recovery_requests (cancel_token_hash);
 
 -- A recovery session: the SHA-256 of its opaque token, the released request
--- it finishes, and when it ends (15 minutes after it was given).
+-- it finishes, its challenge (32 random bytes, standard base64), which the
+-- device signs when it finishes, and when both end (15 minutes after it was
+-- given).
 CREATE TABLE keykeeper_recovery_sessions (
     token_hash   TEXT     NOT NULL PRIMARY KEY,
     request_uuid TEXT     NOT NULL REFERENCES keykeeper_recovery_requests (uuid) ON DELETE CASCADE,
+    challenge    TEXT     NOT NULL,
     expires_at   DATETIME NOT NULL
 );
 CREATE INDEX keykeeper_recovery_sessions_request ON keykeeper_recovery_sessions (request_uuid);
+
+-- A challenge for the user key's signing key, outside a recovery session:
+-- registering the key, or a reset from a device that still unlocks. 32
+-- random bytes (standard base64), for one account, the device that asked,
+-- and one purpose (register, without-current), used once, good for 5
+-- minutes.
+CREATE TABLE keykeeper_recovery_challenges (
+    challenge   TEXT     NOT NULL PRIMARY KEY,
+    user_uuid   TEXT     NOT NULL REFERENCES users (uuid) ON DELETE CASCADE,
+    device_uuid TEXT     NOT NULL,
+    purpose     TEXT     NOT NULL,
+    expires_at  DATETIME NOT NULL
+);
+CREATE INDEX keykeeper_recovery_challenges_user ON keykeeper_recovery_challenges (user_uuid);
+CREATE INDEX keykeeper_recovery_challenges_expires ON keykeeper_recovery_challenges (expires_at);
+
+-- Wrong second steps on the recovery grants, per account and day (UTC,
+-- YYYY-MM-DD): at most 10 a day.
+CREATE TABLE keykeeper_recovery_attempts (
+    user_uuid          TEXT    NOT NULL REFERENCES users (uuid) ON DELETE CASCADE,
+    day                TEXT    NOT NULL,
+    second_step_misses INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_uuid, day)
+);
 
 -- Each sign-in that got a session: when, the device, how (password, sso,
 -- device, api-key, recovery), and the address. Kept 90 days. No place is
@@ -121,15 +152,12 @@ CREATE INDEX keykeeper_not_me_tokens_user ON keykeeper_not_me_tokens (user_uuid)
 -- One row per account, beside upstream's users row so its saves don't change:
 -- the user key's signing public key (P-384, uncompressed, standard base64),
 -- whether the next unlock must set a new master password, when the second
--- step last worked, whether the server sent email when the account last used
--- it, and how many second steps on recovery grants were wrong since when (at
--- most 10 a day). The helper list's column comes with the helpers.
+-- step last worked, and whether the server sent email when the account last
+-- used it. The helper list's column comes with the helpers.
 CREATE TABLE keykeeper_account_recovery (
     user_uuid             TEXT     NOT NULL PRIMARY KEY REFERENCES users (uuid) ON DELETE CASCADE,
     signing_key           TEXT,
     must_change_password  BOOLEAN  NOT NULL DEFAULT 0,
     second_step_worked_at DATETIME,
-    server_sent_email     BOOLEAN,
-    second_step_misses    INTEGER  NOT NULL DEFAULT 0,
-    second_step_misses_since DATETIME
+    server_sent_email     BOOLEAN
 );
