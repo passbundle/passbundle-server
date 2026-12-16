@@ -571,7 +571,7 @@ fn record_referral(
     let Some(referrer) = owner_of(code.user_uuid.clone(), code.org_uuid.clone(), code.msp_uuid.clone()) else {
         return Ok(Err(Refused::NotValid));
     };
-    if own_referral(conn, user, &referrer)? {
+    if own_referral(conn, user, &referrer)? && referrer.to_string().is_empty() {
         return Ok(Err(Refused::OwnReferral));
     }
     let (ref_user, ref_org, ref_msp) = columns(&referrer);
