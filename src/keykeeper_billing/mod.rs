@@ -115,12 +115,15 @@ pub trait Provider {
     /// Call 1: a page on the provider's site to pay for `plan`, or for a pool to
     /// put a card on file, for `whose` plan, as `customer` when the provider
     /// already has one for it. `back` is where the provider sends them after.
+    /// `locked` is the provider's price `whose` is locked to for `plan`, if
+    /// any, which a page to pay uses in place of the current one.
     async fn pay_page(
         &self,
         whose: &PlanOwner,
         plan: PlanName,
         customer: Option<&str>,
         back: &str,
+        locked: Option<&str>,
     ) -> Result<PayPage, Unreachable>;
 
     /// Call 2: a page on the provider's site to manage what `customer` pays for.
@@ -192,10 +195,11 @@ impl Provider for Adapter {
         plan: PlanName,
         customer: Option<&str>,
         back: &str,
+        locked: Option<&str>,
     ) -> Result<PayPage, Unreachable> {
         match self {
-            Self::Standin(p) => p.pay_page(whose, plan, customer, back).await,
-            Self::Stripe(p) => p.pay_page(whose, plan, customer, back).await,
+            Self::Standin(p) => p.pay_page(whose, plan, customer, back, locked).await,
+            Self::Stripe(p) => p.pay_page(whose, plan, customer, back, locked).await,
         }
     }
 
@@ -273,6 +277,20 @@ pub fn billing() -> Option<&'static Billing> {
 /// and BILLING_PROVIDER are both set and BILLING_INVOICE_SCHEDULE isn't blank.
 pub fn by_the_day() -> Option<(&'static Billing, &'static ByTheDay)> {
     billing().and_then(|billing| billing.by_the_day.as_ref().map(|prices| (billing, prices)))
+}
+
+/// The seat prices billing by the day charges for `plan` now, as the setting
+/// writes them: what a price lock on such a plan keeps (DESIGN.md, "Perks,
+/// referral codes and the price lock"). None for a plan paid a period at a
+/// time, and where billing by the day is off.
+pub fn seat_prices_text(plan: PlanName) -> Option<String> {
+    let setting = match plan {
+        PlanName::Msp => invoices::MSP_PRICES,
+        PlanName::Business => invoices::BUSINESS_PRICES,
+        PlanName::Premium | PlanName::Families => return None,
+    };
+    by_the_day()?;
+    crate::util::get_env_str_value(setting).filter(|text| !text.trim().is_empty())
 }
 
 /// Whether people can be sent to a provider's pages: plans are enforced and
@@ -468,6 +486,10 @@ async fn look_held(billing: &Billing, whose: &PlanOwner, customer: &str, conn: &
     if let Err(e) = BillingEvent::answered(billing.name, customer, asked_at, conn).await {
         warn!("Couldn't note that the webhooks about the plan of {whose} were answered: {e:#?}");
     }
+    // Keykeeper: a period paid, for the referral report, and on the first
+    // paid day the price lock (DESIGN.md, "Perks, referral codes and the
+    // price lock").
+    crate::db::models::after_provider_answer(whose, billing.name, answer.as_ref(), now, conn).await;
     if changed {
         info!("The payment provider's answer changed the plan of {whose}.");
         let nt: Notify<'_> = (&*WS_USERS).into();
@@ -684,9 +706,12 @@ pub async fn pay_page(
     if !billing.provider().takes(plan) {
         err!(not_yet(plan))
     }
+    // Keykeeper: a locked price is the one they pay again (DESIGN.md, "Perks,
+    // referral codes and the price lock").
+    let locked = crate::db::models::locked_price(whose, plan, conn).await;
     let _one = ONE_AT_A_TIME.lock().await;
     let known = BillingCustomer::of(billing.name, whose, conn).await?;
-    let Ok(page) = billing.provider().pay_page(whose, plan, known.as_deref(), back).await else {
+    let Ok(page) = billing.provider().pay_page(whose, plan, known.as_deref(), back, locked.as_deref()).await else {
         err!(PROVIDER_UNREACHABLE)
     };
     if !plain_id(&page.customer) || !web_page(&page.url) {
@@ -1186,6 +1211,7 @@ mod tests {
             covered_by: covered.then(|| ("northwind".to_owned().into(), "Northwind IT".to_owned())),
             may_manage,
             through_organization: false,
+            perks: Default::default(),
         }
         .to_json(&terms)
     }

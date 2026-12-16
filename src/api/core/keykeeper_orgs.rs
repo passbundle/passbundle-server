@@ -115,6 +115,12 @@ async fn create_organization(headers: Headers, data: Json<CreateOrgData>, conn: 
         // Remembered, with no install command and no collection for people
         // who join: the family invite link names its own.
         OrgSetup::new(org.uuid.clone(), Some(FAMILY_PRESET.to_owned()), None, false)?.insert(&conn).await?;
+        // Keykeeper: a Families perk of theirs that covers no family yet
+        // covers this one (DESIGN.md, "Perks, referral codes and the price
+        // lock").
+        if crate::db::models::family_made(&headers.user.uuid, &org.uuid, &conn).await {
+            info!("A Families perk covers a family just made.");
+        }
     }
     Ok(Json(org.to_json()))
 }

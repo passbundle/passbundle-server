@@ -32,7 +32,10 @@ use crate::{
     util::format_date,
 };
 
-use super::{MembershipStatus, MembershipType, MspId, MspRole, OrganizationId, UserId};
+use super::{
+    MembershipStatus, MembershipType, MspId, MspRole, OrganizationId, UserId,
+    keykeeper_perks::{PerksNow, perk_overlay, perks_now},
+};
 
 /// Whose plan it is.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -480,6 +483,9 @@ pub struct PlanNow {
     /// A person only: Premium's features come through an organization or an
     /// MSP, whatever their own plan says.
     pub through_organization: bool,
+    /// Keykeeper: what its perks add (`keykeeper_perks::apply_perks`): a
+    /// free-for-life perk read before the row, and a price lock.
+    pub perks: PerksNow,
 }
 
 impl PlanNow {
@@ -494,7 +500,10 @@ impl PlanNow {
     /// paid for through its MSP. The sync's `canPay` and every payment route
     /// ask here, and nowhere else decides it.
     pub fn can_pay(&self, terms: &Terms) -> bool {
-        terms.payments && self.may_manage && self.covered_by.is_none()
+        // Keykeeper: nothing to pay while a free-for-life perk is what
+        // makes it paid (DESIGN.md, "Perks, referral codes and the price
+        // lock").
+        terms.payments && self.may_manage && self.covered_by.is_none() && !self.perks.free_for_life
     }
 
     /// An organization on Families: six people, and no company features.
@@ -577,15 +586,21 @@ fn applying_row(
     at: NaiveDateTime,
     terms: &Terms,
 ) -> Query<Option<Plan>> {
+    let owner = whose;
     let whose = match covered_by {
         Some(msp) => &PlanOwner::Msp(msp.clone()),
         None => whose,
     };
-    match find_row(conn, whose)? {
-        Some(row) => Ok(Some(row)),
-        None if terms.starts_trials => super::keykeeper_plan_clock::start_trial(conn, whose, at, terms.trial_days),
-        None => Ok(None),
-    }
+    let row = match find_row(conn, whose)? {
+        Some(row) => Some(row),
+        None if terms.starts_trials => super::keykeeper_plan_clock::start_trial(conn, whose, at, terms.trial_days)?,
+        None => None,
+    };
+    // Keykeeper: a free-for-life perk counts as paid with no provider, so
+    // it's read before the row a provider or the owner wrote, wherever a
+    // plan is worked out (DESIGN.md, "Perks, referral codes and the price
+    // lock"). A client its MSP's pool covers keeps the pool's plan.
+    perk_overlay(conn, owner, covered_by.is_some(), row, at, terms.grace_days)
 }
 
 /// The MSP whose pool covers an organization now, and the MSP's name: the
@@ -698,6 +713,9 @@ fn plan_now(
         _ => None,
     };
     let row = applying_row(conn, whose, covered_by.as_ref().map(|(msp, _)| msp), at, terms)?;
+    // Keykeeper: what its perks add: a free-for-life perk it's paid by, and a
+    // price lock (DESIGN.md, "Perks, referral codes and the price lock").
+    let perks = perks_now(conn, whose, row.as_ref(), at, terms.grace_days)?;
     let state = row.as_ref().map(|row| row.state_at(at, terms.grace_days));
     let gives = match (row.as_ref().and_then(Plan::name), whose) {
         (Some(name), PlanOwner::Organization(org)) => {
@@ -720,6 +738,7 @@ fn plan_now(
         covered_by,
         may_manage,
         through_organization: false,
+        perks,
     })
 }
 
@@ -820,7 +839,7 @@ impl PlanNow {
             state => state,
         };
         let row = self.row.as_ref().filter(|_| self.may_manage);
-        json!({
+        let mut json = json!({
             "enforced": true,
             "plan": plan,
             "state": state.map(PlanState::as_str),
@@ -834,7 +853,19 @@ impl PlanNow {
             "coveredBy": self.covered_by.as_ref().map(|(id, name)| json!({ "id": id, "name": name })),
             "canManage": self.may_manage,
             "canPay": self.can_pay(terms),
-        })
+        });
+        // Keykeeper: a perk and a price lock, for whoever manages the plan,
+        // and only where there's one (DESIGN.md, "Perks, referral codes and
+        // the price lock").
+        if self.may_manage {
+            if let Some(perk) = &self.perks.perk {
+                json["perk"] = perk.clone();
+            }
+            if let Some(lock) = &self.perks.price_lock {
+                json["priceLock"] = lock.clone();
+            }
+        }
+        json
     }
 }
 
@@ -2443,6 +2474,7 @@ mod tests {
             covered_by: None,
             may_manage,
             through_organization: false,
+            perks: PerksNow::default(),
         }
     }
 

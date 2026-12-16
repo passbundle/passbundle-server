@@ -608,6 +608,9 @@ async fn get_msp(msp_id: MspId, headers: Headers, conn: DbConn) -> JsonResult {
             "provisioning": crate::db::models::ScimToken::find(&org.uuid, &conn).await.map(|t| json!({
                 "lastUsedAt": t.last_used_at.as_ref().map(crate::util::format_date),
             })),
+            // Keykeeper: its perk, if it has one (DESIGN.md, "Perks, referral
+            // codes and the price lock").
+            "perk": crate::db::models::perk_shown_for_client(&org.uuid, &conn).await,
         }));
     }
 

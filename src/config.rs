@@ -700,6 +700,8 @@ make_config! {
         plan_grace_days:        i64,    true,   def,    14;
         /// Trial (days) |> PassBundle: how many days a new organization, a new MSP's pool, and a client that leaves its MSP have before anything has to be paid. Nothing is asked for and nothing is billed during them. Only where plans are enforced.
         plan_trial_days:        i64,    true,   def,    30;
+        /// First year's last day |> PassBundle: the price lock's first year (DESIGN.md, "Perks, referral codes and the price lock"): anyone whose first paid day, or the trial that led to it, is on or before this day (UTC, written 2027-12-31) keeps their price for life. The site's offers.firstYearEnds says the same day in words.
+        plan_first_year_ends:   String, true,   def,    "2027-12-31".to_owned();
         /// Premium storage (GB) |> PassBundle: the attachments a Premium plan gives a person, in GB. Only where plans are enforced.
         plan_premium_storage_gb: i64,   true,   def,    5;
         /// Families plan people |> PassBundle: how many people a Families plan covers. Only where plans are enforced.
@@ -1621,6 +1623,10 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
     if !cfg.plan_reminders_schedule.is_empty() && cfg.plan_reminders_schedule.parse::<Schedule>().is_err() {
         err!("`PLAN_REMINDERS_SCHEDULE` is not a valid cron expression")
     }
+    // Keykeeper: the price lock's first year (DESIGN.md, "Perks, referral codes and the price lock").
+    if chrono::NaiveDate::parse_from_str(cfg.plan_first_year_ends.trim(), "%Y-%m-%d").is_err() {
+        err!("`PLAN_FIRST_YEAR_ENDS` is a day written like 2027-12-31")
+    }
     if cfg.plan_families_people < 1 {
         err!("`PLAN_FAMILIES_PEOPLE` must be at least 1")
     }
@@ -2337,6 +2343,7 @@ where
     reg!("admin/users");
     reg!("admin/organizations");
     reg!("admin/sites");
+    reg!("admin/perks");
     reg!("admin/diagnostics");
 
     reg!("404");

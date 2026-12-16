@@ -834,3 +834,87 @@ table! {
         cancelled_at -> Nullable<Timestamp>,
     }
 }
+
+// Perks, perk codes, referral codes, and the price lock (keykeeper_perks).
+table! {
+    perk_codes (uuid) {
+        uuid -> Text,
+        code -> Text,
+        perk -> Text,
+        use_limit -> Integer,
+        uses -> Integer,
+        enabled -> Bool,
+        note -> Nullable<Text>,
+        created_at -> Timestamp,
+        updated_at -> Timestamp,
+    }
+}
+
+table! {
+    perks (uuid) {
+        uuid -> Text,
+        user_uuid -> Nullable<Text>,
+        org_uuid -> Nullable<Text>,
+        msp_uuid -> Nullable<Text>,
+        covers_org -> Nullable<Text>,
+        perk -> Text,
+        source -> Text,
+        code_uuid -> Nullable<Text>,
+        code -> Nullable<Text>,
+        note -> Nullable<Text>,
+        granted_at -> Timestamp,
+        ends_at -> Nullable<Timestamp>,
+        locked_plan -> Nullable<Text>,
+        locked_price -> Nullable<Text>,
+        locked_amount_cents -> Nullable<BigInt>,
+        locked_currency -> Nullable<Text>,
+        locked_interval -> Nullable<Text>,
+        locked_at -> Nullable<Timestamp>,
+    }
+}
+
+table! {
+    referral_codes (code) {
+        code -> Text,
+        user_uuid -> Nullable<Text>,
+        org_uuid -> Nullable<Text>,
+        msp_uuid -> Nullable<Text>,
+        created_at -> Timestamp,
+    }
+}
+
+table! {
+    referrals (user_uuid) {
+        user_uuid -> Text,
+        ref_user -> Nullable<Text>,
+        ref_org -> Nullable<Text>,
+        ref_msp -> Nullable<Text>,
+        code -> Text,
+        share_percent -> Integer,
+        created_at -> Timestamp,
+    }
+}
+
+table! {
+    referral_rates (uuid) {
+        uuid -> Text,
+        share_percent -> Integer,
+        set_at -> Timestamp,
+    }
+}
+
+table! {
+    plan_payments (uuid) {
+        uuid -> Text,
+        user_uuid -> Nullable<Text>,
+        org_uuid -> Nullable<Text>,
+        msp_uuid -> Nullable<Text>,
+        plan -> Text,
+        provider -> Text,
+        subscription -> Text,
+        period_start -> Timestamp,
+        amount_cents -> BigInt,
+        currency -> Text,
+        recorded_at -> Timestamp,
+    }
+}
