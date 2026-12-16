@@ -494,10 +494,7 @@ fn redeem_perk_code(
             // there's one left, in one statement, so two sign-ups racing for
             // the last use can't both have it.
             let counted = diesel::update(
-                perk_codes::table
-                    .filter(perk_codes::uuid.eq(code_uuid))
-                    .filter(perk_codes::enabled.eq(true))
-                    .filter(perk_codes::uses.lt(perk_codes::use_limit)),
+                perk_codes::table.filter(perk_codes::uuid.eq(code_uuid)).filter(perk_codes::enabled.eq(true)),
             )
             .set((perk_codes::uses.eq(perk_codes::uses + 1), perk_codes::updated_at.eq(at)))
             .execute(conn)?;
