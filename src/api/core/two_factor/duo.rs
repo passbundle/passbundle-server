@@ -6,7 +6,7 @@ use crate::{
         ApiResult, EmptyResult, JsonResult, PasswordOrOtpData,
         core::keykeeper_two_step::{SetupHeaders, finish_setup},
         core::log_user_event,
-        core::two_factor::{VerificationTokenData, generate_recover_code},
+        core::two_factor::{VerificationTokenData, generate_recover_code, show_recovery_code},
     },
     auth::{Headers, two_factor, two_factor::DuoData},
     crypto,
@@ -145,7 +145,7 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: SetupHeaders, conn: Db
     let twofactor = TwoFactor::new(user.uuid.clone(), type_, data_str);
     twofactor.save(&conn).await?;
 
-    generate_recover_code(&mut user, &conn).await;
+    let made = generate_recover_code(&mut user, &conn).await;
 
     log_user_event(EventType::UserUpdated2fa, &user.uuid, headers.device_type, &headers.ip.ip, &conn).await;
 
@@ -157,6 +157,8 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: SetupHeaders, conn: Db
             "clientId": data.ik,
         }),
     });
+    // Keykeeper: the two-step recovery code, if this made it (shown once).
+    show_recovery_code(&mut answer, made);
     // Keykeeper: a setup session ends here.
     finish_setup(headers.session.as_ref(), &mut user, &mut answer, &conn).await?;
     watch.settle(&conn).await?;

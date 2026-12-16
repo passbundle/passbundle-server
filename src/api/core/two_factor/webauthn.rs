@@ -21,7 +21,7 @@ use crate::{
         core::{
             keykeeper_two_step::{self, SetupHeaders, finish_setup},
             log_user_event,
-            two_factor::{VerificationTokenData, generate_recover_code},
+            two_factor::{VerificationTokenData, generate_recover_code, show_recovery_code},
         },
     },
     auth::{Headers, two_factor},
@@ -309,7 +309,7 @@ async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: SetupHeaders
     TwoFactor::new(user.uuid.clone(), TwoFactorType::Webauthn, serde_json::to_string(&registrations)?)
         .save(&conn)
         .await?;
-    generate_recover_code(&mut user, &conn).await;
+    let made = generate_recover_code(&mut user, &conn).await;
 
     log_user_event(EventType::UserUpdated2fa, &user.uuid, headers.device_type, &headers.ip.ip, &conn).await;
 
@@ -319,6 +319,8 @@ async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: SetupHeaders
             "keys": registrations.iter().map(WebauthnRegistration::to_json).collect::<Vec<Value>>(),
         }),
     });
+    // Keykeeper: the two-step recovery code, if this made it (shown once).
+    show_recovery_code(&mut answer, made);
     // Keykeeper: a setup session ends here.
     finish_setup(headers.session.as_ref(), &mut user, &mut answer, &conn).await?;
     Ok(Json(answer))
