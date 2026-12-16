@@ -2,14 +2,15 @@
 // own organization's). The database keeps a token's SHA-256, to find it by,
 // as it keeps SCIM and script tokens, and never the token itself. Admins see
 // the install command again whenever they open it, so the token is also kept
-// sealed with AES-256-GCM under a key derived from the server's private RSA
-// key, over a label of its own (as event streaming and single sign-on derive
-// theirs), and bound to its organization: a copy of the database alone, such
-// as a backup kept at another company, reveals no token. If the RSA key
-// changes, the token still works, but admins make a new command to see one.
-// Test vectors: docs/vectors/server-derived-keys-v1.json in the meta repo (a
-// copy is in vectors/ here), made with Node's crypto alone.
-// See DESIGN.md, "Onboarding through the RMM".
+// sealed with AES-256-GCM under a key derived from the server's secret, over
+// a label of its own (as event streaming and single sign-on derive theirs),
+// and bound to its organization: a copy of the database alone, such as a
+// backup kept at another company, reveals no token. A token sealed before
+// December 2026 ("v1.", under a key from the RSA key), or under another
+// server secret, still works, but admins make a new command to see one.
+// Test vectors: docs/vectors/server-secrets-v2.json in the meta repo (a copy
+// is in src/vectors here), made with Node's crypto alone.
+// See DESIGN.md, "Onboarding through the RMM", "The server's secret".
 
 use std::sync::OnceLock;
 
@@ -28,13 +29,13 @@ use crate::{
 
 use super::OrganizationId;
 
-const LABEL: &[u8] = b"passbundle install command tokens v1";
+const LABEL: &[u8] = b"passbundle install command tokens v2";
 static KEY: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
 
 /// Derives and keeps the key. Called once at startup, by auth::initialize_keys.
-pub fn init_install_token_key(rsa_private_der: &[u8]) {
+pub fn init_install_token_key(server_secret: &[u8]) {
     // A second call (tests) keeps the first key.
-    drop(KEY.set(secrets::derive_key_for(LABEL, rsa_private_der)));
+    drop(KEY.set(secrets::derive_key_for(LABEL, server_secret)));
 }
 
 /// The base64 SHA-256 of a token, as the server keeps it. A token is 256
@@ -80,7 +81,8 @@ impl StoredToken {
 }
 
 /// The token a sealed one holds, for the install command admins see, or
-/// None when it can't be opened (the server's RSA key changed).
+/// None when it can't be opened (sealed before December 2026, or under
+/// another server secret).
 pub fn open_install_token(org: &OrganizationId, sealed: &str) -> Option<String> {
     secrets::open_aad_with(KEY.get()?, &aad(org.as_ref()), sealed).map(|t| t.as_str().to_owned())
 }
@@ -143,15 +145,19 @@ pub async fn upgrade_install_tokens(conn: &DbConn) -> crate::api::EmptyResult {
 mod tests {
     use super::*;
 
-    /// docs/vectors/server-derived-keys-v1.json, made with Node's crypto.
+    /// docs/vectors/server-secrets-v2.json, made with Node's crypto: the key
+    /// from the server's secret over this label, each token sealed byte for
+    /// byte, hashed, and opened, and nothing opening as another
+    /// organization's or as the vectors' refusals.
     #[test]
     fn the_test_vectors_hold() {
-        let v: serde_json::Value = serde_json::from_str(include_str!("vectors/server-derived-keys-v1.json")).unwrap();
-        let der = data_encoding::BASE64.decode(v["rsaPkcs1Der"].as_str().unwrap().as_bytes()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../vectors/server-secrets-v2.json")).unwrap();
+        let secret = data_encoding::BASE64.decode(v["secret"].as_str().unwrap().as_bytes()).unwrap();
+        let k = &v["keys"]["installTokens"];
+        assert_eq!(k["label"].as_str().unwrap().as_bytes(), LABEL);
+        let key = secrets::derive_key_for(LABEL, &secret);
+        assert_eq!(data_encoding::HEXLOWER.encode(key.as_ref()), k["key"].as_str().unwrap());
         let t = &v["installTokens"];
-        assert_eq!(t["label"].as_str().unwrap().as_bytes(), LABEL);
-        let key = secrets::derive_key_for(LABEL, &der);
-        assert_eq!(data_encoding::HEXLOWER.encode(key.as_ref()), t["key"].as_str().unwrap());
         for case in t["cases"].as_array().unwrap() {
             let s = |k: &str| case[k].as_str().unwrap().to_owned();
             assert_eq!(aad(&s("organization")), s("aad").into_bytes());
@@ -168,6 +174,13 @@ mod tests {
         for other in t["wrongOrganizations"].as_array().unwrap() {
             let sealed = first["sealed"].as_str().unwrap();
             assert!(secrets::open_aad_with(&key, &aad(other.as_str().unwrap()), sealed).is_none());
+        }
+        // The "v1." prefix, no prefix, a changed byte.
+        let org = first["organization"].as_str().unwrap();
+        let refused = t["refused"].as_array().unwrap();
+        assert_eq!(refused.len(), 3);
+        for r in refused {
+            assert!(secrets::open_aad_with(&key, &aad(org), r["sealed"].as_str().unwrap()).is_none(), "{}", r["why"]);
         }
     }
 
