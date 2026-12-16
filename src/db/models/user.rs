@@ -220,7 +220,7 @@ impl User {
         else {
             return false;
         };
-        crypto::ct_eq(Self::two_step_recovery_hash(&canonical), kept)
+        crypto::ct_eq(canonical, kept)
     }
 
     pub fn check_valid_api_key(&self, key: &str) -> bool {
