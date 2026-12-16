@@ -61,6 +61,7 @@ mod keykeeper_hybrid;
 mod keykeeper_location;
 mod keykeeper_origins;
 mod keykeeper_push;
+mod keykeeper_server_secret;
 mod keykeeper_streaming;
 mod mail;
 mod ratelimit;
@@ -89,7 +90,8 @@ async fn main() -> Result<(), Error> {
 
     check_data_folder().await;
     auth::initialize_keys().await.unwrap_or_else(|e| {
-        error!("Error creating private key '{}'\n{e:?}\nExiting Vaultwarden!", CONFIG.private_rsa_key());
+        // Keykeeper: the RSA key or the server's secret (keykeeper_server_secret), whose error names its file.
+        error!("Error loading the server's keys ('{}')\n{e:?}\nExiting Vaultwarden!", CONFIG.private_rsa_key());
         exit(1);
     });
     check_web_vault();

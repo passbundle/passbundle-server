@@ -2,55 +2,52 @@
 // often put their token in it, as Azure Logic Apps and Sumo Logic do), its
 // signing secret, an extra header's value, and a Sentinel app's client secret
 // are sent or used by the server, so they can't be hashed. They're encrypted
-// with AES-256-GCM under a key derived from the server's private RSA key, the
-// way upstream derives its pre-login key, but from the key's DER encoding,
-// so rewriting rsa_key.pem in another PEM form keeps the same key. The key
-// lives with the RSA key (in the data folder or its bucket), never in the
-// database, so a copy of the database, such as a backup kept at another
-// company, doesn't reveal them. Each ciphertext is bound to its destination's
-// id, owner, and kind, so it can't be moved to another destination. If the
-// RSA key changes, the secrets can't be read and the destination pauses
-// until someone enters them again. Plaintexts are wiped from memory when
+// with AES-256-GCM under a key derived from the server's secret
+// (keykeeper_server_secret: HKDF-SHA256 over a label of this feature's own),
+// which lives beside the RSA key (in the data folder or its bucket), never in
+// the database, so a copy of the database, such as a backup kept at another
+// company, doesn't reveal them. Each ciphertext is "v2." and the base64 of a
+// nonce, the ciphertext, and its tag, bound to its destination's id, owner,
+// and kind, so it can't be moved to another destination. A "v1." one, sealed
+// under a key from the RSA key before December 2026, is refused by its
+// prefix, as is anything under another secret: the destination pauses until
+// someone enters its secrets again. Plaintexts are wiped from memory when
 // they're dropped, as far as this code holds them (best effort: see DESIGN).
-// Test vectors: docs/vectors/event-streaming-secrets-v1.json in the meta repo
-// (a copy is in vectors/ here), made with Node's crypto alone.
-// See DESIGN.md, "Sending events to security tools".
+// Test vectors: docs/vectors/server-secrets-v2.json in the meta repo (a copy
+// is in src/vectors here), made with Node's crypto alone.
+// See DESIGN.md, "Sending events to security tools", "The server's secret".
 
 use std::sync::OnceLock;
 
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
-    hmac,
     rand::{SecureRandom, SystemRandom},
 };
 use zeroize::{Zeroize, Zeroizing};
 
 static KEY: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
 
-const PREFIX: &str = "v1.";
-const LABEL: &[u8] = b"passbundle event streaming secrets v1";
+const PREFIX: &str = "v2.";
+const LABEL: &[u8] = b"passbundle event streaming secrets v2";
 
-/// The key for the secrets: HMAC-SHA256 keyed with the server's private
-/// RSA key, DER-encoded (PKCS#1), over a fixed label.
-pub fn derive_key(rsa_private_der: &[u8]) -> Zeroizing<[u8; 32]> {
-    derive_key_for(LABEL, rsa_private_der)
+/// The key for the secrets: HKDF-SHA256 of the server's secret over this
+/// feature's label (keykeeper_server_secret).
+pub fn derive_key(server_secret: &[u8]) -> Zeroizing<[u8; 32]> {
+    derive_key_for(LABEL, server_secret)
 }
 
 /// `derive_key` over another feature's label. Each feature that keeps its
 /// secrets with this module has a label of its own, so a key of its own, and
 /// what one seals can't be opened as another's: single sign-on's client
-/// secrets (keykeeper_sso::secret) use it.
-pub fn derive_key_for(label: &[u8], rsa_private_der: &[u8]) -> Zeroizing<[u8; 32]> {
-    let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, rsa_private_der), label);
-    let mut key = Zeroizing::new([0u8; 32]);
-    key.copy_from_slice(tag.as_ref());
-    key
+/// secrets (keykeeper_sso::secret) and install command tokens use it.
+pub fn derive_key_for(label: &[u8], server_secret: &[u8]) -> Zeroizing<[u8; 32]> {
+    crate::keykeeper_server_secret::derive(server_secret, label)
 }
 
 /// Derives and keeps the key. Called once at startup, by auth::initialize_keys.
-pub fn init(rsa_private_der: &[u8]) {
+pub fn init(server_secret: &[u8]) {
     // A second call (tests) keeps the first key.
-    drop(KEY.set(derive_key(rsa_private_der)));
+    drop(KEY.set(derive_key(server_secret)));
 }
 
 /// What a ciphertext is bound to: the destination, whose it is (an
@@ -83,7 +80,7 @@ pub fn seal(binding: &Binding<'_>, plaintext: &str) -> Result<String, String> {
     seal_with(server_key()?, nonce, binding, plaintext)
 }
 
-/// `seal` with a given key and nonce: "v1." and base64 of the nonce, the
+/// `seal` with a given key and nonce: "v2." and base64 of the nonce, the
 /// ciphertext, and the tag. The nonce must never repeat under one key; only
 /// `seal` (random nonces) and the test vectors call this.
 pub fn seal_with(
@@ -151,29 +148,34 @@ pub fn random<const N: usize>() -> [u8; N] {
 mod tests {
     use super::*;
 
-    /// docs/vectors/event-streaming-secrets-v1.json, made with Node's crypto.
+    fn vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!("../vectors/server-secrets-v2.json")).unwrap()
+    }
+
+    fn binding_of(b: &serde_json::Value) -> Binding<'_> {
+        Binding {
+            id: b["id"].as_str().unwrap(),
+            owner: b["owner"].as_str().unwrap(),
+            kind: b["kind"].as_str().unwrap(),
+        }
+    }
+
+    /// docs/vectors/server-secrets-v2.json, made with Node's crypto: the key
+    /// from the server's secret over this label, each case sealed byte for
+    /// byte and opened, and nothing opening for another binding or as the
+    /// vectors' refusals: the "v1." prefix, no prefix, a changed byte.
     #[test]
     fn the_test_vectors_hold() {
-        let v: serde_json::Value =
-            serde_json::from_str(include_str!("vectors/event-streaming-secrets-v1.json")).unwrap();
-        let s = |key: &str| v[key].as_str().unwrap().to_owned();
-        assert_eq!(s("label").as_bytes(), LABEL);
-        // The DER openssl writes for either PEM form of the key, as the server
-        // does at startup, and the key derived from it.
-        for pem in [s("rsaPkcs1Pem"), s("rsaPkcs8Pem")] {
-            let der = openssl::rsa::Rsa::private_key_from_pem(pem.as_bytes()).unwrap().private_key_to_der().unwrap();
-            assert_eq!(data_encoding::BASE64.encode(&der), s("rsaPkcs1Der"));
-            assert_eq!(data_encoding::HEXLOWER.encode(derive_key(&der).as_ref()), s("key"));
-        }
-        let key: [u8; 32] = data_encoding::HEXLOWER.decode(s("key").as_bytes()).unwrap().try_into().unwrap();
-        let cases = v["cases"].as_array().unwrap();
+        let v = vectors();
+        let secret = data_encoding::BASE64.decode(v["secret"].as_str().unwrap().as_bytes()).unwrap();
+        let k = &v["keys"]["eventStreaming"];
+        assert_eq!(k["label"].as_str().unwrap().as_bytes(), LABEL);
+        let key = derive_key(&secret);
+        assert_eq!(data_encoding::HEXLOWER.encode(key.as_ref()), k["key"].as_str().unwrap());
+        let e = &v["eventStreaming"];
+        let cases = e["cases"].as_array().unwrap();
         for case in cases {
-            let b = &case["binding"];
-            let binding = Binding {
-                id: b["id"].as_str().unwrap(),
-                owner: b["owner"].as_str().unwrap(),
-                kind: b["kind"].as_str().unwrap(),
-            };
+            let binding = binding_of(&case["binding"]);
             assert_eq!(binding.aad(), case["aad"].as_str().unwrap().as_bytes());
             let nonce: [u8; NONCE_LEN] =
                 data_encoding::HEXLOWER.decode(case["nonce"].as_str().unwrap().as_bytes()).unwrap().try_into().unwrap();
@@ -183,14 +185,32 @@ mod tests {
             assert_eq!(open_with(&key, &binding, &sealed).unwrap().as_str(), plaintext);
         }
         let first = &cases[0];
-        for wrong in v["wrongBindings"].as_array().unwrap() {
-            let binding = Binding {
-                id: wrong["id"].as_str().unwrap(),
-                owner: wrong["owner"].as_str().unwrap(),
-                kind: wrong["kind"].as_str().unwrap(),
-            };
-            assert!(open_with(&key, &binding, first["sealed"].as_str().unwrap()).is_err());
+        let sealed = first["sealed"].as_str().unwrap();
+        for wrong in e["wrongBindings"].as_array().unwrap() {
+            assert!(open_with(&key, &binding_of(wrong), sealed).is_err());
         }
+        let refused = e["refused"].as_array().unwrap();
+        assert_eq!(refused.len(), 3);
+        for r in refused {
+            let opened = open_with(&key, &binding_of(&first["binding"]), r["sealed"].as_str().unwrap());
+            assert!(opened.is_err(), "{}", r["why"]);
+        }
+    }
+
+    /// A destination's secrets sealed before, under the key from the RSA key
+    /// ("v1."), aren't read: the prefix alone refuses them, even where the
+    /// bytes after it would open, and the destination says to enter them
+    /// again.
+    #[test]
+    fn an_old_v1_value_is_refused_by_its_prefix() {
+        let key = [7u8; 32];
+        let sealed = seal_with(&key, [1; NONCE_LEN], &A, "{}").unwrap();
+        let old = format!("v1.{}", sealed.strip_prefix("v2.").unwrap());
+        assert_eq!(open_with(&key, &A, &sealed).unwrap().as_str(), "{}");
+        assert_eq!(
+            open_with(&key, &A, &old).unwrap_err(),
+            "This server can't read the destination's secrets anymore (its keys changed). Enter them again."
+        );
     }
 
     const A: Binding<'static> = Binding {
@@ -201,9 +221,9 @@ mod tests {
 
     #[test]
     fn secrets_round_trip_only_for_their_destination() {
-        init(b"0\x82\x01 test DER");
+        init(b"keykeeper event streaming tests");
         let sealed = seal(&A, r#"{"url":"https://example.com/hook?sig=abc"}"#).unwrap();
-        assert!(sealed.starts_with("v1."));
+        assert!(sealed.starts_with("v2."));
         assert!(!sealed.contains("example.com"));
         assert_eq!(open(&A, &sealed).unwrap().as_str(), r#"{"url":"https://example.com/hook?sig=abc"}"#);
         // Bound to the destination, its owner, and its kind.
@@ -234,6 +254,7 @@ mod tests {
         assert!(open(&A, &String::from_utf8(tampered).unwrap()).is_err());
         assert!(open(&A, "plain text").is_err());
         assert!(open(&A, "v1.AAAA").is_err());
+        assert!(open(&A, "v2.AAAA").is_err());
         // A fresh nonce every time.
         assert_ne!(seal(&A, "x").unwrap(), seal(&A, "x").unwrap());
     }

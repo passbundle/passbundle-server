@@ -2831,8 +2831,8 @@ mod tests {
         post_rotatekey(Json(data), headers(&max.uuid, &conn).await, pool.get().await.unwrap(), nt).await.unwrap();
         let stored = User::find_by_uuid(&max.uuid, &conn).await.unwrap();
         assert_eq!(
-            (stored.keykeeper_kem_public_key, stored.keykeeper_kem_private_key),
-            (Some(stand_in::public_key("max")), Some(new_form))
+            (stored.keykeeper_kem_public_key.as_deref(), stored.keykeeper_kem_private_key.as_deref()),
+            (Some(stand_in::public_key("max").as_str()), Some(new_form.as_str()))
         );
         assert!(stored.check_valid_password("new"));
     }

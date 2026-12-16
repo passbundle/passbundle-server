@@ -5,6 +5,10 @@
 // collections, plus an install command for rolling it out. All in one call, so
 // a closed browser tab can't leave it half set up. See DESIGN.md, "A company's
 // own IT".
+//
+// Or as a family: upstream's organization, with no policies and one
+// collection, which the server remembers was made as a family, so it has the
+// family invite link on any server (DESIGN.md, "A family's invite link").
 
 use rocket::{Route, serde::json::Json};
 
@@ -16,8 +20,8 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Collection, Membership, MembershipStatus, MembershipType, OrgPolicy, OrgPolicyType, OrgSetup, Organization,
-            OrganizationId, User,
+            Collection, FAMILY_PRESET, Membership, MembershipStatus, MembershipType, OrgPolicy, OrgPolicyType,
+            OrgSetup, Organization, OrganizationId, User,
         },
     },
     keykeeper_hybrid,
@@ -114,7 +118,8 @@ struct CreateOrgData {
     /// With the Business preset: the "Admins" collection's name, encrypted with
     /// the new org key.
     admins_collection_name: Option<String>,
-    /// "business" for the Business preset, or none.
+    /// "business" for the Business preset, "family" for a family (or a
+    /// group), or none.
     preset: Option<String>,
     /// The new org key, wrapped for the caller (keykeeper_hybrid).
     key: String,
@@ -126,7 +131,7 @@ struct CreateOrgData {
 }
 
 /// Creates an organization owned by the caller, as upstream's does, with the
-/// Business preset when asked for.
+/// Business preset when asked for, or remembered as a family.
 #[post("/keykeeper/organizations", data = "<data>")]
 async fn create_organization(headers: Headers, data: Json<CreateOrgData>, conn: DbConn) -> JsonResult {
     // Upstream's own checks for creating an organization.
@@ -141,10 +146,11 @@ async fn create_organization(headers: Headers, data: Json<CreateOrgData>, conn: 
 
     let data = data.into_inner();
     let name = keykeeper_msp::clean_name(&data.name)?;
-    let business = match data.preset.as_deref() {
-        None | Some("none") => false,
-        Some(BUSINESS_PRESET) => true,
-        Some(_) => err!("Preset must be business or none"),
+    let (business, family) = match data.preset.as_deref() {
+        None | Some("none") => (false, false),
+        Some(BUSINESS_PRESET) => (true, false),
+        Some(FAMILY_PRESET) => (false, true),
+        Some(_) => err!("Preset must be business, family, or none"),
     };
     let admins_collection = match (business, data.admins_collection_name) {
         (true, Some(admins)) => Some(admins),
@@ -183,6 +189,11 @@ async fn create_organization(headers: Headers, data: Json<CreateOrgData>, conn: 
         OrgSetup::new(org.uuid.clone(), Some(BUSINESS_PRESET.to_owned()), Some(collection.uuid.clone()), true)?
             .insert(&conn)
             .await?;
+    }
+    if family {
+        // Remembered, with no install command and no collection for people
+        // who join: the family invite link names its own.
+        OrgSetup::new(org.uuid.clone(), Some(FAMILY_PRESET.to_owned()), None, false)?.insert(&conn).await?;
     }
     Ok(Json(org.to_json()))
 }

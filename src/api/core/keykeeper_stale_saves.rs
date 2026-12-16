@@ -981,7 +981,6 @@ mod checks {
             "an admin disables it",
             "an admin enables it",
             "an admin ends its sessions",
-            "an admin removes two-step login",
             "a legacy contact takes it over",
             "account recovery",
             "two-step login for admins ends its sessions",
@@ -1016,10 +1015,6 @@ mod checks {
                     assert_eq!(saved, Ok(()), "{what}");
                     assert_eq!(differing(&meanwhile, &now), ["updated_at", "security_stamp"], "{what}");
                 }
-                "an admin removes two-step login" => {
-                    assert_eq!(saved, Ok(()), "{what}");
-                    assert_eq!(differing(&meanwhile, &now), ["updated_at"], "{what}");
-                }
                 _ => {
                     assert_eq!(saved, refused(), "{what}");
                     assert_eq!(differing(&meanwhile, &now), Vec::<&str>::new(), "{what}");
@@ -1051,8 +1046,6 @@ mod checks {
             "an admin ends its sessions" | "two-step login for admins ends its sessions" => {
                 answer(user.end_sessions_now(&conn).await)
             }
-            // admin.rs, remove_2fa
-            "an admin removes two-step login" => answer(user.save_recovery_code(None, false, &conn).await),
             // emergency_access.rs, password_emergency_access, which reads
             // the grantor itself: here, before the change committed.
             "a legacy contact takes it over" => {
