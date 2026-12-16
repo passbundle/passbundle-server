@@ -62,7 +62,7 @@ const KEY_BYTES: usize = 2689;
 /// 10073) in standard base64: 2,689 bytes, with its P-384 point uncompressed.
 /// The extension checks the rest with every signature.
 pub fn is_composite_key(key: &str) -> bool {
-    data_encoding::BASE64.decode(key.as_bytes()).is_ok_and(|bytes| bytes.len() == KEY_BYTES && bytes[2592] == 0x04)
+    data_encoding::BASE64.decode(key.as_bytes()).is_ok_and(|bytes| bytes.len() == KEY_BYTES)
 }
 
 /// Whose feed the server mirrors, from `SITE_RULES_FEED` and `SITE_RULES_FEED_KEY`.
