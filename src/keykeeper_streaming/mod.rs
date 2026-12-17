@@ -458,8 +458,9 @@ async fn send_webhook(target: &Target, events: &[(String, String)], deadline: In
 }
 
 /// TLS settings for a syslog collector: the system's certificate
-/// authorities, or only the destination's own.
-fn syslog_tls(ca_pem: Option<&str>) -> Result<rustls::ClientConfig, String> {
+/// authorities, or only the destination's own. Both with the provider main()
+/// installs (aws-lc-rs: X25519MLKEM768 first), which the TLS tests check.
+pub(crate) fn syslog_tls(ca_pem: Option<&str>) -> Result<rustls::ClientConfig, String> {
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     match ca_pem {
         None => {
