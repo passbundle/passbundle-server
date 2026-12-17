@@ -2473,7 +2473,7 @@ mod tests {
         ] {
             let token =
                 crate::auth::encode_jwt(&crate::auth::generate_register_verify_claims(email.to_owned(), None, true));
-            let data: RegisterData = serde_json::from_value(json!({
+            let mut data = json!({
                 "email": email,
                 "emailVerificationToken": token,
                 "masterPasswordAuthentication": {
@@ -2483,8 +2483,9 @@ mod tests {
                 },
                 "masterPasswordUnlock": {"kdf": kdf, "salt": email, "masterKeyWrappedUserKey": "2.key"},
                 "userAsymmetricKeys": {"publicKey": "public-key", "encryptedPrivateKey": "2.private-key"}
-            }))
-            .unwrap();
+            });
+            data.as_object_mut().unwrap().extend(kem_pair(email).as_object().unwrap().clone());
+            let data: RegisterData = serde_json::from_value(data).unwrap();
             register(Json(data), pool.get().await.unwrap()).await.unwrap();
             let (settings, _) = prelogin_of(email, pool.get().await.unwrap()).await;
             assert_eq!(settings, expected, "{email}");
