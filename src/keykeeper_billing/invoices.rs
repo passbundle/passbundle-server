@@ -192,13 +192,11 @@ async fn locked_charge(
     } else {
         BUSINESS_PRICES
     };
-    match SeatPrices::parse(setting, &text) {
-        Ok(prices) => prices.charge(figures),
-        Err(_) => {
-            warn!("The seat prices {whose} is locked to can't be read, so the month is billed at today's.");
-            None
-        }
-    }
+    let Ok(prices) = SeatPrices::parse(setting, &text) else {
+        warn!("The seat prices {whose} is locked to can't be read, so the month is billed at today's.");
+        return None;
+    };
+    prices.charge(figures)
 }
 
 /// The month before the one `day` is in, as `YYYY-MM`: the month that has
