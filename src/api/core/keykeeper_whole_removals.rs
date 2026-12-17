@@ -675,10 +675,11 @@ mod checks {
                 "oldMasterKeyAuthenticationHash": "old-hash",
                 "accountUnlockData": {
                     "masterPasswordUnlockData": {
-                        "kdfType": 0,
-                        "kdfIterations": 600_000,
-                        "kdfParallelism": null,
-                        "kdfMemory": null,
+                        // The account's own settings, which a key change keeps.
+                        "kdfType": e.kit.bo.client_kdf_type,
+                        "kdfIterations": e.kit.bo.client_kdf_iter,
+                        "kdfParallelism": e.kit.bo.client_kdf_parallelism,
+                        "kdfMemory": e.kit.bo.client_kdf_memory,
                         "email": e.kit.bo.email,
                         "masterKeyAuthenticationHash": "new-hash",
                         "masterKeyEncryptedUserKey": "new:user-key",
