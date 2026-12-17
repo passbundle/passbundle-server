@@ -639,7 +639,7 @@ make_config! {
         fill_assist_rules_url: String, false, def, String::new();
         /// Site rules feed |> PassBundle: whose signed site rules the server mirrors for the extension's autofill (DESIGN.md, "Fill rules for everyone"). `passbundle`, the default, is PassBundle's own feed (https://rules.passbundle.com/); your own feed's address, https (or http to this machine only), with its key in SITE_RULES_FEED_KEY; or `none`. Checked every 6 hours. Set only in the environment
         site_rules_feed: String, false, def, "passbundle".to_owned();
-        /// Site rules feed key |> PassBundle: the Ed25519 public key, as 64 lowercase hex digits, that the extension checks your own SITE_RULES_FEED with. Set only in the environment
+        /// Site rules feed key |> PassBundle: the public key the extension checks your own SITE_RULES_FEED with: a composite ML-DSA-87 and ECDSA P-384 key in base64, as PassBundle's tools/release-signing prints it. Set only in the environment
         site_rules_feed_key: String, false, def, String::new();
 
         /// HIBP Api Key |> HaveIBeenPwned API Key, request it here: https://haveibeenpwned.com/API/Key
@@ -696,8 +696,10 @@ make_config! {
         billing_provider:       String, false,  def,    String::new();
         /// Payment provider's API address |> PassBundle: for tests only, the address the provider's adapter calls instead of the provider's own. The stand-in needs one, and it has to be a loopback address. With Stripe it's empty, for Stripe's own address, and the server won't start with it set beside a live key. Set only in the environment.
         billing_api_base:       String, false,  def,    String::new();
-        /// Plan grace (days) |> PassBundle: how many days a plan that was set to renew stays in effect past the date it was good through, while a failed payment is retried. Only where plans are enforced.
-        plan_grace_days:        i64,    true,   def,    14;
+        /// Plan grace (days) |> PassBundle: how many days a plan that was set to renew stays in effect past the date it was good through, while a failed payment is retried. A trial gets none. Only where plans are enforced.
+        plan_grace_days:        i64,    true,   def,    7;
+        /// Owners only after (days) |> PassBundle: how many days after an organization's plan stops being in effect its members can still open its shared items. After that, until it's paid for, only its own owners can (for an MSP's client, its own owners, not the MSP's staff). Nothing is deleted, and its own owners can always export it. Only where plans are enforced.
+        plan_owners_only_days:  i64,    true,   def,    30;
         /// Trial (days) |> PassBundle: how many days a new organization, a new MSP's pool, and a client that leaves its MSP have before anything has to be paid. Nothing is asked for and nothing is billed during them. Only where plans are enforced.
         plan_trial_days:        i64,    true,   def,    30;
         /// First year's last day |> PassBundle: the price lock's first year (DESIGN.md, "Perks, referral codes and the price lock"): anyone whose first paid day, or the trial that led to it, is on or before this day (UTC, written 2027-12-31) keeps their price for life. The site's offers.firstYearEnds says the same day in words.
@@ -1616,6 +1618,9 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
     // Keykeeper: what plans give (DESIGN.md, "Plans and billing").
     if !(0..=366).contains(&cfg.plan_grace_days) {
         err!("`PLAN_GRACE_DAYS` must be between 0 and 366")
+    }
+    if !(0..=366).contains(&cfg.plan_owners_only_days) {
+        err!("`PLAN_OWNERS_ONLY_DAYS` must be between 0 and 366")
     }
     if !(1..=366).contains(&cfg.plan_trial_days) {
         err!("`PLAN_TRIAL_DAYS` must be between 1 and 366")
@@ -2668,8 +2673,10 @@ mod keykeeper_tests {
         if let Err(e) = validate_config(&config, false) {
             panic!("the default config should start: {e:?}");
         }
-        let key = "8bb04e1c1b83dddf311f5bcddf7c50ede3c0802f47ec796e2a131cf41298d9f3";
+        let composite = crate::api::core::keykeeper_site_rules::tests::test_key();
+        let key = composite.as_str();
         for (feed, feed_key, starts) in [
+            ("https://rules.example.com/", "8bb04e1c1b83dddf311f5bcddf7c50ede3c0802f47ec796e2a131cf41298d9f3", false),
             ("none", "", true),
             ("https://rules.example.com/", key, true),
             ("https://rules.example.com/", "", false),
