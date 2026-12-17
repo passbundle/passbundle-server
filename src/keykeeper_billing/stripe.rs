@@ -1426,9 +1426,7 @@ mod tests {
 
     #[test]
     fn an_invoice_is_sent_with_its_idempotency_key() {
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            drop(rustls::crypto::ring::default_provider().install_default());
-        }
+        crate::install_rustls_crypto_provider();
         let s = by_the_day();
         let call = Stripe::new_invoice("cus_9", "2026-11", "passbundle-invoice-msp-m-2026-11");
         let built = s.request(&call).unwrap().build().unwrap();
@@ -1659,10 +1657,8 @@ mod tests {
     /// and a POST's body form-encoded.
     #[test]
     fn the_requests_as_sent() {
-        // As main() does before any client is made. Another test may have done it first.
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            drop(rustls::crypto::ring::default_provider().install_default());
-        }
+        // As main() does before any client is made.
+        crate::install_rustls_crypto_provider();
         let s = test_stripe();
         let back = "https://vault.example.com/#/organizations/a b/plan";
         let ana = PlanOwner::User("ana".to_owned().into());

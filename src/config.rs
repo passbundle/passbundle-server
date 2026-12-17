@@ -2329,6 +2329,7 @@ where
     reg!("email/keykeeper_new_device_code", ".html");
     reg!("email/keykeeper_new_device_denied", ".html");
     reg!("email/keykeeper_new_device_waiting", ".html");
+    reg!("email/keykeeper_recovery_notice", ".html");
     reg!("email/send_single_org_removed_from_org", ".html");
     reg!("email/smtp_test", ".html");
     reg!("email/sso_change_email", ".html");
