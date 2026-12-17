@@ -948,7 +948,11 @@ pub(super) fn perks_now(
     grace_days: i64,
 ) -> Query<PerksNow> {
     let mut now = PerksNow {
-        price_lock: find_perk(conn, whose, PerkKind::PriceLock)?.map(|lock| price_lock_json(&lock)),
+        // A first year's lock from a trial is said once it has its price; a
+        // lock from a code or by hand says it waits for one.
+        price_lock: find_perk(conn, whose, PerkKind::PriceLock)?
+            .filter(|lock| lock.locked_at.is_some() || lock.source() != Some(PerkSource::FirstYear))
+            .map(|lock| price_lock_json(&lock)),
         ..PerksNow::default()
     };
     if let Some(row) = row
@@ -2614,6 +2618,9 @@ mod tests {
         })
         .await
         .unwrap();
+        // Said once it has its price, not while the trial runs.
+        let trial = plan_at(&acme_whose, None, date(2028, 1, 5), &conn).await.unwrap();
+        assert_eq!(trial.perks.price_lock, None);
         assert!(
             answered(
                 &acme_whose,
@@ -2624,6 +2631,8 @@ mod tests {
             .await
         );
         assert_eq!(price_lock_of(&acme_whose, &conn).await.unwrap().locked_amount_cents, Some(3600));
+        let paid = plan_at(&acme_whose, None, date(2028, 1, 20), &conn).await.unwrap();
+        assert_eq!(paid.perks.price_lock.unwrap()["amountCents"], 3600);
 
         // Each period paid is recorded once, however often it's answered.
         let payments = conn.run(|conn| plan_payments::table.count().get_result::<i64>(conn)).await.unwrap();
