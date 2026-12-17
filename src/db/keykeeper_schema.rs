@@ -575,6 +575,24 @@ table! {
     }
 }
 
+// Asking again before a passkey sign-in (keykeeper_passkey_ask_again): a
+// person's, with their chosen sites encrypted, and an organization's.
+table! {
+    user_passkey_ask_again (user_uuid) {
+        user_uuid -> Text,
+        mode -> Text,
+        sites -> Text,
+    }
+}
+
+table! {
+    org_passkey_ask_again (org_uuid) {
+        org_uuid -> Text,
+        mode -> Text,
+        sites -> Text,
+    }
+}
+
 table! {
     msp_staff_two_step (msp_uuid) {
         msp_uuid -> Text,
