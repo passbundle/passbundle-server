@@ -210,10 +210,11 @@ mod reproductions {
             "oldMasterKeyAuthenticationHash": "old-hash",
             "accountUnlockData": {
                 "masterPasswordUnlockData": {
-                    "kdfType": 0,
-                    "kdfIterations": 600_000,
-                    "kdfParallelism": null,
-                    "kdfMemory": null,
+                    // The account's own settings, which a key change keeps.
+                    "kdfType": kit.mia.client_kdf_type,
+                    "kdfIterations": kit.mia.client_kdf_iter,
+                    "kdfParallelism": kit.mia.client_kdf_parallelism,
+                    "kdfMemory": kit.mia.client_kdf_memory,
                     "email": kit.mia.email,
                     "masterKeyAuthenticationHash": "new-hash",
                     "masterKeyEncryptedUserKey": "new:user-key",
