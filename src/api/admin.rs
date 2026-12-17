@@ -679,10 +679,12 @@ async fn perk_holder(
     conn: &DbConn,
 ) -> ApiResult<PlanOwner> {
     match (email, organization, msp) {
-        (Some(email), None, None) => match User::find_by_mail(email.trim(), conn).await {
-            Some(user) => Ok(PlanOwner::User(user.uuid)),
-            None => err_code!("No account has that email", Status::NotFound.code),
-        },
+        (Some(email), None, None) => {
+            let Some(user) = User::find_by_mail(email.trim(), conn).await else {
+                err_code!("No account has that email", Status::NotFound.code)
+            };
+            Ok(PlanOwner::User(user.uuid))
+        }
         (None, Some(org), None) => Ok(PlanOwner::Organization(org.into())),
         (None, None, Some(msp)) => Ok(PlanOwner::Msp(msp.into())),
         _ => err!("Name one account by email, or one organization or MSP by id"),
@@ -698,10 +700,12 @@ async fn grant_perk(data: Json<GrantData>, token: AdminToken, conn: DbConn, nt: 
         err!("perk is premium, families, or priceLock")
     };
     let ends_at = match data.ends_at.as_deref() {
-        Some(date) => match crate::util::parse_date(date) {
-            Some(date) => Some(date),
-            None => err!("endsAt is a date and time, like 2028-03-01T00:00:00Z"),
-        },
+        Some(written) => {
+            let Some(when) = crate::util::parse_date(written) else {
+                err!("endsAt is a date and time, like 2028-03-01T00:00:00Z")
+            };
+            Some(when)
+        }
         None => None,
     };
     let perk = match Perk::grant(&holder, kind, ends_at, data.note, &conn).await? {
@@ -783,10 +787,10 @@ async fn referral_tree(
 }
 
 async fn report_for(month: &str, conn: &DbConn) -> ApiResult<ReferralReport> {
-    match ReferralReport::for_month(month, conn).await? {
-        Some(report) => Ok(report),
-        None => err!("The month is written like 2027-03"),
-    }
+    let Some(report) = ReferralReport::for_month(month, conn).await? else {
+        err!("The month is written like 2027-03")
+    };
+    Ok(report)
 }
 
 /// The month's referral report (`YYYY-MM`).
