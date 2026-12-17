@@ -1022,7 +1022,8 @@ mod keykeeper_tests {
     /// An account with this master password hash. The server's own rounds on
     /// the hash (not the KDF) are fewer than its default, to keep the test quick.
     async fn account(email: &str, hash: &str, conn: &DbConn) -> User {
-        let mut user = User::new(email, None);
+        // PBKDF2, as an account made before new accounts moved to Argon2id: this test is of its bounds.
+        let mut user = User::new(email, None).with_pbkdf2();
         user.password_iterations = 1_000;
         user.set_password(hash, Some("2.key".to_owned()), false, None, conn).await.unwrap();
         user.save(conn).await.unwrap();
