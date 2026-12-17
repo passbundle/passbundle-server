@@ -796,7 +796,7 @@ impl RecoveryRequest {
     }
 
     pub fn set_second_step(&mut self, second_step: RequestSecondStep) {
-        self.second_step = second_step.as_str().to_owned();
+        second_step.as_str().clone_into(&mut self.second_step);
     }
 
     /// Whether `device` is the one that started the request, in the session
@@ -882,7 +882,7 @@ impl RecoveryRequest {
                 RequestState::Done
             }
         };
-        self.state = next.as_str().to_owned();
+        next.as_str().clone_into(&mut self.state);
         true
     }
 
