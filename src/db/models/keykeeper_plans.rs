@@ -25,7 +25,7 @@ use crate::{
     api::ApiResult,
     db::{
         DbConn, DbConnInner,
-        keykeeper_schema::{msp_clients, msp_staff, msps, plans},
+        keykeeper_schema::{msp_clients, msp_memberships, msp_staff, msps, plans},
         schema::{organizations, users, users_organizations},
     },
     error::MapResult,
@@ -375,12 +375,42 @@ enum StandingEnds {
     Unpaid,
 }
 
+/// When only an organization's own owners can open its shared items if its
+/// plan isn't paid for (DESIGN.md, "What happens when payment stops"):
+/// PLAN_OWNERS_ONLY_DAYS after `row` stops being in effect (`Plan::ends_at`),
+/// or, for a row that was never in effect, after it was written. None for a
+/// plan with no end set. `state` is the row's state now.
+pub fn owners_only_from(row: &Plan, state: PlanState, terms: &Terms) -> Option<NaiveDateTime> {
+    let stopped = match row.ends_at(terms.grace_days) {
+        Some(end) => end,
+        None if state == PlanState::Ended => row.updated_at,
+        None => return None,
+    };
+    stopped.checked_add_signed(TimeDelta::try_days(terms.owners_only_days)?)
+}
+
+/// Whether, at `at`, only an organization's own owners can open its shared
+/// items, under the plan that applies to it (its own, or for an MSP's client
+/// its MSP's): it has ended, and PLAN_OWNERS_ONLY_DAYS have passed since.
+/// Paying ends it at once, since the plan is then in effect again.
+fn owners_only_at(row: Option<&Plan>, at: NaiveDateTime, terms: &Terms) -> bool {
+    let Some(row) = row else {
+        return false;
+    };
+    let state = row.state_at(at, terms.grace_days);
+    state == PlanState::Ended && owners_only_from(row, state, terms).is_some_and(|from| at >= from)
+}
+
 /// The plans' figures, which are settings whose defaults are the site's
 /// proposals.
 #[derive(Clone, Copy, Debug)]
 pub struct Terms {
     /// PLAN_GRACE_DAYS
     pub grace_days: i64,
+    /// PLAN_OWNERS_ONLY_DAYS: how long after an organization's plan stops
+    /// being in effect its members can still open its shared items. After
+    /// that, until it's paid for, only its own owners can.
+    pub owners_only_days: i64,
     /// PLAN_TRIAL_DAYS
     pub trial_days: i64,
     /// Whether an organization or an MSP found with no row gets a trial from
@@ -405,6 +435,7 @@ impl Terms {
     pub fn from_config() -> Self {
         Self {
             grace_days: CONFIG.plan_grace_days(),
+            owners_only_days: CONFIG.plan_owners_only_days(),
             trial_days: CONFIG.plan_trial_days(),
             starts_trials: CONFIG.plans_enforced(),
             premium_storage_gb: CONFIG.plan_premium_storage_gb(),
@@ -480,6 +511,11 @@ pub struct PlanNow {
     /// A person only: Premium's features come through an organization or an
     /// MSP, whatever their own plan says.
     pub through_organization: bool,
+    /// An organization only: whether the person asking can open its shared
+    /// items now. False only once only its own owners can
+    /// (`owners_only_at`), for someone who isn't one of them. True when
+    /// nobody is asking.
+    pub shared_items_open: bool,
 }
 
 impl PlanNow {
@@ -629,6 +665,27 @@ fn is_owner(conn: &mut DbConnInner, user: &UserId, org: &OrganizationId) -> Quer
     Ok(found > 0)
 }
 
+/// One of the organization's own owners: a confirmed owner whose place there
+/// isn't one an MSP made (`msp_memberships`), the same rule as
+/// `keykeeper_offboarding::is_own_owner`. An MSP's admins are owners in each
+/// client, but never its own.
+fn is_own_owner(conn: &mut DbConnInner, user: &UserId, org: &OrganizationId) -> Query<bool> {
+    let member = users_organizations::table
+        .filter(users_organizations::org_uuid.eq(org))
+        .filter(users_organizations::user_uuid.eq(user))
+        .filter(users_organizations::atype.eq(MembershipType::Owner as i32))
+        .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+        .select(users_organizations::uuid)
+        .first::<String>(conn)
+        .optional()?;
+    let Some(member) = member else {
+        return Ok(false);
+    };
+    let from_msp =
+        msp_memberships::table.filter(msp_memberships::membership_uuid.eq(&member)).count().get_result::<i64>(conn)?;
+    Ok(from_msp == 0)
+}
+
 /// On the MSP's staff as an admin.
 fn is_msp_admin(conn: &mut DbConnInner, user: &UserId, msp: &MspId) -> Query<bool> {
     let found = msp_staff::table
@@ -714,6 +771,12 @@ fn plan_now(
         Some(asker) => may_manage(conn, asker, whose)?,
         None => false,
     };
+    let shared_items_open = match (whose, asker) {
+        (PlanOwner::Organization(org), Some(asker)) if owners_only_at(row.as_ref(), at, terms) => {
+            is_own_owner(conn, asker, org)?
+        }
+        _ => true,
+    };
     Ok(PlanNow {
         whose: whose.clone(),
         row,
@@ -722,7 +785,58 @@ fn plan_now(
         covered_by,
         may_manage,
         through_organization: false,
+        shared_items_open,
     })
+}
+
+/// The organizations whose shared items `user` can't open at `at`: those
+/// they're a confirmed member of where only its own owners can now
+/// (`owners_only_at`), and they aren't one of them.
+fn closed_to(
+    conn: &mut DbConnInner,
+    user: &UserId,
+    at: NaiveDateTime,
+    terms: &Terms,
+) -> Query<HashSet<OrganizationId>> {
+    let member_of = users_organizations::table
+        .filter(users_organizations::user_uuid.eq(user))
+        .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+        .select(users_organizations::org_uuid)
+        .load::<OrganizationId>(conn)?;
+    let mut closed = HashSet::new();
+    for org in member_of {
+        let covered_by = covering_msp(conn, &org)?;
+        let whose = PlanOwner::Organization(org.clone());
+        let row = applying_row(conn, &whose, covered_by.as_ref().map(|(msp, _)| msp), at, terms)?;
+        if owners_only_at(row.as_ref(), at, terms) && !is_own_owner(conn, user, &org)? {
+            closed.insert(org);
+        }
+    }
+    Ok(closed)
+}
+
+/// The organizations whose shared items `user` can't open now (DESIGN.md,
+/// "What happens when payment stops"): PLAN_OWNERS_ONLY_DAYS after an
+/// organization's plan stopped being in effect, until it's paid for, only its
+/// own owners can. The grid (`Access`), the items a person is sent
+/// (`Cipher::find_by_user`), and the routes that list or export an
+/// organization's items leave these out.
+///
+/// Where plans aren't enforced, none, with nothing looked up. A plan that
+/// can't be read closes nothing: a plan never ends on a guess.
+pub async fn shared_items_closed_to(user: &UserId, conn: &DbConn) -> HashSet<OrganizationId> {
+    if !CONFIG.plans_enforced() {
+        return HashSet::new();
+    }
+    let terms = Terms::from_config();
+    let at = Utc::now().naive_utc();
+    match conn.run(move |conn| closed_to(conn, user, at, &terms)).await {
+        Ok(closed) => closed,
+        Err(e) => {
+            error!("Whose shared items are closed couldn't be worked out, so none are: {e:#?}");
+            HashSet::new()
+        }
+    }
 }
 
 /// The one function, on a connection. A person has Premium's features when
@@ -822,6 +936,16 @@ impl PlanNow {
             state => state,
         };
         let row = self.row.as_ref().filter(|_| self.may_manage);
+        // When only its own owners can open an organization's shared items if
+        // it isn't paid for: to whoever manages the plan while it has an end,
+        // and to everyone once it has ended, since it's their access.
+        let owners_only = match (&self.whose, &self.row, self.state) {
+            (PlanOwner::User(_), _, _) | (_, None, _) | (_, _, None) => None,
+            (_, Some(row), Some(state)) if self.may_manage || state == PlanState::Ended => {
+                owners_only_from(row, state, terms)
+            }
+            _ => None,
+        };
         json!({
             "enforced": true,
             "plan": plan,
@@ -836,6 +960,8 @@ impl PlanNow {
             "coveredBy": self.covered_by.as_ref().map(|(id, name)| json!({ "id": id, "name": name })),
             "canManage": self.may_manage,
             "canPay": self.can_pay(terms),
+            "ownersOnlyFrom": owners_only.map(|date| format_date(&date)),
+            "sharedItemsOpen": self.shared_items_open,
         })
     }
 }
@@ -1181,7 +1307,7 @@ mod tests {
     use super::*;
     use crate::db::{
         DbPool,
-        models::{Membership, Msp, MspClient, MspStaff, Organization, User},
+        models::{Membership, Msp, MspClient, MspMembership, MspStaff, Organization, User},
     };
 
     /// Noon on March 1, 2027: the moment the plans below turn on.
@@ -1457,6 +1583,7 @@ mod tests {
     fn site_terms() -> Terms {
         Terms {
             grace_days: 14,
+            owners_only_days: 30,
             trial_days: 30,
             // As on a server that doesn't enforce plans, so the tests here see
             // the rows they wrote and no others. `trials` turns it on.
@@ -2446,6 +2573,184 @@ mod tests {
         assert_eq!(reached(of_msp(&northwind)).await, these(&[&admin, &tech, &nurse]));
     }
 
+    // Only its own owners, 30 days after an organization's plan ended
+    // (DESIGN.md, "What happens when payment stops").
+
+    #[test]
+    fn when_only_its_own_owners_can_open_an_organizations_shared_items() {
+        let terms = site_terms();
+        let days = TimeDelta::days;
+
+        // Paid through noon and set to renew: 14 days of grace here, then 30.
+        let renewing = Plan {
+            standing: "until".to_owned(),
+            until: Some(noon()),
+            renews: true,
+            ..row(PlanName::Business)
+        };
+        let from = noon() + days(14) + days(30);
+        assert_eq!(owners_only_from(&renewing, PlanState::Active, &terms), Some(from));
+        assert!(!owners_only_at(Some(&renewing), noon() + days(14), &terms), "in grace");
+        assert!(!owners_only_at(Some(&renewing), from - second(), &terms), "the last second of the 30 days");
+        assert!(owners_only_at(Some(&renewing), from, &terms), "the first second after them");
+        assert!(owners_only_at(Some(&renewing), from + days(400), &terms), "until it's paid for");
+
+        // Canceled: no grace, so 30 days from `until`.
+        let canceled = Plan {
+            renews: false,
+            ..renewing.clone()
+        };
+        assert!(!owners_only_at(Some(&canceled), noon() + days(30) - second(), &terms));
+        assert!(owners_only_at(Some(&canceled), noon() + days(30), &terms));
+
+        // A trial: no grace after it either.
+        let trial = Plan {
+            free_until: Some(noon()),
+            free_why: Some("trial".to_owned()),
+            ..row(PlanName::Business)
+        };
+        assert_eq!(owners_only_from(&trial, PlanState::Trial, &terms), Some(noon() + days(30)));
+        assert!(!owners_only_at(Some(&trial), noon() + days(30) - second(), &terms));
+        assert!(owners_only_at(Some(&trial), noon() + days(30), &terms));
+
+        // A row that was never in effect: 30 days from when it was written.
+        let never = row(PlanName::Business);
+        assert_eq!(never.ends_at(terms.grace_days), None);
+        assert_eq!(owners_only_from(&never, PlanState::Ended, &terms), Some(never.updated_at + days(30)));
+        assert!(owners_only_at(Some(&never), never.updated_at + days(30), &terms));
+
+        // Good with no end, paid again, or no plan at all: never.
+        let paying = Plan {
+            standing: "open".to_owned(),
+            renews: true,
+            ..row(PlanName::Msp)
+        };
+        assert_eq!(owners_only_from(&paying, PlanState::Active, &terms), None);
+        assert!(!owners_only_at(Some(&paying), from, &terms));
+        let paid_again = Plan {
+            until: Some(from + days(365)),
+            ..renewing.clone()
+        };
+        assert!(!owners_only_at(Some(&paid_again), from, &terms));
+        assert!(!owners_only_at(None, from, &terms));
+
+        // The setting's figure, 0 included.
+        let at_once = Terms {
+            owners_only_days: 0,
+            ..terms
+        };
+        assert!(owners_only_at(Some(&trial), noon(), &at_once));
+        assert!(!owners_only_at(Some(&trial), noon() - second(), &at_once));
+    }
+
+    async fn closed_at(user: &User, at: NaiveDateTime, conn: &DbConn) -> HashSet<OrganizationId> {
+        let terms = site_terms();
+        conn.run(move |conn| closed_to(conn, &user.uuid, at, &terms)).await.unwrap()
+    }
+
+    #[rocket::async_test]
+    async fn after_the_30_days_only_its_own_owners_open_its_shared_items() {
+        let conn = DbPool::for_test().await;
+        let terms = site_terms();
+        let acme = organization("Acme", &conn).await;
+        let other = organization("Other", &conn).await;
+        let owner = person("owner", &conn).await;
+        let admin = person("admin", &conn).await;
+        let member = person("member", &conn).await;
+        join(&owner, &acme, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        join(&admin, &acme, MembershipType::Admin, MembershipStatus::Confirmed, &conn).await;
+        join(&member, &acme, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
+        // The member is in another organization whose plan is in effect.
+        join(&member, &other, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
+        set(&of_org(&other), open(PlanName::Business), &conn).await;
+        // Acme's trial ended at noon.
+        set(&of_org(&acme), free(PlanName::Business, noon(), FreeWhy::Trial), &conn).await;
+        let from = noon() + TimeDelta::days(30);
+
+        // In the 30 days, nobody waits.
+        for someone in [&owner, &admin, &member] {
+            assert!(closed_at(someone, from - second(), &conn).await.is_empty(), "{}", someone.email);
+        }
+        // After them, everyone but its own owner, and only Acme.
+        assert!(closed_at(&owner, from, &conn).await.is_empty());
+        for someone in [&admin, &member] {
+            assert_eq!(closed_at(someone, from, &conn).await, HashSet::from([acme.uuid.clone()]), "{}", someone.email);
+        }
+
+        // The sync tells each of them.
+        let whose = of_org(&acme);
+        for (someone, opens) in [(&owner, true), (&admin, false), (&member, false)] {
+            let asker = someone.uuid.clone();
+            let plan = conn.run(|conn| plan_now(conn, &whose, Some(&asker), from, &terms)).await.unwrap();
+            assert_eq!(plan.shared_items_open, opens, "{}", someone.email);
+            let json = plan.to_json(&terms);
+            assert_eq!(json["sharedItemsOpen"], opens, "{}", someone.email);
+            assert_eq!(json["ownersOnlyFrom"], format_date(&from), "{}", someone.email);
+        }
+        // Nobody asking: nothing to hold back.
+        assert!(conn.run(|conn| plan_now(conn, &whose, None, from, &terms)).await.unwrap().shared_items_open);
+
+        // An owner who hasn't joined isn't one of its own owners yet.
+        let invited = person("invited-owner", &conn).await;
+        join(&invited, &acme, MembershipType::Owner, MembershipStatus::Accepted, &conn).await;
+        let asker = invited.uuid.clone();
+        assert!(!conn.run(|conn| plan_now(conn, &whose, Some(&asker), from, &terms)).await.unwrap().shared_items_open);
+
+        // Paying opens everything again at once, with nothing to restore.
+        set(&of_org(&acme), paid(PlanName::Business, from + TimeDelta::days(365), true), &conn).await;
+        for someone in [&owner, &admin, &member] {
+            assert!(closed_at(someone, from, &conn).await.is_empty(), "{}", someone.email);
+        }
+    }
+
+    #[rocket::async_test]
+    async fn in_an_msps_client_its_own_owners_keep_its_items_and_the_msps_people_wait() {
+        let conn = DbPool::for_test().await;
+        let northwind = msp("Northwind IT", &conn).await;
+        let clinic = organization("Clinic", &conn).await;
+        take_on(&northwind, &clinic, &conn).await;
+        let admin = person("msp-admin", &conn).await;
+        let tech = person("msp-tech", &conn).await;
+        let dana = person("dana", &conn).await;
+        let nurse = person("nurse", &conn).await;
+        staff(&northwind, &admin, MspRole::Admin, &conn).await;
+        staff(&northwind, &tech, MspRole::Technician, &conn).await;
+        // The MSP's admin is an owner there and its technician an admin, both
+        // through the MSP.
+        for (someone, atype) in [(&admin, MembershipType::Owner), (&tech, MembershipType::Admin)] {
+            let place = join(someone, &clinic, atype, MembershipStatus::Confirmed, &conn).await;
+            MspMembership::new(place.uuid.clone(), northwind.uuid.clone()).insert(&conn).await.unwrap();
+        }
+        join(&dana, &clinic, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        join(&nurse, &clinic, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
+        // The clinic's own row is ignored while the pool covers it.
+        set(&of_org(&clinic), open(PlanName::Business), &conn).await;
+        // The pool's trial ended at noon.
+        set(&of_msp(&northwind), free(PlanName::Msp, noon(), FreeWhy::Trial), &conn).await;
+        let from = noon() + TimeDelta::days(30);
+
+        for someone in [&admin, &tech, &dana, &nurse] {
+            assert!(closed_at(someone, from - second(), &conn).await.is_empty(), "{}", someone.email);
+        }
+        // Its own owner keeps them; the MSP's admin, an owner there too,
+        // waits with its technician and the clinic's other people.
+        assert!(closed_at(&dana, from, &conn).await.is_empty());
+        for someone in [&admin, &tech, &nurse] {
+            assert_eq!(
+                closed_at(someone, from, &conn).await,
+                HashSet::from([clinic.uuid.clone()]),
+                "{}",
+                someone.email
+            );
+        }
+
+        // The MSP pays: everyone opens them again.
+        set(&of_msp(&northwind), open(PlanName::Msp), &conn).await;
+        for someone in [&admin, &tech, &dana, &nurse] {
+            assert!(closed_at(someone, from, &conn).await.is_empty(), "{}", someone.email);
+        }
+    }
+
     // What the sync is told.
 
     /// A plan as the sync has it, for someone who may or may not manage it.
@@ -2459,6 +2764,7 @@ mod tests {
             covered_by: None,
             may_manage,
             through_organization: false,
+            shared_items_open: true,
         }
     }
 
@@ -2506,6 +2812,8 @@ mod tests {
                 "coveredBy": null,
                 "canManage": true,
                 "canPay": false,
+                "ownersOnlyFrom": null,
+                "sharedItemsOpen": true,
             })
         );
         assert_eq!(not_enforced_json(), json!({ "enforced": false }));
@@ -2543,6 +2851,9 @@ mod tests {
                 "coveredBy": null,
                 "canManage": true,
                 "canPay": false,
+                // 30 days after grace ends, if it isn't paid for.
+                "ownersOnlyFrom": format_date(&(until + TimeDelta::days(14 + 30))),
+                "sharedItemsOpen": true,
             })
         );
 
@@ -2564,13 +2875,17 @@ mod tests {
                 "coveredBy": null,
                 "canManage": false,
                 "canPay": false,
+                "ownersOnlyFrom": null,
+                "sharedItemsOpen": true,
             })
         );
-        // Ended is ended for everyone.
+        // Ended is ended for everyone, and so is when only its own owners can
+        // open its shared items, since that's everyone's access.
         let after = until + TimeDelta::days(15);
         let member = as_it_stands(acme, Some(row), after, 12, false).to_json(&site_terms());
         assert_eq!(member["state"], "ended");
         assert_eq!(member["storageGb"], 0);
+        assert_eq!(member["ownersOnlyFrom"], format_date(&(until + TimeDelta::days(14 + 30))));
     }
 
     #[test]

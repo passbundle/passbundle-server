@@ -681,6 +681,11 @@ impl<'r> FromRequest<'r> for ScriptCaller {
         } else if !maker_manages_tokens(&token.org_uuid, &token.created_by, &conn).await {
             // Keykeeper: checked on every use (DESIGN.md, "Offboarding").
             Some("its maker no longer manages the organization")
+        } else if super::keykeeper_plan_limits::shared_items_closed(&token.created_by, &token.org_uuid, &conn).await {
+            // Keykeeper: 30 days after its plan ended, until it's paid for,
+            // only its own owners open its items (DESIGN.md, "What happens
+            // when payment stops").
+            Some("its organization's plan has ended")
         } else if SCRIPT_READS.check(&token.uuid).is_err() {
             Some("too many reads")
         } else {

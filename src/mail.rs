@@ -17,7 +17,11 @@ use crate::{
         encode_jwt, generate_delete_claims, generate_emergency_access_invite_claims, generate_invite_claims,
         generate_verify_email_claims,
     },
-    db::models::{Device, DeviceType, EmergencyAccessId, MembershipId, OrganizationId, User, UserId},
+    db::models::{
+        Device, DeviceType, EmergencyAccessId, MembershipId, OrganizationId, User, UserId,
+        keykeeper_recovery::{RequestKind, WaitChange},
+        keykeeper_recovery_sign_ins::SignInHow,
+    },
     error::Error,
     util::upcase_first,
 };
@@ -792,6 +796,743 @@ fn new_device_check_text(
     get_text(template, data)
 }
 
+/// Keykeeper: the notices of getting back into an account and of deleting it
+/// by its emailed link, and a request's code by email (DESIGN.md, "Notices
+/// and Cancel", in the meta repo). Each says what happened, from which device
+/// and where, and what to do if it wasn't the person. The words are all here,
+/// so a notice reads the same whichever route sends it (keykeeper_recovery,
+/// keykeeper_sign_in_history, and keykeeper_unlocked_reset, in the next wave).
+#[allow(dead_code, reason = "Sent from the next wave's routes (DESIGN.md, \"Build order\", W2-1, W2-2)")]
+#[derive(Clone, Copy, Debug)]
+pub enum RecoveryNotice<'a> {
+    /// A request's code by email: 8 digits, good for 10 minutes.
+    EmailCode {
+        kind: RequestKind,
+        code: &'a str,
+        device: &'a str,
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+    },
+    /// A request's wait started, with its link to cancel it.
+    Started {
+        kind: RequestKind,
+        device: &'a str,
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+        ends: &'a NaiveDateTime,
+        cancel_token: &'a str,
+    },
+    /// 24 hours before the end of a wait of 2 days or more.
+    Reminder {
+        kind: RequestKind,
+        device: Option<&'a str>,
+        ends: &'a NaiveDateTime,
+        cancel_token: &'a str,
+    },
+    /// Its device came back after the wait and was given what it recovers.
+    Released {
+        kind: RequestKind,
+        device: &'a str,
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+        cancel_token: &'a str,
+    },
+    /// After a right recovery code, the request's first wrong second step
+    /// (M3).
+    WrongSecondStep {
+        device: &'a str,
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+    },
+    /// Finished, with the "This wasn't me" link of the sign-in it ended in.
+    Finished {
+        kind: RequestKind,
+        device: &'a str,
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+        not_me_token: Option<&'a str>,
+    },
+    /// Canceled, and why; from a device, with the link that signs that
+    /// device out.
+    Canceled {
+        kind: RequestKind,
+        /// The device that started it, if any.
+        device: Option<&'a str>,
+        by: CanceledBy<'a>,
+        after_release: bool,
+        sign_out_token: Option<&'a str>,
+    },
+    /// Someone followed the emailed delete link: the account is deleted when
+    /// the wait ends, unless the person is a family's only owner.
+    DeleteStarted {
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+        ends: &'a NaiveDateTime,
+        cancel_token: &'a str,
+        only_owner_of: Option<&'a str>,
+    },
+    /// The wait ended, and the account wasn't deleted: its person is the
+    /// only owner of a family.
+    NotDeleted {
+        family: &'a str,
+    },
+    /// A recovery code was made, or a new one replaced it.
+    CodeMade {
+        device: &'a str,
+    },
+    CodeTurnedOff {
+        device: &'a str,
+    },
+    WaitChanged {
+        wait: WaitName,
+        change: WaitChange,
+    },
+    /// A sign-in on a device the account hasn't used (upstream's new-device
+    /// email, ours now).
+    NewSignIn {
+        device: &'a str,
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+        how: SignInHow,
+        not_me_token: &'a str,
+    },
+    /// "This wasn't me" signed a device out.
+    NotMe {
+        device: &'a str,
+    },
+    /// Strict was turned on (D54).
+    StrictOn {
+        device: &'a str,
+    },
+    /// Someone asked for the emailed delete link of an account set to
+    /// Strict, which has none (D54).
+    DeleteLinkStrict,
+    /// An organization's policy turns Strict, or its passkey tick, off for
+    /// a member on `ends` (D54): sent when it starts and as its reminder. The
+    /// member can't cancel it, but can leave the organization before then.
+    ByPolicy {
+        kind: RequestKind,
+        org: &'a str,
+        ends: &'a NaiveDateTime,
+    },
+}
+
+/// Why a request was canceled.
+#[allow(dead_code, reason = "Sent from the next wave's routes (DESIGN.md, \"Build order\", W2-1, W2-2)")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanceledBy<'a> {
+    /// From a session on this device.
+    Device(&'a str),
+    EmailLink,
+    KeyChange,
+    PasswordChange,
+    EmailChange,
+    NotMe,
+    /// The device that started it was signed out.
+    SignOut,
+}
+
+/// One of an account's waits.
+#[allow(dead_code, reason = "Sent from the next wave's routes (DESIGN.md, \"Build order\", W2-1, W2-2)")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitName {
+    Code,
+    SecondStep,
+    Helper,
+}
+
+/// Sends a recovery notice to `address`.
+#[allow(dead_code, reason = "Sent from the next wave's routes (DESIGN.md, \"Build order\", W2-1, W2-2)")]
+pub async fn send_recovery_notice(address: &str, notice: &RecoveryNotice<'_>) -> EmptyResult {
+    let (subject, body_html, body_text) = recovery_notice_text(notice, &location_fields)?;
+    send_email(address, &subject, body_html, body_text).await
+}
+
+const RECOVERY_DATE_FORMAT: &str = "%A, %B %_d, %Y at %r %Z";
+
+fn recovery_date(dt: &NaiveDateTime) -> String {
+    crate::util::format_naive_datetime_local(dt, RECOVERY_DATE_FORMAT)
+}
+
+/// A page of the web vault with a link's token after the `#`, so it never
+/// reaches a server's log: `recovery-cancel`, `recovery-sign-out`, `not-me`.
+fn web_vault_link(page: &str, token: &str) -> String {
+    format!("{}/#/{page}?t={token}", CONFIG.domain())
+}
+
+/// A wait in words, as the settings offer them: "none", "1 hour", "24 hours",
+/// "3 days".
+fn wait_in_words(hours: i32) -> String {
+    match hours {
+        0 => "none".to_owned(),
+        1 => "1 hour".to_owned(),
+        hours if hours >= 48 && hours % 24 == 0 => format!("{} days", hours / 24),
+        hours => format!("{hours} hours"),
+    }
+}
+
+struct NoticeDetails {
+    device: Option<String>,
+    ip: String,
+    at: NaiveDateTime,
+}
+
+struct NoticeLink {
+    label: String,
+    url: String,
+}
+
+/// What a notice says, before its template.
+#[derive(Default)]
+struct NoticeWords {
+    subject: String,
+    paragraphs: Vec<String>,
+    code: Option<String>,
+    details: Option<NoticeDetails>,
+    link: Option<NoticeLink>,
+    after: Vec<String>,
+}
+
+impl NoticeWords {
+    fn new(subject: impl Into<String>) -> Self {
+        Self {
+            subject: subject.into(),
+            ..Self::default()
+        }
+    }
+
+    fn says(mut self, paragraph: impl Into<String>) -> Self {
+        self.paragraphs.push(paragraph.into());
+        self
+    }
+
+    fn then(mut self, paragraph: impl Into<String>) -> Self {
+        self.after.push(paragraph.into());
+        self
+    }
+
+    fn seen_from(mut self, device: Option<&str>, ip: &str, at: &NaiveDateTime) -> Self {
+        self.details = Some(NoticeDetails {
+            device: device.map(str::to_owned),
+            ip: ip.to_owned(),
+            at: *at,
+        });
+        self
+    }
+
+    fn link(mut self, label: &str, page: &str, token: &str) -> Self {
+        self.link = Some(NoticeLink {
+            label: label.to_owned(),
+            url: web_vault_link(page, token),
+        });
+        self
+    }
+}
+
+const CANCEL_IT: &str = "This wasn't me: cancel it";
+const OTHER_DEVICES_CANCEL: &str = "Any of your signed-in devices can cancel it too.";
+const IF_NOT_YOU_CHANGE_PASSWORD: &str = "If this wasn't you, change your master password in the web vault now.";
+
+fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
+    match *notice {
+        RecoveryNotice::EmailCode {
+            kind,
+            code,
+            device,
+            ip,
+            at,
+        } => {
+            let (subject, doing, if_not) = match kind {
+                RequestKind::Code => (
+                    "Your code to get back into PassBundle",
+                    "Someone is getting back into your PassBundle account with your recovery code, and needs this code:",
+                    "If this wasn't you, don't give this code to anyone: someone has your recovery code. Make a new one in Settings, Getting back in.",
+                ),
+                RequestKind::SecondStep => (
+                    "Your code to recover your second step",
+                    "Someone is signing in to your PassBundle account with your master password but without its second step, and needs this code:",
+                    "If this wasn't you, don't give this code to anyone: someone knows your master password. Change it now in the web vault.",
+                ),
+                RequestKind::PinReset => (
+                    "Your code to set a new master password",
+                    "Someone is setting a new master password for your PassBundle account from an unlocked app, and needs this code:",
+                    "If this wasn't you, don't give this code to anyone: someone has one of your devices unlocked. Change your master password now from another device.",
+                ),
+                RequestKind::Helper | RequestKind::Delete | RequestKind::StrictOff | RequestKind::PasskeyOnlyOff => (
+                    "Your code to get back into PassBundle",
+                    "Someone is getting back into your PassBundle account, and needs this code:",
+                    "If this wasn't you, don't give this code to anyone.",
+                ),
+            };
+            let mut words = NoticeWords::new(subject).says(doing).seen_from(Some(device), ip, at);
+            words.code = Some(code.to_owned());
+            words.then("The code works for 10 minutes, on that device only.").then(if_not)
+        }
+        RecoveryNotice::Started {
+            kind,
+            device,
+            ip,
+            at,
+            ends,
+            cancel_token,
+        } => {
+            let end = recovery_date(ends);
+            let (subject, what) = match kind {
+                RequestKind::Code => (
+                    "Someone is getting back into your PassBundle account".to_owned(),
+                    format!(
+                        "Someone started getting back into your PassBundle account with your recovery code. Your vault opens on that device on {end}, unless you cancel it."
+                    ),
+                ),
+                RequestKind::Helper => (
+                    "Someone is getting back into your PassBundle account".to_owned(),
+                    "Someone started getting back into your PassBundle account with a helper. Unless you cancel it, your vault opens on that device once a helper approves it and the wait ends.".to_owned(),
+                ),
+                RequestKind::SecondStep => (
+                    "Someone is getting past your second step".to_owned(),
+                    format!(
+                        "Someone started signing in to your PassBundle account with your master password after losing their second step. On {end}, two-step login will be turned off and that device signed in, unless you cancel it."
+                    ),
+                ),
+                RequestKind::PinReset => (
+                    format!("Your master password will be changed on {end}"),
+                    format!(
+                        "A new master password was set for your PassBundle account from an unlocked app on {device}, without the old one. It takes effect on {end}, unless you cancel it. Until then your old one still works."
+                    ),
+                ),
+                RequestKind::Delete => (
+                    "Someone asked to delete your PassBundle account".to_owned(),
+                    format!("Someone asked to delete your PassBundle account. It will be deleted on {end}, unless you cancel it."),
+                ),
+                RequestKind::StrictOff => (
+                    "Strict is turning off for your PassBundle account".to_owned(),
+                    format!("Strict turns off on {end}. If that wasn't you, cancel it."),
+                ),
+                RequestKind::PasskeyOnlyOff => (
+                    "Only a passkey or security key is turning off for your PassBundle account".to_owned(),
+                    format!(
+                        "Only a passkey or security key turns off on {end}: after that, your second step takes your other methods too. If that wasn't you, cancel it."
+                    ),
+                ),
+            };
+            let words =
+                NoticeWords::new(subject).says(what).seen_from(Some(device), ip, at).link(CANCEL_IT, "recovery-cancel", cancel_token);
+            let words = if ends <= at {
+                words.then("With no wait set, it can finish at once.")
+            } else {
+                words
+            };
+            words.then(OTHER_DEVICES_CANCEL)
+        }
+        RecoveryNotice::Reminder {
+            kind,
+            device,
+            ends,
+            cancel_token,
+        } => {
+            let end = recovery_date(ends);
+            let (subject, what, label) = match kind {
+                RequestKind::Code => (
+                    "Someone is still getting back into your PassBundle account",
+                    format!(
+                        "Someone getting back into your PassBundle account with your recovery code gets in on {end}, unless you cancel it."
+                    ),
+                    CANCEL_IT,
+                ),
+                RequestKind::Helper => (
+                    "Someone is still getting back into your PassBundle account",
+                    format!(
+                        "Someone getting back into your PassBundle account with a helper can get in from {end}, unless you cancel it."
+                    ),
+                    CANCEL_IT,
+                ),
+                RequestKind::SecondStep => (
+                    "Someone is still getting past your second step",
+                    format!(
+                        "On {end}, two-step login will be turned off for your PassBundle account and the device that asked signed in, unless you cancel it."
+                    ),
+                    CANCEL_IT,
+                ),
+                RequestKind::PinReset => (
+                    "Your master password changes tomorrow",
+                    format!(
+                        "A new master password, set without the old one, takes effect on {end}, unless you cancel it."
+                    ),
+                    CANCEL_IT,
+                ),
+                RequestKind::Delete => (
+                    "Your PassBundle account will be deleted tomorrow",
+                    format!(
+                        "Your PassBundle account will be deleted on {end}, after a request by email link, unless you cancel it."
+                    ),
+                    "Keep my account",
+                ),
+                RequestKind::StrictOff => (
+                    "Strict turns off tomorrow",
+                    format!("Strict turns off on {end}. If that wasn't you, cancel it."),
+                    CANCEL_IT,
+                ),
+                RequestKind::PasskeyOnlyOff => (
+                    "Only a passkey or security key turns off tomorrow",
+                    format!(
+                        "Only a passkey or security key turns off on {end}: after that, your second step takes your other methods too. If that wasn't you, cancel it."
+                    ),
+                    CANCEL_IT,
+                ),
+            };
+            let words = NoticeWords::new(subject).says(what);
+            let words = if let Some(device) = device {
+                words.says(format!("It was started on {device}."))
+            } else {
+                words
+            };
+            words.link(label, "recovery-cancel", cancel_token).then(OTHER_DEVICES_CANCEL)
+        }
+        RecoveryNotice::Released {
+            kind,
+            device,
+            ip,
+            at,
+            cancel_token,
+        } => {
+            let with = if kind == RequestKind::Helper {
+                "with a helper's approval"
+            } else {
+                "with your recovery code"
+            };
+            NoticeWords::new("Your vault was opened on another device")
+                .says(format!(
+                    "The wait ended, and {device} opened your PassBundle vault {with}. It sets a new master password next."
+                ))
+                .seen_from(Some(device), ip, at)
+                .link(CANCEL_IT, "recovery-cancel", cancel_token)
+                .then(
+                    "If this wasn't you, cancel it now so it can't change your master password, then change your encryption key in the web vault: that device has your vault's key.",
+                )
+        }
+        RecoveryNotice::WrongSecondStep {
+            device,
+            ip,
+            at,
+        } => NoticeWords::new("Your recovery code was used, but the second step was wrong")
+            .says(format!(
+                "Your recovery code was used on {device}, but the second step after it was wrong. If that wasn't you, someone has your recovery code: make a new one."
+            ))
+            .seen_from(Some(device), ip, at)
+            .then("Make a new recovery code in Settings, Getting back in."),
+        RecoveryNotice::Finished {
+            kind,
+            device,
+            ip,
+            at,
+            not_me_token,
+        } => {
+            let (subject, what) = match kind {
+                RequestKind::Code => (
+                    "Your PassBundle account was recovered",
+                    format!(
+                        "Your PassBundle account was recovered on {device} with your recovery code. It has a new master password and a new recovery code, and your other devices were signed out."
+                    ),
+                ),
+                RequestKind::Helper => (
+                    "Your PassBundle account was recovered",
+                    format!(
+                        "Your PassBundle account was recovered on {device} with a helper's approval. It has a new master password, and your other devices were signed out."
+                    ),
+                ),
+                RequestKind::SecondStep => (
+                    "Two-step login was turned off for your PassBundle account",
+                    format!(
+                        "{device} signed in to your PassBundle account with your master password after losing its second step, so two-step login was turned off and your other devices were signed out. Set up two-step login again in Settings."
+                    ),
+                ),
+                RequestKind::PinReset => (
+                    "Your master password was changed",
+                    format!(
+                        "Your master password was changed on {device} without the old one. Your other devices were signed out."
+                    ),
+                ),
+                RequestKind::Delete => {
+                    return NoticeWords::new("Your PassBundle account was deleted")
+                        .says("Your PassBundle account was deleted, as asked with the emailed link.");
+                }
+                RequestKind::StrictOff => (
+                    "Strict is off for your PassBundle account",
+                    "Strict is off for your PassBundle account. Nothing comes back by itself: your next unlock offers a new recovery code.".to_owned(),
+                ),
+                RequestKind::PasskeyOnlyOff => (
+                    "Only a passkey or security key is off for your PassBundle account",
+                    "Your second step takes your other methods again. Strict stays on.".to_owned(),
+                ),
+            };
+            let words = NoticeWords::new(subject).says(what).seen_from(Some(device), ip, at);
+            if let Some(token) = not_me_token {
+                words.link("This wasn't me", "not-me", token)
+            } else {
+                words
+            }
+        }
+        RecoveryNotice::Canceled {
+            kind,
+            device,
+            by,
+            after_release,
+            sign_out_token,
+        } => {
+            let (subject, what) = match kind {
+                RequestKind::Delete => (
+                    "Your PassBundle account won't be deleted",
+                    "The request to delete your PassBundle account was canceled.",
+                ),
+                RequestKind::PinReset => (
+                    "Your new master password was canceled",
+                    "The new master password set without the old one was canceled, and your master password stays as it is.",
+                ),
+                RequestKind::Code | RequestKind::Helper | RequestKind::SecondStep => (
+                    "Getting back into your PassBundle account was canceled",
+                    "The request to get back into your PassBundle account was canceled.",
+                ),
+                RequestKind::StrictOff => (
+                    "Strict stays on for your PassBundle account",
+                    "Turning off Strict for your PassBundle account was canceled, so it stays on.",
+                ),
+                RequestKind::PasskeyOnlyOff => (
+                    "Only a passkey or security key stays on for your PassBundle account",
+                    "Turning off only a passkey or security key for your PassBundle account was canceled, so it stays on.",
+                ),
+            };
+            let why = match by {
+                CanceledBy::Device(device) => format!("It was canceled from {device}."),
+                CanceledBy::EmailLink => "It was canceled with the link in our email.".to_owned(),
+                CanceledBy::KeyChange => "It was canceled because your encryption key was changed.".to_owned(),
+                CanceledBy::PasswordChange => "It was canceled because your master password was changed.".to_owned(),
+                CanceledBy::EmailChange => "It was canceled because your account's email was changed.".to_owned(),
+                CanceledBy::NotMe => "It was canceled because \"This wasn't me\" was used.".to_owned(),
+                CanceledBy::SignOut => {
+                    "It was canceled because the device that started it was signed out.".to_owned()
+                }
+            };
+            let words = NoticeWords::new(subject).says(format!("{what} {why}"));
+            let words = if after_release {
+                words.says(
+                    "It was canceled after that device received your vault's key. Change your encryption key to lock it out.",
+                )
+            } else {
+                words
+            };
+            // After a Cancel, the fix for what it shows (M2), by its kind.
+            let words = if matches!(by, CanceledBy::Device(_) | CanceledBy::EmailLink) {
+                let fix = match kind {
+                    RequestKind::Code => {
+                        "Someone has your recovery code. Make a new one in Settings, Getting back in.".to_owned()
+                    }
+                    RequestKind::SecondStep | RequestKind::StrictOff | RequestKind::PasskeyOnlyOff => {
+                        "Someone knows your master password. Change it.".to_owned()
+                    }
+                    RequestKind::PinReset => {
+                        let device = device.unwrap_or("one of your devices");
+                        format!("Someone has {device} unlocked. Sign it out.")
+                    }
+                    RequestKind::Helper | RequestKind::Delete => {
+                        "Someone may have your email. Change its password and turn on its own two-step login."
+                            .to_owned()
+                    }
+                };
+                words.says(fix)
+            } else {
+                words
+            };
+            if let Some(token) = sign_out_token {
+                words
+                    .link("That wasn't me: sign that device out", "recovery-sign-out", token)
+                    .then("If you didn't cancel it, sign that device out with the link above, then start again.")
+            } else {
+                words
+            }
+        }
+        RecoveryNotice::DeleteStarted {
+            ip,
+            at,
+            ends,
+            cancel_token,
+            only_owner_of,
+        } => {
+            let end = recovery_date(ends);
+            let words = NoticeWords::new("Someone asked to delete your PassBundle account")
+                .says(format!("Someone asked to delete your PassBundle account. It will be deleted on {end}."))
+                .seen_from(None, ip, at)
+                .link("Keep my account", "recovery-cancel", cancel_token)
+                .then("If that wasn't you, cancel it with the link above, or from any of your signed-in devices.");
+            if let Some(family) = only_owner_of {
+                words.then(format!(
+                    "You're the only owner of {family}, so your account won't be deleted then unless you first make someone else an owner, or delete the family."
+                ))
+            } else {
+                words
+            }
+        }
+        RecoveryNotice::NotDeleted {
+            family,
+        } => NoticeWords::new("Your PassBundle account wasn't deleted").says(format!(
+            "Your account wasn't deleted, because you're the only owner of {family}. Make someone else an owner, or delete the family, then ask again."
+        )),
+        RecoveryNotice::CodeMade {
+            device,
+        } => NoticeWords::new("You have a new recovery code")
+            .says(format!(
+                "A new recovery code was made for your PassBundle account on {device}. Your old sheet no longer works."
+            ))
+            .then(IF_NOT_YOU_CHANGE_PASSWORD),
+        RecoveryNotice::CodeTurnedOff {
+            device,
+        } => NoticeWords::new("Your recovery code was turned off")
+            .says(format!(
+                "Your PassBundle account's recovery code was turned off on {device}. Without a recovery code, a forgotten master password can only be recovered from a device that still unlocks, or not at all."
+            ))
+            .then(IF_NOT_YOU_CHANGE_PASSWORD),
+        RecoveryNotice::WaitChanged {
+            wait,
+            change,
+        } => {
+            let name = match wait {
+                WaitName::Code => "recovery code wait",
+                WaitName::SecondStep => "lost second step wait",
+                WaitName::Helper => "helper wait",
+            };
+            let (subject, what) = match change {
+                WaitChange::Unchanged => (format!("Your {name} wasn't changed"), format!("Your {name} wasn't changed.")),
+                WaitChange::Raised {
+                    from,
+                    to,
+                } => {
+                    let (from, to) = (wait_in_words(from), wait_in_words(to));
+                    (
+                        format!("Your {name} was raised"),
+                        format!("Your {name} was raised from {from} to {to}. It takes effect now."),
+                    )
+                }
+                WaitChange::Lowered {
+                    from,
+                    to,
+                    takes_effect,
+                } => {
+                    let (from, to, takes_effect) = (wait_in_words(from), wait_in_words(to), recovery_date(&takes_effect));
+                    (
+                        format!("Your {name} was lowered"),
+                        format!("Your {name} was lowered from {from} to {to}. It takes effect on {takes_effect}."),
+                    )
+                }
+                WaitChange::LoweringCalledOff {
+                    lowered_to,
+                    stays,
+                } => {
+                    let (lowered_to, stays) = (wait_in_words(lowered_to), wait_in_words(stays));
+                    (
+                        format!("Your {name} stays at {stays}"),
+                        format!("Your {name} stays at {stays}: lowering it to {lowered_to} was called off."),
+                    )
+                }
+            };
+            NoticeWords::new(subject).says(what).then(
+                "If this wasn't you, change your master password in the web vault now, and set the wait back in Settings, Getting back in.",
+            )
+        }
+        RecoveryNotice::NewSignIn {
+            device,
+            ip,
+            at,
+            how,
+            not_me_token,
+        } => {
+            let how = match how {
+                SignInHow::Password => "with your master password",
+                SignInHow::SingleSignOn => "with single sign-on",
+                SignInHow::DeviceApproval => "with another device's approval",
+                SignInHow::ApiKey => "with an API key",
+                SignInHow::Recovery => "at the end of getting back in",
+            };
+            NoticeWords::new("New sign-in to your PassBundle account")
+                .says(format!("Your PassBundle account was signed in to on a device it hasn't used before, {how}."))
+                .seen_from(Some(device), ip, at)
+                .link("This wasn't me", "not-me", not_me_token)
+                .then(
+                    "If this wasn't you, the link signs that device out, and your devices will ask for a new master password at their next unlock.",
+                )
+        }
+        RecoveryNotice::NotMe {
+            device,
+        } => NoticeWords::new("A device was signed out of your PassBundle account").says(format!(
+            "{device} was signed out of your PassBundle account with \"This wasn't me\", and every request to get back in was canceled. Your devices will ask for a new master password at their next unlock."
+        )),
+        RecoveryNotice::StrictOn {
+            device,
+        } => NoticeWords::new("Strict is on for your PassBundle account")
+            .says("Strict is on. There's no way back into your account without your master password and your second step.")
+            .says(format!("It was turned on from {device}."))
+            .then(IF_NOT_YOU_CHANGE_PASSWORD),
+        RecoveryNotice::ByPolicy {
+            kind,
+            org,
+            ends,
+        } => {
+            let end = recovery_date(ends);
+            let (subject, what) = if kind == RequestKind::PasskeyOnlyOff {
+                (
+                    format!("{org} turns off only a passkey or security key for your PassBundle account"),
+                    format!(
+                        "{org}'s policy turns off only a passkey or security key for your PassBundle account on {end}: after that, your second step takes your other methods too."
+                    ),
+                )
+            } else {
+                (
+                    format!("{org} turns Strict off for your PassBundle account"),
+                    format!("{org}'s policy turns Strict off for your PassBundle account on {end}."),
+                )
+            };
+            NoticeWords::new(subject)
+                .says(what)
+                .then(format!("You can't cancel a policy, but you can leave {org} before then."))
+        }
+        RecoveryNotice::DeleteLinkStrict => NoticeWords::new("Your PassBundle account can't be deleted from an email link")
+            .says(
+                "Your account is set to Strict, so it can't be deleted from an email link. Delete it in PassBundle's Settings, with your master password.",
+            ),
+    }
+}
+
+/// A recovery notice's subject and bodies, with where its address is from
+/// `place_of` (`location_fields`, or a test's).
+fn recovery_notice_text(
+    notice: &RecoveryNotice<'_>,
+    place_of: &dyn Fn(&str) -> MailLocation,
+) -> Result<(String, String, String), Error> {
+    let words = recovery_notice_words(notice);
+    let place = words.details.as_ref().map(|details| place_of(&details.ip));
+    let details = words.details.as_ref();
+    let link = words.link.as_ref();
+    get_text(
+        "email/keykeeper_recovery_notice",
+        json!({
+            "url": CONFIG.domain(),
+            "img_src": CONFIG._smtp_img_src(),
+            "subject": words.subject,
+            "paragraphs": words.paragraphs,
+            "code": words.code,
+            "details": details.is_some(),
+            "device": details.and_then(|d| d.device.clone()),
+            "ip": details.map(|d| d.ip.clone()),
+            "datetime": details.map(|d| recovery_date(&d.at)),
+            "location": place.as_ref().and_then(|p| p.location.clone()),
+            "location_database": place.as_ref().is_some_and(|p| p.database),
+            "location_source": place.as_ref().and_then(|p| p.source.clone()),
+            "location_source_url": place.as_ref().and_then(|p| p.source_url.clone()),
+            "link_url": link.map(|l| l.url.clone()),
+            "link_label": link.map(|l| l.label.clone()),
+            "after": words.after,
+        }),
+    )
+}
+
 pub async fn send_recover_twofactor(address: &str, ip: &str, dt: &NaiveDateTime) -> EmptyResult {
     let fmt = "%A, %B %_d, %Y at %r %Z";
     let (subject, body_html, body_text) = get_text(
@@ -1096,6 +1837,242 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn waits_in_words() {
+        for (hours, words) in [
+            (0, "none"),
+            (1, "1 hour"),
+            (24, "24 hours"),
+            (36, "36 hours"),
+            (50, "50 hours"),
+            (72, "3 days"),
+            (168, "7 days"),
+            (2160, "90 days"),
+        ] {
+            assert_eq!(wait_in_words(hours), words);
+        }
+    }
+
+    /// The notices of getting back in (DESIGN.md, "Notices and Cancel"):
+    /// each renders, says what the design says where it gives the words,
+    /// names the device and where it came from, and links to the web vault's
+    /// page with its token after the `#`.
+    #[test]
+    fn the_notices_of_getting_back_in() {
+        let at = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap().and_hms_opt(10, 41, 0).unwrap();
+        let ends = chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap().and_hms_opt(10, 41, 0).unwrap();
+        let berlin = |_: &str| MailLocation {
+            location: Some("Berlin, Germany".into()),
+            database: true,
+            source: Some("IP Geolocation by DB-IP".into()),
+            source_url: Some("https://db-ip.com".into()),
+        };
+        let (device, ip) = ("Web vault in Firefox", "203.0.113.7");
+        let kinds = [
+            RequestKind::Code,
+            RequestKind::SecondStep,
+            RequestKind::Helper,
+            RequestKind::PinReset,
+            RequestKind::Delete,
+            RequestKind::StrictOff,
+            RequestKind::PasskeyOnlyOff,
+        ];
+        let mut notices = Vec::new();
+        for kind in kinds {
+            notices.push(RecoveryNotice::EmailCode {
+                kind,
+                code: "12345678",
+                device,
+                ip,
+                at: &at,
+            });
+            notices.push(RecoveryNotice::Started {
+                kind,
+                device,
+                ip,
+                at: &at,
+                ends: &ends,
+                cancel_token: "cancel-token",
+            });
+            notices.push(RecoveryNotice::Reminder {
+                kind,
+                device: Some(device),
+                ends: &ends,
+                cancel_token: "cancel-token",
+            });
+            notices.push(RecoveryNotice::Released {
+                kind,
+                device,
+                ip,
+                at: &at,
+                cancel_token: "cancel-token",
+            });
+            notices.push(RecoveryNotice::Finished {
+                kind,
+                device,
+                ip,
+                at: &at,
+                not_me_token: Some("not-me-token"),
+            });
+            for by in [
+                CanceledBy::Device("Pixel 9"),
+                CanceledBy::EmailLink,
+                CanceledBy::KeyChange,
+                CanceledBy::PasswordChange,
+                CanceledBy::EmailChange,
+                CanceledBy::NotMe,
+                CanceledBy::SignOut,
+            ] {
+                notices.push(RecoveryNotice::Canceled {
+                    kind,
+                    device: Some("Pixel 9"),
+                    by,
+                    after_release: kind == RequestKind::Code,
+                    sign_out_token: Some("sign-out-token"),
+                });
+            }
+        }
+        notices.push(RecoveryNotice::DeleteStarted {
+            ip,
+            at: &at,
+            ends: &ends,
+            cancel_token: "cancel-token",
+            only_owner_of: Some("Smith Family"),
+        });
+        notices.push(RecoveryNotice::NotDeleted {
+            family: "Smith Family",
+        });
+        notices.push(RecoveryNotice::CodeMade {
+            device,
+        });
+        notices.push(RecoveryNotice::CodeTurnedOff {
+            device,
+        });
+        for wait in [WaitName::Code, WaitName::SecondStep, WaitName::Helper] {
+            for change in [
+                WaitChange::Unchanged,
+                WaitChange::Raised {
+                    from: 72,
+                    to: 168,
+                },
+                WaitChange::Lowered {
+                    from: 72,
+                    to: 0,
+                    takes_effect: ends,
+                },
+                WaitChange::LoweringCalledOff {
+                    lowered_to: 0,
+                    stays: 72,
+                },
+            ] {
+                notices.push(RecoveryNotice::WaitChanged {
+                    wait,
+                    change,
+                });
+            }
+        }
+        for how in [
+            SignInHow::Password,
+            SignInHow::SingleSignOn,
+            SignInHow::DeviceApproval,
+            SignInHow::ApiKey,
+            SignInHow::Recovery,
+        ] {
+            notices.push(RecoveryNotice::NewSignIn {
+                device,
+                ip,
+                at: &at,
+                how,
+                not_me_token: "not-me-token",
+            });
+        }
+        notices.push(RecoveryNotice::NotMe {
+            device,
+        });
+        notices.push(RecoveryNotice::WrongSecondStep {
+            device,
+            ip,
+            at: &at,
+        });
+        notices.push(RecoveryNotice::StrictOn {
+            device,
+        });
+        notices.push(RecoveryNotice::DeleteLinkStrict);
+        for kind in [RequestKind::StrictOff, RequestKind::PasskeyOnlyOff] {
+            notices.push(RecoveryNotice::ByPolicy {
+                kind,
+                org: "Acme Dental",
+                ends: &ends,
+            });
+        }
+
+        let mut texts = Vec::new();
+        for notice in &notices {
+            let (subject, html, text) =
+                recovery_notice_text(notice, &berlin).unwrap_or_else(|e| panic!("{notice:?}: {e:?}"));
+            assert!(!subject.is_empty(), "{notice:?}");
+            for body in [&subject, &html, &text] {
+                assert!(!body.contains('\u{2014}'), "an em dash: {body}");
+                assert!(!body.contains("{{"), "{body}");
+            }
+            if html.contains("<b>Where:</b>") {
+                assert!(html.contains("<b>Where:</b> Berlin, Germany (address 203.0.113.7)"), "{html}");
+                assert!(text.contains("* Where: Berlin, Germany (address 203.0.113.7)"), "{text}");
+                assert!(text.contains("IP Geolocation by DB-IP (https://db-ip.com)"), "{text}");
+            }
+            for (page, token) in [
+                ("recovery-cancel", "cancel-token"),
+                ("not-me", "not-me-token"),
+                ("recovery-sign-out", "sign-out-token"),
+            ] {
+                if text.contains(token) {
+                    let link = web_vault_link(page, token);
+                    assert!(text.contains(&link) && html.contains(&link), "{notice:?}: {link}");
+                }
+            }
+            texts.push(text);
+        }
+        let all = texts.join("\n");
+        for said in [
+            // The design's own words.
+            "Your recovery code wait was lowered from 3 days to none. It takes effect on ",
+            "Someone asked to delete your PassBundle account. It will be deleted on ",
+            "Keep my account: ",
+            "Your account wasn't deleted, because you're the only owner of Smith Family. Make someone else an owner, or delete the family, then ask again.",
+            "It was canceled after that device received your vault's key. Change your encryption key to lock it out.",
+            "That wasn't me: sign that device out: ",
+            "This wasn't me: cancel it: ",
+            "Without a recovery code, a forgotten master password can only be recovered from a device that still unlocks, or not at all.",
+            "Your master password was changed on Web vault in Firefox without the old one.",
+            "* Device: Web vault in Firefox",
+            "12345678",
+            "It was canceled from Pixel 9.",
+            "with your master password.",
+            "Your recovery code was used on Web vault in Firefox, but the second step after it was wrong. If that wasn't you, someone has your recovery code: make a new one.",
+            "Someone has your recovery code. Make a new one",
+            "Someone knows your master password. Change it.",
+            "Someone has Pixel 9 unlocked. Sign it out.",
+            "Someone may have your email. Change its password and turn on its own two-step login.",
+            // Strict (D54).
+            "Strict is on. There's no way back into your account without your master password and your second step.",
+            "Strict turns off on ",
+            ". If that wasn't you, cancel it.",
+            "Turning off Strict for your PassBundle account was canceled, so it stays on.",
+            "Only a passkey or security key turns off on ",
+            "Turning off only a passkey or security key for your PassBundle account was canceled, so it stays on.",
+            "Acme Dental's policy turns Strict off for your PassBundle account on ",
+            "Acme Dental's policy turns off only a passkey or security key for your PassBundle account on ",
+            "You can't cancel a policy, but you can leave Acme Dental before then.",
+            "Your account is set to Strict, so it can't be deleted from an email link. Delete it in PassBundle's Settings, with your master password.",
+        ] {
+            assert!(all.contains(said), "no notice says {said:?}");
+        }
+        // Until helpers ship, nothing offers one where it can't be used.
+        let turned_off =
+            &texts[notices.iter().position(|n| matches!(n, RecoveryNotice::CodeTurnedOff { .. })).unwrap()];
+        assert!(!turned_off.contains("helper"), "{turned_off}");
     }
 
     /// Where a new device's sign-in comes from, in its emails: the place

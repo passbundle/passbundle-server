@@ -11,7 +11,9 @@
 //   due is worked out from a row and a time (`reminder_due`), and
 //   `plan_notices` keeps each from going twice.
 // - When the clock moves a plan into another state, the people it reaches
-//   are sent the sync notice once (`clock_changes`).
+//   are sent the sync notice once (`clock_changes`), and once more when only
+//   an organization's own owners can open its shared items, 30 days after its
+//   plan ended (PLAN_OWNERS_ONLY_DAYS), so open devices drop them then.
 //
 // All of it only where plans are enforced: the callers check, and with
 // PLANS_ENFORCED off nothing here is called. Nothing here takes a payment or
@@ -36,7 +38,8 @@ use crate::{
 use super::{
     MembershipStatus, MembershipType, MspId, MspRole, OrganizationId, UserId,
     keykeeper_plans::{
-        Billed, FreeWhy, Plan, PlanName, PlanOwner, PlanState, SetBy, Standing, find_row, owner_exists, writing_plan,
+        Billed, FreeWhy, Plan, PlanName, PlanOwner, PlanState, SetBy, Standing, Terms, find_row, owner_exists,
+        owners_only_from, writing_plan,
     },
 };
 
@@ -339,14 +342,39 @@ fn rows_in_force(conn: &mut DbConnInner) -> Query<Vec<(Plan, PlanOwner)>> {
 /// state at the moment it was written is what its writer already told
 /// people (the operator's route sends the notice), so only a state that
 /// differs from it counts.
-fn clock_changes_at(conn: &mut DbConnInner, at: NaiveDateTime, grace_days: i64) -> Query<Vec<PlanOwner>> {
+fn clock_changes_at(
+    conn: &mut DbConnInner,
+    at: NaiveDateTime,
+    grace_days: i64,
+    owners_only_days: i64,
+) -> Query<Vec<PlanOwner>> {
+    let terms = Terms {
+        grace_days,
+        owners_only_days,
+        ..Terms::from_config()
+    };
     let mut changed = Vec::new();
     for (row, whose) in rows_in_force(conn)? {
         let now = row.state_at(at, grace_days);
+        // Keykeeper: only an organization's own owners can open its shared
+        // items from this moment, so the people it reaches sync once then
+        // (DESIGN.md, "What happens when payment stops"). A person's plan has
+        // no shared items.
+        let owners_only = match (&whose, now) {
+            (PlanOwner::Organization(_) | PlanOwner::Msp(_), PlanState::Ended) => {
+                owners_only_from(&row, now, &terms).filter(|from| at >= *from)
+            }
+            _ => None,
+        };
+        if let Some(from) = owners_only
+            && note(conn, &row.uuid, "owners_only", from, at)?
+        {
+            changed.push(whose.clone());
+        }
         if now == row.state_at(row.updated_at, grace_days) {
             continue;
         }
-        if note(conn, &row.uuid, &format!("state_{}", now.as_str()), row.updated_at, at)? {
+        if note(conn, &row.uuid, &format!("state_{}", now.as_str()), row.updated_at, at)? && !changed.contains(&whose) {
             changed.push(whose);
         }
     }
@@ -456,22 +484,26 @@ fn forget_gone(conn: &mut DbConnInner) -> Query<usize> {
 /// row, then the plans the clock moved (for the sync notice), then the
 /// reminders due (for the emails), each noted so none goes twice.
 pub async fn run_clock(at: NaiveDateTime, conn: &DbConn) -> ApiResult<(Vec<PlanOwner>, Vec<DueReminder>)> {
-    let (grace_days, trial_days) = (CONFIG.plan_grace_days(), CONFIG.plan_trial_days());
+    let (grace_days, owners_only_days, trial_days) =
+        (CONFIG.plan_grace_days(), CONFIG.plan_owners_only_days(), CONFIG.plan_trial_days());
     let mail = CONFIG.mail_enabled();
-    conn.run(move |conn| clock_at(conn, at, grace_days, trial_days, mail).map_res("Error running the plans' clock"))
-        .await
+    conn.run(move |conn| {
+        clock_at(conn, at, grace_days, owners_only_days, trial_days, mail).map_res("Error running the plans' clock")
+    })
+    .await
 }
 
 fn clock_at(
     conn: &mut DbConnInner,
     at: NaiveDateTime,
     grace_days: i64,
+    owners_only_days: i64,
     trial_days: i64,
     mail: bool,
 ) -> Query<(Vec<PlanOwner>, Vec<DueReminder>)> {
     start_missing_trials(conn, at, trial_days)?;
     forget_gone(conn)?;
-    let changed = clock_changes_at(conn, at, grace_days)?;
+    let changed = clock_changes_at(conn, at, grace_days, owners_only_days)?;
     let due = if mail {
         due_reminders_at(conn, at, grace_days)?
     } else {
@@ -731,7 +763,7 @@ mod database_tests {
     }
 
     async fn clock(at: NaiveDateTime, conn: &DbConn) -> (Vec<PlanOwner>, Vec<DueReminder>) {
-        conn.run(move |conn| clock_at(conn, at, GRACE, 30, true)).await.unwrap()
+        conn.run(move |conn| clock_at(conn, at, GRACE, 30, 30, true)).await.unwrap()
     }
 
     #[rocket::async_test]
@@ -968,8 +1000,10 @@ mod database_tests {
         assert!(clock(noon() + days(3), &conn).await.1.is_empty());
 
         // Without email, nothing is due and nothing is noted.
-        let (_, due) =
-            conn.run(|conn| clock_at(conn, noon() + days(9) + TimeDelta::hours(13), GRACE, 30, false)).await.unwrap();
+        let (_, due) = conn
+            .run(|conn| clock_at(conn, noon() + days(9) + TimeDelta::hours(13), GRACE, 30, 30, false))
+            .await
+            .unwrap();
         assert!(due.is_empty());
         assert_eq!(clock(noon() + days(9) + TimeDelta::hours(13), &conn).await.1.len(), 1);
     }
@@ -1023,6 +1057,31 @@ mod database_tests {
             .await
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[rocket::async_test]
+    async fn the_clock_tells_people_to_sync_once_when_only_its_own_owners_can_open_its_items() {
+        let conn = DbPool::for_test().await;
+        let acme = organization("Acme", &conn).await;
+        let theirs = of_org(&acme);
+        let trial = PlanWrite {
+            plan: PlanName::Business,
+            free_until: Some(noon()),
+            free_why: Some(FreeWhy::Trial),
+            standing: Standing::None,
+            until: None,
+            renews: false,
+            billed: Billed::ByTheDay,
+        };
+        Plan::set(&theirs, trial, SetBy::Operator, &conn).await.unwrap();
+        let count = |list: &[PlanOwner]| list.iter().filter(|w| **w == theirs).count();
+
+        // The trial's end: once, for the state.
+        assert_eq!(count(&clock(noon() + second(), &conn).await.0), 1);
+        assert_eq!(count(&clock(noon() + days(30) - second(), &conn).await.0), 0);
+        // 30 days on: once more, as only its own owners can open its items.
+        assert_eq!(count(&clock(noon() + days(30), &conn).await.0), 1);
+        assert_eq!(count(&clock(noon() + days(31), &conn).await.0), 0);
     }
 }
 

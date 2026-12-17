@@ -835,3 +835,126 @@ table! {
         cancelled_at -> Nullable<Timestamp>,
     }
 }
+
+// Getting back into a personal account, its first part (DESIGN.md, "What the
+// server stores and answers"; src/db/models/keykeeper_recovery.rs).
+table! {
+    keykeeper_recovery_codes (user_uuid) {
+        user_uuid -> Text,
+        proof_hash -> Text,
+        wrap -> Text,
+        created_at -> Timestamp,
+    }
+}
+
+table! {
+    keykeeper_recovery_settings (user_uuid) {
+        user_uuid -> Text,
+        code_hours -> Integer,
+        code_lowered_hours -> Nullable<Integer>,
+        code_lowered_from -> Nullable<Timestamp>,
+        second_step_hours -> Integer,
+        second_step_lowered_hours -> Nullable<Integer>,
+        second_step_lowered_from -> Nullable<Timestamp>,
+        helper_hours -> Integer,
+        helper_lowered_hours -> Nullable<Integer>,
+        helper_lowered_from -> Nullable<Timestamp>,
+    }
+}
+
+table! {
+    keykeeper_recovery_requests (uuid) {
+        uuid -> Text,
+        user_uuid -> Text,
+        kind -> Text,
+        state -> Text,
+        started_by_policy -> Bool,
+        device_uuid -> Nullable<Text>,
+        device_type -> Nullable<Integer>,
+        device_name -> Nullable<Text>,
+        device_session_hash -> Nullable<Text>,
+        ip -> Text,
+        token_hash -> Nullable<Text>,
+        email_code_hash -> Nullable<Text>,
+        email_code_expires_at -> Nullable<Timestamp>,
+        email_code_sends -> Integer,
+        email_code_tries -> Integer,
+        second_step -> Text,
+        second_step_misses -> Integer,
+        created_at -> Timestamp,
+        started_at -> Nullable<Timestamp>,
+        ends_at -> Nullable<Timestamp>,
+        code_wait_hours -> Nullable<Integer>,
+        second_step_wait_hours -> Nullable<Integer>,
+        helper_wait_hours -> Nullable<Integer>,
+        approved_at -> Nullable<Timestamp>,
+        approved_by -> Nullable<Text>,
+        released_at -> Nullable<Timestamp>,
+        canceled_at -> Nullable<Timestamp>,
+        canceled_by -> Nullable<Text>,
+        finished_at -> Nullable<Timestamp>,
+        cancel_token_hash -> Nullable<Text>,
+        new_password -> Nullable<Text>,
+    }
+}
+
+table! {
+    keykeeper_recovery_sessions (token_hash) {
+        token_hash -> Text,
+        request_uuid -> Text,
+        challenge -> Text,
+        expires_at -> Timestamp,
+    }
+}
+
+table! {
+    keykeeper_recovery_challenges (challenge) {
+        challenge -> Text,
+        user_uuid -> Text,
+        device_uuid -> Text,
+        purpose -> Text,
+        expires_at -> Timestamp,
+    }
+}
+
+table! {
+    keykeeper_recovery_attempts (user_uuid, day) {
+        user_uuid -> Text,
+        day -> Text,
+        second_step_misses -> Integer,
+    }
+}
+
+table! {
+    keykeeper_sign_in_history (uuid) {
+        uuid -> Text,
+        user_uuid -> Text,
+        created_at -> Timestamp,
+        device_uuid -> Text,
+        device_type -> Integer,
+        device_name -> Text,
+        how -> Text,
+        ip -> Text,
+    }
+}
+
+table! {
+    keykeeper_not_me_tokens (token_hash) {
+        token_hash -> Text,
+        user_uuid -> Text,
+        sign_in_uuid -> Text,
+        expires_at -> Timestamp,
+    }
+}
+
+table! {
+    keykeeper_account_recovery (user_uuid) {
+        user_uuid -> Text,
+        strict -> Bool,
+        strict_passkey_only -> Bool,
+        signing_key -> Nullable<Text>,
+        must_change_password -> Bool,
+        second_step_worked_at -> Nullable<Timestamp>,
+        server_sent_email -> Nullable<Bool>,
+    }
+}

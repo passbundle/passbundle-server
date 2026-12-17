@@ -160,13 +160,16 @@ pub fn prelogin_kdf_index(email: &str, len: usize) -> usize {
 const TEST_SERVER_SECRET: &[u8; 32] = b"passbundle test server secret 32";
 
 /// Keykeeper: the tokens' keys for unit tests that call a route whose answer
-/// signs a link (an attachment's) or that reads a token, derived from a fixed
-/// test secret as the server's own are from its secret (`initialize_keys`).
+/// signs a link (an attachment's) or that reads a token (registration's),
+/// derived from a fixed test secret as the server's own are from its secret
+/// (`initialize_keys`), and a fixed prelogin key, so an unknown email gets the
+/// same made-up settings on every run.
 #[cfg(test)]
 pub fn signing_key_for_tests() {
     let (enc, dec) = jwt_keys(TEST_SERVER_SECRET);
     JWT_ENCODING_KEY.get_or_init(|| enc);
     JWT_DECODING_KEY.get_or_init(|| dec);
+    PRELOGIN_KDF_KEY.get_or_init(|| hmac::Key::new(hmac::HMAC_SHA256, b"passbundle prelogin key for tests"));
 }
 
 pub fn encode_jwt<T: Serialize>(claims: &T) -> String {
