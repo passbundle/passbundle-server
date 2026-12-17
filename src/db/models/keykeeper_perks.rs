@@ -2676,10 +2676,13 @@ mod tests {
             renews: true,
             billed: Billed::Prepaid,
         };
-        let (_, written) = Plan::set(&bos, paid, SetBy::Operator, &conn).await.unwrap().unwrap();
+        Plan::set(&bos, paid, SetBy::Operator, &conn).await.unwrap().unwrap();
+        // As the database keeps it (PostgreSQL keeps microseconds).
+        let written = Plan::find(&bos, &conn).await.unwrap();
+        assert!(written.is_some());
         let perk = Perk::grant(&bos, PerkKind::Premium, None, None, &conn).await.unwrap().unwrap().unwrap();
         Perk::remove(&perk.uuid, SetBy::Operator, &conn).await.unwrap().unwrap();
-        assert_eq!(Plan::find(&bos, &conn).await.unwrap(), Some(written));
+        assert_eq!(Plan::find(&bos, &conn).await.unwrap(), written);
 
         // A perk whose end date passed is removed by the clock, the same way.
         let cy = person("cy", &conn).await;
