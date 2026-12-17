@@ -1307,7 +1307,13 @@ mod checks {
                         {"organizationId": kit.acme.uuid, "resetPasswordKey": "new:recovery"},
                     ],
                 },
-                "accountKeys": {"userKeyEncryptedAccountPrivateKey": "new:private-key", "accountPublicKey": "public-key"},
+                "accountKeys": {
+                    "userKeyEncryptedAccountPrivateKey": "new:private-key",
+                    "accountPublicKey": "public-key",
+                    // His hybrid private key under the new key, which a key
+                    // change of an account with a hybrid key carries (keykeeper_hybrid).
+                    "keykeeperKemPrivateKey": crate::keykeeper_hybrid::stand_in::private_form("bo-new"),
+                },
                 "accountData": {"ciphers": [], "folders": [], "sends": []},
             });
             let data: KeyData = serde_json::from_value(data).unwrap();
