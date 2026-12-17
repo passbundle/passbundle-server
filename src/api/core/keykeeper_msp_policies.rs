@@ -35,6 +35,12 @@
 // address autofill are off, so an MSP without the default, and a client
 // without the row, both leave them as they are.
 //
+// Nor is "Ask again before a passkey sign-in" (type PASSKEY_ASK_AGAIN), whose
+// one option is the sites it covers (`{"sites": [...]}`; none, every site),
+// and whose client setting is keykeeper_passkey_ask_again's row. On means the
+// client's people are asked again before a passkey sign-in, so an MSP
+// without the default, and a client without the row, both leave it off.
+//
 // A default can also be required for every client: it reaches every client,
 // those with their own setting too, and nobody can change that policy in a
 // client's admin console until the MSP stops requiring it (refuse_if_required,
@@ -57,10 +63,11 @@ use crate::{
     db::{
         DbConn,
         models::{
-            BrowserAutofillMode, Membership, MembershipType, Msp, MspClient, MspId, MspPolicy, MspRequiredHadOwn,
-            OrgAdminTwoStep, OrgBrowserAutofill, OrgMemberHealth, OrgPasswordChange, OrgPolicy, OrgPolicyType,
-            Organization, OrganizationId, TwoStepScope,
+            AskAgain, AskAgainMode, BrowserAutofillMode, Membership, MembershipType, Msp, MspClient, MspId, MspPolicy,
+            MspRequiredHadOwn, OrgAdminTwoStep, OrgBrowserAutofill, OrgMemberHealth, OrgPasskeyAskAgain,
+            OrgPasswordChange, OrgPolicy, OrgPolicyType, Organization, OrganizationId, TwoStepScope,
             keykeeper_roles::{self, Permission},
+            passkey_chosen_sites,
         },
     },
 };
@@ -68,7 +75,7 @@ use crate::{
 use super::{
     keykeeper_browser_autofill, keykeeper_member_health,
     keykeeper_msp::{Audit, require_admin, staff_member},
-    keykeeper_password_change,
+    keykeeper_passkey_ask_again, keykeeper_password_change,
     keykeeper_two_step::{self, SessionFacts},
     organizations::{PolicyData, set_policy},
 };
@@ -102,6 +109,57 @@ pub const BROWSER_AUTOFILL_OFF: i32 = 1003;
 /// Its one option, as its data: offer to bring saved cards and addresses
 /// into PassBundle. Without it, the data is null.
 const OFFER: &str = r#"{"offer":true}"#;
+
+/// The type number of "Ask again before a passkey sign-in", which isn't an
+/// upstream policy either: on, the client's people are asked again before
+/// signing in with a passkey, on every site, or on the sites its one option
+/// names (keykeeper_passkey_ask_again). Never sent to the apps as a policy.
+pub const PASSKEY_ASK_AGAIN: i32 = 1004;
+
+/// The sites its option names, checked as a client's own are
+/// (`{"sites": [...]}`), or None for every site: no option, none named, or
+/// any that isn't a site.
+fn passkey_sites(data: Option<&Value>) -> Option<Vec<String>> {
+    let lines: Vec<String> = data?
+        .get("sites")?
+        .as_array()?
+        .iter()
+        .map(|line| line.as_str().map(str::to_owned))
+        .collect::<Option<Vec<String>>>()?;
+    passkey_chosen_sites(&lines).ok()
+}
+
+/// The client setting a default of this kind gives: off, on every site, or
+/// on the sites it names.
+fn passkey_setting(enabled: bool, data: Option<&Value>) -> AskAgain {
+    match (enabled, passkey_sites(data)) {
+        (false, _) => AskAgain::off(),
+        (true, None) => AskAgain {
+            mode: AskAgainMode::EverySite,
+            sites: Vec::new(),
+        },
+        (true, Some(sites)) => AskAgain {
+            mode: AskAgainMode::ChosenSites,
+            sites,
+        },
+    }
+}
+
+/// A client's setting as a default reads it: on or off, and its sites as
+/// the default's option.
+struct PasskeyState {
+    on: bool,
+    data: Option<String>,
+}
+
+impl PasskeyState {
+    fn of(setting: &AskAgain) -> Self {
+        Self {
+            on: setting.mode.is_on(),
+            data: (setting.mode == AskAgainMode::ChosenSites).then(|| json!({ "sites": setting.sites }).to_string()),
+        }
+    }
+}
 
 /// Whether its options ask for the offer.
 fn offer_option(data: &str) -> bool {
@@ -145,6 +203,7 @@ enum Kind {
     PasswordChangeOff,
     MemberHealth,
     BrowserAutofillOff,
+    PasskeyAskAgain,
 }
 
 impl Kind {
@@ -161,6 +220,9 @@ impl Kind {
         if t == BROWSER_AUTOFILL_OFF {
             return Some(Self::BrowserAutofillOff);
         }
+        if t == PASSKEY_ASK_AGAIN {
+            return Some(Self::PasskeyAskAgain);
+        }
         OrgPolicyType::from_i32(t).map(Self::Policy)
     }
 
@@ -171,6 +233,7 @@ impl Kind {
             Self::PasswordChangeOff => PASSWORD_CHANGE_OFF,
             Self::MemberHealth => MEMBER_HEALTH,
             Self::BrowserAutofillOff => BROWSER_AUTOFILL_OFF,
+            Self::PasskeyAskAgain => PASSKEY_ASK_AGAIN,
         }
     }
 }
@@ -178,9 +241,9 @@ impl Kind {
 /// The policies an MSP can set defaults for: every upstream policy this server
 /// supports, in the order the admin console lists them, with two-step login
 /// for admins after upstream's two-step login, then turning off assisted
-/// password change, "Members' own passwords", and turning off the browsers'
-/// card and address autofill.
-const OFFERED: [Kind; 17] = [
+/// password change, "Members' own passwords", turning off the browsers' card
+/// and address autofill, and asking again before a passkey sign-in.
+const OFFERED: [Kind; 18] = [
     Kind::Policy(OrgPolicyType::TwoFactorAuthentication),
     Kind::AdminTwoStep,
     Kind::Policy(OrgPolicyType::MasterPassword),
@@ -198,6 +261,7 @@ const OFFERED: [Kind; 17] = [
     Kind::PasswordChangeOff,
     Kind::MemberHealth,
     Kind::BrowserAutofillOff,
+    Kind::PasskeyAskAgain,
 ];
 
 /// The policies offered on this server. Account recovery needs email, since a
@@ -241,6 +305,7 @@ fn policy_name(kind: Kind) -> &'static str {
         Kind::PasswordChangeOff => return "Turn off assisted password change",
         Kind::MemberHealth => return "Members' own passwords",
         Kind::BrowserAutofillOff => return "Turn off the browsers' card and address autofill",
+        Kind::PasskeyAskAgain => return "Ask again before a passkey sign-in",
     };
     match t {
         OrgPolicyType::TwoFactorAuthentication => "Require two-step login",
@@ -337,6 +402,15 @@ fn effect(enabled: bool, data: &str) -> Option<Value> {
 fn kind_effect(t: Kind, enabled: bool, data: &str) -> Option<Value> {
     if t == Kind::MemberHealth {
         return enabled.then(|| json!({}));
+    }
+    // Asking again before a passkey sign-in has one option, its sites, which
+    // only well-formed sites make: anything else is every site.
+    if t == Kind::PasskeyAskAgain {
+        let options = serde_json::from_str::<Value>(data).ok();
+        return enabled.then(|| match passkey_sites(options.as_ref()) {
+            Some(sites) => json!({ "sites": sites }),
+            None => json!({}),
+        });
     }
     // The browsers' card and address autofill has one option too, the offer.
     if t == Kind::BrowserAutofillOff {
@@ -481,6 +555,7 @@ struct ClientPolicies {
     password_change: bool,
     member_health: bool,
     browser_autofill: BrowserAutofillMode,
+    passkey_ask_again: PasskeyState,
 }
 
 impl ClientPolicies {
@@ -491,6 +566,7 @@ impl ClientPolicies {
             password_change: OrgPasswordChange::allowed(org_id, conn).await?,
             member_health: OrgMemberHealth::enabled(org_id, conn).await?,
             browser_autofill: OrgBrowserAutofill::mode(org_id, conn).await?,
+            passkey_ask_again: PasskeyState::of(&OrgPasskeyAskAgain::get(org_id, conn).await?),
         })
     }
 
@@ -509,6 +585,7 @@ impl ClientPolicies {
                 self.browser_autofill.is_off(),
                 (self.browser_autofill == BrowserAutofillMode::OffAndImport).then_some(OFFER),
             ),
+            Kind::PasskeyAskAgain => (self.passkey_ask_again.on, self.passkey_ask_again.data.as_deref()),
         }
     }
 
@@ -639,6 +716,17 @@ async fn set_in_client(
             keykeeper_browser_autofill::set_org_mode(
                 org_id,
                 browser_autofill_mode(data.enabled, offer),
+                &headers.user.uuid,
+                headers.device.atype,
+                &headers.ip.ip,
+                conn,
+            )
+            .await?;
+        }
+        Kind::PasskeyAskAgain => {
+            keykeeper_passkey_ask_again::set_org_setting(
+                org_id,
+                &passkey_setting(data.enabled, data.data.as_ref()),
                 &headers.user.uuid,
                 headers.device.atype,
                 &headers.ip.ip,
@@ -868,6 +956,22 @@ async fn set_default(
         json!({ "offer": true })
     } else if t == Kind::BrowserAutofillOff {
         Value::Null
+    // Asking again before a passkey sign-in keeps its sites, checked, and
+    // nothing else; none is every site.
+    } else if t == Kind::PasskeyAskAgain {
+        match options.get("sites").and_then(Value::as_array) {
+            Some(given) if !given.is_empty() => {
+                let Some(lines) = given.iter().map(|l| l.as_str().map(str::to_owned)).collect::<Option<Vec<String>>>()
+                else {
+                    err!("Each site is text, such as example.com.")
+                };
+                match passkey_chosen_sites(&lines) {
+                    Ok(sites) => json!({ "sites": sites }),
+                    Err(why) => err!(why),
+                }
+            }
+            _ => Value::Null,
+        }
     } else {
         options
     };
@@ -1309,6 +1413,7 @@ mod tests {
             password_change: true,
             member_health: false,
             browser_autofill: BrowserAutofillMode::Unchanged,
+            passkey_ask_again: PasskeyState::of(&AskAgain::off()),
         };
         assert_eq!(client(TwoStepScope::Everyone).effect(t), kind_effect(t, true, EVERYONE));
         assert_eq!(client(TwoStepScope::Admins).effect(t), kind_effect(t, true, "null"));
@@ -1340,7 +1445,11 @@ mod tests {
             .iter()
             .filter_map(|(t, data)| match t {
                 Kind::Policy(t) => Some((*t, data)),
-                Kind::AdminTwoStep | Kind::PasswordChangeOff | Kind::MemberHealth | Kind::BrowserAutofillOff => None,
+                Kind::AdminTwoStep
+                | Kind::PasswordChangeOff
+                | Kind::MemberHealth
+                | Kind::BrowserAutofillOff
+                | Kind::PasskeyAskAgain => None,
             })
             .collect();
         assert_eq!(policies.len(), migrated.len());
@@ -1435,6 +1544,7 @@ mod tests {
             password_change: true,
             member_health: on,
             browser_autofill: BrowserAutofillMode::Unchanged,
+            passkey_ask_again: PasskeyState::of(&AskAgain::off()),
         };
         assert_eq!(client(true).effect(t), kind_effect(t, true, "null"));
         assert_eq!(client(false).effect(t), None);
@@ -1481,6 +1591,7 @@ mod tests {
             password_change: true,
             member_health: false,
             browser_autofill: mode,
+            passkey_ask_again: PasskeyState::of(&AskAgain::off()),
         };
         assert_eq!(client(BrowserAutofillMode::Unchanged).effect(t), None);
         assert_eq!(client(BrowserAutofillMode::Off).effect(t), kind_effect(t, true, "null"));
@@ -1523,5 +1634,86 @@ mod tests {
         }
         assert!(is_locked(&org.uuid, BROWSER_AUTOFILL_OFF, &conn).await);
         assert!(!is_locked(&org.uuid, PASSWORD_CHANGE_OFF, &conn).await);
+    }
+
+    #[test]
+    fn asking_again_before_a_passkey_sign_in_is_a_default_whose_option_is_its_sites() {
+        assert!(OrgPolicyType::from_i32(PASSKEY_ASK_AGAIN).is_none());
+        assert!(Kind::from_i32(PASSKEY_ASK_AGAIN) == Some(Kind::PasskeyAskAgain));
+        assert_eq!(Kind::PasskeyAskAgain.as_i32(), PASSKEY_ASK_AGAIN);
+        assert!(offered().contains(&Kind::PasskeyAskAgain));
+        assert_eq!(policy_name(Kind::PasskeyAskAgain), "Ask again before a passkey sign-in");
+        // Not in the Business preset: an unlocked vault counts as verified by default.
+        assert!(!business_policies().iter().any(|(t, _)| *t == Kind::PasskeyAskAgain));
+        let t = Kind::PasskeyAskAgain;
+        // No sites, or none that are sites, is every site.
+        for data in
+            ["null", "{}", r#"{"sites":[]}"#, r#"{"sites":["not a site"]}"#, r#"{"sites":"bank.test"}"#, "not json"]
+        {
+            assert_eq!(kind_effect(t, true, data), Some(json!({})), "{data}");
+            assert_eq!(kind_effect(t, false, data), None, "{data}");
+        }
+        let chosen = r#"{"sites":["Bank.test","https://mail.test/x"]}"#;
+        assert_eq!(kind_effect(t, true, chosen), Some(json!({ "sites": ["bank.test", "mail.test"] })));
+        assert_eq!(kind_effect(t, false, chosen), None);
+        // A client's setting reads as the default's would.
+        let client = |setting: AskAgain| ClientPolicies {
+            policies: Vec::new(),
+            admin_two_step: TwoStepScope::Off,
+            password_change: true,
+            member_health: false,
+            browser_autofill: BrowserAutofillMode::Unchanged,
+            passkey_ask_again: PasskeyState::of(&setting),
+        };
+        let every = AskAgain {
+            mode: AskAgainMode::EverySite,
+            sites: Vec::new(),
+        };
+        let sites = AskAgain {
+            mode: AskAgainMode::ChosenSites,
+            sites: vec!["bank.test".to_owned(), "mail.test".to_owned()],
+        };
+        assert_eq!(client(AskAgain::off()).effect(t), None);
+        assert_eq!(client(every.clone()).effect(t), kind_effect(t, true, "null"));
+        assert_eq!(client(sites.clone()).effect(t), kind_effect(t, true, chosen));
+        assert_ne!(client(sites.clone()).effect(t), client(every.clone()).effect(t));
+        // And a default gives the client the matching setting.
+        let options = |data: &str| serde_json::from_str::<Value>(data).ok();
+        assert_eq!(passkey_setting(false, options(chosen).as_ref()), AskAgain::off());
+        assert_eq!(passkey_setting(true, None), every);
+        assert_eq!(passkey_setting(true, options("{}").as_ref()), every);
+        assert_eq!(passkey_setting(true, options(chosen).as_ref()), sites);
+    }
+
+    #[rocket::async_test]
+    async fn a_client_that_asks_again_has_its_own_setting_until_the_default_matches_and_cant_change_a_required_one() {
+        let conn = DbPool::for_test().await;
+        let (msp, org) = msp_with_client(false, &conn).await;
+        let t = Kind::PasskeyAskAgain;
+        // Off, as a client without the default is.
+        let current = ClientPolicies::of(&org.uuid, &conn).await.unwrap();
+        assert!(!current.is_own(&defaults(&msp.uuid, &conn).await, t));
+        // On every site in the client: its own setting until the default matches.
+        OrgPasskeyAskAgain::set(&org.uuid, &passkey_setting(true, None), &conn).await.unwrap();
+        let current = ClientPolicies::of(&org.uuid, &conn).await.unwrap();
+        assert!(current.is_own(&defaults(&msp.uuid, &conn).await, t));
+        // A default on chosen sites is still different.
+        MspPolicy::new(msp.uuid.clone(), PASSKEY_ASK_AGAIN, true, r#"{"sites":["bank.test"]}"#.to_owned())
+            .save(&conn)
+            .await
+            .unwrap();
+        assert!(current.is_own(&defaults(&msp.uuid, &conn).await, t));
+        let mut default = MspPolicy::new(msp.uuid.clone(), PASSKEY_ASK_AGAIN, true, "null".to_owned());
+        default.save(&conn).await.unwrap();
+        assert!(!current.is_own(&defaults(&msp.uuid, &conn).await, t));
+        // Required: refused in the client, on or off.
+        assert!(refuse_if_required(&org.uuid, PASSKEY_ASK_AGAIN, false, &conn).await.is_ok());
+        default.required = true;
+        default.save(&conn).await.unwrap();
+        for enabled in [false, true] {
+            assert!(refuse_if_required(&org.uuid, PASSKEY_ASK_AGAIN, enabled, &conn).await.is_err());
+        }
+        assert!(is_locked(&org.uuid, PASSKEY_ASK_AGAIN, &conn).await);
+        assert!(!is_locked(&org.uuid, BROWSER_AUTOFILL_OFF, &conn).await);
     }
 }

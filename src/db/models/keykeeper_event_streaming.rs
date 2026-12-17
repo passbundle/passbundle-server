@@ -1339,6 +1339,11 @@ pub fn describe(code: i32) -> (&'static str, &'static str, &'static str) {
         1682 => ("Left the browsers' card and address autofill as they are", "medium"),
         1683 => ("Turned off the browsers' card and address autofill", "medium"),
         1684 => ("Turned off the browsers' card and address autofill, offering to bring them in", "medium"),
+        // Medium: what the apps ask before signing in to other sites with a
+        // passkey, not who gets in to PassBundle or what they see.
+        1685 => ("Stopped asking again before a passkey sign-in", "medium"),
+        1686 => ("Turned on asking again before a passkey sign-in, on every site", "medium"),
+        1687 => ("Turned on asking again before a passkey sign-in, on chosen sites", "medium"),
         1688 => ("Turned on Members' own passwords", "medium"),
         1689 => ("Turned off Members' own passwords", "medium"),
         1690 => ("Added a place events are sent", "high"),
@@ -1650,6 +1655,9 @@ fn msp_code(action: &str) -> (i32, &'static str, &'static str) {
         "client_browser_autofill_set" => {
             (9195, "Changed what a client does with the browsers' card and address autofill", "medium")
         }
+        "client_passkey_ask_again_set" => {
+            (9196, "Changed whether a client asks again before a passkey sign-in", "medium")
+        }
         "admin_two_step_default_set" => {
             (9192, "Changed whether clients' admins must use two-step login by default", "high")
         }
@@ -1911,6 +1919,26 @@ mod tests {
         assert_eq!(
             msp_code("client_browser_autofill_set"),
             (9195, "Changed what a client does with the browsers' card and address autofill", "medium")
+        );
+    }
+
+    #[test]
+    fn asking_again_before_a_passkey_sign_in_is_medium_and_never_merged() {
+        assert_eq!(describe(1685), ("organization", "Stopped asking again before a passkey sign-in", "medium"));
+        assert_eq!(
+            describe(1686),
+            ("organization", "Turned on asking again before a passkey sign-in, on every site", "medium")
+        );
+        assert_eq!(
+            describe(1687),
+            ("organization", "Turned on asking again before a passkey sign-in, on chosen sites", "medium")
+        );
+        for code in [1685, 1686, 1687] {
+            assert!(!merges(code), "{code}");
+        }
+        assert_eq!(
+            msp_code("client_passkey_ask_again_set"),
+            (9196, "Changed whether a client asks again before a passkey sign-in", "medium")
         );
     }
 

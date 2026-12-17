@@ -639,7 +639,7 @@ make_config! {
         fill_assist_rules_url: String, false, def, String::new();
         /// Site rules feed |> PassBundle: whose signed site rules the server mirrors for the extension's autofill (DESIGN.md, "Fill rules for everyone"). `passbundle`, the default, is PassBundle's own feed (https://rules.passbundle.com/); your own feed's address, https (or http to this machine only), with its key in SITE_RULES_FEED_KEY; or `none`. Checked every 6 hours. Set only in the environment
         site_rules_feed: String, false, def, "passbundle".to_owned();
-        /// Site rules feed key |> PassBundle: the Ed25519 public key, as 64 lowercase hex digits, that the extension checks your own SITE_RULES_FEED with. Set only in the environment
+        /// Site rules feed key |> PassBundle: the public key the extension checks your own SITE_RULES_FEED with: a composite ML-DSA-87 and ECDSA P-384 key in base64, as PassBundle's tools/release-signing prints it. Set only in the environment
         site_rules_feed_key: String, false, def, String::new();
 
         /// HIBP Api Key |> HaveIBeenPwned API Key, request it here: https://haveibeenpwned.com/API/Key
@@ -2666,8 +2666,10 @@ mod keykeeper_tests {
         if let Err(e) = validate_config(&config, false) {
             panic!("the default config should start: {e:?}");
         }
-        let key = "8bb04e1c1b83dddf311f5bcddf7c50ede3c0802f47ec796e2a131cf41298d9f3";
+        let composite = crate::api::core::keykeeper_site_rules::tests::test_key();
+        let key = composite.as_str();
         for (feed, feed_key, starts) in [
+            ("https://rules.example.com/", "8bb04e1c1b83dddf311f5bcddf7c50ede3c0802f47ec796e2a131cf41298d9f3", false),
             ("none", "", true),
             ("https://rules.example.com/", key, true),
             ("https://rules.example.com/", "", false),
