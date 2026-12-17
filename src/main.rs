@@ -63,6 +63,8 @@ mod keykeeper_origins;
 mod keykeeper_push;
 mod keykeeper_server_secret;
 mod keykeeper_streaming;
+#[cfg(test)]
+mod keykeeper_tls_tests;
 mod mail;
 mod ratelimit;
 mod sso;
@@ -244,11 +246,19 @@ fn parse_args() {
     }
 }
 
+// Keykeeper: aws-lc-rs, for every connection the server makes (the HTTP
+// client, SMTP, and syslog to event destinations): its key agreement offers
+// X25519MLKEM768 first, the post-quantum hybrid with X25519, then P-384,
+// X25519, and P-256, so a server that takes the hybrid gets it and one that
+// doesn't still connects (meta DESIGN.md, "Quantum-safe encryption", "TLS").
+// ring has no ML-KEM. Rocket's own TLS (ROCKET_TLS) doesn't use this: Rocket
+// 0.5 builds its listener with ring itself, so a server that should offer
+// the hybrid to browsers and apps is put behind a proxy that does (the meta
+// repo's deploy/README.md). Tests call this too, before any connection.
 fn install_rustls_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .expect("failed to install rustls ring crypto provider");
+        // Another test may have installed it first; then it's this one.
+        drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
     }
 }
 

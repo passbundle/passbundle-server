@@ -28,7 +28,7 @@ use crate::{
             Attachment, AttachmentId, Cipher, CipherId, CipherVersion, Collection, CollectionId, Device, DeviceId,
             EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, Folder, FolderId, History, Membership,
             MembershipId, OrganizationId, Send, SendId, SignedIn, User, UserId, UserSettings, check_signed_in,
-            lock_own_items,
+            keykeeper_recovery, lock_own_items,
         },
         schema::{
             archives, attachments, ciphers, ciphers_collections, collections, devices, emergency_access, favorites,
@@ -670,6 +670,10 @@ impl KeyChange {
                 .execute(conn)?,
         )?;
         end_sessions(&user.uuid, conn)?;
+        // Getting back in, in this transaction: every request canceled, and
+        // the new recovery code and signing key in place of the old ones
+        // (DESIGN.md, "At a key change"; keykeeper_recovery::at_key_change).
+        keykeeper_recovery::at_key_change(&user.uuid, conn)?;
 
         // What nothing can open with the new key: the synced settings, which
         // the next app to save them writes anew (keykeeper_user_settings),

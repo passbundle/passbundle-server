@@ -786,6 +786,9 @@ pub(super) async fn password_emergency_access(
     // change grantor_user password
     grantor_user.set_password(&new_master_password_hash, Some(new_key), true, None, &conn).await?;
     grantor_user.save_from(&read, &conn).await?;
+    // Keykeeper: a new master password cancels every request to get back in
+    // (keykeeper_recovery::password_changed).
+    super::keykeeper_recovery::password_changed(&grantor_user, &conn).await?;
 
     // Disable TwoFactor providers since they will otherwise block logins
     TwoFactor::delete_all_by_user(&grantor_user.uuid, &conn).await?;

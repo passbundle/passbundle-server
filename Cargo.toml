@@ -127,9 +127,15 @@ libsqlite3-sys = { version = "0.38.2", optional = true }
 # Crypto-related libraries
 rand = "0.10.3"
 ring = "0.17.14"
-rustls = { version = "0.23.46", features = ["ring", "std"], default-features = false }
+# Keykeeper: aws-lc-rs is the provider for every connection the server makes
+# (main.rs installs it): its key agreement offers X25519MLKEM768 first, the
+# post-quantum hybrid with X25519, and falls back where the other side
+# doesn't take it (meta DESIGN.md, "Quantum-safe encryption", "TLS"). From
+# 0.23.48 the hybrid comes first whatever the features. aws-lc-rs builds C
+# code (a C compiler, and on Windows NASM or its prebuilt objects).
+rustls = { version = "0.23.48", features = ["aws-lc-rs", "prefer-post-quantum", "std"], default-features = false }
 # Keykeeper: syslog over TLS for event streaming, with the same verifier reqwest uses
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "ring", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "aws-lc-rs", "tls12"] }
 rustls-platform-verifier = "0.7.1"
 zeroize = "1.9.0"
 subtle = "2.6.1"
@@ -174,8 +180,8 @@ lettre = { version = "0.11.23", default-features = false, features = [
     "serde",
     "builder",
     "hostname",
-    # TLS/Security
-    "ring",
+    # TLS/Security. Keykeeper: aws-lc-rs, as main.rs installs for every connection
+    "aws-lc-rs",
     "rustls-native-certs",
     "tokio1-rustls",
     # Transport
@@ -196,7 +202,9 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "http2",
     "json",
     "form",
-    "rustls-no-provider",
+    # Keykeeper: rustls with aws-lc-rs, the provider main.rs installs for
+    # every connection (it's reqwest's own when none is installed).
+    "rustls",
     "stream",
     # Compression. Keykeeper: no zstd, so the C zstd library never decodes
     # what a website sends; servers send gzip or brotli instead.

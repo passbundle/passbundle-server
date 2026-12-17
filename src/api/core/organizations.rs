@@ -3951,6 +3951,11 @@ async fn recover_account(
 
     user.save_from(&read, &conn).await?;
     watch.settle(&conn).await?;
+    // Keykeeper: a new master password cancels every request to get back in
+    // (keykeeper_recovery::password_changed).
+    if req.reset_master_password {
+        super::keykeeper_recovery::password_changed(&user, &conn).await?;
+    }
 
     nt.send_logout(&user, None, &conn).await;
 
