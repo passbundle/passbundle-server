@@ -4518,7 +4518,7 @@ mod keykeeper_tests {
     #[rocket::async_test]
     async fn confirming_takes_only_a_quantum_safe_wrap_for_their_key() {
         use crate::keykeeper_hybrid::{NOT_A_WRAP, OTHER_PURPOSE, OTHER_RECIPIENT, RSA_WRAP, stand_in};
-        let pool = DbPool::for_test_pool();
+        let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
         let org = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
         org.save(&conn).await.unwrap();
@@ -4574,7 +4574,7 @@ mod keykeeper_tests {
     #[rocket::async_test]
     async fn the_hybrid_keys_served() {
         use crate::keykeeper_hybrid::stand_in;
-        let pool = DbPool::for_test_pool();
+        let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
         let mut org =
             Organization::new("Contoso".to_owned(), "billing@example.test", None, Some("org-public".to_owned()));
@@ -4617,7 +4617,7 @@ mod keykeeper_tests {
     #[rocket::async_test]
     async fn upstreams_creation_takes_the_id_its_owners_app_made() {
         use crate::keykeeper_hybrid::{NOT_AN_ORGANIZATION_ID, RSA_WRAP, stand_in};
-        let pool = DbPool::for_test_pool();
+        let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
         let ana = person_with_key("ana", &conn).await;
         let id = "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27";

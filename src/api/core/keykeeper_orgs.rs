@@ -270,7 +270,7 @@ mod tests {
     /// pair, and the owner's wrap as their key.
     #[rocket::async_test]
     async fn a_new_organization_takes_the_id_its_owners_app_made() {
-        let pool = DbPool::for_test_pool();
+        let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
         let ana = person("ana", &conn).await;
         let other = stand_in::public_key("someone-else");
@@ -308,7 +308,7 @@ mod tests {
     /// as it was; an owner with no hybrid key makes none.
     #[rocket::async_test]
     async fn an_id_in_use_is_refused() {
-        let pool = DbPool::for_test_pool();
+        let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
         let ana = person("ana", &conn).await;
         let bo = person("bo", &conn).await;

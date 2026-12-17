@@ -2881,7 +2881,7 @@ mod tests {
     /// refused and nothing is set.
     #[rocket::async_test]
     async fn a_first_password_needs_a_hybrid_key_pair() {
-        let pool = DbPool::for_test_pool();
+        let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
         let mut sso = User::new("sso-kem@example.test", None);
         sso.save(&conn).await.unwrap();
@@ -2911,7 +2911,7 @@ mod tests {
     /// key pair, unless it has one; one it has is never replaced.
     #[rocket::async_test]
     async fn a_first_key_pair_comes_with_a_hybrid_key_pair() {
-        let pool = DbPool::for_test_pool();
+        let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
         let ivo = account("ivo@example.test", "hash", &conn).await;
         let (public, private) = (stand_in::public_key("ivo"), stand_in::private_form("ivo"));
@@ -2937,7 +2937,7 @@ mod tests {
     /// changes its key as before.
     #[rocket::async_test]
     async fn a_key_change_keeps_the_hybrid_key_pair() {
-        let pool = DbPool::for_test_pool();
+        let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
         let mut max = account("max-kem@example.test", "hash", &conn).await;
         let read = Credentials::of(&max);
