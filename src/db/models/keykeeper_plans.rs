@@ -2735,6 +2735,50 @@ mod tests {
         }
     }
 
+    /// Purging an organization's items, the admin console's list of its
+    /// items in the folders someone reaches (`organization-details/assigned`),
+    /// and a script token's reads each ask whether the organization is closed
+    /// to someone (`shared_items_closed` in keykeeper_plan_limits.rs, from
+    /// `closed_to`): the caller for the first two, the token's maker for the
+    /// third. So who each of them is closed to, before and after the 30 days:
+    /// an MSP's admin, who is an owner there and could purge; a manager and an
+    /// admin, who list its items and make script tokens; and its own owner,
+    /// who keeps all three.
+    #[rocket::async_test]
+    async fn purging_listing_and_script_reads_are_closed_to_all_but_its_own_owners_after_the_30_days() {
+        let conn = DbPool::for_test().await;
+        let northwind = msp("Northwind IT", &conn).await;
+        let clinic = organization("Clinic", &conn).await;
+        take_on(&northwind, &clinic, &conn).await;
+        let purger = person("msp-admin-purger", &conn).await;
+        staff(&northwind, &purger, MspRole::Admin, &conn).await;
+        let place = join(&purger, &clinic, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        MspMembership::new(place.uuid.clone(), northwind.uuid.clone()).insert(&conn).await.unwrap();
+        let own = person("own-owner", &conn).await;
+        join(&own, &clinic, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        let manager = person("manager-lister", &conn).await;
+        join(&manager, &clinic, MembershipType::Manager, MembershipStatus::Confirmed, &conn).await;
+        let maker = person("admin-token-maker", &conn).await;
+        join(&maker, &clinic, MembershipType::Admin, MembershipStatus::Confirmed, &conn).await;
+        // The pool's trial ended at noon.
+        set(&of_msp(&northwind), free(PlanName::Msp, noon(), FreeWhy::Trial), &conn).await;
+        let from = noon() + TimeDelta::days(30);
+        let them = HashSet::from([clinic.uuid.clone()]);
+
+        for someone in [&purger, &own, &manager, &maker] {
+            assert!(closed_at(someone, from - second(), &conn).await.is_empty(), "{}", someone.email);
+        }
+        assert!(closed_at(&own, from, &conn).await.is_empty(), "its own owner keeps all three");
+        for someone in [&purger, &manager, &maker] {
+            assert_eq!(closed_at(someone, from, &conn).await, them, "{}", someone.email);
+        }
+        // Paid again: open to all at once.
+        set(&of_msp(&northwind), open(PlanName::Msp), &conn).await;
+        for someone in [&purger, &own, &manager, &maker] {
+            assert!(closed_at(someone, from, &conn).await.is_empty(), "{}", someone.email);
+        }
+    }
+
     // What the sync is told.
 
     /// A plan as the sync has it, for someone who may or may not manage it.

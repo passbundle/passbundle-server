@@ -969,4 +969,28 @@ mod database_tests {
         assert_eq!(the_breach_report(&ana, &conn).await, says(person_error));
         assert_eq!(attaching(&shared, 1, NO_CAPS, &conn).await, says("Error working out a plan"));
     }
+
+    /// Where plans aren't enforced, as on the server these tests run, the
+    /// owners-only rule closes nothing, however long ago an organization's
+    /// plan ended: purging its items, its folders' item list, and its script
+    /// tokens' reads ask `shared_items_closed` and `refuse_if_items_closed`,
+    /// which look nothing up there (DESIGN.md, "What happens when payment
+    /// stops"). Where plans are enforced, who they close to is tested on the
+    /// model, `closed_to` in keykeeper_plans.rs, and the routes over HTTP in
+    /// the meta repo's `e2e/tests/api/plans.spec.ts`.
+    #[rocket::async_test]
+    async fn where_plans_arent_enforced_purging_listing_and_scripts_are_closed_to_nobody() {
+        assert!(!CONFIG.plans_enforced(), "these tests run where plans aren't enforced");
+        let conn = DbPool::for_test().await;
+        let acme = organization("Acme", &conn).await;
+        let member = person("member", &conn).await;
+        join(&member, &acme, MembershipStatus::Confirmed, &conn).await;
+        // Ended long ago: where plans are enforced, only its owners would
+        // open its items now.
+        set(PlanOwner::Organization(acme.uuid.clone()), paid(PlanName::Business, noon() - TimeDelta::days(400)), &conn)
+            .await;
+        assert!(!shared_items_closed(&member.uuid, &acme.uuid, &conn).await);
+        assert!(refuse_if_items_closed(&member.uuid, &acme.uuid, &conn).await.is_ok());
+        assert!(crate::db::models::shared_items_closed_to(&member.uuid, &conn).await.is_empty());
+    }
 }
