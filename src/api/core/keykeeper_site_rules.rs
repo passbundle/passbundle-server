@@ -3,7 +3,9 @@
 //! everyone", "Shipping: a signed feed"). `SITE_RULES_FEED`, set only in the
 //! environment, says whose feed: `passbundle` (the default, PassBundle's own,
 //! at https://rules.passbundle.com/), the URL of the operator's own feed with
-//! its Ed25519 public key in `SITE_RULES_FEED_KEY`, or `none`.
+//! its public key in `SITE_RULES_FEED_KEY` (a composite ML-DSA-87 and ECDSA
+//! P-384 key, RFC 10073, in base64; the meta repo's DESIGN.md, "Quantum-safe
+//! encryption", "Signatures"), or `none`.
 //!
 //! Every 6 hours the server fetches the feed's `manifest.json`, through the
 //! same guard as its other fetches ("What the server fetches"), and only when
@@ -46,18 +48,29 @@ pub const CHECK_EVERY: Duration = Duration::from_hours(6);
 
 /// The most each file may be. The extension's limits are the same.
 const MAX_MANIFEST: usize = 64 * 1024;
-const MAX_SIGNATURE: usize = 1024;
+/// A composite signature's base64 is at most 6,308 characters.
+const MAX_SIGNATURE: usize = 8 * 1024;
 const MAX_RULES: usize = 4 * 1024 * 1024;
 
 const MANIFEST: &str = "manifest.json";
-const SIGNATURE: &str = "manifest.json.sig";
+const SIGNATURE: &str = "manifest.json.csig";
+
+/// A composite ML-DSA-87 and ECDSA P-384 public key's length: 2,689 bytes.
+const KEY_BYTES: usize = 2689;
+
+/// Whether `key` is a composite ML-DSA-87 and ECDSA P-384 public key (RFC
+/// 10073) in standard base64: 2,689 bytes, with its P-384 point uncompressed.
+/// The extension checks the rest with every signature.
+pub fn is_composite_key(key: &str) -> bool {
+    data_encoding::BASE64.decode(key.as_bytes()).is_ok_and(|bytes| bytes.len() == KEY_BYTES && bytes[2592] == 0x04)
+}
 
 /// Whose feed the server mirrors, from `SITE_RULES_FEED` and `SITE_RULES_FEED_KEY`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedSetting {
     /// PassBundle's own feed, checked with the keys built into the extension.
     PassBundle,
-    /// The operator's own feed, at this address, checked with this key (64 lowercase hex digits).
+    /// The operator's own feed, at this address, checked with this key (a composite public key in base64).
     Operator {
         url: Url,
         key: String,
@@ -83,9 +96,9 @@ impl FeedSetting {
 /// Reads `SITE_RULES_FEED` and `SITE_RULES_FEED_KEY`: `passbundle` or
 /// `none` without a key, or an operator's feed: an https address (or http to
 /// this machine only), with a host and without credentials, a query, a
-/// fragment, or surrounding whitespace, and its Ed25519 public key as 64
-/// lowercase hex digits. A feed's address is a folder: a trailing `/` is
-/// added when it's missing.
+/// fragment, or surrounding whitespace, and its composite ML-DSA-87 and
+/// ECDSA P-384 public key in standard base64. A feed's address is a folder: a
+/// trailing `/` is added when it's missing.
 pub fn parse_setting(feed: &str, key: &str) -> Result<FeedSetting, String> {
     match feed {
         "passbundle" | "none" => {
@@ -106,11 +119,10 @@ pub fn parse_setting(feed: &str, key: &str) -> Result<FeedSetting, String> {
                  machine only), without credentials, query parameters, fragments, or surrounding whitespace."
                     .to_owned()
             })?;
-            if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-                return Err(
-                    "`SITE_RULES_FEED_KEY` must be your feed's Ed25519 public key, as 64 lowercase hex digits."
-                        .to_owned(),
-                );
+            if !is_composite_key(key) {
+                return Err("`SITE_RULES_FEED_KEY` must be your feed's public key: a composite ML-DSA-87 and ECDSA \
+                     P-384 key in standard base64, as the meta repo's tools/release-signing prints it."
+                    .to_owned());
             }
             Ok(FeedSetting::Operator {
                 url,
@@ -295,14 +307,20 @@ fn file(name: &str, _headers: Headers) -> Result<(ContentType, Vec<u8>), Status>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
 
     use super::*;
 
+    /// A key of the composite form (2,689 bytes, an uncompressed point's tag
+    /// where the point starts): the server checks only the form.
+    pub fn test_key() -> String {
+        data_encoding::BASE64.encode(&[vec![0x11; 2592], vec![0x04], vec![0x22; 96]].concat())
+    }
+
     #[test]
     fn the_setting_is_passbundle_none_or_an_operators_feed_with_its_key() {
-        let key = "8bb04e1c1b83dddf311f5bcddf7c50ede3c0802f47ec796e2a131cf41298d9f3";
+        let key = &test_key();
         assert_eq!(parse_setting("passbundle", ""), Ok(FeedSetting::PassBundle));
         assert_eq!(parse_setting("none", ""), Ok(FeedSetting::None));
         assert_eq!(
@@ -340,12 +358,17 @@ mod tests {
     #[test]
     fn an_operators_feed_needs_its_key_and_ours_takes_none() {
         let url = "https://rules.example.com/";
-        let key = "8bb04e1c1b83dddf311f5bcddf7c50ede3c0802f47ec796e2a131cf41298d9f3";
+        let key = &test_key();
+        assert!(parse_setting(url, key).is_ok());
         assert!(parse_setting(url, "").is_err());
-        assert!(parse_setting(url, &key.to_uppercase()).is_err());
-        assert!(parse_setting(url, &key[2..]).is_err());
-        assert!(parse_setting(url, &format!("{key} ")).is_err());
+        // An Ed25519 key, in hex or base64, as an operator's feed had before.
+        assert!(parse_setting(url, "8bb04e1c1b83dddf311f5bcddf7c50ede3c0802f47ec796e2a131cf41298d9f3").is_err());
         assert!(parse_setting(url, "i7BOHBuD3d8xX7XN33xQ7ePAgC9H7HluKhMc9BKY2fM=").is_err());
+        assert!(parse_setting(url, &key[4..]).is_err());
+        assert!(parse_setting(url, &format!("{key} ")).is_err());
+        assert!(parse_setting(url, key.trim_end_matches('=')).is_err());
+        let compressed = data_encoding::BASE64.encode(&[vec![0x11; 2592], vec![0x02], vec![0x22; 96]].concat());
+        assert!(parse_setting(url, &compressed).is_err());
         assert!(parse_setting("passbundle", key).is_err());
         assert!(parse_setting("none", key).is_err());
     }
@@ -410,13 +433,13 @@ mod tests {
         let rules = br#"{"schemaVersion":"1.0.0","hosts":{}}"#.to_vec();
         let feed = Feed::new(&[
             ("manifest.json", manifest("forms-a.json", &rules, 1)),
-            ("manifest.json.sig", b"signature-1\n".to_vec()),
+            ("manifest.json.csig", b"signature-1\n".to_vec()),
             ("forms-a.json", rules.clone()),
         ]);
 
         // The first check fetches all three, exactly as served.
         let first = check_with(&feed, None).await.unwrap().unwrap();
-        assert_eq!(feed.asked(), ["manifest.json", "manifest.json.sig", "forms-a.json"]);
+        assert_eq!(feed.asked(), ["manifest.json", "manifest.json.csig", "forms-a.json"]);
         assert_eq!(first.rules, rules);
         assert_eq!(first.signature, b"signature-1\n");
 
@@ -426,9 +449,9 @@ mod tests {
 
         // Signed again (a new sequence), the same rules: no rules download.
         feed.set("manifest.json", manifest("forms-a.json", &rules, 2));
-        feed.set("manifest.json.sig", b"signature-2\n".to_vec());
+        feed.set("manifest.json.csig", b"signature-2\n".to_vec());
         let second = check_with(&feed, Some(&first)).await.unwrap().unwrap();
-        assert_eq!(feed.asked(), ["manifest.json", "manifest.json.sig"]);
+        assert_eq!(feed.asked(), ["manifest.json", "manifest.json.csig"]);
         assert_eq!(second.signature, b"signature-2\n");
         assert_eq!(second.rules, rules);
 
@@ -437,7 +460,7 @@ mod tests {
         feed.set("manifest.json", manifest("forms-b.json", &newer, 3));
         feed.set("forms-b.json", newer.clone());
         let third = check_with(&feed, Some(&second)).await.unwrap().unwrap();
-        assert_eq!(feed.asked(), ["manifest.json", "manifest.json.sig", "forms-b.json"]);
+        assert_eq!(feed.asked(), ["manifest.json", "manifest.json.csig", "forms-b.json"]);
         assert_eq!(third.rules, newer);
         assert_eq!(third.rules_name, "forms-b.json");
     }
@@ -447,7 +470,7 @@ mod tests {
         let rules = br#"{"schemaVersion":"1.0.0","hosts":{}}"#.to_vec();
         let feed = Feed::new(&[
             ("manifest.json", manifest("forms-a.json", &rules, 1)),
-            ("manifest.json.sig", b"sig\n".to_vec()),
+            ("manifest.json.csig", b"sig\n".to_vec()),
             ("forms-a.json", br#"{"schemaVersion":"1.0.0","hosts":{"x":null}}"#.to_vec()),
         ]);
         assert!(check_with(&feed, None).await.is_err());
@@ -457,7 +480,7 @@ mod tests {
         assert!(check_with(&feed, None).await.is_err());
         assert_eq!(
             feed.asked(),
-            ["manifest.json", "manifest.json.sig", "forms-a.json", "manifest.json", "manifest.json.sig"]
+            ["manifest.json", "manifest.json.csig", "forms-a.json", "manifest.json", "manifest.json.csig"]
         );
 
         // Not JSON, or naming no rules file.

@@ -11,7 +11,9 @@
 //   due is worked out from a row and a time (`reminder_due`), and
 //   `plan_notices` keeps each from going twice.
 // - When the clock moves a plan into another state, the people it reaches
-//   are sent the sync notice once (`clock_changes`).
+//   are sent the sync notice once (`clock_changes`), and once more when only
+//   an organization's own owners can open its shared items, 30 days after its
+//   plan ended (PLAN_OWNERS_ONLY_DAYS), so open devices drop them then.
 //
 // All of it only where plans are enforced: the callers check, and with
 // PLANS_ENFORCED off nothing here is called. Nothing here takes a payment or
@@ -36,7 +38,8 @@ use crate::{
 use super::{
     MembershipStatus, MembershipType, MspId, MspRole, OrganizationId, UserId,
     keykeeper_plans::{
-        Billed, FreeWhy, Plan, PlanName, PlanOwner, PlanState, SetBy, Standing, find_row, owner_exists, writing_plan,
+        Billed, FreeWhy, Plan, PlanName, PlanOwner, PlanState, SetBy, Standing, Terms, find_row, owner_exists,
+        owners_only_from, writing_plan,
     },
 };
 
@@ -123,6 +126,16 @@ pub async fn start_trial_now(whose: &PlanOwner, conn: &DbConn) -> ApiResult<()> 
     conn.run(move |conn| start_trial(conn, whose, at, days).map(|_| ()).map_res("Error starting a trial")).await
 }
 
+/// An MSP's client its MSP's admins just set to pay directly (DESIGN.md,
+/// "Who pays for a client"): with no row of its own, it gets a trial of
+/// `days` from `at`; a row it already has (from before it was a client, from
+/// leaving an MSP, or from an earlier switch) stays as it is, so switching
+/// back and forth never gives more free days. The caller checks that plans
+/// are enforced.
+pub async fn start_trial_at(whose: &PlanOwner, at: NaiveDateTime, days: i64, conn: &DbConn) -> ApiResult<()> {
+    conn.run(move |conn| start_trial(conn, whose, at, days).map(|_| ()).map_res("Error starting a trial")).await
+}
+
 /// A client that leaves its MSP gets `days` from `at` to make its own
 /// arrangement: its own row's `free_until` moves out to then, unless it was
 /// later already, and it gets a trial if it has no row. A plan of its own
@@ -162,7 +175,7 @@ pub async fn after_leaving_msp(org: &OrganizationId, conn: &DbConn) -> ApiResult
 /// Every organization that isn't an MSP's client, and every MSP, with no row
 /// gets a trial from `at`: the job finds them, so the clock starts for an
 /// organization nobody has opened since enforcement was turned on. A client
-/// that joined with a code keeps its own plan (pool_clients), so it counts as
+/// that pays directly has a plan of its own (pool_clients), so it counts as
 /// an organization here.
 fn start_missing_trials(conn: &mut DbConnInner, at: NaiveDateTime, days: i64) -> Query<usize> {
     let with_rows: HashSet<String> = plans::table
@@ -300,12 +313,12 @@ fn owner_of(row: &Plan) -> Option<PlanOwner> {
     }
 }
 
-/// The clients an MSP's pool covers: every MSP's client except those that
-/// joined with a code, which keep their own plan until the owner decides who
-/// pays (DESIGN.md, "Plans and billing", decision 14).
+/// The clients an MSP's pool covers: every MSP's client except those the
+/// MSP's admins chose to have pay directly, whose own plan applies (DESIGN.md,
+/// "Who pays for a client").
 fn pool_clients(conn: &mut DbConnInner) -> Query<HashSet<OrganizationId>> {
     Ok(msp_clients::table
-        .filter(msp_clients::joined_with_code.eq(false))
+        .filter(msp_clients::client_pays.eq(false))
         .select(msp_clients::org_uuid)
         .load::<OrganizationId>(conn)?
         .into_iter()
@@ -329,14 +342,39 @@ fn rows_in_force(conn: &mut DbConnInner) -> Query<Vec<(Plan, PlanOwner)>> {
 /// state at the moment it was written is what its writer already told
 /// people (the operator's route sends the notice), so only a state that
 /// differs from it counts.
-fn clock_changes_at(conn: &mut DbConnInner, at: NaiveDateTime, grace_days: i64) -> Query<Vec<PlanOwner>> {
+fn clock_changes_at(
+    conn: &mut DbConnInner,
+    at: NaiveDateTime,
+    grace_days: i64,
+    owners_only_days: i64,
+) -> Query<Vec<PlanOwner>> {
+    let terms = Terms {
+        grace_days,
+        owners_only_days,
+        ..Terms::from_config()
+    };
     let mut changed = Vec::new();
     for (row, whose) in rows_in_force(conn)? {
         let now = row.state_at(at, grace_days);
+        // Keykeeper: only an organization's own owners can open its shared
+        // items from this moment, so the people it reaches sync once then
+        // (DESIGN.md, "What happens when payment stops"). A person's plan has
+        // no shared items.
+        let owners_only = match (&whose, now) {
+            (PlanOwner::Organization(_) | PlanOwner::Msp(_), PlanState::Ended) => {
+                owners_only_from(&row, now, &terms).filter(|from| at >= *from)
+            }
+            _ => None,
+        };
+        if let Some(from) = owners_only
+            && note(conn, &row.uuid, "owners_only", from, at)?
+        {
+            changed.push(whose.clone());
+        }
         if now == row.state_at(row.updated_at, grace_days) {
             continue;
         }
-        if note(conn, &row.uuid, &format!("state_{}", now.as_str()), row.updated_at, at)? {
+        if note(conn, &row.uuid, &format!("state_{}", now.as_str()), row.updated_at, at)? && !changed.contains(&whose) {
             changed.push(whose);
         }
     }
@@ -412,7 +450,7 @@ fn due_reminders_at(conn: &mut DbConnInner, at: NaiveDateTime, grace_days: i64) 
                     msps::table.filter(msps::uuid.eq(msp)).select(msps::name).first::<String>(conn).optional()?;
                 let clients = msp_clients::table
                     .filter(msp_clients::msp_uuid.eq(msp))
-                    .filter(msp_clients::joined_with_code.eq(false))
+                    .filter(msp_clients::client_pays.eq(false))
                     .count()
                     .get_result::<i64>(conn)?;
                 (name, usize::try_from(clients).unwrap_or(0))
@@ -446,22 +484,26 @@ fn forget_gone(conn: &mut DbConnInner) -> Query<usize> {
 /// row, then the plans the clock moved (for the sync notice), then the
 /// reminders due (for the emails), each noted so none goes twice.
 pub async fn run_clock(at: NaiveDateTime, conn: &DbConn) -> ApiResult<(Vec<PlanOwner>, Vec<DueReminder>)> {
-    let (grace_days, trial_days) = (CONFIG.plan_grace_days(), CONFIG.plan_trial_days());
+    let (grace_days, owners_only_days, trial_days) =
+        (CONFIG.plan_grace_days(), CONFIG.plan_owners_only_days(), CONFIG.plan_trial_days());
     let mail = CONFIG.mail_enabled();
-    conn.run(move |conn| clock_at(conn, at, grace_days, trial_days, mail).map_res("Error running the plans' clock"))
-        .await
+    conn.run(move |conn| {
+        clock_at(conn, at, grace_days, owners_only_days, trial_days, mail).map_res("Error running the plans' clock")
+    })
+    .await
 }
 
 fn clock_at(
     conn: &mut DbConnInner,
     at: NaiveDateTime,
     grace_days: i64,
+    owners_only_days: i64,
     trial_days: i64,
     mail: bool,
 ) -> Query<(Vec<PlanOwner>, Vec<DueReminder>)> {
     start_missing_trials(conn, at, trial_days)?;
     forget_gone(conn)?;
-    let changed = clock_changes_at(conn, at, grace_days)?;
+    let changed = clock_changes_at(conn, at, grace_days, owners_only_days)?;
     let due = if mail {
         due_reminders_at(conn, at, grace_days)?
     } else {
@@ -705,6 +747,7 @@ mod database_tests {
             enrollment_token_hash: None,
             client_seal: None,
             joined_with_code: false,
+            client_pays: false,
         }
         .insert(conn)
         .await
@@ -720,7 +763,7 @@ mod database_tests {
     }
 
     async fn clock(at: NaiveDateTime, conn: &DbConn) -> (Vec<PlanOwner>, Vec<DueReminder>) {
-        conn.run(move |conn| clock_at(conn, at, GRACE, 30, true)).await.unwrap()
+        conn.run(move |conn| clock_at(conn, at, GRACE, 30, 30, true)).await.unwrap()
     }
 
     #[rocket::async_test]
@@ -957,8 +1000,10 @@ mod database_tests {
         assert!(clock(noon() + days(3), &conn).await.1.is_empty());
 
         // Without email, nothing is due and nothing is noted.
-        let (_, due) =
-            conn.run(|conn| clock_at(conn, noon() + days(9) + TimeDelta::hours(13), GRACE, 30, false)).await.unwrap();
+        let (_, due) = conn
+            .run(|conn| clock_at(conn, noon() + days(9) + TimeDelta::hours(13), GRACE, 30, 30, false))
+            .await
+            .unwrap();
         assert!(due.is_empty());
         assert_eq!(clock(noon() + days(9) + TimeDelta::hours(13), &conn).await.1.len(), 1);
     }
@@ -1012,6 +1057,31 @@ mod database_tests {
             .await
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[rocket::async_test]
+    async fn the_clock_tells_people_to_sync_once_when_only_its_own_owners_can_open_its_items() {
+        let conn = DbPool::for_test().await;
+        let acme = organization("Acme", &conn).await;
+        let theirs = of_org(&acme);
+        let trial = PlanWrite {
+            plan: PlanName::Business,
+            free_until: Some(noon()),
+            free_why: Some(FreeWhy::Trial),
+            standing: Standing::None,
+            until: None,
+            renews: false,
+            billed: Billed::ByTheDay,
+        };
+        Plan::set(&theirs, trial, SetBy::Operator, &conn).await.unwrap();
+        let count = |list: &[PlanOwner]| list.iter().filter(|w| **w == theirs).count();
+
+        // The trial's end: once, for the state.
+        assert_eq!(count(&clock(noon() + second(), &conn).await.0), 1);
+        assert_eq!(count(&clock(noon() + days(30) - second(), &conn).await.0), 0);
+        // 30 days on: once more, as only its own owners can open its items.
+        assert_eq!(count(&clock(noon() + days(30), &conn).await.0), 1);
+        assert_eq!(count(&clock(noon() + days(31), &conn).await.0), 0);
     }
 }
 

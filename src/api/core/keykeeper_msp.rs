@@ -21,19 +21,21 @@ use serde_json::Value;
 use crate::{
     CONFIG,
     api::{
-        EmptyResult, JsonResult,
-        core::{keykeeper_msp_policies, keykeeper_two_step},
+        ApiResult, EmptyResult, JsonResult,
+        core::{keykeeper_msp_policies, keykeeper_two_step, log_event},
     },
     auth::Headers,
     db::{
         DbConn,
         models::{
-            Collection, CustomRole, MemberHealth, Membership, MembershipId, MembershipStatus, MembershipType, Msp,
-            MspClient, MspEvent, MspId, MspInvite, MspMembership, MspRole, MspStaff, OrgSetup, Organization,
-            OrganizationId, RemovalRecord, RemovedMember, TechnicianAccess, User, UserId, effective_joining,
+            Collection, CustomRole, EventType, Invitation, MemberHealth, Membership, MembershipId, MembershipStatus,
+            MembershipType, Msp, MspClient, MspEvent, MspId, MspInvite, MspMembership, MspRole, MspStaff,
+            OrgMemberHealth, OrgSetup, Organization, OrganizationId, RemovalRecord, RemovedMember, TechnicianAccess,
+            User, UserId, effective_joining, invite_hours,
             keykeeper_roles::{self, CustomPermissions, Permission},
         },
     },
+    mail,
 };
 
 pub fn routes() -> Vec<Route> {
@@ -556,6 +558,10 @@ async fn get_msp(msp_id: MspId, headers: Headers, conn: DbConn) -> JsonResult {
         };
         let (mut confirmed, mut accepted, mut invited, mut revoked) = (0, 0, 0, 0);
         let mut you = Value::Null;
+        // Keykeeper: the client's own owners, invited or joined: never one of
+        // the MSP's people (DESIGN.md, "Every client names one of its own
+        // people as an owner").
+        let mut own_owners = Vec::new();
         for member in Membership::find_by_org(&org.uuid, &conn).await {
             if member.user_uuid == headers.user.uuid {
                 you = json!({
@@ -567,6 +573,15 @@ async fn get_msp(msp_id: MspId, headers: Headers, conn: DbConn) -> JsonResult {
             }
             if ours.contains(&member.uuid) {
                 continue;
+            }
+            if member.atype == MembershipType::Owner as i32
+                && member.status >= MembershipStatus::Invited as i32
+                && let Some(user) = User::find_by_uuid(&member.user_uuid, &conn).await
+            {
+                own_owners.push(json!({
+                    "email": user.email,
+                    "joined": member.status == MembershipStatus::Confirmed as i32,
+                }));
             }
             match member.status {
                 s if s == MembershipStatus::Confirmed as i32 => confirmed += 1,
@@ -591,14 +606,19 @@ async fn get_msp(msp_id: MspId, headers: Headers, conn: DbConn) -> JsonResult {
             "createdAt": crate::util::format_date(&client.created_at),
             "members": { "confirmed": confirmed, "accepted": accepted, "invited": invited, "revoked": revoked },
             "you": you,
+            "ownOwners": own_owners,
             // That an MSP admin's browser, holding the client's key, made it this
             // MSP's client. The apps check it before writing anything there.
             "seal": client.client_seal,
             // Keykeeper: the organization joined with a code its own owner
-            // entered, so its own owner confirms the MSP's first people there,
-            // and it keeps its own plan (DESIGN.md, "An organization that
-            // already uses PassBundle").
+            // entered, so its own owner confirms the MSP's first people there
+            // (DESIGN.md, "An organization that already uses PassBundle").
             "joinedWithCode": client.joined_with_code,
+            // Keykeeper: who pays for it, where plans are enforced: false is
+            // "Billed to our pool", true "The client pays directly"
+            // (DESIGN.md, "Who pays for a client"). Null elsewhere, where
+            // nobody is billed and the console has no such choice.
+            "clientPays": CONFIG.plans_enforced().then_some(client.client_pays),
             // Keykeeper: the MSP's people this client took out itself, and how
             // many people it removed since the install command's token was
             // made, who may still have the command (DESIGN.md, "Offboarding").
@@ -638,6 +658,9 @@ async fn get_msp(msp_id: MspId, headers: Headers, conn: DbConn) -> JsonResult {
         "staff": staff,
         "invites": invites,
         "clients": clients,
+        // Keykeeper: whether adding a client needs one of its own people
+        // named as an owner: where plans are enforced.
+        "clientOwnerRequired": CONFIG.plans_enforced(),
     })))
 }
 
@@ -668,6 +691,120 @@ struct CreateClientData {
     /// The new org key, encrypted for the caller.
     key: String,
     keys: ClientKeys,
+    /// Keykeeper: the email of one of the client's own people, invited as its
+    /// owner. Needed where plans are enforced (DESIGN.md, "Every client names
+    /// one of its own people as an owner").
+    owner: Option<String>,
+}
+
+/// The sentences for naming a client's own owner.
+const NAME_AN_OWNER: &str = "Name one of the client's own people as its owner.";
+const NOT_YOUR_STAFF: &str = "Name someone at the client, not someone on your staff.";
+
+/// The email of the client's own owner the admin named, checked: needed where
+/// `required` (plans are enforced), and never someone on the MSP's staff or
+/// invited to it, whose place in the client would be the MSP's. None where
+/// none was named and none is needed.
+async fn client_owner_email(
+    msp_id: &MspId,
+    named: Option<&str>,
+    required: bool,
+    conn: &DbConn,
+) -> ApiResult<Option<String>> {
+    let Some(email) = named.map(str::trim).filter(|e| !e.is_empty()).map(str::to_lowercase) else {
+        if required {
+            err!(NAME_AN_OWNER)
+        }
+        return Ok(None);
+    };
+    if email.len() > 255 || email.split('@').count() != 2 || email.starts_with('@') || email.ends_with('@') {
+        err!("That isn't an email address. Name one of the client's own people as its owner.")
+    }
+    let on_staff = match User::find_by_mail(&email, conn).await {
+        Some(user) => MspStaff::find_by_msp(msp_id, conn).await.iter().any(|s| s.user_uuid == user.uuid),
+        None => false,
+    };
+    let invited = MspInvite::find_by_msp(msp_id, conn).await.iter().any(|i| i.email.eq_ignore_ascii_case(&email));
+    if on_staff || invited {
+        err!(NOT_YOUR_STAFF)
+    }
+    Ok(Some(email))
+}
+
+/// Invites the client's own owner the admin named (`client_owner_email`):
+/// upstream's invitation, from the admin, as an owner with access to all
+/// items, and as the organization's own, with no `msp_memberships` row, so
+/// once confirmed they're one of its own owners. Nothing vouches for them,
+/// so an owner confirms them by hand on its Members page, after comparing
+/// fingerprint phrases. Emailed where the server sends email; where it
+/// doesn't, an account that's there joins at once, as upstream has it.
+async fn invite_client_owner(org: &Organization, email: &str, headers: &Headers, conn: &DbConn) -> EmptyResult {
+    let mut status = MembershipStatus::Invited as i32;
+    let user = if let Some(user) = User::find_by_mail(email, conn).await {
+        if !CONFIG.mail_enabled() {
+            if user.password_hash.is_empty() {
+                Invitation::new(email).save(conn).await?;
+            } else {
+                status = MembershipStatus::Accepted as i32;
+            }
+        }
+        user
+    } else {
+        if !CONFIG.invitations_allowed() {
+            err!(format!(
+                "{} has no account on this server, and it doesn't invite people who don't. Ask them to make one, then invite them on the client's Members page.",
+                email.escape_debug()
+            ))
+        }
+        if !CONFIG.is_email_domain_allowed(email) {
+            err!("Email domain not eligible for invitations")
+        }
+        if !CONFIG.mail_enabled() {
+            Invitation::new(email).save(conn).await?;
+        }
+        let mut user = User::new(email, None);
+        user.save(conn).await?;
+        user
+    };
+    // Joining at once may bring them under two-step login for admins.
+    let watch = keykeeper_two_step::Watch::user(&user.uuid, conn).await?;
+    let mut owner = Membership::new(user.uuid.clone(), org.uuid.clone(), Some(headers.user.email.clone()));
+    owner.access_all = true;
+    owner.atype = MembershipType::Owner as i32;
+    owner.status = status;
+    owner.save(conn).await?;
+    if status == MembershipStatus::Accepted as i32 {
+        keykeeper_two_step::accepted_without_them(vec![owner.uuid.clone()], conn).await?;
+    }
+    if CONFIG.mail_enabled()
+        && let Err(e) = mail::send_invite(
+            &user,
+            org.uuid.clone(),
+            owner.uuid.clone(),
+            &org.name,
+            Some(headers.user.email.clone()),
+            invite_hours(&org.uuid, conn).await,
+            OrgMemberHealth::enabled(&org.uuid, conn).await?,
+        )
+        .await
+    {
+        warn!("The invitation to a client's own owner couldn't be sent: {e:?}");
+        err!(format!(
+            "{} was added, but the invitation email to its owner couldn't be sent. Invite them again on its Members page.",
+            org.name
+        ))
+    }
+    log_event(
+        EventType::OrganizationUserInvited,
+        &owner.uuid,
+        &org.uuid,
+        &headers.user.uuid,
+        headers.device.atype,
+        &headers.ip.ip,
+        conn,
+    )
+    .await;
+    watch.settle(conn).await
 }
 
 /// Creates a client organization, owned by the caller, with every other staff
@@ -696,6 +833,10 @@ async fn create_client(msp_id: MspId, headers: Headers, data: Json<CreateClientD
     }
     let data = data.into_inner();
     let name = clean_name(&data.name)?;
+    // Keykeeper: one of the client's own people, named as its owner, where
+    // plans are enforced (DESIGN.md, "Every client names one of its own
+    // people as an owner").
+    let client_owner = client_owner_email(&msp_id, data.owner.as_deref(), CONFIG.plans_enforced(), &conn).await?;
     // The staff it reaches may come under two-step login for admins there.
     let staff_ids = MspStaff::find_by_msp(&msp_id, &conn).await.into_iter().map(|s| s.user_uuid);
     let watch = keykeeper_two_step::Watch::users(staff_ids, &conn).await?;
@@ -750,6 +891,11 @@ async fn create_client(msp_id: MspId, headers: Headers, data: Json<CreateClientD
         {
             added.push((staff.user_uuid.clone(), grant.in_words()));
         }
+    }
+
+    // Keykeeper: the client's own owner, invited once its staff are in.
+    if let Some(email) = &client_owner {
+        invite_client_owner(&org, email, &headers, &conn).await?;
     }
 
     Audit::by("client_created", &headers)
@@ -1021,7 +1167,7 @@ async fn add_staff(msp_id: MspId, headers: Headers, data: Json<AddStaffData>, co
         } else {
             "a technician"
         };
-        crate::mail::send_msp_invite(&email, &msp.name, role_name, &headers.user.email, &url).await?;
+        mail::send_msp_invite(&email, &msp.name, role_name, &headers.user.email, &url).await?;
     }
     Audit::by("staff_invited", &headers).target(&email).detail(role.as_str()).record(&msp_id, &conn).await?;
     if let Some(access) = &access {
@@ -1516,13 +1662,13 @@ pub(super) async fn detach_msp(
             .insert(conn)
             .await?;
     }
-    let joined_with_code = client.joined_with_code;
+    let client_pays = client.client_pays;
     client.delete(conn).await?;
     // Keykeeper: it has 30 days (PLAN_TRIAL_DAYS) from now to make its own
     // arrangement, where plans are enforced (DESIGN.md, "The trial clock").
-    // One that joined with a code kept its own plan all along, which stays
-    // as it is (DESIGN.md, "Plans and billing", decision 14).
-    if !joined_with_code {
+    // One that paid directly already had a plan of its own, which stays as
+    // it is (DESIGN.md, "Who pays for a client").
+    if !client_pays {
         crate::db::models::after_leaving_msp(org_id, conn).await?;
     }
     // A staff change that ran at the same moment may have added one back.
@@ -1544,4 +1690,42 @@ pub(super) async fn detach_msp(
     summary["peopleRemoved"] = json!(people.len());
     summary["installCommandRemoved"] = json!(true);
     Ok((summary, removed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::DbPool;
+
+    /// Adding a client names one of its own people as its owner (DESIGN.md,
+    /// "Every client names one of its own people as an owner").
+    #[rocket::async_test]
+    async fn a_client_names_one_of_its_own_people_as_its_owner() {
+        let conn = DbPool::for_test().await;
+        let msp = Msp::new("Northwind IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+        let mut mia = User::new("mia@northwind.test", None);
+        mia.save(&conn).await.unwrap();
+        MspStaff::new(msp.uuid.clone(), mia.uuid.clone(), MspRole::Admin).insert(&conn).await.unwrap();
+        let (invite, _) =
+            MspInvite::new(msp.uuid.clone(), "tech@northwind.test", MspRole::Technician, None, "mia@northwind.test");
+        invite.insert(&conn).await.unwrap();
+
+        // Needed where plans are enforced, and optional elsewhere.
+        assert!(client_owner_email(&msp.uuid, None, true, &conn).await.is_err());
+        assert!(client_owner_email(&msp.uuid, Some("  "), true, &conn).await.is_err());
+        assert_eq!(client_owner_email(&msp.uuid, None, false, &conn).await.unwrap(), None);
+        // Trimmed, and in lower case, as upstream keeps addresses.
+        assert_eq!(
+            client_owner_email(&msp.uuid, Some(" Dana@Acme.test "), true, &conn).await.unwrap(),
+            Some("dana@acme.test".to_owned())
+        );
+        // Never the MSP's staff or someone invited to it, whose place would be
+        // the MSP's, and never something that isn't an address.
+        for email in
+            ["mia@northwind.test", "MIA@Northwind.test", "tech@northwind.test", "dana", "@acme.test", "dana@", "a@b@c"]
+        {
+            assert!(client_owner_email(&msp.uuid, Some(email), false, &conn).await.is_err(), "{email}");
+        }
+    }
 }

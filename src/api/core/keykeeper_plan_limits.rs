@@ -4,6 +4,11 @@
 // data breach report, and anything new in an organization whose plan has
 // ended, or added by an MSP whose pool has ("What happens when payment
 // stops"). The routes call `refuse_if_ended` and `refuse_if_pool_ended`.
+// And, 30 days after an organization's plan ended, until it's paid for, only
+// its own owners open its shared items: the grid and the items a person is
+// sent leave it out for everyone else (`shared_items_closed_to` in
+// `src/db/models/keykeeper_plans.rs`), and the routes that list, export, or
+// purge its items, or read them for a script, ask `shared_items_closed`.
 // And a family's two limits: its people, counted at every way in
 // (`refuse_if_family_full`, `save_counted`), and the company features it
 // doesn't have (`refuse_company_feature`).
@@ -46,9 +51,15 @@ const SENDING_FILES_IS_PREMIUM: &str = "Sending files is part of Premium. Sendin
 const BREACH_REPORT_IS_PREMIUM: &str = "The data breach report is part of Premium.";
 /// The design's sentence for anything added to an organization whose plan has
 /// ended ("What happens when payment stops").
-pub(super) const ORGANIZATION_ENDED: &str = "This organization's plan has ended, so nothing new can be added. Everything in it can still be opened, changed, exported, and deleted.";
+pub(super) const ORGANIZATION_ENDED: &str =
+    "This organization's plan has ended, so nothing new can be added. Nothing in it is deleted.";
 /// The same, in an MSP's console, for what it would add to its clients.
-const POOL_ENDED: &str = "This MSP's plan has ended, so nothing new can be added to its clients. Everything in them can still be opened, changed, exported, and deleted.";
+const POOL_ENDED: &str =
+    "This MSP's plan has ended, so nothing new can be added to its clients. Nothing in them is deleted.";
+/// The design's sentence for someone who isn't one of an organization's own
+/// owners, once only they can open its items ("What happens when payment
+/// stops").
+pub(super) const ITEMS_CLOSED: &str = "Only this organization's owners can open its items until its plan is paid for.";
 /// The design's sentence for a company feature in a family ("What the server
 /// refuses").
 pub(super) const BUSINESS_PLAN: &str = "That's part of the Business plan.";
@@ -257,6 +268,24 @@ pub async fn organization_has_ended(org: &OrganizationId, conn: &DbConn) -> ApiR
 pub async fn refuse_if_ended(org: &OrganizationId, conn: &DbConn) -> EmptyResult {
     if organization_has_ended(org, conn).await? {
         err!(ORGANIZATION_ENDED)
+    }
+    Ok(())
+}
+
+/// Whether `user` can't open the organization's shared items now: 30 days
+/// after its plan ended, until it's paid for, only its own owners can (for an
+/// MSP's client, its own owners, never the MSP's people). Where plans aren't
+/// enforced, never, with nothing looked up.
+pub async fn shared_items_closed(user: &UserId, org: &OrganizationId, conn: &DbConn) -> bool {
+    crate::db::models::shared_items_closed_to(user, conn).await.contains(org)
+}
+
+/// Refuses someone who can't open the organization's shared items now
+/// (`shared_items_closed`) with the design's sentence: its export, and purging
+/// its vault.
+pub async fn refuse_if_items_closed(user: &UserId, org: &OrganizationId, conn: &DbConn) -> EmptyResult {
+    if shared_items_closed(user, org, conn).await {
+        err!(ITEMS_CLOSED)
     }
     Ok(())
 }
@@ -545,7 +574,7 @@ mod tests {
         assert_eq!(Refusal::NoPlan.sentence(ACME), "Acme has no plan, so files can't be attached to its items.");
         assert_eq!(
             Refusal::Ended.sentence(ACME),
-            "This organization's plan has ended, so nothing new can be added. Everything in it can still be opened, changed, exported, and deleted."
+            "This organization's plan has ended, so nothing new can be added. Nothing in it is deleted."
         );
         assert_eq!(
             Refusal::Full(5 * GB).sentence(ACME),
@@ -899,9 +928,7 @@ mod database_tests {
         set(PlanOwner::Organization(acme.uuid.clone()), ended(PlanName::Business), &conn).await;
         assert_eq!(
             attaching(&item, 1, NO_CAPS, &conn).await,
-            says(
-                "This organization's plan has ended, so nothing new can be added. Everything in it can still be opened, changed, exported, and deleted."
-            )
+            says("This organization's plan has ended, so nothing new can be added. Nothing in it is deleted.")
         );
     }
 
@@ -941,5 +968,29 @@ mod database_tests {
         assert_eq!(sending_a_file(&ana, &conn).await, says(person_error));
         assert_eq!(the_breach_report(&ana, &conn).await, says(person_error));
         assert_eq!(attaching(&shared, 1, NO_CAPS, &conn).await, says("Error working out a plan"));
+    }
+
+    /// Where plans aren't enforced, as on the server these tests run, the
+    /// owners-only rule closes nothing, however long ago an organization's
+    /// plan ended: purging its items, its folders' item list, and its script
+    /// tokens' reads ask `shared_items_closed` and `refuse_if_items_closed`,
+    /// which look nothing up there (DESIGN.md, "What happens when payment
+    /// stops"). Where plans are enforced, who they close to is tested on the
+    /// model, `closed_to` in keykeeper_plans.rs, and the routes over HTTP in
+    /// the meta repo's `e2e/tests/api/plans.spec.ts`.
+    #[rocket::async_test]
+    async fn where_plans_arent_enforced_purging_listing_and_scripts_are_closed_to_nobody() {
+        assert!(!CONFIG.plans_enforced(), "these tests run where plans aren't enforced");
+        let conn = DbPool::for_test().await;
+        let acme = organization("Acme", &conn).await;
+        let member = person("member", &conn).await;
+        join(&member, &acme, MembershipStatus::Confirmed, &conn).await;
+        // Ended long ago: where plans are enforced, only its owners would
+        // open its items now.
+        set(PlanOwner::Organization(acme.uuid.clone()), paid(PlanName::Business, noon() - TimeDelta::days(400)), &conn)
+            .await;
+        assert!(!shared_items_closed(&member.uuid, &acme.uuid, &conn).await);
+        assert!(refuse_if_items_closed(&member.uuid, &acme.uuid, &conn).await.is_ok());
+        assert!(crate::db::models::shared_items_closed_to(&member.uuid, &conn).await.is_empty());
     }
 }

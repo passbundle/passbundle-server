@@ -21,6 +21,9 @@
 //   kept install command waits for an admin.
 // - Once a client has an owner of its own, only its own owners invite or make
 //   owners, so an MSP's people can't add a second account of their own as one.
+// - Where plans are enforced, the last of a client's own owners who has
+//   joined can't leave or change their own role: every client keeps one, so
+//   someone can still open its items if its MSP stops paying.
 // - An event destination sends only while whoever set it up still has access
 //   to the organization the event came from, checked on every delivery, as
 //   tokens are.
@@ -92,6 +95,35 @@ pub(super) async fn protect_own_owner(target: &Membership, caller: &User, what: 
     Ok(())
 }
 
+/// Where plans are enforced, an MSP's client keeps at least one owner of its
+/// own who has joined (DESIGN.md, "Plans and billing", "Every client names one
+/// of its own people as an owner"): 30 days after its plan ends, only they can
+/// open its items. So the last one can't leave or change their own role, and
+/// who it is changes rather than goes. Deleting their account still works, as
+/// it always does. Anywhere else, and for anyone else, nothing changes.
+pub(super) async fn keep_an_own_owner(member: &Membership, conn: &DbConn) -> EmptyResult {
+    keep_an_own_owner_where(CONFIG.plans_enforced(), member, conn).await
+}
+
+/// `keep_an_own_owner`, handed whether plans are enforced.
+async fn keep_an_own_owner_where(enforced: bool, member: &Membership, conn: &DbConn) -> EmptyResult {
+    if !enforced || !is_own_owner(member, conn).await || MspClient::find_by_org(&member.org_uuid, conn).await.is_none()
+    {
+        return Ok(());
+    }
+    for owner in Membership::find_by_org_and_type(&member.org_uuid, MembershipType::Owner, conn).await {
+        if owner.uuid != member.uuid && is_own_owner(&owner, conn).await {
+            return Ok(());
+        }
+    }
+    let name = Organization::find_by_uuid(&member.org_uuid, conn)
+        .await
+        .map_or_else(|| "this organization".to_owned(), |org| org.name);
+    err!(format!(
+        "Make someone else at {name} an owner first: an organization an IT provider manages keeps at least one owner of its own."
+    ))
+}
+
 /// Whether the organization has an owner of its own (`is_own_owner`).
 async fn has_own_owner(org_id: &OrganizationId, conn: &DbConn) -> bool {
     for owner in Membership::find_by_org_and_type(org_id, MembershipType::Owner, conn).await {
@@ -141,6 +173,8 @@ pub(super) async fn check_role_change(
 ) -> EmptyResult {
     if new_type != MembershipType::Owner {
         protect_own_owner(target, caller, "change the role of", conn).await?;
+        // Keykeeper: and never the last of an MSP's client's own owners.
+        keep_an_own_owner(target, conn).await?;
     } else if target.atype != MembershipType::Owner as i32 {
         check_owner_grant(&target.org_uuid, caller, conn).await?;
     }
@@ -648,6 +682,7 @@ mod tests {
             enrollment_token_hash: None,
             client_seal: None,
             joined_with_code: false,
+            client_pays: false,
         }
         .insert(conn)
         .await
@@ -700,6 +735,46 @@ mod tests {
         // A client with no owners of its own is the MSP's to run.
         let solo = client("Solo Law", &msp, &[&mia], &conn).await;
         assert!(check_owner_grant(&solo.uuid, &mia, &conn).await.is_ok());
+    }
+
+    /// Where plans are enforced, the last of a client's own owners who has
+    /// joined stays: only they can open its items once its MSP's plan has
+    /// been over for 30 days (DESIGN.md, "Every client names one of its own
+    /// people as an owner").
+    #[rocket::async_test]
+    async fn the_last_of_a_clients_own_owners_stays_where_plans_are_enforced() {
+        let conn = DbPool::for_test().await;
+        let mia = person("mia", &conn).await;
+        let msp = msp(&[&mia], &conn).await;
+        let acme = client("Acme Dental", &msp, &[&mia], &conn).await;
+        let dana = person("dana", &conn).await;
+        let danas = join(&dana, &acme, MembershipType::Owner, &conn).await;
+
+        // The last one can't leave or step down, where plans are enforced only.
+        assert!(keep_an_own_owner_where(true, &danas, &conn).await.is_err());
+        assert!(keep_an_own_owner_where(false, &danas, &conn).await.is_ok());
+        // The MSP's admin is an owner there through the MSP: never held.
+        let mias = Membership::find_by_user_and_org(&mia.uuid, &acme.uuid, &conn).await.unwrap();
+        assert!(keep_an_own_owner_where(true, &mias, &conn).await.is_ok());
+        // An owner invited who hasn't joined doesn't count yet.
+        let sam = person("sam", &conn).await;
+        let mut invited = Membership::new(sam.uuid.clone(), acme.uuid.clone(), None);
+        invited.atype = MembershipType::Owner as i32;
+        invited.status = MembershipStatus::Invited as i32;
+        invited.save(&conn).await.unwrap();
+        assert!(keep_an_own_owner_where(true, &danas, &conn).await.is_err());
+        // Once another has joined, either may go: the name changes.
+        let lee = person("lee", &conn).await;
+        let lees = join(&lee, &acme, MembershipType::Owner, &conn).await;
+        assert!(keep_an_own_owner_where(true, &danas, &conn).await.is_ok());
+        assert!(keep_an_own_owner_where(true, &lees, &conn).await.is_ok());
+        // An admin, and an organization no MSP manages: nothing changes.
+        let ann = person("ann", &conn).await;
+        let anns = join(&ann, &acme, MembershipType::Admin, &conn).await;
+        assert!(keep_an_own_owner_where(true, &anns, &conn).await.is_ok());
+        let solo = organization("Solo", &conn).await;
+        let alone = join(&dana, &solo, MembershipType::Owner, &conn).await;
+        assert!(keep_an_own_owner_where(true, &alone, &conn).await.is_ok());
     }
 
     #[rocket::async_test]

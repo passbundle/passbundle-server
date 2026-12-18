@@ -20,6 +20,7 @@ mod keykeeper_joining;
 mod keykeeper_member_health;
 mod keykeeper_msp;
 mod keykeeper_msp_activity;
+mod keykeeper_msp_billing;
 mod keykeeper_msp_link;
 mod keykeeper_msp_own_company;
 mod keykeeper_msp_policies;
@@ -28,22 +29,27 @@ mod keykeeper_msp_templates;
 pub mod keykeeper_new_device;
 mod keykeeper_offboarding;
 mod keykeeper_orgs;
+pub mod keykeeper_passkey_ask_again;
 mod keykeeper_password_change;
 mod keykeeper_plan_clock;
 mod keykeeper_plan_limits;
 pub mod keykeeper_plans;
 mod keykeeper_provisioning;
 mod keykeeper_push;
+// Keykeeper: getting back into a personal account, its first part.
+pub mod keykeeper_recovery;
 mod keykeeper_reload_keys;
 pub mod keykeeper_scim;
 mod keykeeper_script_access;
 mod keykeeper_seals;
+pub mod keykeeper_sign_in_history;
 mod keykeeper_site_fixes;
 pub mod keykeeper_site_rules;
 pub mod keykeeper_sso;
 mod keykeeper_stale_memberships;
 mod keykeeper_stale_saves;
 pub mod keykeeper_two_step;
+mod keykeeper_unlocked_reset;
 mod keykeeper_user_settings;
 mod keykeeper_vault_lock;
 mod keykeeper_whole_removals;
@@ -109,6 +115,7 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut keykeeper_folder_looks::routes());
     routes.append(&mut keykeeper_msp::routes());
     routes.append(&mut keykeeper_msp_activity::routes());
+    routes.append(&mut keykeeper_msp_billing::routes());
     routes.append(&mut keykeeper_msp_link::routes());
     routes.append(&mut keykeeper_msp_own_company::routes());
     routes.append(&mut keykeeper_msp_policies::routes());
@@ -121,10 +128,16 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut keykeeper_password_change::routes());
     routes.append(&mut keykeeper_plans::routes());
     routes.append(&mut keykeeper_browser_autofill::routes());
+    routes.append(&mut keykeeper_passkey_ask_again::routes());
     // Keykeeper: only where plans are enforced and a payment provider is set.
     routes.append(&mut keykeeper_billing::routes());
     routes.append(&mut keykeeper_provisioning::routes());
     routes.append(&mut keykeeper_push::routes());
+    // Keykeeper: getting back into a personal account, the sign-in history,
+    // and a new master password from a device that still unlocks.
+    routes.append(&mut keykeeper_recovery::routes());
+    routes.append(&mut keykeeper_sign_in_history::routes());
+    routes.append(&mut keykeeper_unlocked_reset::routes());
     routes.append(&mut keykeeper_reload_keys::routes());
     routes.append(&mut keykeeper_seals::routes());
     routes.append(&mut keykeeper_script_access::routes());

@@ -28,11 +28,16 @@ pub mod keykeeper_msp_seats;
 mod keykeeper_new_device;
 mod keykeeper_offboarding;
 mod keykeeper_orgs;
+mod keykeeper_passkey_ask_again;
 mod keykeeper_password_change;
 mod keykeeper_plan_clock;
 mod keykeeper_plan_invoices;
 mod keykeeper_plans;
 mod keykeeper_push;
+// Keykeeper: getting back into a personal account (keykeeper_recovery.rs),
+// and the sign-in history (keykeeper_recovery_sign_ins.rs).
+pub mod keykeeper_recovery;
+pub mod keykeeper_recovery_sign_ins;
 pub mod keykeeper_roles;
 mod keykeeper_scim;
 mod keykeeper_script_access;
@@ -116,10 +121,15 @@ pub use self::keykeeper_offboarding::RemovedMember;
 // (`src/db/models/keykeeper_attachment_uploads.rs`).
 pub use self::keykeeper_attachment_uploads::{UPLOAD_TIME, UnfinishedUpload};
 pub use self::keykeeper_orgs::{FAMILY_PRESET, OrgSetup};
+// Keykeeper: asking again before a passkey sign-in
+// (`src/api/core/keykeeper_passkey_ask_again.rs`).
+pub use self::keykeeper_passkey_ask_again::{
+    AskAgain, AskAgainMode, OrgPasskeyAskAgain, OwnAskAgain, UserPasskeyAskAgain, chosen_sites as passkey_chosen_sites,
+};
 pub use self::keykeeper_password_change::OrgPasswordChange;
 pub use self::keykeeper_plans::{
     Billed, FreeWhy, Plan, PlanName, PlanNow, PlanOwner, PlanState, PlanWrite, SetBy, Standing, Terms, may_manage_plan,
-    not_enforced_json, people_a_plan_reaches, plan_at, put_in_profile, put_on_organization,
+    not_enforced_json, people_a_plan_reaches, plan_at, put_on_organization, shared_items_closed_to,
 };
 // Keykeeper: no save puts back an older copy's key, password, or stamp
 // (`src/db/models/keykeeper_stale_saves.rs`).
@@ -137,7 +147,7 @@ pub use self::keykeeper_stale_memberships::{
 };
 // Keykeeper: the trial clock and the reminders (`src/api/core/keykeeper_plan_clock.rs`).
 pub use self::keykeeper_plan_clock::{
-    DueReminder, PlanNotice, Reminder, after_leaving_msp, run_clock, start_trial_now,
+    DueReminder, PlanNotice, Reminder, after_leaving_msp, run_clock, start_trial_at, start_trial_now,
 };
 // Keykeeper: invoices by the day (`src/keykeeper_billing/invoices.rs`).
 pub use self::keykeeper_plan_invoices::{OrgSeats, PlanInvoice, business_orgs_of_their_own, plans_billed_by_the_day};
@@ -176,3 +186,12 @@ pub use self::two_factor::{TwoFactor, TwoFactorType};
 pub use self::two_factor_duo_context::TwoFactorDuoContext;
 pub use self::two_factor_incomplete::TwoFactorIncomplete;
 pub use self::user::{Invitation, KeyId, SsoUser, User, UserId, UserKdfType, UserStampException};
+
+/// Keykeeper: what our own features put in an account's profile, which the
+/// sync and `/accounts/profile` both carry (`User::to_json`): what its plans
+/// give (keykeeper_plans), and what getting back in needs at each unlock
+/// (keykeeper_recovery).
+pub async fn put_in_profile(profile: &mut serde_json::Value, user: &UserId, conn: &crate::db::DbConn) {
+    keykeeper_plans::put_in_profile(profile, user, conn).await;
+    keykeeper_recovery::put_in_profile(profile, user, conn).await;
+}

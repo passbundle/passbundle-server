@@ -2130,6 +2130,17 @@ async fn move_cipher_selected(
     let data = data.into_inner();
     let user_id = &headers.user.uuid;
 
+    // Validate the cipher IDs are well-formed before they reach the query.
+    // Unlike path parameters (UuidFromParam), IDs deserialized from a JSON body
+    // are not checked, so a malformed value (e.g. one containing a NUL byte)
+    // would otherwise reach the database and error out.
+    // Keykeeper: upstream's 2c9b7c06. On PostgreSQL that error was a panic, a 500.
+    for cipher_id in &data.ids {
+        if uuid::Uuid::parse_str(cipher_id.as_ref()).is_err() {
+            err!("Invalid cipher ID provided")
+        }
+    }
+
     if let Some(ref folder_id) = data.folder_id
         && Folder::find_by_uuid_and_user(folder_id, user_id, &conn).await.is_none()
     {
@@ -2220,6 +2231,10 @@ async fn purge_org_vault(
     let user = headers.user;
 
     data.validate(&user, true, &conn).await?;
+    // Keykeeper: 30 days after its plan ended, until it's paid for, only its
+    // own owners open its items, so only they purge them (DESIGN.md, "What
+    // happens when payment stops").
+    super::keykeeper_plan_limits::refuse_if_items_closed(&user.uuid, &organization.org_id, &conn).await?;
 
     match Membership::find_confirmed_by_user_and_org(&user.uuid, &organization.org_id, &conn).await {
         Some(member) if member.atype == MembershipType::Owner => {

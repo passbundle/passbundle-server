@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use super::{
     keykeeper_msp::{Audit, Grant, StaffChange, add_msp_membership, detach_msp, staff_member},
-    keykeeper_plan_limits::{company_features_on, refuse_if_ended, refuse_if_pool_ended},
+    keykeeper_plan_limits::{company_features_on, refuse_if_pool_ended},
     keykeeper_two_step,
 };
 use crate::{
@@ -178,8 +178,10 @@ struct Checked {
 /// Everything joining checks before anything changes, in this order, so
 /// nobody learns anything about a code they may not use: the caller is one
 /// of the organization's own owners; the code works; the organization isn't
-/// a family, and neither its plan nor the MSP's has ended (where plans are
-/// enforced); and it isn't the MSP's client already.
+/// a family, and the MSP's plan hasn't ended (where plans are enforced); and
+/// it isn't the MSP's client already. Its own plan isn't looked at: from the
+/// day it joins, the MSP's pool covers it (DESIGN.md, "Who pays for a
+/// client").
 async fn check(
     org_id: &OrganizationId,
     typed: &str,
@@ -212,11 +214,6 @@ async fn check(
     // businesses.
     if !company_features_on(org_id, conn).await? {
         err!("A family organization can't join an MSP: an MSP's clients are businesses.")
-    }
-    // Its own plan, unless an MSP's pool covers it now: a move takes it out
-    // of that pool first, with the time any client leaving its MSP gets.
-    if current.as_ref().is_none_or(|(client, _)| client.joined_with_code) {
-        refuse_if_ended(org_id, conn).await?;
     }
     refuse_if_pool_ended(&msp.uuid, conn).await?;
     Ok(Checked {
@@ -411,6 +408,7 @@ async fn new_client(org_id: &OrganizationId, msp_id: &MspId, conn: &DbConn) -> R
                 enrollment_token_hash: setup.enrollment_token_hash.clone(),
                 client_seal: None,
                 joined_with_code: true,
+                client_pays: false,
             };
             setup.hand_over_enrollment_token(conn).await?;
             client
@@ -612,6 +610,7 @@ mod tests {
             enrollment_token_hash: None,
             client_seal: None,
             joined_with_code: false,
+            client_pays: false,
         }
         .insert(conn)
         .await
@@ -1026,6 +1025,8 @@ mod tests {
         let client = MspClient::find_by_org(&acme.uuid, &conn).await.unwrap();
         assert_eq!(client.msp_uuid, msp_id);
         assert!(client.joined_with_code);
+        // Billed to the MSP's pool from the day it joins (DESIGN.md, "Who pays for a client").
+        assert!(!client.client_pays);
         assert!(client.client_seal.is_none());
         assert!(client.enrollment_token_hash.is_some());
         for (user, atype) in [
@@ -1175,6 +1176,8 @@ mod tests {
         let client = MspClient::find_by_org(&acme.uuid, &conn).await.unwrap();
         assert_eq!(client.msp_uuid, new_msp);
         assert!(client.joined_with_code);
+        // The new MSP's pool covers it from the move, whoever paid before.
+        assert!(!client.client_pays);
         // The old MSP's people are out, remembered as taken out with it.
         for user in [&old_admin, &old_tech] {
             assert!(membership(user, &acme, &conn).await.is_none(), "{}", user.email);

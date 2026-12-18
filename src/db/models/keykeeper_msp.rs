@@ -248,10 +248,16 @@ pub struct MspClient {
     /// checks out. See DESIGN.md, "Joins a hacked server can't forge".
     pub client_seal: Option<String>,
     /// The organization was one of its own and joined with a code its owner
-    /// entered, rather than being made in the MSP's console. Until the owner
-    /// decides who pays (DESIGN.md, "Plans and billing", decision 14), it
-    /// keeps its own plan: the MSP's pool doesn't cover it.
+    /// entered, rather than being made in the MSP's console. Its own owner
+    /// confirms the MSP's first people there (DESIGN.md, "An organization
+    /// that already uses PassBundle"). Who pays for it is `client_pays`, as
+    /// for any client.
     pub joined_with_code: bool,
+    /// Who pays for the client (DESIGN.md, "Who pays for a client"): false,
+    /// the default, is "Billed to our pool", where the MSP's pool covers it;
+    /// true is "The client pays directly", where its own plan applies. Only
+    /// the MSP's admins set it, in the console (keykeeper_msp_billing.rs).
+    pub client_pays: bool,
 }
 
 /// Someone who joined a client through its enrollment token, and when.
@@ -593,7 +599,27 @@ impl MspClient {
             enrollment_token_hash: Some(token.hash),
             client_seal: None,
             joined_with_code: false,
+            client_pays: false,
         })
+    }
+
+    /// Sets who pays for the client: true for "The client pays directly",
+    /// false for "Billed to our pool". Answers whether it changed, so saving
+    /// the setting a client already has changes and logs nothing. The caller
+    /// holds the client's row (`begin_write`) and checks who may.
+    pub async fn set_client_pays(org: &OrganizationId, client_pays: bool, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::update(
+                msp_clients::table
+                    .filter(msp_clients::org_uuid.eq(org))
+                    .filter(msp_clients::client_pays.ne(client_pays)),
+            )
+            .set(msp_clients::client_pays.eq(client_pays))
+            .execute(conn)
+            .map(|changed| changed > 0)
+            .map_res("Error saving who pays for a client")
+        })
+        .await
     }
 
     /// The enrollment token, for the install command admins see.

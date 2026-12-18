@@ -1339,6 +1339,11 @@ pub fn describe(code: i32) -> (&'static str, &'static str, &'static str) {
         1682 => ("Left the browsers' card and address autofill as they are", "medium"),
         1683 => ("Turned off the browsers' card and address autofill", "medium"),
         1684 => ("Turned off the browsers' card and address autofill, offering to bring them in", "medium"),
+        // Medium: what the apps ask before signing in to other sites with a
+        // passkey, not who gets in to PassBundle or what they see.
+        1685 => ("Stopped asking again before a passkey sign-in", "medium"),
+        1686 => ("Turned on asking again before a passkey sign-in, on every site", "medium"),
+        1687 => ("Turned on asking again before a passkey sign-in, on chosen sites", "medium"),
         1688 => ("Turned on Members' own passwords", "medium"),
         1689 => ("Turned off Members' own passwords", "medium"),
         1690 => ("Added a place events are sent", "high"),
@@ -1594,6 +1599,9 @@ fn msp_code(action: &str) -> (i32, &'static str, &'static str) {
         "client_moved_away" => (9107, "A client moved to another MSP", "high"),
         "own_company_marked" => (9108, "Marked a client as the MSP's own company", "medium"),
         "own_company_cleared" => (9109, "Stopped marking a client as the MSP's own company", "medium"),
+        // Who pays for a client (DESIGN.md, "Who pays for a client").
+        "client_billed_to_pool" => (9118, "Set a client to be billed to the MSP's pool", "medium"),
+        "client_pays_directly" => (9119, "Set a client to pay for PassBundle directly", "medium"),
         "staff_invited" => (9110, "Invited someone to the MSP's staff", "medium"),
         "staff_added" => (9116, "Added someone to the MSP's staff", "medium"),
         "staff_invite_accepted" => (9111, "Joined the MSP's staff", "medium"),
@@ -1646,6 +1654,9 @@ fn msp_code(action: &str) -> (i32, &'static str, &'static str) {
         "client_password_change_set" => (9194, "Changed whether a client allows assisted password change", "medium"),
         "client_browser_autofill_set" => {
             (9195, "Changed what a client does with the browsers' card and address autofill", "medium")
+        }
+        "client_passkey_ask_again_set" => {
+            (9196, "Changed whether a client asks again before a passkey sign-in", "medium")
         }
         "admin_two_step_default_set" => {
             (9192, "Changed whether clients' admins must use two-step login by default", "high")
@@ -1827,6 +1838,12 @@ mod tests {
     }
 
     #[test]
+    fn who_pays_for_a_client_has_its_own_codes() {
+        assert_eq!(msp_code("client_billed_to_pool"), (9118, "Set a client to be billed to the MSP's pool", "medium"));
+        assert_eq!(msp_code("client_pays_directly"), (9119, "Set a client to pay for PassBundle directly", "medium"));
+    }
+
+    #[test]
     fn requiring_a_policy_for_every_client_is_high_and_kept() {
         let (code, _, severity) = msp_code("default_policy_required");
         assert_eq!((code, severity), (9132, "high"));
@@ -1902,6 +1919,26 @@ mod tests {
         assert_eq!(
             msp_code("client_browser_autofill_set"),
             (9195, "Changed what a client does with the browsers' card and address autofill", "medium")
+        );
+    }
+
+    #[test]
+    fn asking_again_before_a_passkey_sign_in_is_medium_and_never_merged() {
+        assert_eq!(describe(1685), ("organization", "Stopped asking again before a passkey sign-in", "medium"));
+        assert_eq!(
+            describe(1686),
+            ("organization", "Turned on asking again before a passkey sign-in, on every site", "medium")
+        );
+        assert_eq!(
+            describe(1687),
+            ("organization", "Turned on asking again before a passkey sign-in, on chosen sites", "medium")
+        );
+        for code in [1685, 1686, 1687] {
+            assert!(!merges(code), "{code}");
+        }
+        assert_eq!(
+            msp_code("client_passkey_ask_again_set"),
+            (9196, "Changed whether a client asks again before a passkey sign-in", "medium")
         );
     }
 

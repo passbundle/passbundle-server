@@ -844,6 +844,7 @@ mod tests {
             enrollment_token_hash: None,
             client_seal: None,
             joined_with_code: false,
+            client_pays: false,
         }
         .insert(conn)
         .await
@@ -1198,13 +1199,22 @@ mod tests {
             .await
             .unwrap();
         take_on(&msp, &client, &conn).await;
+        // A client that pays directly is read as its own (DESIGN.md, "Who
+        // pays for a client").
+        let direct = Organization::new("Direct".to_owned(), "billing@example.test", None, None);
+        direct.save(&conn).await.unwrap();
+        Plan::set(&PlanOwner::Organization(direct.uuid.clone()), business(at(12, 1, 0)), SetBy::Server, &conn)
+            .await
+            .unwrap();
+        take_on(&msp, &direct, &conn).await;
+        MspClient::set_client_pays(&direct.uuid, true, &conn).await.unwrap();
         let mut read = crate::db::models::business_orgs_of_their_own(&conn).await.unwrap();
         read.sort_by_key(|(org, _)| org.to_string());
-        let mut expected = vec![(own.uuid.clone(), false), (client.uuid.clone(), true)];
+        let mut expected = vec![(own.uuid.clone(), false), (client.uuid.clone(), true), (direct.uuid.clone(), false)];
         expected.sort_by_key(|(org, _)| org.to_string());
         assert_eq!(read, expected);
         // An organization with no plan of its own, and a family, aren't read.
-        assert_eq!(read.len(), 2);
+        assert_eq!(read.len(), 3);
     }
 
     // An MSP's own company (DESIGN.md, "An MSP's own company").
@@ -1415,10 +1425,13 @@ mod tests {
                 client.joined_with_code = true;
                 client.insert(&conn).await.unwrap();
                 assert_eq!(MspOwnCompany::find(&new_msp.uuid, &conn).await.unwrap(), None);
-                // Even a mark saved for it would count for nothing: it pays for itself.
+                // A mark the new MSP saves for it is the new MSP's, never the old one's.
                 MspOwnCompany::set(&new_msp.uuid, Some(&shop.own.uuid), &conn).await.unwrap();
-                assert_eq!(MspOwnCompany::find(&new_msp.uuid, &conn).await.unwrap(), None);
+                assert_eq!(MspOwnCompany::find(&new_msp.uuid, &conn).await.unwrap().as_ref(), Some(&shop.own.uuid));
                 assert_eq!(MspOwnCompany::find(&shop.msp.uuid, &conn).await.unwrap(), None);
+                // And while it pays directly, a mark counts for nothing.
+                MspClient::set_client_pays(&shop.own.uuid, true, &conn).await.unwrap();
+                assert_eq!(MspOwnCompany::find(&new_msp.uuid, &conn).await.unwrap(), None);
             }
             for day in 16..=30 {
                 shop.read(day, &[(&shop.client, 100)], &conn).await;
