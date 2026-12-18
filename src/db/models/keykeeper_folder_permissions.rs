@@ -633,6 +633,12 @@ pub struct Access {
     pub full: HashMap<OrganizationId, Grid>,
     /// Every folder they reach through a grant, merged over their ways in.
     pub folders: HashMap<CollectionId, Grid>,
+    /// Organizations whose items they can't open now: 30 days after its plan
+    /// ended, until it's paid for, only an organization's own owners can
+    /// (DESIGN.md, "What happens when payment stops";
+    /// `keykeeper_plans::shared_items_closed_to`). Their items get nothing
+    /// from `for_item` and `ways_to_item`; their folders are still listed.
+    pub closed: HashSet<OrganizationId>,
 }
 
 /// What full access gives this member.
@@ -662,7 +668,9 @@ impl Access {
             Vec::new()
         };
         let direct = CollectionUser::find_by_user(user, conn).await;
-        Self::merged(user, full, direct, group_grants, conn).await
+        let mut access = Self::merged(user, full, direct, group_grants, conn).await?;
+        access.closed = super::shared_items_closed_to(user, conn).await;
+        Ok(access)
     }
 
     /// In one organization only.
@@ -683,7 +691,9 @@ impl Access {
             }
         }
         let direct = CollectionUser::find_by_organization_and_user_uuid(org, user, conn).await;
-        Self::merged(user, full, direct, group_grants, conn).await
+        let mut access = Self::merged(user, full, direct, group_grants, conn).await?;
+        access.closed = super::shared_items_closed_to(user, conn).await.into_iter().filter(|o| o == org).collect();
+        Ok(access)
     }
 
     async fn merged(
@@ -709,6 +719,7 @@ impl Access {
         Ok(Self {
             full,
             folders,
+            closed: HashSet::new(),
         })
     }
 
@@ -732,6 +743,9 @@ impl Access {
     /// any of them allows. None if they reach none of them and don't reach
     /// every folder.
     pub fn for_item(&self, org: &OrganizationId, collections: &[CollectionId]) -> Option<Grid> {
+        if self.closed.contains(org) {
+            return None;
+        }
         let granted = collections.iter().filter_map(|c| self.folders.get(c).copied()).reduce(Grid::or);
         match (self.full.get(org).copied(), granted) {
             (Some(a), Some(b)) => Some(a.or(b)),
@@ -744,6 +758,9 @@ impl Access {
     /// reach, apart. For what needs two capabilities in the same place (an
     /// item's history with its passwords), not merged across folders.
     pub fn ways_to_item(&self, org: &OrganizationId, collections: &[CollectionId]) -> Vec<Grid> {
+        if self.closed.contains(org) {
+            return Vec::new();
+        }
         self.full
             .get(org)
             .copied()
@@ -1063,6 +1080,7 @@ mod tests {
             ..NONE
         };
         let access = Access {
+            closed: HashSet::new(),
             full: HashMap::new(),
             folders: HashMap::from([(a.clone(), history_only), (b.clone(), passwords_only)]),
         };
@@ -1073,6 +1091,7 @@ mod tests {
         let merged = access.for_item(&org, &[a.clone(), b]).unwrap_or_default();
         assert!(merged.view_history && merged.see_passwords);
         let full = Access {
+            closed: HashSet::new(),
             full: HashMap::from([(org.clone(), Grid::EVERY_ITEM)]),
             folders: HashMap::from([(a.clone(), history_only)]),
         };
@@ -1120,6 +1139,7 @@ mod tests {
         let b: CollectionId = "b".to_owned().into();
         let c: CollectionId = "c".to_owned().into();
         let access = Access {
+            closed: HashSet::new(),
             full: HashMap::new(),
             folders: HashMap::from([
                 (a.clone(), Grid::preset(true, true, false)),
@@ -1139,6 +1159,7 @@ mod tests {
         assert_eq!(access.for_item(&org, &[]), None);
         assert_eq!(access.in_collection(&org, &c), None);
         let full = Access {
+            closed: HashSet::new(),
             full: HashMap::from([(org.clone(), Grid::ALL)]),
             folders: HashMap::new(),
         };
@@ -1146,6 +1167,7 @@ mod tests {
         assert_eq!(full.in_collection(&org, &c), Some(Grid::ALL));
         // Every item without managing, plus a folder someone was given to manage.
         let technician = Access {
+            closed: HashSet::new(),
             full: HashMap::from([(org.clone(), Grid::EVERY_ITEM)]),
             folders: HashMap::from([(a.clone(), Grid::ALL)]),
         };
@@ -1153,6 +1175,29 @@ mod tests {
         assert_eq!(technician.in_collection(&org, &a), Some(Grid::ALL));
         assert!(technician.manages_any(&org, &HashSet::from([a])));
         assert!(!technician.manages_any(&org, &HashSet::from([b])));
+    }
+
+    /// 30 days after an organization's plan ended, someone who isn't one of its
+    /// own owners opens none of its items, whatever their folders give, while
+    /// its folders are still theirs and other organizations' items open as
+    /// before (DESIGN.md, "What happens when payment stops").
+    #[test]
+    fn a_closed_organizations_items_open_to_nobody_it_closed_to() {
+        let org: OrganizationId = "org".to_owned().into();
+        let other: OrganizationId = "other".to_owned().into();
+        let a: CollectionId = "a".to_owned().into();
+        let theirs: CollectionId = "theirs".to_owned().into();
+        let access = Access {
+            closed: HashSet::from([org.clone()]),
+            full: HashMap::from([(org.clone(), Grid::ALL)]),
+            folders: HashMap::from([(a.clone(), Grid::ALL), (theirs.clone(), Grid::preset(true, true, false))]),
+        };
+        assert_eq!(access.for_item(&org, std::slice::from_ref(&a)), None);
+        assert_eq!(access.for_item(&org, &[]), None);
+        assert!(access.ways_to_item(&org, std::slice::from_ref(&a)).is_empty());
+        assert_eq!(access.in_collection(&org, &a), Some(Grid::ALL));
+        assert_eq!(access.for_item(&other, std::slice::from_ref(&theirs)), Some(Grid::preset(true, true, false)));
+        assert_eq!(access.ways_to_item(&other, &[theirs]).len(), 1);
     }
 }
 

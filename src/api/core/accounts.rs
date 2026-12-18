@@ -446,6 +446,10 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
 
     user.save_from(&read, &conn).await?;
 
+    // Keykeeper: a personal account's recovery code, which its sign-up
+    // carries (keykeeper_recovery::signed_up).
+    super::keykeeper_recovery::signed_up(&user, &conn).await?;
+
     // accept any open emergency access invitations
     if !CONFIG.mail_enabled() && CONFIG.emergency_access_allowed() {
         for mut emergency_invite in EmergencyAccess::find_all_invited_by_grantee_email(&user.email, &conn).await {
@@ -741,6 +745,9 @@ pub(super) async fn post_password(
     // change (keykeeper_stale_saves).
     user.save_from(&read, &conn).await?;
     log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+    // Keykeeper: a new master password cancels every request to get back in
+    // (keykeeper_recovery::password_changed).
+    super::keykeeper_recovery::password_changed(&user, &conn).await?;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
@@ -1332,6 +1339,8 @@ pub(super) async fn post_email(
         user.verified_at = None;
     }
 
+    // Keykeeper: for getting back in, below.
+    let old_email = user.email.clone();
     user.email = data.new_email;
     user.email_new = None;
     user.email_new_token = None;
@@ -1340,6 +1349,9 @@ pub(super) async fn post_email(
 
     // Keykeeper: a refused change signs nobody out (keykeeper_stale_saves).
     user.save_from(&read, &conn).await?;
+    // Keykeeper: a new email cancels every request to get back in, and both
+    // addresses are told (keykeeper_recovery::email_changed).
+    super::keykeeper_recovery::email_changed(&user, &old_email, &conn).await?;
 
     nt.send_logout(&user, None, &conn).await;
 
@@ -1409,7 +1421,9 @@ async fn post_delete_recover(data: Json<DeleteRecoverData>, ip: ClientIp, conn: 
     let data: DeleteRecoverData = data.into_inner();
 
     if CONFIG.mail_enabled() {
+        // Keykeeper: at most 3 links a day (keykeeper_recovery::delete_link_may_send).
         if let Some(user) = User::find_by_mail(&data.email, &conn).await
+            && super::keykeeper_recovery::delete_link_may_send(&user, &conn).await
             && let Err(e) = mail::send_delete_account(&user.email, &user.uuid).await
         {
             error!("Error sending delete account email: {e:#?}");
@@ -1432,7 +1446,12 @@ struct DeleteRecoverTokenData {
 }
 
 #[post("/accounts/delete-recover-token", data = "<data>")]
-async fn post_delete_recover_token(data: Json<DeleteRecoverTokenData>, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+async fn post_delete_recover_token(
+    data: Json<DeleteRecoverTokenData>,
+    ip: ClientIp,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
     let data: DeleteRecoverTokenData = data.into_inner();
 
     let Ok(claims) = decode_delete(&data.token) else {
@@ -1445,6 +1464,13 @@ async fn post_delete_recover_token(data: Json<DeleteRecoverTokenData>, conn: DbC
 
     if claims.sub != *user.uuid {
         err!("Invalid claim");
+    }
+
+    // Keykeeper: the emailed link starts a request that waits 7 days, with
+    // its notices and Cancel, instead of deleting the account at once
+    // (keykeeper_recovery::delete_link_followed).
+    if super::keykeeper_recovery::delete_link_followed(&user, &ip.ip, &conn).await? {
+        return Ok(());
     }
 
     // The devices are deleted together with the user, so check for push devices beforehand
@@ -1474,6 +1500,9 @@ async fn delete_account(data: Json<PasswordOrOtpData>, headers: Headers, conn: D
     let user = headers.user;
 
     data.validate(&user, true, &conn).await?;
+    // Keykeeper: deleting at once takes the master password typed for it
+    // (keykeeper_recovery::deleting).
+    super::keykeeper_recovery::deleting(&user, data.master_password_hash.is_some(), &conn).await?;
 
     // The devices are deleted together with the user, so check for push devices beforehand
     let has_push_device = CONFIG.push_enabled() && Device::check_user_has_push_device(&user.uuid, &conn).await;

@@ -330,6 +330,9 @@ async fn leave_organization(org_id: OrganizationId, headers: OrgMemberHeaders, c
     {
         err!("The last owner can't leave")
     }
+    // Keykeeper: an MSP's client keeps one owner of its own (DESIGN.md, "Every
+    // client names one of its own people as an owner").
+    super::keykeeper_offboarding::keep_an_own_owner(&membership, &conn).await?;
 
     // Keykeeper: leaving is remembered as a removal is, in the removal's
     // transaction, so an install command they kept only lets them ask to join
@@ -1020,10 +1023,25 @@ pub(super) struct OrgIdData {
     organization_id: OrganizationId,
 }
 
+/// Keykeeper: no items, for someone who can't open the organization's items
+/// now: 30 days after its plan ended, until it's paid for, only its own owners
+/// can (DESIGN.md, "What happens when payment stops"). An empty list, not an
+/// error, so the admin console still opens.
+fn no_org_items() -> Json<Value> {
+    Json(json!({
+        "data": [],
+        "object": "list",
+        "continuationToken": null,
+    }))
+}
+
 #[get("/ciphers/organization-details?<data..>")]
 async fn get_org_details(data: OrgIdData, headers: ManagerHeadersLoose, conn: DbConn) -> JsonResult {
     if data.organization_id != headers.membership.org_uuid {
         err_code!("Resource not found.", "Organization id's do not match", Status::NotFound.code);
+    }
+    if super::keykeeper_plan_limits::shared_items_closed(&headers.user.uuid, &data.organization_id, &conn).await {
+        return Ok(no_org_items());
     }
 
     // Keykeeper: a custom role with reports, or that manages shared folders,
@@ -1069,6 +1087,9 @@ async fn get_org_details_assigned(data: OrgIdData, headers: ManagerHeadersLoose,
     }
     if headers.folder_manager {
         err_code!("Resource not found.", "Not for a folder's manager", Status::NotFound.code);
+    }
+    if super::keykeeper_plan_limits::shared_items_closed(&headers.user.uuid, &data.organization_id, &conn).await {
+        return Ok(no_org_items());
     }
 
     let (items, cipher_sync_data) = assigned_items(&headers.membership, &conn).await?;
@@ -3908,6 +3929,11 @@ async fn recover_account(
 
     user.save_from(&read, &conn).await?;
     watch.settle(&conn).await?;
+    // Keykeeper: a new master password cancels every request to get back in
+    // (keykeeper_recovery::password_changed).
+    if req.reset_master_password {
+        super::keykeeper_recovery::password_changed(&user, &conn).await?;
+    }
 
     nt.send_logout(&user, None, &conn).await;
 
@@ -4143,6 +4169,10 @@ async fn get_org_export(org_id: OrganizationId, headers: AdminHeaders, conn: DbC
     {
         err!("Exporting the organization's vault needs access to all items")
     }
+    // Keykeeper: 30 days after its plan ended, until it's paid for, only its
+    // own owners export it, and they always can (DESIGN.md, "What happens
+    // when payment stops").
+    super::keykeeper_plan_limits::refuse_if_items_closed(&headers.user.uuid, &org_id, &conn).await?;
 
     Ok(Json(json!({
         "collections": convert_json_key_lcase_first(get_org_collections_impl(&org_id, &conn).await),
