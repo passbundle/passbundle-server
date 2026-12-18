@@ -358,7 +358,8 @@ struct JoinData {
     organization_id: OrganizationId,
     token: String,
     /// That the joining browser knew the link's join secret, bound to the
-    /// person's public key (the install command's join proof).
+    /// person's hybrid public key (the install command's join proof, version
+    /// 2).
     proof: Option<String>,
 }
 
@@ -366,7 +367,7 @@ struct JoinData {
 #[post("/keykeeper/family-link/join", data = "<data>")]
 async fn join(data: Json<JoinData>, headers: Headers, conn: DbConn) -> JsonResult {
     let data = data.into_inner();
-    let proof = super::keykeeper_enrollment::checked_seal(data.proof.as_ref())?.map(str::to_owned);
+    let proof = super::keykeeper_enrollment::checked_join_proof(data.proof.as_ref())?.map(str::to_owned);
     let now = Utc::now().naive_utc();
     let (link, limit) = usable_link(&data.organization_id, &data.token, CONFIG.plans_enforced(), now, &conn).await?;
     let Some(org) = Organization::find_by_uuid(&data.organization_id, &conn).await else {

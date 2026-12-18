@@ -139,6 +139,8 @@ table! {
         billing_email -> Text,
         private_key -> Nullable<Text>,
         public_key -> Nullable<Text>,
+        keykeeper_kem_public_key -> Nullable<Text>,
+        keykeeper_kem_private_key -> Nullable<Text>,
     }
 }
 
@@ -231,6 +233,8 @@ table! {
         avatar_color -> Nullable<Text>,
         external_id -> Nullable<Text>,
         key_id -> Nullable<Text>,
+        keykeeper_kem_public_key -> Nullable<Text>,
+        keykeeper_kem_private_key -> Nullable<Text>,
     }
 }
 

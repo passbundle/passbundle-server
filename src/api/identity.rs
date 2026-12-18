@@ -806,6 +806,9 @@ async fn authenticated_response(
         "token_type": "Bearer",
         "refresh_token": auth_tokens.refresh_token(),
         "PrivateKey": user.private_key,
+        // Keykeeper: the account's hybrid key pair (keykeeper_hybrid).
+        "KeykeeperKemPublicKey": user.keykeeper_kem_public_key,
+        "KeykeeperKemPrivateKey": user.keykeeper_kem_private_key,
         "Kdf": user.client_kdf_type,
         "KdfIterations": user.client_kdf_iter,
         "KdfMemory": user.client_kdf_memory,
@@ -976,6 +979,9 @@ async fn user_api_key_login(
         "token_type": "Bearer",
         "Key": user.akey,
         "PrivateKey": user.private_key,
+        // Keykeeper: the account's hybrid key pair (keykeeper_hybrid).
+        "KeykeeperKemPublicKey": user.keykeeper_kem_public_key,
+        "KeykeeperKemPrivateKey": user.keykeeper_kem_private_key,
 
         "Kdf": user.client_kdf_type,
         "KdfIterations": user.client_kdf_iter,
