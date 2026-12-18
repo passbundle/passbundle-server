@@ -986,6 +986,15 @@ table! {
 }
 
 table! {
+    keykeeper_cipher_creators (cipher_uuid) {
+        cipher_uuid -> Text,
+        created_by -> Text,
+        created_at -> Timestamp,
+        others_edited -> Bool,
+    }
+}
+
+table! {
     keykeeper_sorted_items (cipher_uuid) {
         cipher_uuid -> Text,
         user_uuid -> Text,

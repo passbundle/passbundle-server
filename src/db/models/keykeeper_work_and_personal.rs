@@ -7,9 +7,15 @@
 //   carries them (`keykeeperWorkSites`), and only the classifier on their
 //   devices reads them.
 // - The logins an import sorted ("Fixing a sort (7 days)"): each for the
-//   person it was sorted for, with when, so that person, and only for 7 days,
-//   can move one out of Work. Ids and dates only: the server never learns
-//   what was sorted where, or why.
+//   person it was sorted for, with when its import made it, so that person,
+//   and only for 7 days, can move one out of Work. Ids and dates only: the
+//   server never learns what was sorted where, or why.
+// - Who made each item, when, and whether anyone else has changed its
+//   contents since: the server's own record, written as it saves a new item
+//   (keykeeper_cipher_versions.rs, `write_item`), never from anything an app
+//   says. Only an item a person's own import made in the last 15 minutes can
+//   be marked as sorted, and only one nobody else has changed can be moved
+//   out of Work.
 
 use chrono::{NaiveDateTime, TimeDelta};
 use diesel::prelude::*;
@@ -17,8 +23,8 @@ use diesel::prelude::*;
 use crate::{
     api::EmptyResult,
     db::{
-        DbConn,
-        keykeeper_schema::{keykeeper_sorted_items, keykeeper_work_sites},
+        DbConn, DbConnInner,
+        keykeeper_schema::{keykeeper_cipher_creators, keykeeper_sorted_items, keykeeper_work_sites},
     },
     error::MapResult,
 };
@@ -48,6 +54,10 @@ const MAX_WORK_SITE: usize = 253;
 
 /// How long after an import its person may move a login it sorted.
 pub const SORT_WINDOW_DAYS: i64 = 7;
+
+/// How soon after an import made an item it may be marked as sorted: the
+/// import's own marks follow it at once, so this is only room for a slow one.
+pub const MARK_WITHIN_MINUTES: i64 = 15;
 
 /// A work site as typed, kept: trimmed and lower case, without one leading
 /// "@" or any trailing dot; then a domain of letters, digits, and hyphens
@@ -168,18 +178,22 @@ impl SortedItem {
         self.sorted_at >= now - TimeDelta::days(SORT_WINDOW_DAYS)
     }
 
-    /// Marks an item as sorted for this person at this time, in place of any
-    /// earlier mark.
-    pub async fn mark(&self, conn: &DbConn) -> EmptyResult {
+    /// Marks an item as sorted for this person, unless it has a mark already:
+    /// one mark per item, ever, never replaced or moved later, so its 7 days
+    /// can't be started again. Whether this one was kept.
+    pub async fn mark(&self, conn: &DbConn) -> Result<bool, crate::error::Error> {
         let row = self.clone();
         conn.run(move |conn| {
             conn.transaction::<_, diesel::result::Error, _>(|conn| {
-                diesel::delete(
-                    keykeeper_sorted_items::table.filter(keykeeper_sorted_items::cipher_uuid.eq(&row.cipher_uuid)),
-                )
-                .execute(conn)?;
+                let marked = keykeeper_sorted_items::table
+                    .filter(keykeeper_sorted_items::cipher_uuid.eq(&row.cipher_uuid))
+                    .count()
+                    .get_result::<i64>(conn)?;
+                if marked > 0 {
+                    return Ok(false);
+                }
                 diesel::insert_into(keykeeper_sorted_items::table).values(&row).execute(conn)?;
-                Ok(())
+                Ok(true)
             })
             .map_res("Error marking a sorted item")
         })
@@ -211,6 +225,91 @@ impl SortedItem {
         .await
         .into_iter()
         .collect()
+    }
+}
+
+/// Who made an item, when, and whether anyone else has changed its contents
+/// since: the server's own record, written as it saves a new item.
+#[derive(Clone, Debug, Identifiable, Queryable, Insertable)]
+#[diesel(table_name = keykeeper_cipher_creators)]
+#[diesel(primary_key(cipher_uuid))]
+pub struct CipherCreator {
+    pub cipher_uuid: CipherId,
+    pub created_by: UserId,
+    pub created_at: NaiveDateTime,
+    pub others_edited: bool,
+}
+
+impl CipherCreator {
+    /// Records who made a new item, now, in the save's own transaction. An
+    /// item that has a record keeps it.
+    pub fn record_new(cipher: &CipherId, by: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+        let known = keykeeper_cipher_creators::table
+            .filter(keykeeper_cipher_creators::cipher_uuid.eq(cipher))
+            .count()
+            .get_result::<i64>(conn)?;
+        if known == 0 {
+            let row = Self {
+                cipher_uuid: cipher.clone(),
+                created_by: by.clone(),
+                created_at: chrono::Utc::now().naive_utc(),
+                others_edited: false,
+            };
+            diesel::insert_into(keykeeper_cipher_creators::table).values(&row).execute(conn)?;
+        }
+        Ok(())
+    }
+
+    /// Notes that someone changed an item's contents, in the save's own
+    /// transaction: anyone but its maker, once, and for good.
+    pub fn note_change(cipher: &CipherId, by: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::update(
+            keykeeper_cipher_creators::table
+                .filter(keykeeper_cipher_creators::cipher_uuid.eq(cipher))
+                .filter(keykeeper_cipher_creators::created_by.ne(by)),
+        )
+        .set(keykeeper_cipher_creators::others_edited.eq(true))
+        .execute(conn)?;
+        Ok(())
+    }
+
+    /// An item's record, if the server made one as it saved the item.
+    pub async fn find(cipher: &CipherId, conn: &DbConn) -> Option<Self> {
+        let cipher = cipher.clone();
+        conn.run(move |conn| {
+            keykeeper_cipher_creators::table
+                .filter(keykeeper_cipher_creators::cipher_uuid.eq(cipher))
+                .first::<Self>(conn)
+                .ok()
+        })
+        .await
+    }
+
+    /// Whether this person made it, at most 15 minutes before `now`: an
+    /// item their own import just made, which the import may mark as sorted.
+    pub fn just_made_by(&self, user: &UserId, now: NaiveDateTime) -> bool {
+        self.created_by == *user
+            && self.created_at >= now - TimeDelta::minutes(MARK_WITHIN_MINUTES)
+            && self.created_at <= now + TimeDelta::minutes(1)
+    }
+
+    /// Whether this person made it and nobody else has changed it since.
+    pub fn only_theirs(&self, user: &UserId) -> bool {
+        self.created_by == *user && !self.others_edited
+    }
+
+    /// For tests: makes a record look older, as if the item had been made
+    /// `ago` before now.
+    #[cfg(test)]
+    pub async fn backdate(cipher: &CipherId, ago: TimeDelta, conn: &DbConn) {
+        let cipher = cipher.clone();
+        conn.run(move |conn| {
+            diesel::update(keykeeper_cipher_creators::table.filter(keykeeper_cipher_creators::cipher_uuid.eq(cipher)))
+                .set(keykeeper_cipher_creators::created_at.eq(chrono::Utc::now().naive_utc() - ago))
+                .execute(conn)
+        })
+        .await
+        .unwrap();
     }
 }
 
@@ -353,5 +452,24 @@ mod tests {
         assert!(sorted(7, 0).within_window(now));
         assert!(!sorted(7, 1).within_window(now));
         assert!(!sorted(8, 0).within_window(now));
+    }
+
+    #[test]
+    fn only_an_item_its_person_just_made_counts_as_just_made() {
+        let now = chrono::Utc::now().naive_utc();
+        let made = |by: &str, minutes: i64, others_edited: bool| CipherCreator {
+            cipher_uuid: CipherId::from("c".to_owned()),
+            created_by: UserId::from(by.to_owned()),
+            created_at: now - TimeDelta::minutes(minutes),
+            others_edited,
+        };
+        let ana = UserId::from("ana".to_owned());
+        assert!(made("ana", 0, false).just_made_by(&ana, now));
+        assert!(made("ana", 15, false).just_made_by(&ana, now));
+        assert!(!made("ana", 16, false).just_made_by(&ana, now));
+        assert!(!made("owner", 0, false).just_made_by(&ana, now));
+        assert!(made("ana", 60, false).only_theirs(&ana));
+        assert!(!made("ana", 60, true).only_theirs(&ana));
+        assert!(!made("owner", 60, false).only_theirs(&ana));
     }
 }

@@ -1302,7 +1302,7 @@ pub fn describe(code: i32) -> (&'static str, &'static str, &'static str) {
         1192 => ("Changed an item's password on its website", "medium"),
         1193 => ("Put back an item's earlier password after a password change", "medium"),
         // Medium, as a delete for good: the item left the organization.
-        1194 => ("Moved an item to its person's personal account", "medium"),
+        1194 => ("Moved an item to its person's personal account; it's in the organization's trash", "medium"),
         1300 => ("Created a shared folder", "low"),
         1301 => ("Edited a shared folder", "low"),
         1302 => ("Deleted a shared folder", "medium"),
@@ -1868,7 +1868,10 @@ mod tests {
 
     #[test]
     fn moving_a_sorted_item_out_of_work_is_medium_and_never_merged() {
-        assert_eq!(describe(1194), ("item", "Moved an item to its person's personal account", "medium"));
+        assert_eq!(
+            describe(1194),
+            ("item", "Moved an item to its person's personal account; it's in the organization's trash", "medium")
+        );
         assert!(!merges(1194));
     }
 

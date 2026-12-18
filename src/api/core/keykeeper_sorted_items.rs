@@ -5,19 +5,23 @@
 // login it sorted to the other account.
 //
 // - Each import marks what it sorted on the server of the account it went to
-//   (`mark_sorted`): only the caller's own Personal items and the items in
-//   their own folder. Their sync says when (`keykeeperSortedAt`, to them
-//   alone: Cipher::to_json).
+//   (`mark_sorted`): only items the caller's own import just made, by the
+//   server's own record of who made each item and when (CipherCreator), in
+//   their Personal or their own folder. The mark's time is when the item was
+//   made; an app's date isn't taken. One mark per item, ever. Their sync says
+//   when (`keykeeperSortedAt`, to them alone: Cipher::to_json).
 // - Moving one out of Work is never silent: the person's app saves the copy
 //   in their personal account first, then asks this server to take the item
-//   out (`move_to_personal`), which deletes it for good and logs an event in
-//   the organization's log, by the item's id. Only the person it was sorted
-//   for, only from their own folder, and only within the 7 days.
-// - Moving one into Work is a new item in their own folder, which the app
-//   marks with the same date. Nothing about the personal account reaches
-//   the work account's server but that item.
+//   out (`move_to_personal`), which moves it to the organization's trash,
+//   where an owner or admin can restore it, and logs an event in the
+//   organization's log, by the item's id. Only the person it was sorted for,
+//   only within the 7 days, only while it's in their own folder and no other,
+//   and only if nobody else has changed it.
+// - Moving one into Work is a new item in their own folder, which their
+//   import's mark follows as any import's does. Nothing about the personal
+//   account reaches the work account's server but that item.
 
-use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
+use chrono::{NaiveDateTime, Utc};
 use rocket::{Route, http::Status, serde::json::Json};
 use serde_json::json;
 
@@ -30,7 +34,10 @@ use crate::{
     auth::Headers,
     db::{
         DbConn,
-        models::{Cipher, CipherId, Collection, EventType, Membership, OrganizationId, SortedItem, UserId},
+        models::{
+            Cipher, CipherCreator, CipherId, Collection, EventType, Membership, OrganizationId, SortedItem, UserId,
+            keykeeper_folder_permissions::collections_of,
+        },
     },
 };
 
@@ -41,75 +48,79 @@ pub fn routes() -> Vec<Route> {
 /// The most items one request marks: more than an import sends at once.
 const MAX_MARKS: usize = 1000;
 
-/// How far ahead of the server's clock an import's date may be, for a
-/// device whose clock runs a little fast. It's kept as the server's now.
-const CLOCK_SKEW_MINUTES: i64 = 5;
-
 /// What anyone is told who may not move an item out of Work.
 const REFUSED: &str = "Items in Work can be moved to Personal only in the 7 days after an import sorted them.";
 
-/// Whether an organization's item is in this person's own folder there.
-async fn in_own_folder(cipher: &Cipher, user: &UserId, org_id: &OrganizationId, conn: &DbConn) -> bool {
-    let Some(member) = Membership::find_confirmed_by_user_and_org(user, org_id, conn).await else {
-        return false;
-    };
-    let Some(folder) = Collection::find_own_by_member(&member.uuid, conn).await else {
-        return false;
-    };
-    folder.org_uuid == *org_id && folder.holds(&cipher.uuid, conn).await
+/// This person's own folder in an organization, if they're a confirmed
+/// member there with one.
+async fn own_folder_of(user: &UserId, org_id: &OrganizationId, conn: &DbConn) -> Option<Collection> {
+    let member = Membership::find_confirmed_by_user_and_org(user, org_id, conn).await?;
+    Collection::find_own_by_member(&member.uuid, conn).await.filter(|f| f.org_uuid == *org_id)
 }
 
-/// Whether this person may mark this item as sorted: one of their own
-/// Personal items, or an item in their own folder.
-async fn markable(cipher: &Cipher, user: &UserId, conn: &DbConn) -> bool {
-    match &cipher.organization_uuid {
-        None => cipher.user_uuid.as_ref() == Some(user),
-        Some(org_id) => in_own_folder(cipher, user, org_id, conn).await,
+/// Whether an organization's item is in this person's own folder there.
+async fn in_own_folder(cipher: &Cipher, user: &UserId, org_id: &OrganizationId, conn: &DbConn) -> bool {
+    match own_folder_of(user, org_id, conn).await {
+        Some(folder) => folder.holds(&cipher.uuid, conn).await,
+        None => false,
     }
 }
 
+/// When this person's import made this item, if they may mark it as sorted
+/// now: the server's record says they made it, at most 15 minutes ago, and
+/// it's one of their own Personal items or in their own folder. Anything
+/// else (an older item, someone else's, one an admin put in their folder, or
+/// one the server has no record of) can't be marked.
+async fn markable(cipher: &Cipher, user: &UserId, now: NaiveDateTime, conn: &DbConn) -> Option<NaiveDateTime> {
+    let made = CipherCreator::find(&cipher.uuid, conn).await?;
+    if !made.just_made_by(user, now) {
+        return None;
+    }
+    let theirs = match &cipher.organization_uuid {
+        None => cipher.user_uuid.as_ref() == Some(user),
+        Some(org_id) => in_own_folder(cipher, user, org_id, conn).await,
+    };
+    theirs.then_some(made.created_at)
+}
+
 /// Whether this person may move this item out of Work now: an import sorted
-/// it for them, within the 7 days, and it's in their own folder.
+/// it for them, within the 7 days; they made it and nobody else has changed
+/// it; it's not in the trash; and it's in their own folder and no other.
 async fn may_move_out(cipher: &Cipher, user: &UserId, now: NaiveDateTime, conn: &DbConn) -> bool {
     let Some(org_id) = &cipher.organization_uuid else {
         return false;
     };
+    if cipher.deleted_at.is_some() {
+        return false;
+    }
     let sorted = SortedItem::find(&cipher.uuid, conn).await;
-    sorted.is_some_and(|s| s.user_uuid == *user && s.within_window(now))
-        && in_own_folder(cipher, user, org_id, conn).await
-}
-
-/// When an import sorted its items: the date given, as RFC 3339, or now. Not
-/// in the future (beyond a fast clock's few minutes, kept as now), and not
-/// more than 7 days ago.
-fn sorted_at(given: Option<&str>, now: NaiveDateTime) -> Result<NaiveDateTime, &'static str> {
-    let Some(text) = given else {
-        return Ok(now);
-    };
-    let Ok(at) = DateTime::parse_from_rfc3339(text) else {
-        return Err("An import's date must be a date and time, like 2026-12-17T09:30:00Z.");
-    };
-    let at = at.naive_utc();
-    if at > now + TimeDelta::minutes(CLOCK_SKEW_MINUTES) {
-        return Err("An import's date can't be in the future.");
+    if !sorted.is_some_and(|s| s.user_uuid == *user && s.within_window(now)) {
+        return false;
     }
-    if at < now - TimeDelta::days(crate::db::models::SORT_WINDOW_DAYS) {
-        return Err("An import's date must be within the last 7 days.");
+    if !CipherCreator::find(&cipher.uuid, conn).await.is_some_and(|c| c.only_theirs(user)) {
+        return false;
     }
-    Ok(at.min(now))
+    let Some(folder) = own_folder_of(user, org_id, conn).await else {
+        return false;
+    };
+    // In their own folder and no other: one another folder's people reach
+    // isn't theirs to take out.
+    collections_of(&cipher.uuid, conn).await.is_ok_and(|folders| folders == [folder.uuid])
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SortedData {
+    /// The items an import made and sorted. An app may send a date too
+    /// (`sortedAt`), which isn't taken: the mark's time is when the server
+    /// made the item.
     ids: Vec<CipherId>,
-    sorted_at: Option<String>,
 }
 
-/// Marks the items an import sorted, for the caller: only their own Personal
-/// items and the items in their own folder; any other id is left out of the
-/// answer's `marked`, without an error, so a mark can't be used to learn
-/// about other items.
+/// Marks the items an import sorted, for the caller: only those their own
+/// import just made (`markable`), each once; any other id, or one marked
+/// already, is left out of the answer's `marked`, without an error, so a mark
+/// can't be used to learn about other items.
 #[post("/keykeeper/ciphers/sorted", data = "<data>")]
 async fn mark_sorted(data: Json<SortedData>, headers: Headers, conn: DbConn) -> JsonResult {
     let data = data.into_inner();
@@ -117,10 +128,6 @@ async fn mark_sorted(data: Json<SortedData>, headers: Headers, conn: DbConn) -> 
         err!("Mark at most 1,000 items at a time.")
     }
     let now = Utc::now().naive_utc();
-    let at = match sorted_at(data.sorted_at.as_deref(), now) {
-        Ok(at) => at,
-        Err(message) => err!(message),
-    };
     let mut marked: Vec<CipherId> = Vec::new();
     for id in data.ids {
         if marked.contains(&id) {
@@ -129,26 +136,29 @@ async fn mark_sorted(data: Json<SortedData>, headers: Headers, conn: DbConn) -> 
         let Some(cipher) = Cipher::find_by_uuid(&id, &conn).await else {
             continue;
         };
-        if !markable(&cipher, &headers.user.uuid, &conn).await {
+        let Some(made_at) = markable(&cipher, &headers.user.uuid, now, &conn).await else {
             continue;
-        }
-        SortedItem {
+        };
+        let kept = SortedItem {
             cipher_uuid: id.clone(),
             user_uuid: headers.user.uuid.clone(),
-            sorted_at: at,
+            sorted_at: made_at,
         }
         .mark(&conn)
         .await?;
-        marked.push(id);
+        if kept {
+            marked.push(id);
+        }
     }
     Ok(Json(json!({ "marked": marked })))
 }
 
-/// Takes an item an import sorted into Work out of the organization, for the
-/// person it was sorted for, once their app has saved it in their personal
-/// account: deleted for good (upstream's delete, with its own event), and
-/// logged as moved to its person's personal account. An item they can't see
-/// is "not found"; anything else that isn't allowed is a 400 in plain words.
+/// Takes an item an import sorted into Work out of the person's own folder,
+/// once their app has saved it in their personal account: into the
+/// organization's trash (upstream's soft delete, with its own event), where
+/// an owner or admin can restore it, and logged as moved to its person's
+/// personal account. An item they can't see is "not found"; anything else
+/// that isn't allowed is a 400 in plain words.
 #[post("/keykeeper/ciphers/<cipher_id>/move-to-personal")]
 async fn move_to_personal(cipher_id: CipherId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
     let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
@@ -163,7 +173,7 @@ async fn move_to_personal(cipher_id: CipherId, headers: Headers, conn: DbConn, n
     if !may_move_out(&cipher, &headers.user.uuid, Utc::now().naive_utc(), &conn).await {
         err!(REFUSED)
     }
-    delete_cipher_by_uuid(&cipher.uuid, &headers, &conn, &CipherDeleteOptions::HardSingle, &nt).await?;
+    delete_cipher_by_uuid(&cipher.uuid, &headers, &conn, &CipherDeleteOptions::SoftSingle, &nt).await?;
     log_event(
         EventType::KeykeeperCipherMovedToPersonal,
         &cipher.uuid,
@@ -179,11 +189,14 @@ async fn move_to_personal(cipher_id: CipherId, headers: Headers, conn: DbConn, n
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeDelta;
+
     use super::*;
     use crate::db::{
         DbPool,
         models::{
-            CollectionCipher, MembershipStatus, MembershipType, OrgPolicy, OrgPolicyType, Organization, User,
+            CipherVersion, CollectionCipher, History, MembershipStatus, MembershipType, OrgPolicy, OrgPolicyType,
+            Organization, User,
             keykeeper_folder_permissions::{self, Grid},
         },
     };
@@ -219,107 +232,169 @@ mod tests {
         folder
     }
 
-    async fn item_in(
-        org: Option<&Organization>,
-        owner: Option<&User>,
-        folder: Option<&Collection>,
-        conn: &DbConn,
-    ) -> Cipher {
-        let mut cipher = Cipher::new(1, "2.aXY=|Y3Q=|bWFj".to_owned());
-        cipher.organization_uuid = org.map(|o| o.uuid.clone());
-        cipher.user_uuid = owner.map(|u| u.uuid.clone());
-        cipher.save(conn).await.unwrap();
+    /// An item someone made, saved as an app saves one, so the server
+    /// records who made it: their own when `org` is none, else the
+    /// organization's, in `folder`.
+    async fn made_by(by: &User, org: Option<&Organization>, folder: Option<&Collection>, conn: &DbConn) -> Cipher {
+        let mut item = Cipher::new(1, "2.aXY=|Y3Q=|bWFj".to_owned());
+        item.user_uuid = org.is_none().then(|| by.uuid.clone());
+        item.organization_uuid = org.map(|o| o.uuid.clone());
+        CipherVersion::save_item(&mut item, History::Saved, &by.uuid, conn).await.unwrap();
         if let Some(folder) = folder {
-            CollectionCipher::save(&cipher.uuid, &folder.uuid, conn).await.unwrap();
+            CollectionCipher::save(&item.uuid, &folder.uuid, conn).await.unwrap();
         }
-        cipher
+        item
     }
 
-    #[test]
-    fn an_imports_date_is_now_or_within_seven_days() {
-        let now = Utc::now().naive_utc();
-        assert_eq!(sorted_at(None, now), Ok(now));
-        let two_days = (now - TimeDelta::days(2)).and_utc().to_rfc3339();
-        let kept = sorted_at(Some(two_days.as_str()), now).unwrap();
-        assert!((now - TimeDelta::days(2) - kept).num_seconds().abs() <= 1);
-        // A fast clock's few minutes are now.
-        let ahead = (now + TimeDelta::minutes(2)).and_utc().to_rfc3339();
-        assert_eq!(sorted_at(Some(ahead.as_str()), now), Ok(now));
-        let future = (now + TimeDelta::hours(1)).and_utc().to_rfc3339();
-        assert!(sorted_at(Some(future.as_str()), now).is_err());
-        let old = (now - TimeDelta::days(8)).and_utc().to_rfc3339();
-        assert!(sorted_at(Some(old.as_str()), now).is_err());
-        assert!(sorted_at(Some("yesterday"), now).is_err());
+    /// Someone changes an item's contents, as an edit saves it.
+    async fn edited_by(item: &Cipher, by: &User, conn: &DbConn) {
+        let mut item = Cipher::find_by_uuid(&item.uuid, conn).await.unwrap();
+        let before = CipherVersion::of(&item);
+        item.name = format!("{}-edited", item.name);
+        CipherVersion::save_item(&mut item, History::Replaced(Box::new(before)), &by.uuid, conn).await.unwrap();
+    }
+
+    async fn policy_org(conn: &DbConn) -> Organization {
+        let org = Organization::new("Harbor Dental".to_owned(), "billing@example.test", None, None);
+        org.save(conn).await.unwrap();
+        OrgPolicy::new(org.uuid.clone(), OrgPolicyType::PersonalOwnership, true, "{}".to_owned())
+            .save(conn)
+            .await
+            .unwrap();
+        org
+    }
+
+    fn mark_for(item: &Cipher, user: &User, at: NaiveDateTime) -> SortedItem {
+        SortedItem {
+            cipher_uuid: item.uuid.clone(),
+            user_uuid: user.uuid.clone(),
+            sorted_at: at,
+        }
     }
 
     #[rocket::async_test]
-    async fn only_ones_own_personal_items_and_own_folders_items_are_marked() {
+    async fn only_what_ones_own_import_just_made_is_marked_at_when_it_was_made() {
         let conn = DbPool::for_test().await;
-        let org = Organization::new("Harbor Dental".to_owned(), "billing@example.test", None, None);
-        org.save(&conn).await.unwrap();
-        OrgPolicy::new(org.uuid.clone(), OrgPolicyType::PersonalOwnership, true, "{}".to_owned())
-            .save(&conn)
-            .await
-            .unwrap();
+        let org = policy_org(&conn).await;
+        let owner_user = person("owner", &conn).await;
+        join(&owner_user, &org, MembershipType::Owner, &conn).await;
         let ana_user = person("ana", &conn).await;
         let ana = join(&ana_user, &org, MembershipType::User, &conn).await;
         let bo_user = person("bo", &conn).await;
         let bo = join(&bo_user, &org, MembershipType::User, &conn).await;
         let anas_folder = own_folder(&ana, "ana@example.test", &conn).await;
         let bos_folder = own_folder(&bo, "bo@example.test", &conn).await;
+        let now = Utc::now().naive_utc();
 
-        let anas_own = item_in(None, Some(&ana_user), None, &conn).await;
-        let bos_own = item_in(None, Some(&bo_user), None, &conn).await;
-        let in_anas_folder = item_in(Some(&org), None, Some(&anas_folder), &conn).await;
-        let in_bos_folder = item_in(Some(&org), None, Some(&bos_folder), &conn).await;
+        // Her import's own items, personal and in her folder: marked, at
+        // when the server made them.
+        let anas_own = made_by(&ana_user, None, None, &conn).await;
+        let imported = made_by(&ana_user, Some(&org), Some(&anas_folder), &conn).await;
+        for item in [&anas_own, &imported] {
+            let at = markable(item, &ana_user.uuid, now, &conn).await.expect("hers, just made");
+            let made = CipherCreator::find(&item.uuid, &conn).await.unwrap();
+            assert_eq!(at, made.created_at);
+        }
 
-        assert!(markable(&anas_own, &ana_user.uuid, &conn).await);
-        assert!(markable(&in_anas_folder, &ana_user.uuid, &conn).await);
-        assert!(!markable(&bos_own, &ana_user.uuid, &conn).await);
-        assert!(!markable(&in_bos_folder, &ana_user.uuid, &conn).await);
+        // Not someone else's, in their Personal or their own folder.
+        let bos_own = made_by(&bo_user, None, None, &conn).await;
+        let in_bos_folder = made_by(&bo_user, Some(&org), Some(&bos_folder), &conn).await;
+        assert_eq!(markable(&bos_own, &ana_user.uuid, now, &conn).await, None);
+        assert_eq!(markable(&in_bos_folder, &ana_user.uuid, now, &conn).await, None);
+
+        // Not one an admin put in her folder: her Microsoft 365 sign-in, say.
+        let put_there = made_by(&owner_user, Some(&org), Some(&anas_folder), &conn).await;
+        assert_eq!(markable(&put_there, &ana_user.uuid, now, &conn).await, None);
+        // Not even after she edits it.
+        edited_by(&put_there, &ana_user, &conn).await;
+        assert_eq!(markable(&put_there, &ana_user.uuid, now, &conn).await, None);
+
+        // Not an older one of hers.
+        let old = made_by(&ana_user, Some(&org), Some(&anas_folder), &conn).await;
+        CipherCreator::backdate(&old.uuid, TimeDelta::minutes(16), &conn).await;
+        assert_eq!(markable(&old, &ana_user.uuid, now, &conn).await, None);
+        CipherCreator::backdate(&old.uuid, TimeDelta::days(30), &conn).await;
+        assert_eq!(markable(&old, &ana_user.uuid, now, &conn).await, None);
+
+        // Not one the server has no record of making (made another way).
+        let mut unrecorded = Cipher::new(1, "2.aXY=|Y3Q=|bWFj".to_owned());
+        unrecorded.organization_uuid = Some(org.uuid.clone());
+        unrecorded.save(&conn).await.unwrap();
+        CollectionCipher::save(&unrecorded.uuid, &anas_folder.uuid, &conn).await.unwrap();
+        assert_eq!(markable(&unrecorded, &ana_user.uuid, now, &conn).await, None);
     }
 
     #[rocket::async_test]
-    async fn only_its_person_moves_an_item_out_of_their_own_folder_within_seven_days() {
+    async fn an_item_is_marked_once_and_its_mark_never_moves() {
         let conn = DbPool::for_test().await;
-        let org = Organization::new("Harbor Dental".to_owned(), "billing@example.test", None, None);
-        org.save(&conn).await.unwrap();
+        let org = policy_org(&conn).await;
+        let ana_user = person("ana", &conn).await;
+        let ana = join(&ana_user, &org, MembershipType::User, &conn).await;
+        let folder = own_folder(&ana, "ana@example.test", &conn).await;
+        let item = made_by(&ana_user, Some(&org), Some(&folder), &conn).await;
+        let now = Utc::now().naive_utc();
+
+        assert!(mark_for(&item, &ana_user, now - TimeDelta::days(6)).mark(&conn).await.unwrap());
+        // A second mark, later, is ignored: the 7 days don't start again.
+        assert!(!mark_for(&item, &ana_user, now).mark(&conn).await.unwrap());
+        let kept = SortedItem::find(&item.uuid, &conn).await.unwrap();
+        assert!((kept.sorted_at - (now - TimeDelta::days(6))).num_seconds().abs() <= 1);
+        assert!(!kept.within_window(now + TimeDelta::days(2)));
+    }
+
+    #[rocket::async_test]
+    async fn only_its_person_moves_an_untouched_item_out_of_their_own_folder_alone_within_seven_days() {
+        let conn = DbPool::for_test().await;
+        let org = policy_org(&conn).await;
         let owner_user = person("owner", &conn).await;
         join(&owner_user, &org, MembershipType::Owner, &conn).await;
         let ana_user = person("ana", &conn).await;
         let ana = join(&ana_user, &org, MembershipType::User, &conn).await;
         let folder = own_folder(&ana, "ana@example.test", &conn).await;
-        let item = item_in(Some(&org), None, Some(&folder), &conn).await;
         let now = Utc::now().naive_utc();
-
-        // Not sorted: no move.
-        assert!(!may_move_out(&item, &ana_user.uuid, now, &conn).await);
-
-        let mark = |days: i64| SortedItem {
-            cipher_uuid: item.uuid.clone(),
-            user_uuid: ana_user.uuid.clone(),
-            sorted_at: now - TimeDelta::days(days),
+        let sorted = async |conn: &DbConn| {
+            let item = made_by(&ana_user, Some(&org), Some(&folder), conn).await;
+            let at = markable(&item, &ana_user.uuid, now, conn).await.unwrap();
+            assert!(mark_for(&item, &ana_user, at).mark(conn).await.unwrap());
+            item
         };
-        mark(2).mark(&conn).await.unwrap();
-        assert!(may_move_out(&item, &ana_user.uuid, now, &conn).await);
-        // Someone else, the owner included, can't move it out as theirs.
-        assert!(!may_move_out(&item, &owner_user.uuid, now, &conn).await);
-        // On the 8th day, not anymore.
-        mark(8).mark(&conn).await.unwrap();
-        assert!(!may_move_out(&item, &ana_user.uuid, now, &conn).await);
-        assert_eq!(SortedItem::for_user(&ana_user.uuid, &conn).await.len(), 1);
 
-        // An item of the organization in another folder isn't in her own.
-        let elsewhere = item_in(Some(&org), None, None, &conn).await;
-        SortedItem {
-            cipher_uuid: elsewhere.uuid.clone(),
-            user_uuid: ana_user.uuid.clone(),
-            sorted_at: now,
-        }
-        .mark(&conn)
-        .await
-        .unwrap();
-        assert!(!may_move_out(&elsewhere, &ana_user.uuid, now, &conn).await);
+        // Sorted for her, untouched, in her folder alone: she may.
+        let item = sorted(&conn).await;
+        assert!(may_move_out(&item, &ana_user.uuid, now, &conn).await);
+        // Nobody else, the owner included.
+        assert!(!may_move_out(&item, &owner_user.uuid, now, &conn).await);
+        // Not on the 8th day.
+        assert!(!may_move_out(&item, &ana_user.uuid, now + TimeDelta::days(8), &conn).await);
+
+        // Not one she never had marked.
+        let unmarked = made_by(&ana_user, Some(&org), Some(&folder), &conn).await;
+        assert!(!may_move_out(&unmarked, &ana_user.uuid, now, &conn).await);
+
+        // Not once someone else changed it, even if she changes it again after.
+        let changed = sorted(&conn).await;
+        edited_by(&changed, &owner_user, &conn).await;
+        edited_by(&changed, &ana_user, &conn).await;
+        assert!(!may_move_out(&changed, &ana_user.uuid, now, &conn).await);
+        // Her own changes don't stop it.
+        let hers = sorted(&conn).await;
+        edited_by(&hers, &ana_user, &conn).await;
+        assert!(may_move_out(&hers, &ana_user.uuid, now, &conn).await);
+
+        // Not while it's in another folder too, which others reach.
+        let shared = sorted(&conn).await;
+        let team = Collection::new(org.uuid.clone(), "2.aXY=|Y3Q=|bWFj".to_owned(), None);
+        team.save(&conn).await.unwrap();
+        CollectionCipher::save(&shared.uuid, &team.uuid, &conn).await.unwrap();
+        assert!(!may_move_out(&shared, &ana_user.uuid, now, &conn).await);
+        // Nor once it's only in another folder.
+        CollectionCipher::delete(&shared.uuid, &folder.uuid, &conn).await.unwrap();
+        assert!(!may_move_out(&shared, &ana_user.uuid, now, &conn).await);
+
+        // Nor from the trash.
+        let mut trashed = sorted(&conn).await;
+        trashed.deleted_at = Some(now);
+        assert!(!may_move_out(&trashed, &ana_user.uuid, now, &conn).await);
     }
 
     #[test]

@@ -108,7 +108,8 @@ pub enum EventType {
     KeykeeperCipherPasswordChanged = 1192,
     KeykeeperCipherPasswordPutBack = 1193,
     // Keykeeper: an item an import sorted into its person's own folder was
-    // moved to their personal account, by them, within 7 days (DESIGN.md,
+    // moved to their personal account, by them, within 7 days, into the
+    // organization's trash, where an owner or admin can restore it (DESIGN.md,
     // "Work and personal", "Fixing a sort"; keykeeper_sorted_items). The
     // server records it; an app can't send it. 1195 is kept for merging
     // members' copies into one shared item (D57.8), not built yet.

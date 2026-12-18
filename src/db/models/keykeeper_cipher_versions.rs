@@ -229,6 +229,17 @@ impl CipherVersion {
         conn: &mut crate::db::DbConnInner,
     ) -> QueryResult<()> {
         let mut record_saver = true;
+        // Keykeeper: who made the item, and whether anyone else has changed
+        // its contents since (CipherCreator, keykeeper_work_and_personal.rs):
+        // only an item a person's own import just made can be marked as
+        // sorted, and only one nobody else changed can be moved out of Work
+        // (DESIGN.md, "Fixing a sort (7 days)").
+        let made = matches!(history, History::Saved);
+        let changes = match &history {
+            History::Replaced(version) => !version.same_as(cipher),
+            History::Moved => true,
+            History::Saved | History::Untouched => false,
+        };
         match history {
             History::Replaced(mut version) if !version.same_as(cipher) => {
                 let saved_by = keykeeper_cipher_saves::table
@@ -262,6 +273,12 @@ impl CipherVersion {
             diesel::update(ciphers::table.filter(ciphers::uuid.eq(&cipher.uuid))).set(cipher).execute(conn)?;
         if updated == 0 {
             diesel::insert_into(ciphers::table).values(cipher).execute(conn)?;
+        }
+
+        if made {
+            super::CipherCreator::record_new(&cipher.uuid, by, conn)?;
+        } else if changes {
+            super::CipherCreator::note_change(&cipher.uuid, by, conn)?;
         }
 
         if record_saver {

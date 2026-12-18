@@ -19,8 +19,21 @@ CREATE TABLE keykeeper_work_sites (
     sites    TEXT NOT NULL
 );
 
--- The logins an import sorted, each for its person, with when ("Fixing a sort
--- (7 days)"): only that person may move one out of Work, and only for 7 days.
+-- Who made each item, when, and whether anyone else has changed its contents
+-- since ("Fixing a sort (7 days)"). Written by the server as it saves a new
+-- item, never from anything an app says, so only an item a person's own
+-- import just made can be marked as sorted, and only one nobody else has
+-- changed can be moved out of Work.
+CREATE TABLE keykeeper_cipher_creators (
+    cipher_uuid   TEXT NOT NULL PRIMARY KEY REFERENCES ciphers (uuid) ON DELETE CASCADE,
+    created_by    TEXT NOT NULL,
+    created_at    TIMESTAMP NOT NULL,
+    others_edited BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+-- The logins an import sorted, each for its person, with when its import made
+-- it ("Fixing a sort (7 days)"): only that person may move one out of Work,
+-- and only for 7 days. One mark per item, never replaced.
 CREATE TABLE keykeeper_sorted_items (
     cipher_uuid TEXT NOT NULL PRIMARY KEY REFERENCES ciphers (uuid) ON DELETE CASCADE,
     user_uuid   TEXT NOT NULL REFERENCES users (uuid) ON DELETE CASCADE,
