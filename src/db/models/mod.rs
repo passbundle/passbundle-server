@@ -134,8 +134,7 @@ pub use self::keykeeper_plans::{
     not_enforced_json, people_a_plan_reaches, plan_at, put_on_organization, shared_items_closed_to,
 };
 pub use self::keykeeper_work_and_personal::{
-    CipherCreator, MARK_WITHIN_MINUTES, SORT_WINDOW_DAYS, SortedItem, WorkSites, msp_name_of, removes_individual_vault,
-    work_sites,
+    CipherCreator, SortedItem, WorkSites, msp_name_of, removes_individual_vault, work_sites,
 };
 // Keykeeper: no save puts back an older copy's key, password, or stamp
 // (`src/db/models/keykeeper_stale_saves.rs`).

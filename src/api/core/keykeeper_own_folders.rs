@@ -242,6 +242,9 @@ mod tests {
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
+        // A hybrid key in the form the server takes, which organization keys
+        // are wrapped to (keykeeper_hybrid).
+        user.keykeeper_kem_public_key = Some(crate::keykeeper_hybrid::stand_in::public_key(name));
         user.save(conn).await.unwrap();
         user
     }
@@ -311,9 +314,8 @@ mod tests {
         member.save(conn).await.unwrap();
         let nt: crate::api::Notify<'_> = (&*WS_USERS).into();
         let headers = headers(owner, org, conn).await;
-        confirm_invite_named(&org.uuid, &member.uuid, "2.org-key|ct|mac", folder_name, &headers, conn, &nt)
-            .await
-            .unwrap();
+        let key = crate::keykeeper_hybrid::stand_in::wrap(&user.keykeeper_kem_public_key.unwrap());
+        confirm_invite_named(&org.uuid, &member.uuid, &key, folder_name, &headers, conn, &nt).await.unwrap();
         Membership::find_by_uuid(&member.uuid, conn).await.unwrap()
     }
 
