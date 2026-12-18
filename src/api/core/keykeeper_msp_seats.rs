@@ -74,33 +74,42 @@ struct Reading {
     seats: i64,
     /// Whether it's marked as the MSP's own company now.
     own_company: bool,
+    /// Whether it pays directly now, so the pool counts none of its seats
+    /// (DESIGN.md, "Who pays for a client").
+    pays_directly: bool,
 }
 
-/// Each of the MSP's clients now, with its seats. A database error is an
-/// error, never a count of none.
+/// Each of the MSP's clients now, with its seats: none for a client that
+/// pays directly, whose seats are its own and never the pool's. A database
+/// error is an error, never a count of none.
 async fn read_now(msp_id: &MspId, conn: &DbConn) -> ApiResult<Vec<Reading>> {
     let staff = staff_users(msp_id, conn).await?;
     let ours: HashSet<MembershipId> =
         MspMembership::try_find_by_msp(msp_id, conn).await?.into_iter().map(|m| m.membership_uuid).collect();
     let own_company = MspOwnCompany::find(msp_id, conn).await?;
     let mut readings = Vec::new();
-    for (org, name) in clients_now(msp_id, conn).await? {
-        let joined = joined_members(&org, conn).await?;
-        let seats = joined.iter().filter(|(member, user)| !ours.contains(member) && !staff.contains(user)).count();
+    for (org, name, pays_directly) in clients_now(msp_id, conn).await? {
+        let seats = if pays_directly {
+            0
+        } else {
+            let joined = joined_members(&org, conn).await?;
+            joined.iter().filter(|(member, user)| !ours.contains(member) && !staff.contains(user)).count()
+        };
         readings.push(Reading {
             own_company: own_company.as_ref() == Some(&org),
             org,
             name,
             seats: i64::try_from(seats).unwrap_or(i64::MAX),
+            pays_directly,
         });
     }
     Ok(readings)
 }
 
 /// An organization's seats as its own: its members who joined, without the
-/// people of an MSP whose client it is, which only a client that joined with
-/// a code is while it's read as its own (DESIGN.md, "Plans and billing",
-/// decision 14). A database error is an error, never a count of none.
+/// people of an MSP whose client it is, which only a client that pays
+/// directly is while it's read as its own (DESIGN.md, "Who pays for a
+/// client"). A database error is an error, never a count of none.
 async fn own_seats(org: &OrganizationId, conn: &DbConn) -> ApiResult<usize> {
     let joined = joined_members(org, conn).await?;
     let Some(client) = crate::db::models::MspClient::find_by_org(org, conn).await else {
@@ -174,8 +183,8 @@ async fn record_msp(msp_id: &MspId, day: &str, conn: &DbConn) -> EmptyResult {
 /// Records the seats of each organization with a Business plan of its own,
 /// for today: its members who joined and aren't revoked, the rule for what a
 /// seat is. While an MSP's pool covers it its seats are the MSP's, so its own
-/// reading is 0. One that joined its MSP with a code keeps its own plan, and
-/// its MSP's people aren't its seats.
+/// reading is 0. A client that pays directly has its own plan, and its MSP's
+/// people aren't its seats.
 async fn record_own_orgs(day: &str, conn: &DbConn) -> EmptyResult {
     let mut rows = Vec::new();
     for (org, client) in business_orgs_of_their_own(conn).await? {
@@ -916,10 +925,14 @@ async fn seats(
     months.insert(this_month_text);
 
     let prorated = |seat_days| hundredths_value(summary.prorated(seat_days));
+    // Clients now that pay directly: the pool counts none of their seats,
+    // and they can't be its own company (DESIGN.md, "Who pays for a client").
+    let paying: HashSet<&OrganizationId> = now.iter().filter(|r| r.pays_directly).map(|r| &r.org).collect();
     let clients: Vec<Value> = summary
         .lines
         .iter()
         .map(|line| {
+            let pays_directly = line.current && paying.contains(&line.id);
             let mut client = json!({
                 "id": line.id,
                 "name": line.name,
@@ -929,7 +942,12 @@ async fn seats(
                 "most": line.most,
                 "today": line.today,
             });
-            if let Some(own) = own.as_ref().filter(|_| is_this_month && line.current) {
+            // Only where plans are enforced, where a client can pay
+            // directly: anywhere else the report is what it always was.
+            if CONFIG.plans_enforced() {
+                client["paysDirectly"] = pays_directly.into();
+            }
+            if let Some(own) = own.as_ref().filter(|_| is_this_month && line.current && !pays_directly) {
                 client["markCounts"] = own.can_count.contains(line.id.as_ref()).into();
             }
             client
@@ -960,10 +978,11 @@ mod tests {
     use super::*;
 
     #[rocket::async_test]
-    async fn a_client_that_joined_with_a_code_is_read_as_its_own_not_the_pools() {
-        // Until the owner decides who pays (DESIGN.md, "Plans and billing",
-        // decision 14): the MSP's readings leave it out, and its own leave
-        // the MSP's people out.
+    async fn a_client_that_pays_directly_is_read_as_its_own_not_the_pools() {
+        // DESIGN.md, "Who pays for a client": the MSP's readings count none
+        // of its seats while it pays directly, and its own leave the MSP's
+        // people out. One that joined with a code is the pool's like any
+        // other until the MSP chooses otherwise.
         use crate::db::{
             DbPool,
             models::{Membership, MembershipStatus, MembershipType, Msp, MspClient, MspStaff, Organization, User},
@@ -979,7 +998,7 @@ mod tests {
         }
         MspStaff::new(msp.uuid.clone(), people[0].uuid.clone(), MspRole::Admin).insert(&conn).await.unwrap();
         let mut clients = Vec::new();
-        for (name, joined) in [("Acme Dental", true), ("Baker Law", false)] {
+        for (name, pays) in [("Acme Dental", true), ("Baker Law", false), ("Cara Clinic", false)] {
             let org = Organization::new(name.to_owned(), "billing@example.test", None, None);
             org.save(&conn).await.unwrap();
             MspClient {
@@ -994,7 +1013,9 @@ mod tests {
                 enrollment_secret: None,
                 enrollment_token_hash: None,
                 client_seal: None,
-                joined_with_code: joined,
+                // Cara joined with a code: the pool's all the same.
+                joined_with_code: name == "Cara Clinic",
+                client_pays: pays,
             }
             .insert(&conn)
             .await
@@ -1014,10 +1035,63 @@ mod tests {
             }
             clients.push(org);
         }
-        let read: Vec<(String, i64)> =
-            read_now(&msp.uuid, &conn).await.unwrap().into_iter().map(|r| (r.name, r.seats)).collect();
-        assert_eq!(read, vec![("Baker Law".to_owned(), 2)]);
+        let read: Vec<(String, i64, bool)> =
+            read_now(&msp.uuid, &conn).await.unwrap().into_iter().map(|r| (r.name, r.seats, r.pays_directly)).collect();
+        assert_eq!(
+            read,
+            vec![
+                ("Acme Dental".to_owned(), 0, true),
+                ("Baker Law".to_owned(), 2, false),
+                ("Cara Clinic".to_owned(), 2, false),
+            ]
+        );
         assert_eq!(own_seats(&clients[0].uuid, &conn).await.unwrap(), 2);
+
+        // The day's record has the client paying directly at 0, so a day on
+        // which it was the MSP's only client still has a reading.
+        record_msp(&msp.uuid, "2026-11-20", &conn).await.unwrap();
+        let mut recorded: Vec<(String, i32)> = ClientSeats::find_between(&msp.uuid, "2026-11-20", "2026-11-21", &conn)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.org_name, row.seats))
+            .collect();
+        recorded.sort();
+        assert_eq!(
+            recorded,
+            vec![("Acme Dental".to_owned(), 0), ("Baker Law".to_owned(), 2), ("Cara Clinic".to_owned(), 2)]
+        );
+
+        // Switched to the pool, it's read as the pool's from then on.
+        MspClient::set_client_pays(&clients[0].uuid, false, &conn).await.unwrap();
+        let acme = read_now(&msp.uuid, &conn).await.unwrap().into_iter().find(|r| r.name == "Acme Dental").unwrap();
+        assert_eq!((acme.seats, acme.pays_directly), (2, false));
+    }
+
+    /// The days a client paid directly count none of its seats in the pool's
+    /// month, in the report and the invoice alike, even when it was the MSP's
+    /// only client then: those days have a reading of 0, never one taken from
+    /// the days either side (DESIGN.md, "Who pays for a client").
+    #[test]
+    fn days_a_client_paid_directly_arent_the_pools() {
+        // Acme: 5 seats, paying directly from the 11th to the 20th, then back.
+        let mut rows = readings("a", "2026-11", 1, 10, 5, "Acme");
+        rows.extend(readings("a", "2026-11", 11, 20, 0, "Acme"));
+        rows.extend(readings("a", "2026-11", 21, 30, 5, "Acme"));
+        let report = summarize(month("2026-11"), &rows, &[], None);
+        assert_eq!(report.seat_days(), 100);
+        let invoice = month_to_invoice("2026-11", &rows, None, None).unwrap();
+        assert_eq!((invoice.seat_days, invoice.prorated), (100, 333));
+        // Without those readings, the days between would be taken from either
+        // side, as for a day the server was down: 150.
+        let mut missing = readings("a", "2026-11", 1, 10, 5, "Acme");
+        missing.extend(readings("a", "2026-11", 21, 30, 5, "Acme"));
+        assert_eq!(month_to_invoice("2026-11", &missing, None, None).unwrap().seat_days, 150);
+        // This month, a client paying directly now counts 0 today.
+        let mut paying = now("a", "Acme", 0);
+        paying.pays_directly = true;
+        let so_far = summarize(month("2026-11"), &rows[..10], &[paying], Some(day("2026-11-11")));
+        assert_eq!((so_far.seat_days(), so_far.today()), (50, Some(0)));
     }
 
     fn row(org: &str, day: &str, seats: i32, name: &str) -> DayReading {
@@ -1042,6 +1116,7 @@ mod tests {
             name: name.to_owned(),
             seats,
             own_company: false,
+            pays_directly: false,
         }
     }
 
@@ -1461,6 +1536,7 @@ mod tests {
                 enrollment_token_hash: None,
                 client_seal: None,
                 joined_with_code: false,
+                client_pays: false,
             }
             .insert(&conn)
             .await

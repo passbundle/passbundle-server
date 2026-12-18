@@ -107,17 +107,17 @@ async fn clear_mark(msp_id: &MspId, on: bool, headers: &Headers, conn: &DbConn) 
     finish(cleared.await, conn).await
 }
 
-/// The client's name, if it's a client the MSP's pool covers. One that
-/// joined with a code pays for itself, so the pool's price can't make its
-/// seats free.
+/// The client's name, if it's a client the MSP's pool covers. One that pays
+/// directly isn't in the pool, so the pool's price can't make its seats free
+/// (DESIGN.md, "Who pays for a client").
 async fn covered_client(msp_id: &MspId, org_id: &OrganizationId, conn: &DbConn) -> Result<String, Error> {
     let client = MspClient::find_by_org(org_id, conn).await.filter(|client| client.msp_uuid == *msp_id);
     let (Some(client), Some(org)) = (client, Organization::find_by_uuid(org_id, conn).await) else {
         err_code!("Client not found", Status::NotFound.code)
     };
-    if client.joined_with_code {
+    if client.client_pays {
         err!(format!(
-            "{} joined with a code and pays for itself, so it can't be your own company: your seats don't cover it.",
+            "{} pays for PassBundle directly, so it can't be your own company: your pool doesn't cover it.",
             org.name
         ))
     }
@@ -186,8 +186,9 @@ mod tests {
         msp.uuid
     }
 
-    /// A client the MSP made, with `admin` there as the MSP's owner.
-    async fn client(name: &str, msp: &MspId, admin: &Headers, with_code: bool, conn: &DbConn) -> OrganizationId {
+    /// A client the MSP made, with `admin` there as the MSP's owner, paying
+    /// directly or billed to the pool.
+    async fn client(name: &str, msp: &MspId, admin: &Headers, pays: bool, conn: &DbConn) -> OrganizationId {
         let org = Organization::new(name.to_owned(), "billing@example.test", None, None);
         org.save(conn).await.unwrap();
         MspClient {
@@ -202,7 +203,8 @@ mod tests {
             enrollment_secret: None,
             enrollment_token_hash: None,
             client_seal: None,
-            joined_with_code: with_code,
+            joined_with_code: false,
+            client_pays: pays,
         }
         .insert(conn)
         .await
@@ -300,13 +302,13 @@ mod tests {
     }
 
     #[rocket::async_test]
-    async fn a_client_of_another_msp_one_that_joined_with_a_code_and_one_with_no_place_there_are_refused() {
+    async fn a_client_of_another_msp_one_that_pays_directly_and_one_with_no_place_there_are_refused() {
         let conn = DbPool::for_test().await;
         let (admin, other_admin) = (person("admin", &conn).await, person("other-admin", &conn).await);
         let northwind = msp("Northwind IT", &admin, &conn).await;
         let contoso = msp("Contoso IT", &other_admin, &conn).await;
         let acme = client("Acme", &northwind, &admin, false, &conn).await;
-        let joined = client("Baker", &northwind, &admin, true, &conn).await;
+        let paying = client("Baker", &northwind, &admin, true, &conn).await;
         let theirs = client("Cara", &contoso, &other_admin, false, &conn).await;
         let revoked = client("Dale", &northwind, &admin, false, &conn).await;
         let mut place = Membership::find_by_user_and_org(&admin.user.uuid, &revoked, &conn).await.unwrap();
@@ -317,8 +319,8 @@ mod tests {
         not_found(mark_client(&northwind, &theirs, true, &admin, &conn).await, "another MSP's client");
         let nowhere = OrganizationId::from("00000000-0000-0000-0000-000000000000".to_owned());
         not_found(mark_client(&northwind, &nowhere, true, &admin, &conn).await, "no organization");
-        let refused = format!("{:?}", mark_client(&northwind, &joined, true, &admin, &conn).await.unwrap_err());
-        assert!(refused.contains("Baker joined with a code and pays for itself"), "{refused}");
+        let refused = format!("{:?}", mark_client(&northwind, &paying, true, &admin, &conn).await.unwrap_err());
+        assert!(refused.contains("Baker pays for PassBundle directly, so it can't be your own company"), "{refused}");
         // Refused inside the transaction, which undoes it all.
         let refused = format!("{:?}", mark_client(&northwind, &revoked, true, &admin, &conn).await.unwrap_err());
         assert!(refused.contains("You don't have access to Dale yourself"), "{refused}");
