@@ -6,15 +6,19 @@
 // - when the clock moves a plan into another state (a trial ending, grace
 //   starting or ending), the people it reaches are sent the sync notice the
 //   apps already act on, once;
+// - when only an organization's own owners can open its shared items, 30
+//   days after its plan ended (PLAN_OWNERS_ONLY_DAYS), the same notice, once,
+//   so open devices drop its items then;
 // - owners get the reminders, once each: a trial ending in 7 days and in 1
 //   day, and for a renewing plan in grace, 3 days before grace ends and when
-//   it has. An MSP's go to its admins, and a person's Premium to them.
+//   it has. An MSP's go to its admins, and a person's Premium to them. Each
+//   says when only an organization's own owners would open its shared items.
 //
 // What's due, and that nothing goes twice, is worked out in
 // `src/db/models/keykeeper_plan_clock.rs`. The words are here. "At the
 // failure" of a payment needs a payment provider, and isn't sent yet.
 
-use chrono::{NaiveDateTime, Utc};
+use chrono::{NaiveDateTime, TimeDelta, Utc};
 
 use crate::{
     CONFIG,
@@ -117,14 +121,22 @@ fn what_stops(whose: &PlanOwner, plan: Option<PlanName>, name: &str, after: bool
     }
 }
 
-/// What keeps working, which is everything that's there.
-fn what_keeps(whose: &PlanOwner, name: &str) -> String {
+/// What keeps working, which is everything that's there: for a person, all of
+/// it; for an organization or a pool, everything until `owners_only`
+/// (PLAN_OWNERS_ONLY_DAYS after the plan stops being in effect), and then,
+/// until it's paid for, only for its own owners (DESIGN.md, "What happens
+/// when payment stops").
+fn what_keeps(whose: &PlanOwner, name: &str, owners_only: &NaiveDateTime) -> String {
     match whose {
         PlanOwner::User(_) => "Nothing is deleted. Your items and the files already attached to them stay, and you can still open, change, export, and delete all of it.".to_owned(),
         PlanOwner::Organization(_) => format!(
-            "Nothing is deleted. Everyone in {name} can still sign in, and open, change, export, and delete everything in it."
+            "Nothing is deleted. Everyone in {name} can still sign in, and open, change, export, and delete everything in it until {}. After that, until it's paid for, only its own owners can open its shared items, and they can always export them.",
+            moment(owners_only)
         ),
-        PlanOwner::Msp(_) => "Nothing is deleted. Everyone in your clients can still sign in, and open, change, export, and delete everything in them, and your staff keep the MSP console and their access to each client.".to_owned(),
+        PlanOwner::Msp(_) => format!(
+            "Nothing is deleted. Everyone in your clients can still sign in, and open, change, export, and delete everything in them until {}, and your staff keep the MSP console and their places in each client. After that, until it's paid for, only each client's own owners can open its shared items, and your staff can't.",
+            moment(owners_only)
+        ),
     }
 }
 
@@ -149,6 +161,10 @@ fn words(due: &DueReminder, grace_days: i64) -> (String, Vec<String>) {
         String::new()
     };
     let ends = &due.about;
+    // When only its own owners could open an organization's shared items.
+    let owners_only = TimeDelta::try_days(CONFIG.plan_owners_only_days())
+        .and_then(|days| ends.checked_add_signed(days))
+        .unwrap_or(*ends);
     match due.reminder {
         Reminder::TrialSevenDays | Reminder::TrialOneDay => {
             let (subject, first) = match (person, offer) {
@@ -169,7 +185,14 @@ fn words(due: &DueReminder, grace_days: i64) -> (String, Vec<String>) {
                     format!("The free months for {name} end on {}.{pool}", moment(ends)),
                 ),
             };
-            (subject, vec![first, what_stops(&due.whose, due.row.name(), name, true), what_keeps(&due.whose, name)])
+            (
+                subject,
+                vec![
+                    first,
+                    what_stops(&due.whose, due.row.name(), name, true),
+                    what_keeps(&due.whose, name, &owners_only),
+                ],
+            )
         }
         Reminder::GraceThreeDays => {
             let paid = due.row.until.map(|until| moment(&until)).unwrap_or_default();
@@ -190,7 +213,14 @@ fn words(due: &DueReminder, grace_days: i64) -> (String, Vec<String>) {
                     ),
                 )
             };
-            (subject, vec![first, what_stops(&due.whose, due.row.name(), name, true), what_keeps(&due.whose, name)])
+            (
+                subject,
+                vec![
+                    first,
+                    what_stops(&due.whose, due.row.name(), name, true),
+                    what_keeps(&due.whose, name, &owners_only),
+                ],
+            )
         }
         Reminder::GraceEnded => {
             let (subject, first) = if person {
@@ -210,7 +240,7 @@ fn words(due: &DueReminder, grace_days: i64) -> (String, Vec<String>) {
                     ),
                 )
             };
-            let mut keeps = what_keeps(&due.whose, name);
+            let mut keeps = what_keeps(&due.whose, name, &owners_only);
             keeps.push_str(" Once it's paid, everything works as it did.");
             (subject, vec![first, what_stops(&due.whose, due.row.name(), name, false), keeps])
         }
@@ -294,7 +324,7 @@ mod tests {
             vec![
                 "The free trial for Acme ends on Monday, March 1, 2027, at 12:00 PM UTC.",
                 "After that, nothing new can be added to Acme: no new people, shared items, shared folders, groups, or attachments. Premium features its members have through Acme stop too.",
-                "Nothing is deleted. Everyone in Acme can still sign in, and open, change, export, and delete everything in it.",
+                "Nothing is deleted. Everyone in Acme can still sign in, and open, change, export, and delete everything in it until Wednesday, March 31, 2027, at 12:00 PM UTC. After that, until it's paid for, only its own owners can open its shared items, and they can always export them.",
             ]
         );
         // The day before says the same.
@@ -319,7 +349,7 @@ mod tests {
             vec![
                 "The free trial for Northwind IT ends on Monday, March 1, 2027, at 12:00 PM UTC. It covers 3 client organizations.",
                 "After that, nothing new can be added to Northwind IT's clients: no new people, shared items, shared folders, groups, or attachments, and Northwind IT can't take on new clients or invite staff. Premium features your staff and your clients' people have through Northwind IT stop too.",
-                "Nothing is deleted. Everyone in your clients can still sign in, and open, change, export, and delete everything in them, and your staff keep the MSP console and their access to each client.",
+                "Nothing is deleted. Everyone in your clients can still sign in, and open, change, export, and delete everything in them until Wednesday, March 31, 2027, at 12:00 PM UTC, and your staff keep the MSP console and their places in each client. After that, until it's paid for, only each client's own owners can open its shared items, and your staff can't.",
             ]
         );
 
@@ -347,7 +377,7 @@ mod tests {
             vec![
                 "The payment for Acme's PassBundle plan hasn't come through. It was paid through Monday, March 1, 2027, at 12:00 PM UTC, and it ends on Monday, March 15, 2027, at 12:00 PM UTC unless it's paid by then.",
                 "After that, nothing new can be added to Acme: no new people, shared items, shared folders, groups, or attachments. Premium features its members have through Acme stop too.",
-                "Nothing is deleted. Everyone in Acme can still sign in, and open, change, export, and delete everything in it.",
+                "Nothing is deleted. Everyone in Acme can still sign in, and open, change, export, and delete everything in it until Wednesday, April 14, 2027, at 12:00 PM UTC. After that, until it's paid for, only its own owners can open its shared items, and they can always export them.",
             ]
         );
 
@@ -358,7 +388,7 @@ mod tests {
             vec![
                 "Acme's PassBundle plan ended on Monday, March 15, 2027, at 12:00 PM UTC, 14 days after it was due, because its payment didn't come through.",
                 "Nothing new can be added to Acme now: no new people, shared items, shared folders, groups, or attachments. Premium features its members had through Acme have stopped too.",
-                "Nothing is deleted. Everyone in Acme can still sign in, and open, change, export, and delete everything in it. Once it's paid, everything works as it did.",
+                "Nothing is deleted. Everyone in Acme can still sign in, and open, change, export, and delete everything in it until Wednesday, April 14, 2027, at 12:00 PM UTC. After that, until it's paid for, only its own owners can open its shared items, and they can always export them. Once it's paid, everything works as it did.",
             ]
         );
 

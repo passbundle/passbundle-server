@@ -446,6 +446,10 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
 
     user.save_from(&read, &conn).await?;
 
+    // Keykeeper: a personal account's recovery code, which its sign-up
+    // carries (keykeeper_recovery::signed_up).
+    super::keykeeper_recovery::signed_up(&user, &conn).await?;
+
     // accept any open emergency access invitations
     if !CONFIG.mail_enabled() && CONFIG.emergency_access_allowed() {
         for mut emergency_invite in EmergencyAccess::find_all_invited_by_grantee_email(&user.email, &conn).await {
@@ -741,6 +745,9 @@ pub(super) async fn post_password(
     // change (keykeeper_stale_saves).
     user.save_from(&read, &conn).await?;
     log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+    // Keykeeper: a new master password cancels every request to get back in
+    // (keykeeper_recovery::password_changed).
+    super::keykeeper_recovery::password_changed(&user, &conn).await?;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
@@ -1332,6 +1339,8 @@ pub(super) async fn post_email(
         user.verified_at = None;
     }
 
+    // Keykeeper: for getting back in, below.
+    let old_email = user.email.clone();
     user.email = data.new_email;
     user.email_new = None;
     user.email_new_token = None;
@@ -1340,6 +1349,9 @@ pub(super) async fn post_email(
 
     // Keykeeper: a refused change signs nobody out (keykeeper_stale_saves).
     user.save_from(&read, &conn).await?;
+    // Keykeeper: a new email cancels every request to get back in, and both
+    // addresses are told (keykeeper_recovery::email_changed).
+    super::keykeeper_recovery::email_changed(&user, &old_email, &conn).await?;
 
     nt.send_logout(&user, None, &conn).await;
 
@@ -1409,7 +1421,9 @@ async fn post_delete_recover(data: Json<DeleteRecoverData>, ip: ClientIp, conn: 
     let data: DeleteRecoverData = data.into_inner();
 
     if CONFIG.mail_enabled() {
+        // Keykeeper: at most 3 links a day (keykeeper_recovery::delete_link_may_send).
         if let Some(user) = User::find_by_mail(&data.email, &conn).await
+            && super::keykeeper_recovery::delete_link_may_send(&user, &conn).await
             && let Err(e) = mail::send_delete_account(&user.email, &user.uuid).await
         {
             error!("Error sending delete account email: {e:#?}");
@@ -1432,7 +1446,12 @@ struct DeleteRecoverTokenData {
 }
 
 #[post("/accounts/delete-recover-token", data = "<data>")]
-async fn post_delete_recover_token(data: Json<DeleteRecoverTokenData>, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+async fn post_delete_recover_token(
+    data: Json<DeleteRecoverTokenData>,
+    ip: ClientIp,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
     let data: DeleteRecoverTokenData = data.into_inner();
 
     let Ok(claims) = decode_delete(&data.token) else {
@@ -1445,6 +1464,13 @@ async fn post_delete_recover_token(data: Json<DeleteRecoverTokenData>, conn: DbC
 
     if claims.sub != *user.uuid {
         err!("Invalid claim");
+    }
+
+    // Keykeeper: the emailed link starts a request that waits 7 days, with
+    // its notices and Cancel, instead of deleting the account at once
+    // (keykeeper_recovery::delete_link_followed).
+    if super::keykeeper_recovery::delete_link_followed(&user, &ip.ip, &conn).await? {
+        return Ok(());
     }
 
     // The devices are deleted together with the user, so check for push devices beforehand
@@ -1474,6 +1500,9 @@ async fn delete_account(data: Json<PasswordOrOtpData>, headers: Headers, conn: D
     let user = headers.user;
 
     data.validate(&user, true, &conn).await?;
+    // Keykeeper: deleting at once takes the master password typed for it
+    // (keykeeper_recovery::deleting).
+    super::keykeeper_recovery::deleting(&user, data.master_password_hash.is_some(), &conn).await?;
 
     // The devices are deleted together with the user, so check for push devices beforehand
     let has_push_device = CONFIG.push_enabled() && Device::check_user_has_push_device(&user.uuid, &conn).await;
@@ -1548,15 +1577,29 @@ pub struct PreloginData {
     email: String,
 }
 
-/// The KDF settings an unknown email can get, as (type, iterations, memory, parallelism). The default is in it
-/// twice to give it more weight, as upstream's list has it. Keykeeper: upstream's list also has PBKDF2 at 5,000 and
-/// 100,000 iterations, for its legacy accounts. A PassBundle account can't have either (`check_kdf` refuses PBKDF2
-/// under 600,000), so that answer would say the email has no account, and PassBundle's apps refuse PBKDF2 under
-/// 600,000, so they'd say an unknown email's settings are too weak instead of a wrong email or password. Every
-/// setting here is one an account could have that the apps accept (DESIGN.md, "Unknown emails at prelogin").
-const UNKNOWN_EMAIL_KDF_SETTINGS: [(i32, i32, Option<i32>, Option<i32>); 6] = [
-    (User::CLIENT_KDF_TYPE_DEFAULT, User::CLIENT_KDF_ITER_DEFAULT, None, None),
-    (User::CLIENT_KDF_TYPE_DEFAULT, User::CLIENT_KDF_ITER_DEFAULT, None, None),
+/// A new account's KDF settings, as (type, iterations, memory, parallelism): Argon2id at 64 MiB, 6 passes, 4
+/// lanes, what PassBundle's apps and web vault make an account with, and what an account without a master password
+/// yet has (`User::new`).
+const NEW_ACCOUNT_KDF: (i32, i32, Option<i32>, Option<i32>) = (
+    User::CLIENT_KDF_TYPE_DEFAULT,
+    User::CLIENT_KDF_ITER_DEFAULT,
+    User::CLIENT_KDF_MEMORY_DEFAULT,
+    User::CLIENT_KDF_PARALLELISM_DEFAULT,
+);
+
+/// The KDF settings an unknown email can get, as (type, iterations, memory, parallelism). A new account's are in it
+/// twice to give them more weight, as upstream gives its default, so an unknown email answers most often as a new
+/// account does; every other setting is in it once. Keykeeper: upstream's list also has PBKDF2 at 5,000 and 100,000
+/// iterations, for its legacy accounts. A PassBundle account can't have either (`check_kdf` refuses PBKDF2 under
+/// 600,000), so that answer would say the email has no account, and PassBundle's apps refuse PBKDF2 under 600,000,
+/// so they'd say an unknown email's settings are too weak instead of a wrong email or password. Every setting here
+/// is one an account could have that the apps accept: PBKDF2 at 600,000 (every account made before new accounts
+/// moved to Argon2id, and the web vault's PBKDF2 choice), 800,000, and 1,000,000, and Argon2id at 3 passes and 64
+/// MiB and at upstream's 6 passes and 32 MiB (DESIGN.md, "Unknown emails at prelogin", "Password KDFs").
+const UNKNOWN_EMAIL_KDF_SETTINGS: [(i32, i32, Option<i32>, Option<i32>); 7] = [
+    NEW_ACCOUNT_KDF,
+    NEW_ACCOUNT_KDF,
+    (UserKdfType::Pbkdf2 as i32, 600_000, None, None),
     (UserKdfType::Pbkdf2 as i32, 800_000, None, None),
     (UserKdfType::Pbkdf2 as i32, 1_000_000, None, None),
     (UserKdfType::Argon2id as i32, 3, Some(64), Some(4)),
@@ -2173,7 +2216,8 @@ mod tests {
 
     /// Every KDF setting an unknown email can get is one a PassBundle account could have (the server's own check
     /// takes it) and that PassBundle's apps accept (the shared bounds, which are the apps'), so neither the answer
-    /// nor the apps tell an email with no account from one with an account. The default keeps its weight.
+    /// nor the apps tell an email with no account from one with an account. A new account's settings keep the
+    /// weight: twice, and every other setting once.
     #[test]
     fn unknown_emails_get_settings_an_account_could_have_and_the_apps_take() {
         for (kdf, iterations, memory, parallelism) in UNKNOWN_EMAIL_KDF_SETTINGS {
@@ -2216,8 +2260,155 @@ mod tests {
                 _ => panic!("a KDF type the apps don't know: {kdf}"),
             }
         }
-        let default = (User::CLIENT_KDF_TYPE_DEFAULT, User::CLIENT_KDF_ITER_DEFAULT, None, None);
-        assert_eq!(UNKNOWN_EMAIL_KDF_SETTINGS.iter().filter(|s| **s == default).count(), 2);
+        assert_eq!(UNKNOWN_EMAIL_KDF_SETTINGS.iter().filter(|s| **s == NEW_ACCOUNT_KDF).count(), 2);
+        let pbkdf2 = UserKdfType::Pbkdf2 as i32;
+        let argon2id = UserKdfType::Argon2id as i32;
+        assert_eq!(
+            UNKNOWN_EMAIL_KDF_SETTINGS,
+            [
+                (argon2id, 6, Some(64), Some(4)),
+                (argon2id, 6, Some(64), Some(4)),
+                (pbkdf2, 600_000, None, None),
+                (pbkdf2, 800_000, None, None),
+                (pbkdf2, 1_000_000, None, None),
+                (argon2id, 3, Some(64), Some(4)),
+                (argon2id, 6, Some(32), Some(4)),
+            ]
+        );
+    }
+
+    /// A new account's settings (DESIGN.md, "Password KDFs"): Argon2id at 64 MiB, 6 passes, 4 lanes, which the
+    /// shared check takes, and what an account without a master password yet has.
+    #[test]
+    fn a_new_accounts_settings_are_argon2id_at_64_mib_6_passes_4_lanes() {
+        assert_eq!(NEW_ACCOUNT_KDF, (UserKdfType::Argon2id as i32, 6, Some(64), Some(4)));
+        let (kdf, iterations, memory, parallelism) = NEW_ACCOUNT_KDF;
+        assert!(check_kdf(kdf, iterations, memory, parallelism).is_ok());
+        let user = User::new("new@example.test", None);
+        assert_eq!(
+            (user.client_kdf_type, user.client_kdf_iter, user.client_kdf_memory, user.client_kdf_parallelism),
+            NEW_ACCOUNT_KDF
+        );
+    }
+
+    /// Upstream's registration through its SDK, behind client feature flags, chooses the KDF settings itself
+    /// instead of the web vault's; so do its SDK paths for a first master password. The server never turns those
+    /// flags on, even when an operator lists them, so the web vault makes a new account with a new account's
+    /// settings and a first master password with the ones the server gives.
+    #[test]
+    fn the_server_never_turns_on_upstreams_sdk_registration() {
+        let flags = [
+            "pm-27278-v2-password-registration",
+            "enable-account-encryption-v2-jit-password-registration",
+            "enable-account-encryption-v2-key-connector-registration",
+            "pm-27279-v2-registration-tde-jit",
+        ];
+        let offered = crate::util::parse_experimental_client_feature_flags(
+            &flags.join(","),
+            &crate::util::FeatureFlagFilter::ValidOnly,
+        );
+        assert!(offered.is_empty(), "{offered:?}");
+    }
+
+    /// What the prelogin answers for an email, as (type, iterations, memory, parallelism), and its salt.
+    async fn prelogin_of(email: &str, conn: DbConn) -> ((i32, i32, Option<i32>, Option<i32>), Value) {
+        crate::auth::signing_key_for_tests();
+        let data: PreloginData = serde_json::from_value(json!({ "email": email })).unwrap();
+        let ip = ClientIp {
+            ip: "198.51.100.8".parse().unwrap(),
+        };
+        let answer = prelogin(Json(data), ip, conn).await.unwrap().into_inner();
+        let int = |key: &str| answer[key].as_i64().and_then(|n| i32::try_from(n).ok());
+        assert_eq!(
+            answer["kdfSettings"],
+            json!({
+                "kdfType": answer["kdf"],
+                "iterations": answer["kdfIterations"],
+                "memory": answer["kdfMemory"],
+                "parallelism": answer["kdfParallelism"],
+            })
+        );
+        (
+            (int("kdf").unwrap(), int("kdfIterations").unwrap(), int("kdfMemory"), int("kdfParallelism")),
+            answer["salt"].clone(),
+        )
+    }
+
+    /// An email with no account always gets settings from the list, the same ones every time, however it's typed;
+    /// and across many emails every setting in the list comes up.
+    #[rocket::async_test]
+    async fn an_unknown_email_always_gets_the_same_settings_from_the_list() {
+        crate::auth::signing_key_for_tests();
+        let mut seen = HashSet::new();
+        for n in 0..300 {
+            let email = format!("nobody-{n}@example.test");
+            let settings = unknown_email_kdf(&email);
+            assert!(UNKNOWN_EMAIL_KDF_SETTINGS.contains(&settings), "{email}: {settings:?}");
+            assert_eq!(unknown_email_kdf(&email), settings, "{email}");
+            seen.insert(settings);
+        }
+        assert_eq!(seen.len(), 6, "every setting in the list comes up: {seen:?}");
+
+        // Through the route, as typed, twice: the same answer, from the list, with no salt.
+        let pool = DbPool::for_test_pool();
+        let (first, salt) = prelogin_of("  Nobody-At-All@Example.TEST ", pool.get().await.unwrap()).await;
+        assert!(UNKNOWN_EMAIL_KDF_SETTINGS.contains(&first), "{first:?}");
+        assert_eq!(first, unknown_email_kdf("nobody-at-all@example.test"));
+        assert_eq!(salt, Value::Null);
+        let (again, _) = prelogin_of("nobody-at-all@example.test", pool.get().await.unwrap()).await;
+        assert_eq!(again, first);
+    }
+
+    /// Someone invited who hasn't made their account yet, and someone who joined with single sign-on and has no
+    /// master password yet, answer as a new account does (`User::new`'s settings), which are also what the web
+    /// vault makes their first master password with.
+    #[rocket::async_test]
+    async fn an_invited_or_single_sign_on_only_account_answers_as_a_new_account() {
+        let pool = DbPool::for_test_pool();
+        let conn = pool.get().await.unwrap();
+        let mut invited = User::new("invited-kdf@example.test", None);
+        invited.save(&conn).await.unwrap();
+        let mut sso = User::new("sso-only-kdf@example.test", Some("From the provider".to_owned()));
+        sso.verified_at = Some(Utc::now().naive_utc());
+        sso.save(&conn).await.unwrap();
+        // The test's pool has one connection, which each prelogin takes.
+        drop(conn);
+        for email in [&invited.email, &sso.email] {
+            let (settings, salt) = prelogin_of(email, pool.get().await.unwrap()).await;
+            assert_eq!(settings, NEW_ACCOUNT_KDF, "{email}");
+            assert_eq!(salt, Value::Null, "{email}");
+        }
+    }
+
+    /// An account made through registration answers with the settings it was made with: a new account's, as
+    /// PassBundle's apps and web vault send them, and an account an older client made with PBKDF2 keeps PBKDF2.
+    #[rocket::async_test]
+    async fn a_registered_account_answers_with_the_settings_it_was_made_with() {
+        crate::auth::signing_key_for_tests();
+        let pool = DbPool::for_test_pool();
+        let argon2id = json!({"kdfType": 1, "iterations": 6, "memory": 64, "parallelism": 4});
+        for (email, kdf, expected) in [
+            ("made-new@example.test", argon2id, NEW_ACCOUNT_KDF),
+            ("made-older@example.test", pbkdf2(600_000), (UserKdfType::Pbkdf2 as i32, 600_000, None, None)),
+        ] {
+            let token =
+                crate::auth::encode_jwt(&crate::auth::generate_register_verify_claims(email.to_owned(), None, true));
+            let data: RegisterData = serde_json::from_value(json!({
+                "email": email,
+                "emailVerificationToken": token,
+                "masterPasswordAuthentication": {
+                    "kdf": kdf.clone(),
+                    "salt": email,
+                    "masterPasswordAuthenticationHash": "hash"
+                },
+                "masterPasswordUnlock": {"kdf": kdf, "salt": email, "masterKeyWrappedUserKey": "2.key"},
+                "userAsymmetricKeys": {"publicKey": "public-key", "encryptedPrivateKey": "2.private-key"}
+            }))
+            .unwrap();
+            register(Json(data), pool.get().await.unwrap()).await.unwrap();
+            let (settings, _) = prelogin_of(email, pool.get().await.unwrap()).await;
+            assert_eq!(settings, expected, "{email}");
+        }
     }
 
     #[test]
@@ -2301,7 +2492,8 @@ mod tests {
     /// An account with this master password hash. The server's own rounds on the hash (not the KDF) are fewer
     /// than its default, to keep the test quick.
     async fn account(email: &str, hash: &str, conn: &DbConn) -> User {
-        let mut user = User::new(email, None);
+        // PBKDF2, as an account made before new accounts moved to Argon2id: these tests are of its bounds.
+        let mut user = User::new(email, None).with_pbkdf2();
         user.password_iterations = 1_000;
         user.set_password(hash, Some("2.key".to_owned()), false, None, conn).await.unwrap();
         user.save(conn).await.unwrap();
@@ -2316,7 +2508,6 @@ mod tests {
         assert_eq!(ARGON2ID_ITERATIONS, 2..=10);
         assert_eq!(ARGON2ID_MEMORY_MIB, 16..=1024);
         assert_eq!(ARGON2ID_PARALLELISM, 1..=16);
-        assert_eq!(*PBKDF2_ITERATIONS.start(), User::CLIENT_KDF_ITER_DEFAULT);
     }
 
     #[test]
@@ -2529,7 +2720,7 @@ mod tests {
     /// iterations is refused with the same message; the account's 600,000 passes.
     #[test]
     fn key_rotation_needs_600000_iterations() {
-        let mut max = User::new("max@example.test", None);
+        let mut max = User::new("max@example.test", None).with_pbkdf2();
         max.public_key = Some("public-key".to_owned());
         let check = |data: &KeyData| validate_keydata(data, &[], &[], &[], &[], &[], &max);
         assert_eq!(refusal(check(&rotation(&max.email, 599_999))), TOO_FEW);

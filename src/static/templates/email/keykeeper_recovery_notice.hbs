@@ -1,0 +1,29 @@
+{{{subject}}}
+<!---------------->
+{{#each paragraphs}}
+{{{this}}}
+
+{{/each}}
+{{#if code}}
+{{{code}}}
+
+{{/if}}
+{{#if details}}
+{{#if device}}* Device: {{{device}}}
+{{/if}}
+{{#if location_database}}* Where: {{#if location}}{{{location}}} (address {{{ip}}}){{else}}Unknown location (address {{{ip}}}){{/if}}{{else}}* Address: {{{ip}}}{{/if}}
+* When: {{{datetime}}}
+
+{{/if}}
+{{#if link_url}}
+{{{link_label}}}: {{{link_url}}}
+
+{{/if}}
+{{#each after}}
+{{{this}}}
+
+{{/each}}
+{{#if location_source}}
+{{{location_source}}}{{#if location_source_url}} ({{{location_source_url}}}){{/if}}
+{{/if}}
+{{> email/email_footer_text }}

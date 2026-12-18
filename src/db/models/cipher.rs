@@ -719,8 +719,17 @@ impl Cipher {
         // across joins, which no index can serve: without this it read every
         // item in the database on every sync. What it returns is unchanged.
         // See DESIGN.md, "Capacity".
-        let orgs: Vec<OrganizationId> =
-            Membership::find_confirmed_by_user(user_uuid, conn).await.into_iter().map(|m| m.org_uuid).collect();
+        //
+        // Keykeeper: and never an organization whose items they can't open
+        // now: 30 days after its plan ended, until it's paid for, only its own
+        // owners can (DESIGN.md, "What happens when payment stops").
+        let closed = super::shared_items_closed_to(user_uuid, conn).await;
+        let orgs: Vec<OrganizationId> = Membership::find_confirmed_by_user(user_uuid, conn)
+            .await
+            .into_iter()
+            .map(|m| m.org_uuid)
+            .filter(|org| !closed.contains(org))
+            .collect();
         if CONFIG.org_groups_enabled() {
             conn.run(move |conn| {
                 let mut query = ciphers::table
