@@ -47,7 +47,12 @@ async fn get_org_private_key(org_id: OrganizationId, headers: Headers, conn: DbC
     let Some(org) = Organization::find_by_uuid(&org_id, &conn).await else {
         err_code!("Organization not found", rocket::http::Status::NotFound.code)
     };
-    Ok(Json(json!({ "encryptedPrivateKey": org.private_key })))
+    // Keykeeper: and its hybrid key pair (keykeeper_hybrid).
+    Ok(Json(json!({
+        "encryptedPrivateKey": org.private_key,
+        "keykeeperKemPublicKey": org.keykeeper_kem_public_key,
+        "keykeeperKemPrivateKey": org.keykeeper_kem_private_key,
+    })))
 }
 
 #[derive(Deserialize)]
