@@ -1478,7 +1478,7 @@ async fn send_invite(
                 // Keykeeper: the organization's invitation lifetime, and
                 // whether its admins see members' own passwords' numbers.
                 invite_hours(&org_id, &conn).await,
-                crate::db::models::OrgMemberHealth::enabled(&org_id, &conn).await?,
+                &super::keykeeper_own_folders::invite_notes(&org_id, &conn).await?,
             )
             .await
             {
@@ -1641,7 +1641,7 @@ async fn reinvite_member_impl(
         // Keykeeper: the organization's invitation lifetime, and whether its
         // admins see members' own passwords' numbers.
         let hours = invite_hours(org_id, conn).await;
-        let member_health = crate::db::models::OrgMemberHealth::enabled(org_id, conn).await?;
+        let notes = super::keykeeper_own_folders::invite_notes(org_id, conn).await?;
         mail::send_invite(
             &user,
             org_id.clone(),
@@ -1649,7 +1649,7 @@ async fn reinvite_member_impl(
             &org_name,
             Some(invited_by_email.to_owned()),
             hours,
-            member_health,
+            &notes,
         )
         .await?;
     } else if user.password_hash.is_empty() {

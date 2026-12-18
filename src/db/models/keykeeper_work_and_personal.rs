@@ -23,7 +23,22 @@ use crate::{
     error::MapResult,
 };
 
-use super::{CipherId, OrganizationId, UserId};
+use super::{CipherId, Msp, MspClient, OrgPolicy, OrgPolicyType, OrganizationId, UserId};
+
+/// Whether the organization keeps items out of Personal: upstream's "Remove
+/// individual vault" (personal ownership, type 5) is on. Its accounts are
+/// work accounts (DESIGN.md, "Work and personal").
+pub async fn removes_individual_vault(org_uuid: &OrganizationId, conn: &DbConn) -> bool {
+    OrgPolicy::find_by_org_and_type(org_uuid, OrgPolicyType::PersonalOwnership, conn).await.is_some_and(|p| p.enabled)
+}
+
+/// The name of the organization's MSP, for an MSP's client; none for any
+/// other organization. The apps say who can see a work account's contents
+/// with it (DESIGN.md, "Saying plainly what's the company's").
+pub async fn msp_name_of(org_uuid: &OrganizationId, conn: &DbConn) -> Option<String> {
+    let client = MspClient::find_by_org(org_uuid, conn).await?;
+    Msp::find_by_uuid(&client.msp_uuid, conn).await.map(|msp| msp.name)
+}
 
 /// The most work sites an organization lists.
 pub const MAX_WORK_SITES: usize = 50;
@@ -202,6 +217,77 @@ impl SortedItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{
+        DbPool,
+        models::{Membership, MembershipStatus, Organization, User},
+    };
+    use serde_json::{Value, json};
+
+    /// An organization with a confirmed member, the policy on or off, and an
+    /// MSP's client when `msp` names one.
+    async fn organization(policy_on: bool, msp: Option<&str>, conn: &DbConn) -> (Organization, Membership) {
+        let org = Organization::new("Harbor Dental".to_owned(), "billing@example.test", None, None);
+        org.save(conn).await.unwrap();
+        if policy_on {
+            OrgPolicy::new(org.uuid.clone(), OrgPolicyType::PersonalOwnership, true, "{}".to_owned())
+                .save(conn)
+                .await
+                .unwrap();
+        }
+        if let Some(name) = msp {
+            let msp = Msp::new(name.to_owned());
+            msp.insert(conn).await.unwrap();
+            // As other tests make one: MspClient::new seals an install token
+            // with the server's keys, which tests don't load.
+            MspClient {
+                org_uuid: org.uuid.clone(),
+                msp_uuid: msp.uuid.clone(),
+                created_at: chrono::Utc::now().naive_utc(),
+                preset: None,
+                enrollment_token: None,
+                enrollment_token_created_at: None,
+                everyone_collection: None,
+                templates_collection: None,
+                enrollment_secret: None,
+                enrollment_token_hash: None,
+                client_seal: None,
+                joined_with_code: false,
+            }
+            .insert(conn)
+            .await
+            .unwrap();
+        }
+        let mut user = User::new(&format!("ana-{}@example.test", org.uuid), None);
+        user.save(conn).await.unwrap();
+        let mut member = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
+        member.status = MembershipStatus::Confirmed as i32;
+        member.save(conn).await.unwrap();
+        (org, member)
+    }
+
+    #[rocket::async_test]
+    async fn a_work_account_and_its_msp_are_known_and_sent_to_members() {
+        let conn = DbPool::for_test().await;
+        let (own, own_member) = organization(true, None, &conn).await;
+        let (client, client_member) = organization(true, Some("Northwind IT"), &conn).await;
+        let (family, family_member) = organization(false, None, &conn).await;
+
+        assert!(removes_individual_vault(&own.uuid, &conn).await);
+        assert!(removes_individual_vault(&client.uuid, &conn).await);
+        assert!(!removes_individual_vault(&family.uuid, &conn).await);
+        assert_eq!(msp_name_of(&own.uuid, &conn).await, None);
+        assert_eq!(msp_name_of(&client.uuid, &conn).await.as_deref(), Some("Northwind IT"));
+
+        // Each member's sync names the MSP, or null, beside the work sites.
+        WorkSites::set(&client.uuid, &["intuit.com".to_owned()], &conn).await.unwrap();
+        let json = client_member.to_json(&conn).await;
+        assert_eq!(json["keykeeperMspName"], "Northwind IT");
+        assert_eq!(json["keykeeperWorkSites"], json!(["intuit.com"]));
+        let json = own_member.to_json(&conn).await;
+        assert_eq!(json["keykeeperMspName"], Value::Null);
+        assert_eq!(json["keykeeperWorkSites"], json!([]));
+        assert_eq!(family_member.to_json(&conn).await["keykeeperMspName"], Value::Null);
+    }
 
     #[test]
     fn work_sites_are_kept_as_domains() {

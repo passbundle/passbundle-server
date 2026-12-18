@@ -502,7 +502,18 @@ async fn enrollment_info(data: Json<EnrollmentTokenData>, headers: Headers, conn
         "publicKey": org.public_key,
         "accountRecovery": OrgPolicy::org_is_reset_password_auto_enroll(&org.uuid, &conn).await,
         "memberHealth": OrgMemberHealth::enabled(&org.uuid, &conn).await?,
+        // Keykeeper: a work account, whose contents its admins (and its MSP's
+        // staff, for an MSP's client) can see, which the question says
+        // (DESIGN.md, "Saying plainly what's the company's").
+        "workAccount": work_account(&org.uuid, &conn).await,
+        "mspName": crate::db::models::msp_name_of(&org.uuid, &conn).await,
     })))
+}
+
+/// Whether joining this organization makes a work account: it has "Remove
+/// individual vault" on (DESIGN.md, "Work and personal").
+async fn work_account(org_id: &OrganizationId, conn: &DbConn) -> bool {
+    crate::db::models::removes_individual_vault(org_id, conn).await
 }
 
 #[derive(Deserialize)]
@@ -677,5 +688,60 @@ async fn tell_owners(user: &User, org: &Organization, invited_by: Option<String>
         {
             error!("Error sending the join email for {}: {e:#?}", org.name);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{
+        DbPool,
+        models::{OrgPolicyType, msp_name_of},
+    };
+
+    // DESIGN.md, "Saying plainly what's the company's": the question before
+    // joining says when the account is a work account, and names an MSP's
+    // client's MSP.
+    #[rocket::async_test]
+    async fn the_question_before_joining_knows_a_work_account_and_its_msp() {
+        let conn = DbPool::for_test().await;
+        let own = Organization::new("Harbor Dental".to_owned(), "billing@example.test", None, None);
+        own.save(&conn).await.unwrap();
+        assert!(!work_account(&own.uuid, &conn).await);
+        OrgPolicy::new(own.uuid.clone(), OrgPolicyType::PersonalOwnership, true, "{}".to_owned())
+            .save(&conn)
+            .await
+            .unwrap();
+        assert!(work_account(&own.uuid, &conn).await);
+        assert_eq!(msp_name_of(&own.uuid, &conn).await, None);
+        // Off again: not a work account.
+        OrgPolicy::new(own.uuid.clone(), OrgPolicyType::PersonalOwnership, false, "{}".to_owned())
+            .save(&conn)
+            .await
+            .unwrap();
+        assert!(!work_account(&own.uuid, &conn).await);
+
+        let client = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+        client.save(&conn).await.unwrap();
+        let msp = Msp::new("Northwind IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+        MspClient {
+            org_uuid: client.uuid.clone(),
+            msp_uuid: msp.uuid.clone(),
+            created_at: chrono::Utc::now().naive_utc(),
+            preset: None,
+            enrollment_token: None,
+            enrollment_token_created_at: None,
+            everyone_collection: None,
+            templates_collection: None,
+            enrollment_secret: None,
+            enrollment_token_hash: None,
+            client_seal: None,
+            joined_with_code: false,
+        }
+        .insert(&conn)
+        .await
+        .unwrap();
+        assert_eq!(msp_name_of(&client.uuid, &conn).await.as_deref(), Some("Northwind IT"));
     }
 }

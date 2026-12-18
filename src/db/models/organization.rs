@@ -468,6 +468,10 @@ impl Membership {
         // classifier on the member's devices (DESIGN.md, "Work and
         // personal", "Work sites").
         let work_sites = super::WorkSites::for_org(&self.org_uuid, conn).await;
+        // Keykeeper: its MSP's name, for an MSP's client, so the apps can say
+        // who sees a work account's contents (DESIGN.md, "Saying plainly
+        // what's the company's").
+        let msp_name = super::msp_name_of(&self.org_uuid, conn).await;
         // Keykeeper: whether this membership came from an MSP, which is what
         // exempt_from_member_policies goes by. Off when it can't be read, so
         // the apps keep applying the organization's member policies.
@@ -553,6 +557,9 @@ impl Membership {
             // personal"). Only the classifier on the member's own devices
             // reads them. Upstream's apps ignore it.
             "keykeeperWorkSites": work_sites,
+            // Keykeeper: the organization's MSP, by name, for an MSP's client;
+            // null for any other. Upstream's apps ignore it.
+            "keykeeperMspName": msp_name,
             // Keykeeper: this membership came from an MSP, so the apps leave
             // it out of the organization's policies exactly where the server
             // does: its member policies (exempt_from_member_policies) and

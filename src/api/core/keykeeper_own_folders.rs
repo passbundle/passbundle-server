@@ -32,9 +32,10 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Collection, CollectionId, EventType, Membership, MembershipId, MembershipStatus, MembershipType, OrgPolicy,
-            OrgPolicyType, OrganizationId, User, UserId, exempt_from_member_policies,
+            Collection, CollectionId, EventType, Membership, MembershipId, MembershipStatus, MembershipType,
+            OrgMemberHealth, OrganizationId, User, UserId, exempt_from_member_policies,
             keykeeper_folder_permissions::{self, Grid},
+            msp_name_of, removes_individual_vault,
         },
     },
 };
@@ -43,10 +44,22 @@ pub fn routes() -> Vec<Route> {
     routes![own_folders_missing, make_own_folder]
 }
 
-/// Whether the organization keeps items out of Personal: upstream's "Remove
-/// individual vault" (personal ownership, type 5) is on.
-pub async fn removes_individual_vault(org_id: &OrganizationId, conn: &DbConn) -> bool {
-    OrgPolicy::find_by_org_and_type(org_id, OrgPolicyType::PersonalOwnership, conn).await.is_some_and(|p| p.enabled)
+/// What an organization's invitation says about it: whether its admins see
+/// members' own passwords' numbers ("Members' own passwords"), and for a
+/// work account (one with "Remove individual vault" on), that it is one and
+/// which MSP, for an MSP's client (DESIGN.md, "Saying plainly what's the
+/// company's"). Every sender of an organization's invitation asks this.
+pub async fn invite_notes(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<crate::mail::InviteNotes> {
+    let work_account = removes_individual_vault(org_id, conn).await;
+    Ok(crate::mail::InviteNotes {
+        member_health: OrgMemberHealth::enabled(org_id, conn).await?,
+        work_account,
+        msp_name: if work_account {
+            msp_name_of(org_id, conn).await
+        } else {
+            None
+        },
+    })
 }
 
 /// Whether a membership should have a folder of its own: confirmed, in an
@@ -219,7 +232,9 @@ mod tests {
         auth::ClientIp,
         db::{
             DbPool,
-            models::{CollectionUser, Device, DeviceId, Msp, MspMembership, OrgPolicy, Organization},
+            models::{
+                CollectionUser, Device, DeviceId, Msp, MspClient, MspMembership, OrgPolicy, OrgPolicyType, Organization,
+            },
         },
     };
 
@@ -333,6 +348,49 @@ mod tests {
         join(&owner, &family, MembershipType::Owner, &conn).await;
         let eve = confirmed(&owner, &family, "eve", MembershipType::User, Some(NAME), &conn).await;
         assert!(Collection::find_own_by_member(&eve.uuid, &conn).await.is_none());
+    }
+
+    // DESIGN.md, "Saying plainly what's the company's": every invitation
+    // says when the account is a work account, and names an MSP's client's
+    // MSP, only where "Remove individual vault" is on.
+    #[rocket::async_test]
+    async fn an_invitation_names_a_work_account_and_its_msp() {
+        let conn = DbPool::for_test().await;
+        let family = business(false, &conn).await;
+        let notes = invite_notes(&family.uuid, &conn).await.unwrap();
+        assert!(!notes.work_account && notes.msp_name.is_none());
+
+        let own = business(true, &conn).await;
+        let notes = invite_notes(&own.uuid, &conn).await.unwrap();
+        assert!(notes.work_account && notes.msp_name.is_none());
+
+        let msp = Msp::new("Northwind IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+        let client_of = |org: &Organization| MspClient {
+            org_uuid: org.uuid.clone(),
+            msp_uuid: msp.uuid.clone(),
+            created_at: chrono::Utc::now().naive_utc(),
+            preset: None,
+            enrollment_token: None,
+            enrollment_token_created_at: None,
+            everyone_collection: None,
+            templates_collection: None,
+            enrollment_secret: None,
+            enrollment_token_hash: None,
+            client_seal: None,
+            joined_with_code: false,
+        };
+        let client = business(true, &conn).await;
+        client_of(&client).insert(&conn).await.unwrap();
+        let notes = invite_notes(&client.uuid, &conn).await.unwrap();
+        assert!(notes.work_account);
+        assert_eq!(notes.msp_name.as_deref(), Some("Northwind IT"));
+
+        // An MSP's client without the policy: neither.
+        let other_client = business(false, &conn).await;
+        client_of(&other_client).insert(&conn).await.unwrap();
+        let notes = invite_notes(&other_client.uuid, &conn).await.unwrap();
+        assert!(!notes.work_account && notes.msp_name.is_none());
     }
 
     #[rocket::async_test]
