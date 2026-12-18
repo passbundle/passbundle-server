@@ -28,6 +28,7 @@ pub mod keykeeper_msp_seats;
 mod keykeeper_new_device;
 mod keykeeper_offboarding;
 mod keykeeper_orgs;
+mod keykeeper_passkey_ask_again;
 mod keykeeper_password_change;
 mod keykeeper_plan_clock;
 mod keykeeper_plan_invoices;
@@ -120,10 +121,15 @@ pub use self::keykeeper_offboarding::RemovedMember;
 // (`src/db/models/keykeeper_attachment_uploads.rs`).
 pub use self::keykeeper_attachment_uploads::{UPLOAD_TIME, UnfinishedUpload};
 pub use self::keykeeper_orgs::{FAMILY_PRESET, OrgSetup};
+// Keykeeper: asking again before a passkey sign-in
+// (`src/api/core/keykeeper_passkey_ask_again.rs`).
+pub use self::keykeeper_passkey_ask_again::{
+    AskAgain, AskAgainMode, OrgPasskeyAskAgain, OwnAskAgain, UserPasskeyAskAgain, chosen_sites as passkey_chosen_sites,
+};
 pub use self::keykeeper_password_change::OrgPasswordChange;
 pub use self::keykeeper_plans::{
     Billed, FreeWhy, Plan, PlanName, PlanNow, PlanOwner, PlanState, PlanWrite, SetBy, Standing, Terms, may_manage_plan,
-    not_enforced_json, people_a_plan_reaches, plan_at, put_on_organization,
+    not_enforced_json, people_a_plan_reaches, plan_at, put_on_organization, shared_items_closed_to,
 };
 // Keykeeper: no save puts back an older copy's key, password, or stamp
 // (`src/db/models/keykeeper_stale_saves.rs`).

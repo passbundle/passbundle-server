@@ -412,6 +412,12 @@ impl User {
         // set. With it off this adds `keykeeperPlan` and changes nothing
         // (DESIGN.md, "Plans and billing").
         super::put_in_profile(&mut profile, &self.uuid, conn).await;
+        // Keykeeper: whether they ask again before a passkey sign-in,
+        // `{"mode", "encryptedSites"}`, their chosen sites encrypted with
+        // their account's key (keykeeper_passkey_ask_again). Upstream's apps
+        // ignore it.
+        profile["keykeeperPasskeyAskAgain"] =
+            crate::api::core::keykeeper_passkey_ask_again::own_setting(&self.uuid, conn).await.to_json();
         profile
     }
 

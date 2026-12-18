@@ -489,6 +489,10 @@ impl Membership {
         // and address autofill (keykeeper_browser_autofill). Left as is when
         // it can't be read.
         let browser_autofill = crate::api::core::keykeeper_browser_autofill::mode(&self.org_uuid, conn).await.as_str();
+        // Keykeeper: whether the organization asks its people again before a
+        // passkey sign-in (keykeeper_passkey_ask_again). Off when it can't be
+        // read.
+        let passkey_ask_again = crate::api::core::keykeeper_passkey_ask_again::org_setting(&self.org_uuid, conn).await;
         // Keykeeper: the organization's email domains (the install command's,
         // and those verified for single sign-on), for the desktop app's
         // import from browsers (EnrollmentDomains::for_members).
@@ -525,7 +529,7 @@ impl Membership {
             super::keykeeper_roles::client_type_and_permissions(self, membership_type, permissions, conn).await;
 
         // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/ProfileOrganizationResponseModel.cs
-        json!({
+        let mut answer = json!({
             "id": self.org_uuid,
             "identifier": sso_identifier,
             "name": org.name,
@@ -614,7 +618,14 @@ impl Membership {
             "enabled": true,
 
             "object": "profileOrganization",
-        })
+        });
+        // Keykeeper: `{"mode": "off" | "everySite" | "chosenSites", "sites":
+        // [...]}`. The apps ask again before a passkey sign-in its setting
+        // covers, for every confirmed member (DESIGN.md, "Asking again before
+        // a passkey sign-in (D38)"). Upstream's apps ignore it. Set here, not
+        // in the literal above, which is as large as `json!` expands.
+        answer["keykeeperPasskeyAskAgain"] = passkey_ask_again.to_json();
+        answer
     }
 
     // Used by admins to view other members, so nothing here may depend on this member's status
