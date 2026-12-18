@@ -366,6 +366,9 @@ async fn pending_for_caller(headers: Headers, conn: DbConn) -> JsonResult {
                 "userId": user.uuid,
                 "email": user.email,
                 "publicKey": public_key,
+                // Keykeeper: the hybrid key confirming them wraps the
+                // organization's key to (keykeeper_hybrid), or none.
+                "keykeeperKemPublicKey": user.keykeeper_kem_public_key,
                 "fromMsp": from_msp,
                 "autoConfirm": confirms_automatically(joining.auto_confirm, &member, &conn).await
                     && !super::keykeeper_two_step::must_accept_first(&member, &conn).await,

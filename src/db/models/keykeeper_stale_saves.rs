@@ -67,6 +67,8 @@ pub struct Credentials {
     kdf: (i32, i32, Option<i32>, Option<i32>),
     api_key: Option<String>,
     totp_recover: Option<String>,
+    /// The account's hybrid key pair (keykeeper_hybrid).
+    kem: (Option<String>, Option<String>),
 }
 
 impl Credentials {
@@ -85,6 +87,7 @@ impl Credentials {
             kdf: (user.client_kdf_type, user.client_kdf_iter, user.client_kdf_memory, user.client_kdf_parallelism),
             api_key: user.api_key.clone(),
             totp_recover: user.totp_recover.clone(),
+            kem: (user.keykeeper_kem_public_key.clone(), user.keykeeper_kem_private_key.clone()),
         }
     }
 }

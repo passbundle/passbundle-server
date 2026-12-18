@@ -57,6 +57,7 @@ mod crypto;
 mod db;
 mod http_client;
 mod keykeeper_billing;
+mod keykeeper_hybrid;
 mod keykeeper_location;
 mod keykeeper_origins;
 mod keykeeper_push;

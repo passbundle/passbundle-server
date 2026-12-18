@@ -31,6 +31,17 @@ pub fn valid_seal(seal: &str) -> bool {
         && data_encoding::BASE64.decode(seal.as_bytes()).is_ok_and(|bytes| bytes.len() == 32)
 }
 
+/// A join proof, version 2 (DESIGN.md, "Quantum-safe encryption", "What else
+/// names a key"): `v2.` and the HMAC-SHA256 in base64url without padding (43
+/// characters, 32 bytes), binding the person's hybrid public key. The apps
+/// check the MAC; the server only checks the form, and takes no other: a bare
+/// 44-character proof is version 1's.
+pub fn valid_join_proof(proof: &str) -> bool {
+    proof.strip_prefix("v2.").is_some_and(|mac| {
+        mac.len() == 43 && data_encoding::BASE64URL_NOPAD.decode(mac.as_bytes()).is_ok_and(|bytes| bytes.len() == 32)
+    })
+}
+
 /// An invitation's or staff member's seal, version 2: `v2.<expires>.<nonce>.<mac>`,
 /// its end in Unix seconds, a 16-byte nonce, and the HMAC-SHA256, both in
 /// base64url without padding. The apps check the end and the MAC; the server
@@ -281,6 +292,27 @@ impl JoiningSeal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/vectors/join-proofs-v2.json in the meta repo (a copy is in
+    /// vectors/): the forms the server takes.
+    #[test]
+    fn join_proofs_are_version_2_only() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("vectors/join-proofs-v2.json")).unwrap();
+        let forms = v["serverForms"].as_array().unwrap();
+        assert!(forms.len() >= 5);
+        for f in forms {
+            assert_eq!(valid_join_proof(f["value"].as_str().unwrap()), f["valid"].as_bool().unwrap(), "{}", f["name"]);
+        }
+        for p in v["proofs"].as_array().unwrap() {
+            assert!(valid_join_proof(p["proof"].as_str().unwrap()), "{}", p["name"]);
+        }
+        // Every refusal of the form, the server refuses too; a proof whose MAC
+        // doesn't match has the form, and only the apps can tell.
+        for r in v["refusals"].as_array().unwrap() {
+            let form = valid_join_proof(r["proof"].as_str().unwrap());
+            assert_eq!(form, r["why"] == "mismatch", "{}", r["name"]);
+        }
+    }
 
     #[test]
     fn seals_are_hmacs_in_base64() {

@@ -36,6 +36,11 @@ pub struct Organization {
     pub billing_email: String,
     pub private_key: Option<String>,
     pub public_key: Option<String>,
+    /// Keykeeper: the organization's hybrid key pair (DESIGN.md, "Quantum-safe
+    /// encryption", "Keys"): its public key (base64, 1,668 bytes), and its
+    /// private form, a type 2 string under the organization's key.
+    pub keykeeper_kem_public_key: Option<String>,
+    pub keykeeper_kem_private_key: Option<String>,
 }
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset)]
@@ -181,6 +186,9 @@ impl PartialOrd<MembershipType> for i32 {
     }
 }
 
+/// Keykeeper: a new organization whose id another one has.
+pub const ORGANIZATION_ID_TAKEN: &str = "That organization id is taken. Try again.";
+
 /// Local methods
 impl Organization {
     pub fn new(name: String, billing_email: &str, private_key: Option<String>, public_key: Option<String>) -> Self {
@@ -191,6 +199,8 @@ impl Organization {
             billing_email,
             private_key,
             public_key,
+            keykeeper_kem_public_key: None,
+            keykeeper_kem_private_key: None,
         }
     }
     // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/Organizations/OrganizationResponseModel.cs
@@ -369,6 +379,29 @@ impl Organization {
                     .execute(conn)
                     .map_res("Error saving organization")
             }
+        }
+    }
+
+    /// Keykeeper: adds a new organization with the id its owner's app made
+    /// (DESIGN.md, "Quantum-safe encryption", "Formats"), never over another
+    /// one: an id that's taken is refused, with nothing written, and the
+    /// database's primary key decides between two at once. `save` would
+    /// write over the other.
+    pub async fn insert_new(&self, conn: &DbConn) -> EmptyResult {
+        if !crate::util::is_valid_email(&self.billing_email) {
+            err!(format!("BillingEmail {} is not a valid email address", self.billing_email.escape_debug()))
+        }
+        let inserted = conn
+            .run(move |conn| {
+                conn.transaction(|conn| diesel::insert_into(organizations::table).values(self).execute(conn))
+            })
+            .await;
+        match inserted {
+            Ok(_) => Ok(()),
+            Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
+                err!(ORGANIZATION_ID_TAKEN)
+            }
+            Err(e) => Err::<(), _>(e).map_res("Error saving organization"),
         }
     }
 
