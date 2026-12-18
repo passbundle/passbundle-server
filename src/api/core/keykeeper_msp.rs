@@ -611,10 +611,14 @@ async fn get_msp(msp_id: MspId, headers: Headers, conn: DbConn) -> JsonResult {
             // MSP's client. The apps check it before writing anything there.
             "seal": client.client_seal,
             // Keykeeper: the organization joined with a code its own owner
-            // entered, so its own owner confirms the MSP's first people there,
-            // and it keeps its own plan (DESIGN.md, "An organization that
-            // already uses PassBundle").
+            // entered, so its own owner confirms the MSP's first people there
+            // (DESIGN.md, "An organization that already uses PassBundle").
             "joinedWithCode": client.joined_with_code,
+            // Keykeeper: who pays for it, where plans are enforced: false is
+            // "Billed to our pool", true "The client pays directly"
+            // (DESIGN.md, "Who pays for a client"). Null elsewhere, where
+            // nobody is billed and the console has no such choice.
+            "clientPays": CONFIG.plans_enforced().then_some(client.client_pays),
             // Keykeeper: the MSP's people this client took out itself, and how
             // many people it removed since the install command's token was
             // made, who may still have the command (DESIGN.md, "Offboarding").
@@ -1658,13 +1662,13 @@ pub(super) async fn detach_msp(
             .insert(conn)
             .await?;
     }
-    let joined_with_code = client.joined_with_code;
+    let client_pays = client.client_pays;
     client.delete(conn).await?;
     // Keykeeper: it has 30 days (PLAN_TRIAL_DAYS) from now to make its own
     // arrangement, where plans are enforced (DESIGN.md, "The trial clock").
-    // One that joined with a code kept its own plan all along, which stays
-    // as it is (DESIGN.md, "Plans and billing", decision 14).
-    if !joined_with_code {
+    // One that paid directly already had a plan of its own, which stays as
+    // it is (DESIGN.md, "Who pays for a client").
+    if !client_pays {
         crate::db::models::after_leaving_msp(org_id, conn).await?;
     }
     // A staff change that ran at the same moment may have added one back.

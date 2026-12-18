@@ -625,13 +625,14 @@ fn applying_row(
 }
 
 /// The MSP whose pool covers an organization now, and the MSP's name: the
-/// MSP it's a client of, unless it joined with a code, when it keeps its own
-/// plan until the owner decides who pays (DESIGN.md, "Plans and billing",
-/// decision 14).
+/// MSP it's a client of, unless the MSP's admins chose that the client pays
+/// directly, when its own plan applies (`msp_clients.client_pays`; DESIGN.md,
+/// "Who pays for a client", decision 14). However it became a client (made
+/// in the console, joined with a code, or moved), it starts on the pool.
 pub(super) fn covering_msp(conn: &mut DbConnInner, org: &OrganizationId) -> Query<Option<(MspId, String)>> {
     let msp = msp_clients::table
         .filter(msp_clients::org_uuid.eq(org))
-        .filter(msp_clients::joined_with_code.eq(false))
+        .filter(msp_clients::client_pays.eq(false))
         .select(msp_clients::msp_uuid)
         .first::<MspId>(conn)
         .optional()?;
@@ -742,7 +743,8 @@ fn seats(conn: &mut DbConnInner, org: &OrganizationId, msp: Option<&MspId>) -> Q
 
 /// One owner's plan at `at`. An MSP's pool covers its clients: a client's
 /// plan is its MSP's, found through `msp_clients` when it's asked for, and a
-/// row of the client's own is ignored while it's a client.
+/// row of the client's own is ignored while the pool covers it (unless the
+/// MSP chose that it pays directly).
 fn plan_now(
     conn: &mut DbConnInner,
     whose: &PlanOwner,
@@ -1281,10 +1283,10 @@ pub async fn people_a_plan_reaches(whose: &PlanOwner, conn: &DbConn) -> ApiResul
                     .into_iter()
                     .collect();
                 // Keykeeper: the clients its pool covers, not those that
-                // joined with a code and keep their own plan.
+                // pay directly and have a plan of their own.
                 let clients = msp_clients::table
                     .filter(msp_clients::msp_uuid.eq(msp))
-                    .filter(msp_clients::joined_with_code.eq(false))
+                    .filter(msp_clients::client_pays.eq(false))
                     .select(msp_clients::org_uuid)
                     .load::<OrganizationId>(conn)?;
                 for client in clients {
@@ -1725,6 +1727,7 @@ mod tests {
             enrollment_token_hash: None,
             client_seal: None,
             joined_with_code: false,
+            client_pays: false,
         }
         .insert(conn)
         .await
@@ -2208,12 +2211,14 @@ mod tests {
     }
 
     /// Makes `org` a client of `msp` that joined with a code its owner
-    /// entered (DESIGN.md, "An organization that already uses PassBundle").
-    async fn joined_with_code(msp: &Msp, org: &Organization, conn: &DbConn) {
+    /// entered (DESIGN.md, "An organization that already uses PassBundle"),
+    /// which the MSP's admins chose to have pay directly, or left on the
+    /// pool (DESIGN.md, "Who pays for a client").
+    async fn joined_with_code(msp: &Msp, org: &Organization, pays: bool, conn: &DbConn) {
         take_on(msp, org, conn).await;
         conn.run(move |conn| {
             diesel::update(msp_clients::table.filter(msp_clients::org_uuid.eq(&org.uuid)))
-                .set(msp_clients::joined_with_code.eq(true))
+                .set((msp_clients::joined_with_code.eq(true), msp_clients::client_pays.eq(pays)))
                 .execute(conn)
         })
         .await
@@ -2221,11 +2226,11 @@ mod tests {
     }
 
     #[rocket::async_test]
-    async fn a_client_that_joined_with_a_code_keeps_its_own_plan() {
-        // Until the owner decides who pays (decision 14), joining an MSP with
-        // a code changes nothing about it: its own row applies, its owners
-        // manage it, the MSP's people aren't its seats, and a change to the
-        // pool doesn't reach its members.
+    async fn a_client_that_pays_directly_keeps_its_own_plan() {
+        // The MSP chose that the client pays directly (decision 14, "Who pays
+        // for a client"): its own row applies, its owners manage it, the MSP's
+        // people aren't its seats, and a change to the pool doesn't reach its
+        // members.
         let conn = DbPool::for_test().await;
         let northwind = msp("Northwind IT", &conn).await;
         let clinic = organization("Lakeside Clinic", &conn).await;
@@ -2236,7 +2241,7 @@ mod tests {
         let admin = person("admin", &conn).await;
         staff(&northwind, &admin, MspRole::Admin, &conn).await;
         join(&admin, &clinic, MembershipType::Owner, MembershipStatus::Accepted, &conn).await;
-        joined_with_code(&northwind, &clinic, &conn).await;
+        joined_with_code(&northwind, &clinic, true, &conn).await;
 
         let own = set(&of_org(&clinic), open(PlanName::Business), &conn).await;
         // The pool has ended: it doesn't cover the clinic, so that's nothing to it.
@@ -2266,13 +2271,24 @@ mod tests {
         assert!(reached.contains(&admin.uuid));
         assert!(!reached.contains(&member.uuid) && !reached.contains(&owner.uuid));
 
-        // The same client made in the console is the pool's, as before.
+        // A client made in the console, and one that joined with a code and
+        // was left on the pool, are the pool's, with their own rows ignored.
         let lake = organization("Lakeside Two", &conn).await;
         join(&owner, &lake, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
         take_on(&northwind, &lake, &conn).await;
+        let hill = organization("Hillside Clinic", &conn).await;
+        join(&owner, &hill, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        set(&of_org(&hill), open(PlanName::Business), &conn).await;
+        joined_with_code(&northwind, &hill, false, &conn).await;
         let gets = gets_at(&owner, noon(), &conn).await;
-        assert_eq!(gets.organizations[&lake.uuid].covered_by.as_ref().map(|(id, _)| id), Some(&northwind.uuid));
-        assert_eq!(gets.organizations[&lake.uuid].state, Some(PlanState::Ended));
+        for org in [&lake, &hill] {
+            assert_eq!(gets.organizations[&org.uuid].covered_by.as_ref().map(|(id, _)| id), Some(&northwind.uuid));
+            assert_eq!(gets.organizations[&org.uuid].state, Some(PlanState::Ended));
+        }
+        assert!(!may_manage_plan(&owner.uuid, &of_org(&hill), &conn).await.unwrap());
+        assert!(may_manage_plan(&admin.uuid, &of_org(&hill), &conn).await.unwrap());
+        let reached = people_a_plan_reaches(&of_msp(&northwind), &conn).await.unwrap();
+        assert!(reached.contains(&owner.uuid));
     }
 
     #[rocket::async_test]
