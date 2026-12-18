@@ -141,8 +141,8 @@ fn limiter(burst: u32, every: Duration) -> Limiter {
     )
 }
 
-static CODES_PER_ADDRESS: LazyLock<Limiter> = LazyLock::new(|| limiter(3, Duration::from_secs(600)));
-static TRIES_PER_ADDRESS: LazyLock<Limiter> = LazyLock::new(|| limiter(5, Duration::from_secs(120)));
+static CODES_PER_ADDRESS: LazyLock<Limiter> = LazyLock::new(|| limiter(3, Duration::from_mins(10)));
+static TRIES_PER_ADDRESS: LazyLock<Limiter> = LazyLock::new(|| limiter(5, Duration::from_mins(2)));
 static CODES_PER_ORG: LazyLock<Limiter> = LazyLock::new(|| limiter(300, Duration::from_secs(12)));
 static CODES_PER_NETWORK: LazyLock<Limiter> = LazyLock::new(|| limiter(200, Duration::from_secs(6)));
 static TRIES_PER_NETWORK: LazyLock<Limiter> = LazyLock::new(|| limiter(200, Duration::from_secs(6)));
@@ -461,8 +461,8 @@ mod tests {
 
     #[test]
     fn one_address_gets_three_codes_at_once_and_five_tries() {
-        let codes = limiter(3, Duration::from_secs(600));
-        let tries = limiter(5, Duration::from_secs(120));
+        let codes = limiter(3, Duration::from_mins(10));
+        let tries = limiter(5, Duration::from_mins(2));
         let alice = "alice@acme.example".to_owned();
         assert!((0..3).all(|_| codes.check_key(&alice).is_ok()));
         assert!(codes.check_key(&alice).is_err());

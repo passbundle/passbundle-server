@@ -43,7 +43,7 @@ fn limiter(burst: u32, every: Duration) -> Limiter {
 }
 
 // 5 asks an hour for one address, and 300 an hour for one organization.
-static PER_ADDRESS: LazyLock<Limiter> = LazyLock::new(|| limiter(5, Duration::from_secs(720)));
+static PER_ADDRESS: LazyLock<Limiter> = LazyLock::new(|| limiter(5, Duration::from_mins(12)));
 static PER_ORG: LazyLock<Limiter> = LazyLock::new(|| limiter(300, Duration::from_secs(12)));
 static CHECKS: AtomicU32 = AtomicU32::new(0);
 
@@ -56,7 +56,7 @@ fn within_limits(org_uuid: &OrganizationId, email: &str) -> bool {
             limiter.shrink_to_fit();
         }
     }
-    PER_ORG.check_key(&org_uuid.to_string()).is_ok() && PER_ADDRESS.check_key(&email.to_lowercase()).is_ok()
+    PER_ORG.check_key(org_uuid.as_ref()).is_ok() && PER_ADDRESS.check_key(&email.to_lowercase()).is_ok()
 }
 
 /// Keeps a try by someone not on the list, within the limits. A failure to
@@ -105,7 +105,7 @@ mod tests {
 
     #[test]
     fn one_address_is_kept_five_times_an_hour() {
-        let per_address = limiter(5, Duration::from_secs(720));
+        let per_address = limiter(5, Duration::from_mins(12));
         let bob = "bob@acme.example".to_owned();
         assert!((0..5).all(|_| per_address.check_key(&bob).is_ok()));
         assert!(per_address.check_key(&bob).is_err());

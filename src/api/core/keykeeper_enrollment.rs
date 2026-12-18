@@ -489,17 +489,15 @@ async fn enrollment_info(data: Json<EnrollmentTokenData>, headers: Headers, conn
     // Said here too, so the extension says why before it does any work.
     // Keykeeper: an invitation only the directory chose (provisioning) isn't
     // an admin's choice, so the command's domains still apply to it.
-    let invited = match Membership::find_by_user_and_org(&headers.user.uuid, &org.uuid, &conn).await {
-        Some(member) => !ScimUser::invited_unvouched(&member, &headers.user.email, &conn).await,
-        // Keykeeper: only people on the organization's list join (its
-        // invitations, and everyone its Entra provisioning syncs); anyone
-        // else is told to ask IT, and the owners and admins see the ask
-        // (DESIGN.md, "Only people on the list join (D61)").
-        None => {
-            super::keykeeper_join_asks::asked(&org.uuid, &headers.user.email, &conn).await;
-            err!(super::keykeeper_join_asks::NOT_ON_THE_LIST)
-        }
+    // Keykeeper: only people on the organization's list join (its
+    // invitations, and everyone its Entra provisioning syncs); anyone else is
+    // told to ask IT, and the owners and admins see the ask (DESIGN.md, "Only
+    // people on the list join (D61)").
+    let Some(member) = Membership::find_by_user_and_org(&headers.user.uuid, &org.uuid, &conn).await else {
+        super::keykeeper_join_asks::asked(&org.uuid, &headers.user.email, &conn).await;
+        err!(super::keykeeper_join_asks::NOT_ON_THE_LIST)
     };
+    let invited = !ScimUser::invited_unvouched(&member, &headers.user.email, &conn).await;
     if !invited {
         check_domains(&headers.user, &org, &EnrollmentDomains::for_org(&org.uuid, &conn).await)?;
     }
