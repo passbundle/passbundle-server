@@ -6,6 +6,7 @@ mod emergency_access;
 mod events;
 mod folders;
 // Keykeeper
+pub mod keykeeper_address_codes;
 mod keykeeper_attachment_uploads;
 mod keykeeper_billing;
 pub mod keykeeper_browser_autofill;
@@ -16,6 +17,8 @@ mod keykeeper_event_streaming;
 mod keykeeper_everyone;
 mod keykeeper_family_link;
 mod keykeeper_folder_looks;
+pub mod keykeeper_invite_names;
+mod keykeeper_join_asks;
 mod keykeeper_joining;
 mod keykeeper_member_health;
 mod keykeeper_msp;
@@ -123,6 +126,9 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut keykeeper_msp_templates::routes());
     routes.append(&mut keykeeper_new_device::routes());
     routes.append(&mut keykeeper_enrollment::routes());
+    routes.append(&mut keykeeper_address_codes::routes());
+    routes.append(&mut keykeeper_invite_names::routes());
+    routes.append(&mut keykeeper_join_asks::routes());
     routes.append(&mut keykeeper_family_link::routes());
     routes.append(&mut keykeeper_orgs::routes());
     routes.append(&mut keykeeper_password_change::routes());

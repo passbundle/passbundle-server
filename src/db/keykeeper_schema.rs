@@ -576,6 +576,16 @@ table! {
     }
 }
 
+// People nobody invited who tried to join an organization, for its owners
+// and admins to invite or dismiss (keykeeper_join_asks).
+table! {
+    keykeeper_join_asks (org_uuid, email) {
+        org_uuid -> Text,
+        email -> Text,
+        asked_at -> Timestamp,
+    }
+}
+
 // Asking again before a passkey sign-in (keykeeper_passkey_ask_again): a
 // person's, with their chosen sites encrypted, and an organization's.
 table! {

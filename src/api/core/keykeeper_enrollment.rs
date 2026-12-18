@@ -52,7 +52,7 @@ pub fn routes() -> Vec<Route> {
     ]
 }
 
-const INVALID_TOKEN: &str = "This install link isn't valid anymore. Ask your IT team for a new one.";
+pub(super) const INVALID_TOKEN: &str = "This install link isn't valid anymore. Ask your IT team for a new one.";
 
 /// One of this MSP's clients, or "not found".
 async fn msp_client(msp_id: &MspId, org_id: &OrganizationId, conn: &DbConn) -> Result<MspClient, crate::error::Error> {
@@ -422,12 +422,12 @@ async fn set_org_enrollment_domains(
 
 /// What an install command joins: one of an MSP's clients, or a company's own
 /// organization.
-struct Target {
-    org_uuid: OrganizationId,
-    msp_uuid: Option<MspId>,
+pub(super) struct Target {
+    pub(super) org_uuid: OrganizationId,
+    pub(super) msp_uuid: Option<MspId>,
 }
 
-async fn target_by_token(token: &str, conn: &DbConn) -> Option<Target> {
+pub(super) async fn target_by_token(token: &str, conn: &DbConn) -> Option<Target> {
     if let Some(client) = MspClient::find_by_enrollment_token(token, conn).await {
         return Some(Target {
             org_uuid: client.org_uuid,
@@ -489,10 +489,15 @@ async fn enrollment_info(data: Json<EnrollmentTokenData>, headers: Headers, conn
     // Said here too, so the extension says why before it does any work.
     // Keykeeper: an invitation only the directory chose (provisioning) isn't
     // an admin's choice, so the command's domains still apply to it.
-    let invited = match Membership::find_by_user_and_org(&headers.user.uuid, &org.uuid, &conn).await {
-        Some(member) => !ScimUser::invited_unvouched(&member, &headers.user.email, &conn).await,
-        None => false,
+    // Keykeeper: only people on the organization's list join (its
+    // invitations, and everyone its Entra provisioning syncs); anyone else is
+    // told to ask IT, and the owners and admins see the ask (DESIGN.md, "Only
+    // people on the list join (D61)").
+    let Some(member) = Membership::find_by_user_and_org(&headers.user.uuid, &org.uuid, &conn).await else {
+        super::keykeeper_join_asks::asked(&org.uuid, &headers.user.email, &conn).await;
+        err!(super::keykeeper_join_asks::NOT_ON_THE_LIST)
     };
+    let invited = !ScimUser::invited_unvouched(&member, &headers.user.email, &conn).await;
     if !invited {
         check_domains(&headers.user, &org, &EnrollmentDomains::for_org(&org.uuid, &conn).await)?;
     }
@@ -577,13 +582,12 @@ async fn join(data: Json<JoinData>, headers: Headers, conn: DbConn) -> JsonResul
             }
             member
         }
+        // Keykeeper: someone nobody invited isn't on the organization's list,
+        // and doesn't join by any path; the owners and admins see the ask
+        // (DESIGN.md, "Only people on the list join (D61)").
         None => {
-            check_domains(&headers.user, &org, &EnrollmentDomains::for_org(&org.uuid, &conn).await)?;
-            let mut member = Membership::new(headers.user.uuid.clone(), org.uuid.clone(), None);
-            member.status = MembershipStatus::Invited as i32;
-            member.atype = MembershipType::User as i32;
-            member.access_all = false;
-            member
+            super::keykeeper_join_asks::asked(&org.uuid, &headers.user.email, &conn).await;
+            err!(super::keykeeper_join_asks::NOT_ON_THE_LIST)
         }
     };
 

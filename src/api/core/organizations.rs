@@ -1274,6 +1274,11 @@ struct InviteData {
     /// "Joins a hacked server can't forge".
     #[serde(default)]
     keykeeper_seals: HashMap<String, String>,
+    /// Keykeeper: the name the admin gave each person, by email, which the
+    /// invitation's link and sign-up page fill in. See DESIGN.md, "Joining
+    /// without typing or clicking (D60)".
+    #[serde(default)]
+    keykeeper_names: HashMap<String, String>,
 }
 
 impl InviteData {
@@ -1300,6 +1305,10 @@ impl InviteData {
         // Keykeeper: seals are checked before anyone is invited.
         for seal in self.keykeeper_seals.values() {
             super::keykeeper_enrollment::checked_expiring_seal(Some(seal))?;
+        }
+        // Keykeeper: and names.
+        for name in self.keykeeper_names.values() {
+            super::keykeeper_invite_names::checked(Some(name))?;
         }
 
         Ok(())
@@ -1388,6 +1397,11 @@ async fn send_invite(
     let mut user_created: bool;
     for email in &data.emails {
         let mut member_status = MembershipStatus::Invited as i32;
+        // Keykeeper: the name the admin gave this person, if any.
+        let invite_name = super::keykeeper_invite_names::checked(super::keykeeper_invite_names::for_email(
+            &data.keykeeper_names,
+            email,
+        ))?;
         let user = match User::find_by_mail(email, &conn).await {
             None => {
                 if !CONFIG.invitations_allowed() {
@@ -1402,15 +1416,19 @@ async fn send_invite(
                     Invitation::new(email).save(&conn).await?;
                 }
 
-                let mut new_user = User::new(email, None);
+                // Keykeeper: named as the admin named them.
+                let mut new_user = User::new(email, invite_name.clone());
                 new_user.save(&conn).await?;
                 user_created = true;
                 new_user
             }
-            Some(user) => {
+            Some(mut user) => {
                 if Membership::find_by_user_and_org(&user.uuid, &org_id, &conn).await.is_some() {
                     err!(format!("User already in organization: {}", email.escape_debug()))
                 }
+                // Keykeeper: an invited address nobody has made the account
+                // for yet takes the name; an account someone made keeps theirs.
+                super::keykeeper_invite_names::name_unclaimed(&mut user, invite_name.as_deref(), &conn).await?;
                 // Keykeeper: a new invitation clears an earlier removal (keykeeper_offboarding.rs).
                 super::keykeeper_offboarding::on_invite(&org_id, &user, &headers.user, &conn).await?;
 
@@ -1449,6 +1467,8 @@ async fn send_invite(
         if custom_role.is_some() {
             keykeeper_roles::set(&new_member.uuid, custom_role.as_ref(), &conn).await?;
         }
+        // Keykeeper: an address that asked to join is on the list now (D61).
+        crate::db::models::JoinAsk::delete(&org_id, email, &conn).await?;
         // Keykeeper: the invitation's seal, or none, so an earlier one never vouches for this.
         let seal = data.keykeeper_seals.iter().find(|(e, _)| e.eq_ignore_ascii_case(email)).map(|(_, seal)| seal);
         crate::db::models::JoinSeal::set(
@@ -1706,6 +1726,18 @@ async fn accept_invite(
 
     let member_id = &claims.member_id;
     Invitation::take(&claims.email, &conn).await;
+
+    // Keykeeper: an invitation is taken only by an account whose email is
+    // verified (D61, "No squatting"). The link's token, emailed to that
+    // address, proves it, as it does at sign-up from the link, so accepting
+    // with it verifies an account that wasn't yet.
+    if CONFIG.mail_enabled()
+        && headers.user.verified_at.is_none()
+        && let Some(mut user) = User::find_by_uuid(&headers.user.uuid, &conn).await
+    {
+        user.verified_at = Some(chrono::Utc::now().naive_utc());
+        user.save(&conn).await?;
+    }
 
     // skip invitation logic when we were invited via the /admin panel
     if **member_id != FAKE_ADMIN_UUID {

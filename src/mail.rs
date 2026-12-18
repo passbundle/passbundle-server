@@ -445,6 +445,23 @@ pub async fn send_member_joined(
     send_email(address, &subject, body_html, body_text).await
 }
 
+/// Keykeeper: the code that proves an address belongs to the person setting
+/// up PassBundle with a company's install command (DESIGN.md, "Joining
+/// without typing or clicking (D60)"). It says only the organization's name:
+/// nothing about whether the address is invited or has an account.
+pub async fn send_address_code(address: &str, org_name: &str, code: &str) -> EmptyResult {
+    let (subject, body_html, body_text) = get_text(
+        "email/keykeeper_address_code",
+        json!({
+            "url": CONFIG.domain(),
+            "img_src": CONFIG._smtp_img_src(),
+            "org_name": org_name,
+            "code": code,
+        }),
+    )?;
+    send_email(address, &subject, body_html, body_text).await
+}
+
 /// Keykeeper: a place an organization's or MSP's events are sent kept
 /// failing, or its secrets can't be read anymore, so the server stopped
 /// sending there until someone fixes it and turns it back on.
