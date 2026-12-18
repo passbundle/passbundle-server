@@ -552,14 +552,6 @@ impl Membership {
             // when it offers to import passwords (DESIGN.md, "Which browser
             // profiles"). Upstream's apps ignore it.
             "keykeeperEmailDomains": email_domains,
-            // Keykeeper: the organization's work sites: a login for one
-            // counts as work, whatever its username (DESIGN.md, "Work and
-            // personal"). Only the classifier on the member's own devices
-            // reads them. Upstream's apps ignore it.
-            "keykeeperWorkSites": work_sites,
-            // Keykeeper: the organization's MSP, by name, for an MSP's client;
-            // null for any other. Upstream's apps ignore it.
-            "keykeeperMspName": msp_name,
             // Keykeeper: this membership came from an MSP, so the apps leave
             // it out of the organization's policies exactly where the server
             // does: its member policies (exempt_from_member_policies) and
@@ -608,6 +600,13 @@ impl Membership {
         // a passkey sign-in (D38)"). Upstream's apps ignore it. Set here, not
         // in the literal above, which is as large as `json!` expands.
         answer["keykeeperPasskeyAskAgain"] = passkey_ask_again.to_json();
+        // Keykeeper: the organization's work sites: a login for one counts as
+        // work, whatever its username (DESIGN.md, "Work and personal"). Only
+        // the classifier on the member's own devices reads them. And its MSP,
+        // by name, for an MSP's client; null for any other. Upstream's apps
+        // ignore both. Set here too, for the same reason.
+        answer["keykeeperWorkSites"] = json!(work_sites);
+        answer["keykeeperMspName"] = json!(msp_name);
         answer
     }
 
