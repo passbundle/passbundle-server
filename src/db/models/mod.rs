@@ -20,6 +20,7 @@ mod keykeeper_family_people;
 pub mod keykeeper_folder_permissions;
 mod keykeeper_install_tokens;
 mod keykeeper_joining;
+mod keykeeper_last_used;
 mod keykeeper_member_health;
 mod keykeeper_msp;
 mod keykeeper_msp_link;
@@ -98,6 +99,7 @@ pub use self::keykeeper_joining::{
     INVITE_HOURS, Joining, JoiningSource, MspJoining, OrgJoining, confirms_automatically, effective_joining,
     invite_hours, msp_default,
 };
+pub use self::keykeeper_last_used::{LastUsedDays, OrgLastUsed, valid_last_used};
 pub use self::keykeeper_member_health::{MemberHealth, OrgMemberHealth, OwnCounts, msp_memberships_among};
 pub use self::keykeeper_msp::{
     CustomRole, EnrollmentDomains, Msp, MspClient, MspEnrollmentJoin, MspEvent, MspId, MspInvite, MspMembership,
@@ -174,7 +176,7 @@ pub use self::keykeeper_two_step::{
     MspStaffTwoStep, OrgAdminTwoStep, RevokedUntilAccepted, TwoStepNudgeDismissal, TwoStepScope, TwoStepSetupSession,
     UnacceptedMembership, qualifying_two_step,
 };
-pub use self::keykeeper_user_settings::{UserSettings, valid_settings};
+pub use self::keykeeper_user_settings::{UserSettings, encrypted_within, valid_settings};
 pub use self::org_policy::{FillAssistPolicyData, OrgPolicy, OrgPolicyId, OrgPolicyType};
 pub use self::organization::{
     Membership, MembershipId, MembershipStatus, MembershipType, OrgApiKeyId, Organization, OrganizationApiKey,

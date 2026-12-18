@@ -333,6 +333,14 @@ table! {
 }
 
 table! {
+    keykeeper_last_used (user_uuid) {
+        user_uuid -> Text,
+        data -> Text,
+        revision_date -> Timestamp,
+    }
+}
+
+table! {
     keykeeper_cipher_versions (uuid) {
         uuid -> Text,
         cipher_uuid -> Text,
