@@ -39,6 +39,7 @@ mod keykeeper_push;
 // Keykeeper: getting back into a personal account, its first part.
 pub mod keykeeper_recovery;
 mod keykeeper_reload_keys;
+mod keykeeper_rollout;
 pub mod keykeeper_scim;
 mod keykeeper_script_access;
 mod keykeeper_seals;
@@ -111,6 +112,8 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut keykeeper_cipher_history::routes());
     routes.append(&mut keykeeper_joining::routes());
     routes.append(&mut keykeeper_member_health::routes());
+    // Keykeeper: who's using PassBundle, per organization and per MSP client.
+    routes.append(&mut keykeeper_rollout::routes());
     routes.append(&mut keykeeper_event_streaming::routes());
     routes.append(&mut keykeeper_folder_looks::routes());
     routes.append(&mut keykeeper_msp::routes());
