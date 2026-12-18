@@ -1725,6 +1725,18 @@ async fn accept_invite(
     let member_id = &claims.member_id;
     Invitation::take(&claims.email, &conn).await;
 
+    // Keykeeper: an invitation is taken only by an account whose email is
+    // verified (D61, "No squatting"). The link's token, emailed to that
+    // address, proves it, as it does at sign-up from the link, so accepting
+    // with it verifies an account that wasn't yet.
+    if CONFIG.mail_enabled()
+        && headers.user.verified_at.is_none()
+        && let Some(mut user) = User::find_by_uuid(&headers.user.uuid, &conn).await
+    {
+        user.verified_at = Some(chrono::Utc::now().naive_utc());
+        user.save(&conn).await?;
+    }
+
     // skip invitation logic when we were invited via the /admin panel
     if **member_id != FAKE_ADMIN_UUID {
         let Some(mut membership) = Membership::find_by_uuid_and_org(member_id, &claims.org_id, &conn).await else {

@@ -11,17 +11,18 @@
 use rocket::{Route, serde::json::Json};
 
 use crate::{
+    CONFIG,
     api::{EmptyResult, JsonResult},
-    auth::ClientIp,
+    auth::{ClientIp, Headers},
     db::{
         DbConn,
-        models::{Membership, MembershipId, MembershipStatus, User},
+        models::{Membership, MembershipId, MembershipStatus, OrgMemberHealth, OrgPolicy, Organization, User},
     },
     error::Error,
 };
 
 pub fn routes() -> Vec<Route> {
-    routes![who]
+    routes![who, mine, join]
 }
 
 /// Upstream's limit for an account's name, which sign-up checks too.
@@ -118,9 +119,101 @@ async fn who(data: Json<WhoData>, ip: ClientIp, conn: DbConn) -> JsonResult {
     })))
 }
 
+/// The words for an account whose email isn't verified, which an invitation
+/// needs before it can be taken without its emailed link: otherwise anyone
+/// who made an account with someone else's address first would be offered
+/// their invitation (D61, "No squatting").
+const VERIFY_FIRST: &str =
+    "Verify your email address first: Settings, then My account, sends the email. Then join from your vault.";
+
+/// The invitations waiting for the signed-in account's email, for the vault's
+/// "<organization> invited you" at every unlock (DESIGN.md, "An invitation
+/// follows the email (D61)"): someone who ignored their invitation and made
+/// their own account with that email still finds it. Each says what joining
+/// means and gives the organization's public key, for account recovery
+/// enrollment, as upstream's accept does. `verified` says whether the
+/// account may take them here.
+#[get("/keykeeper/invitations/mine")]
+async fn mine(headers: Headers, conn: DbConn) -> JsonResult {
+    let mut data = Vec::new();
+    for member in Membership::find_invited_by_user(&headers.user.uuid, &conn).await {
+        let Some(org) = Organization::find_by_uuid(&member.org_uuid, &conn).await else {
+            continue;
+        };
+        data.push(json!({
+            "memberId": member.uuid,
+            "organizationId": org.uuid,
+            "organizationName": org.name,
+            "publicKey": org.public_key,
+            "accountRecovery": OrgPolicy::org_is_reset_password_auto_enroll(&org.uuid, &conn).await,
+            "memberHealth": OrgMemberHealth::enabled(&org.uuid, &conn).await?,
+        }));
+    }
+    Ok(Json(json!({
+        "data": data,
+        "verified": verified_enough(&headers.user),
+    })))
+}
+
+/// Whether an account's email is verified as taking an invitation without its
+/// link needs: always on a server that sends no email, where upstream joins
+/// accounts at once anyway and nothing can verify one.
+fn verified_enough(user: &User) -> bool {
+    !CONFIG.mail_enabled() || user.verified_at.is_some()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JoinData {
+    /// The person's user key encrypted to the organization's public key, when
+    /// the organization enrolls members in account recovery automatically.
+    reset_password_key: Option<String>,
+}
+
+/// Takes an invitation waiting for the signed-in account's own email, with
+/// the account's one click, from the vault: upstream's acceptance, as the
+/// emailed link's, with the same checks. Only for a verified email: the link
+/// proves the address, and without it a verified email is what does.
+#[post("/keykeeper/invitations/<member_id>/join", data = "<data>")]
+async fn join(member_id: MembershipId, data: Json<JoinData>, headers: Headers, conn: DbConn) -> EmptyResult {
+    let Some(member) = Membership::find_by_uuid(&member_id, &conn).await else {
+        err_code!("Invitation not found", rocket::http::Status::NotFound.code)
+    };
+    // Someone else's invitation is "not found", whatever it is.
+    if member.user_uuid != headers.user.uuid {
+        err_code!("Invitation not found", rocket::http::Status::NotFound.code)
+    }
+    if member.status != MembershipStatus::Invited as i32 {
+        err!("You've already joined, or the invitation was taken back.")
+    }
+    if !verified_enough(&headers.user) {
+        err!(VERIFY_FIRST)
+    }
+    let reset_password_key = match OrgPolicy::org_is_reset_password_auto_enroll(&member.org_uuid, &conn).await {
+        true if data.reset_password_key.as_deref().is_none_or(str::is_empty) => {
+            err!("Reset password key is required, but not provided.")
+        }
+        true => data.into_inner().reset_password_key,
+        false => None,
+    };
+    super::keykeeper_plan_limits::refuse_if_ended(&member.org_uuid, &conn).await?;
+    super::keykeeper_plan_limits::refuse_if_family_full(&member.org_uuid, 0, &conn).await?;
+    super::accept_org_invite(&headers.user, member, reset_password_key, true, &conn).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_account_needs_a_verified_email_to_take_an_invitation_without_its_link() {
+        let mut user = User::new("alice@acme.example", None);
+        if CONFIG.mail_enabled() {
+            assert!(!verified_enough(&user));
+        }
+        user.verified_at = Some(chrono::Utc::now().naive_utc());
+        assert!(verified_enough(&user));
+    }
 
     #[test]
     fn a_name_is_trimmed_and_a_blank_one_is_none() {
