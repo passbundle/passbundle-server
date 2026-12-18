@@ -829,6 +829,8 @@ async fn invite(caller: &ScimCaller, email: &str, name: Option<&str>, conn: &DbC
     }
     // No seal: an earlier one for this address never vouches for this.
     JoinSeal::set(&org.uuid, email, SealKind::Invite, None, conn).await?;
+    // Keykeeper: an address that asked to join is on the list now (D61).
+    crate::db::models::JoinAsk::delete(&org.uuid, email, conn).await?;
     if CONFIG.mail_enabled() {
         let hours = invite_hours(&org.uuid, conn).await;
         let member_health = crate::db::models::OrgMemberHealth::enabled(&org.uuid, conn).await?;

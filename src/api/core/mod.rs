@@ -18,6 +18,7 @@ mod keykeeper_everyone;
 mod keykeeper_family_link;
 mod keykeeper_folder_looks;
 pub mod keykeeper_invite_names;
+mod keykeeper_join_asks;
 mod keykeeper_joining;
 mod keykeeper_member_health;
 mod keykeeper_msp;
@@ -125,6 +126,7 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut keykeeper_enrollment::routes());
     routes.append(&mut keykeeper_address_codes::routes());
     routes.append(&mut keykeeper_invite_names::routes());
+    routes.append(&mut keykeeper_join_asks::routes());
     routes.append(&mut keykeeper_family_link::routes());
     routes.append(&mut keykeeper_orgs::routes());
     routes.append(&mut keykeeper_password_change::routes());

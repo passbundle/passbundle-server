@@ -491,7 +491,14 @@ async fn enrollment_info(data: Json<EnrollmentTokenData>, headers: Headers, conn
     // an admin's choice, so the command's domains still apply to it.
     let invited = match Membership::find_by_user_and_org(&headers.user.uuid, &org.uuid, &conn).await {
         Some(member) => !ScimUser::invited_unvouched(&member, &headers.user.email, &conn).await,
-        None => false,
+        // Keykeeper: only people on the organization's list join (its
+        // invitations, and everyone its Entra provisioning syncs); anyone
+        // else is told to ask IT, and the owners and admins see the ask
+        // (DESIGN.md, "Only people on the list join (D61)").
+        None => {
+            super::keykeeper_join_asks::asked(&org.uuid, &headers.user.email, &conn).await;
+            err!(super::keykeeper_join_asks::NOT_ON_THE_LIST)
+        }
     };
     if !invited {
         check_domains(&headers.user, &org, &EnrollmentDomains::for_org(&org.uuid, &conn).await)?;
@@ -577,13 +584,12 @@ async fn join(data: Json<JoinData>, headers: Headers, conn: DbConn) -> JsonResul
             }
             member
         }
+        // Keykeeper: someone nobody invited isn't on the organization's list,
+        // and doesn't join by any path; the owners and admins see the ask
+        // (DESIGN.md, "Only people on the list join (D61)").
         None => {
-            check_domains(&headers.user, &org, &EnrollmentDomains::for_org(&org.uuid, &conn).await)?;
-            let mut member = Membership::new(headers.user.uuid.clone(), org.uuid.clone(), None);
-            member.status = MembershipStatus::Invited as i32;
-            member.atype = MembershipType::User as i32;
-            member.access_all = false;
-            member
+            super::keykeeper_join_asks::asked(&org.uuid, &headers.user.email, &conn).await;
+            err!(super::keykeeper_join_asks::NOT_ON_THE_LIST)
         }
     };
 

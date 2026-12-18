@@ -1467,6 +1467,8 @@ async fn send_invite(
         if custom_role.is_some() {
             keykeeper_roles::set(&new_member.uuid, custom_role.as_ref(), &conn).await?;
         }
+        // Keykeeper: an address that asked to join is on the list now (D61).
+        crate::db::models::JoinAsk::delete(&org_id, email, &conn).await?;
         // Keykeeper: the invitation's seal, or none, so an earlier one never vouches for this.
         let seal = data.keykeeper_seals.iter().find(|(e, _)| e.eq_ignore_ascii_case(email)).map(|(_, seal)| seal);
         crate::db::models::JoinSeal::set(

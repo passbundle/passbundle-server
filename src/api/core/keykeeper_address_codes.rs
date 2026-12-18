@@ -334,6 +334,13 @@ async fn verify(data: Json<VerifyData>, ip: ClientIp, conn: DbConn) -> JsonResul
         None => false,
     };
     let closed = !account && !invited_anywhere && !CONFIG.is_signup_allowed(&email);
+    // Only people on the organization's list join (its invitations, and
+    // everyone its Entra provisioning syncs): anyone else is told to ask IT,
+    // gets no sign-up, and the owners and admins see the ask (D61).
+    let listed = invitation.is_some();
+    if !listed {
+        super::keykeeper_join_asks::asked(&org.uuid, &email, &conn).await;
+    }
     let name = if account {
         None
     } else {
@@ -343,7 +350,7 @@ async fn verify(data: Json<VerifyData>, ip: ClientIp, conn: DbConn) -> JsonResul
             .and_then(super::keykeeper_invite_names::invitation_name)
             .map(str::to_owned)
     };
-    let sign_up = (!account && !emailed_invitation && !closed)
+    let sign_up = (listed && !account && !emailed_invitation && !closed)
         .then(|| encode_jwt(&generate_register_verify_claims(email.clone(), name.clone(), true)));
     let msp_name = match target.msp_uuid {
         Some(msp_id) => Msp::find_by_uuid(&msp_id, &conn).await.map(|m| m.name),
@@ -368,6 +375,7 @@ async fn verify(data: Json<VerifyData>, ip: ClientIp, conn: DbConn) -> JsonResul
         "emailedInvitation": emailed_invitation,
         "name": name,
         "newAccounts": if closed { Some("closed") } else { None },
+        "listed": listed,
         "signUp": sign_up,
     })))
 }

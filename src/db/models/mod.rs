@@ -19,6 +19,7 @@ mod keykeeper_family_link;
 mod keykeeper_family_people;
 pub mod keykeeper_folder_permissions;
 mod keykeeper_install_tokens;
+mod keykeeper_join_asks;
 mod keykeeper_joining;
 mod keykeeper_member_health;
 mod keykeeper_msp;
@@ -84,6 +85,7 @@ pub use self::keykeeper_event_streaming::{
     MAX_SCOPES_PER_PERSON, Secrets as EventSecrets, Settings as EventSettings, WAKE, describe as describe_event,
     destination_target, member_as_target, save_with_extras,
 };
+pub use self::keykeeper_join_asks::JoinAsk;
 // Keykeeper: a family's invite link (`src/api/core/keykeeper_family_link.rs`).
 pub use self::keykeeper_family_link::{
     FAMILY_LINK_DAYS, FamilyLink, FamilyLinkJoin, LegacyContactSuggestion, valid_family_link_token,
