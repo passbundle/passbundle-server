@@ -164,7 +164,12 @@ impl MemberHealth {
     /// Deletes someone's numbers once no organization sees them: when the
     /// last one that has it on turns it off, or they leave it, are removed,
     /// or are revoked there. True when they were deleted, or there were none.
+    /// Their computers' browser extensions go the same way, by their own
+    /// organizations' setting.
     pub async fn forget_unless_seen(user: &UserId, conn: &DbConn) -> ApiResult<bool> {
+        // And the browser extensions on their computers, by the same rule,
+        // from the same places (keykeeper_extension_inventory).
+        super::ExtensionReport::forget_unless_seen(user, conn).await?;
         if !Self::seen_by(user, conn).await?.is_empty() {
             return Ok(false);
         }

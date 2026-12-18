@@ -712,6 +712,36 @@ table! {
     }
 }
 
+// The browser extensions on people's computers (keykeeper_extension_inventory):
+// each account's report from each device, the alerts an organization was
+// sent, and its switch.
+table! {
+    keykeeper_extension_reports (user_uuid, device_uuid) {
+        user_uuid -> Text,
+        device_uuid -> Text,
+        device_type -> Integer,
+        computer -> Nullable<Text>,
+        report -> Text,
+        reported_at -> Timestamp,
+    }
+}
+
+table! {
+    keykeeper_extension_alerts (org_uuid, device_uuid, extension_id) {
+        org_uuid -> Text,
+        device_uuid -> Text,
+        extension_id -> Text,
+        created_at -> Timestamp,
+    }
+}
+
+table! {
+    org_extension_inventory (org_uuid) {
+        org_uuid -> Text,
+        enabled -> Bool,
+    }
+}
+
 table! {
     plan_notices (plan_uuid, notice, about) {
         plan_uuid -> Text,

@@ -197,6 +197,14 @@ pub enum EventType {
     KeykeeperPasskeyAskAgainOff = 1685,
     KeykeeperPasskeyAskAgainEverySite = 1686,
     KeykeeperPasskeyAskAgainChosenSites = 1687,
+    // Keykeeper: the organization turned on or off seeing the browser
+    // extensions on its people's computers, and a flagged extension turned up
+    // on one of them, once per extension per computer (the computer, the
+    // extension, and its flags in keykeeper_detail; keykeeper_extension_inventory;
+    // DESIGN.md, "Browser extension management"). 1677 and up are ours too.
+    KeykeeperExtensionInventoryOn = 1677,
+    KeykeeperExtensionInventoryOff = 1678,
+    KeykeeperExtensionFlagged = 1679,
     // OrganizationVaultAccessed = 1603,
     // Keykeeper: the organization's single sign-on turned on or off.
     OrganizationEnabledSso = 1604,

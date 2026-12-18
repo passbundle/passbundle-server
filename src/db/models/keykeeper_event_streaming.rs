@@ -799,7 +799,7 @@ pub const KEPT: i32 = 3;
 pub fn priority(code: i32, severity: &str) -> i32 {
     let kept = matches!(
         code,
-        1300..=1302 | 1400..=1499 | 1600 | 1601 | 1604 | 1605 | 1688 | 1689 | 1690..=1699 | 1700 | 2000..=2002
+        1300..=1302 | 1400..=1499 | 1600 | 1601 | 1604 | 1605 | 1677 | 1678 | 1688 | 1689 | 1690..=1699 | 1700 | 2000..=2002
     ) || (matches!(code, 1500..=1599) && !matches!(code, 1522 | 1590 | 1591))
         || (matches!(code, 9100..=9199) && !matches!(code, 9120 | 9121 | 9199));
     if kept {
@@ -1244,7 +1244,7 @@ pub fn backoff(attempts: i32) -> TimeDelta {
 
 /// What kind of thing an event is about, its name in words, and how much a
 /// security team should care, by upstream's event type codes. Codes 1190 to
-/// 1193, 1590, 1591, 1680 to 1684, 1688, 1689, and 1690 to 1698 are ours.
+/// 1193, 1590, 1591, 1677 to 1689, and 1690 to 1698 are ours.
 pub fn describe(code: i32) -> (&'static str, &'static str, &'static str) {
     let (name, severity) = match code {
         1000 => ("Logged in", "low"),
@@ -1344,6 +1344,12 @@ pub fn describe(code: i32) -> (&'static str, &'static str, &'static str) {
         1685 => ("Stopped asking again before a passkey sign-in", "medium"),
         1686 => ("Turned on asking again before a passkey sign-in, on every site", "medium"),
         1687 => ("Turned on asking again before a passkey sign-in, on chosen sites", "medium"),
+        // Medium: what's on a computer, not who gets in or what they see.
+        1677 => ("Turned on seeing the browser extensions on people's computers", "medium"),
+        1678 => ("Turned off seeing the browser extensions on people's computers", "medium"),
+        // Medium: a finding for the security team, once per extension per
+        // computer; the computer, the extension, and its flags are its detail.
+        1679 => ("Found a flagged browser extension", "medium"),
         1688 => ("Turned on Members' own passwords", "medium"),
         1689 => ("Turned off Members' own passwords", "medium"),
         1690 => ("Added a place events are sent", "high"),
@@ -1664,6 +1670,9 @@ fn msp_code(action: &str) -> (i32, &'static str, &'static str) {
         "client_member_health_set" => {
             (9138, "Changed whether a client's admins see counts of members' own passwords", "medium")
         }
+        "client_extension_inventory_set" => {
+            (9197, "Changed whether a client sees the browser extensions on its people's computers", "medium")
+        }
         _ => (9199, "MSP activity", "low"),
     }
 }
@@ -1899,6 +1908,32 @@ mod tests {
         }
         let (code, _, severity) = msp_code("client_member_health_set");
         assert_eq!((code, severity), (9138, "medium"));
+        assert_eq!(priority(code, severity), KEPT);
+    }
+
+    #[test]
+    fn the_browser_extension_inventory_is_an_organization_change_and_its_alerts_are_findings() {
+        assert_eq!(
+            describe(1677),
+            ("organization", "Turned on seeing the browser extensions on people's computers", "medium")
+        );
+        assert_eq!(
+            describe(1678),
+            ("organization", "Turned off seeing the browser extensions on people's computers", "medium")
+        );
+        assert_eq!(describe(1679), ("organization", "Found a flagged browser extension", "medium"));
+        // Turning it on or off changes what the organization sees: kept.
+        for code in [1677, 1678] {
+            assert_eq!(priority(code, describe(code).2), KEPT, "{code}");
+        }
+        // A finding goes by its severity, and each is its own extension on
+        // its own computer: never merged with another.
+        assert_eq!(priority(1679, describe(1679).2), 1);
+        for code in [1677, 1678, 1679] {
+            assert!(!merges(code), "{code}");
+        }
+        let (code, _, severity) = msp_code("client_extension_inventory_set");
+        assert_eq!((code, severity), (9197, "medium"));
         assert_eq!(priority(code, severity), KEPT);
     }
 
