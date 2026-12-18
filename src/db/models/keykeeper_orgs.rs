@@ -14,6 +14,12 @@ use crate::{
 
 use super::{CollectionId, OrganizationId};
 
+/// The preset an organization made as a family keeps ("New organization", "A
+/// family or a group"). It starts as upstream's organization, with no policies
+/// and one shared folder, and has the family invite link on any server
+/// (DESIGN.md, "A family's invite link").
+pub const FAMILY_PRESET: &str = "family";
+
 #[derive(Identifiable, Queryable, Insertable)]
 #[diesel(table_name = org_setups)]
 #[diesel(primary_key(org_uuid))]
@@ -70,6 +76,13 @@ impl OrgSetup {
 
     pub async fn find_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| org_setups::table.filter(org_setups::org_uuid.eq(org_uuid)).first::<Self>(conn).ok()).await
+    }
+
+    /// Whether the organization was made as a family (`FAMILY_PRESET`). One
+    /// made the upstream way, as a business, or before the server recorded
+    /// the choice, wasn't.
+    pub async fn made_as_family(org_uuid: &OrganizationId, conn: &DbConn) -> bool {
+        Self::find_by_org(org_uuid, conn).await.is_some_and(|setup| setup.preset.as_deref() == Some(FAMILY_PRESET))
     }
 
     pub async fn find_by_enrollment_token(token: &str, conn: &DbConn) -> Option<Self> {

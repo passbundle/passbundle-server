@@ -33,9 +33,8 @@ use super::*;
 use crate::db::models::{Device, User};
 
 fn provider() {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        drop(rustls::crypto::ring::default_provider().install_default());
-    }
+    // As main() does: aws-lc-rs, for the stand-in's TLS and the client's.
+    crate::install_rustls_crypto_provider();
 }
 
 /// What the stand-in got: the request's head (lowercase header names) and body.

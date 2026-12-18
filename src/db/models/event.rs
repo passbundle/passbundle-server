@@ -190,6 +190,13 @@ pub enum EventType {
     KeykeeperBrowserAutofillUnchanged = 1682,
     KeykeeperBrowserAutofillOff = 1683,
     KeykeeperBrowserAutofillOffAndImport = 1684,
+    // Keykeeper: the organization stopped asking its people again before a
+    // passkey sign-in, or asks on every site, or on the sites it chose
+    // (keykeeper_passkey_ask_again; DESIGN.md, "Asking again before a passkey
+    // sign-in (D38)").
+    KeykeeperPasskeyAskAgainOff = 1685,
+    KeykeeperPasskeyAskAgainEverySite = 1686,
+    KeykeeperPasskeyAskAgainChosenSites = 1687,
     // OrganizationVaultAccessed = 1603,
     // Keykeeper: the organization's single sign-on turned on or off.
     OrganizationEnabledSso = 1604,

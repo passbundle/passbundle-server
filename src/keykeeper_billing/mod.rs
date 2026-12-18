@@ -1169,6 +1169,7 @@ mod tests {
         }
         let terms = Terms {
             grace_days: 14,
+            owners_only_days: 30,
             trial_days: 30,
             // As these tests ask only how a plan reads, never a trial started.
             starts_trials: false,
@@ -1186,6 +1187,7 @@ mod tests {
             covered_by: covered.then(|| ("northwind".to_owned().into(), "Northwind IT".to_owned())),
             may_manage,
             through_organization: false,
+            shared_items_open: true,
         }
         .to_json(&terms)
     }
