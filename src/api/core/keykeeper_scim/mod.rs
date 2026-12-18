@@ -707,6 +707,29 @@ fn invite_address(attributes: &Map<String, Value>, user_name: &str) -> Option<St
         .or_else(|| email_address(user_name))
 }
 
+/// The name the invitation gives the person, so its link and the sign-up page
+/// fill it in: the directory's displayName, else name.formatted, else
+/// name.givenName and name.familyName. One that isn't a name an account may
+/// have (a control character, more than 50 characters) is left out rather
+/// than refused: the person types their own. See DESIGN.md, "Joining
+/// without typing or clicking (D60)".
+fn directory_name(attributes: &Map<String, Value>) -> Option<String> {
+    let resource = Value::Object(attributes.clone());
+    let text =
+        |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
+    let name = get_key(&resource, "name");
+    let chosen = text(get_key(&resource, "displayName"))
+        .or_else(|| text(name.and_then(|n| get_key(n, "formatted"))))
+        .or_else(|| {
+            let parts: Vec<String> = ["givenName", "familyName"]
+                .iter()
+                .filter_map(|part| text(name.and_then(|n| get_key(n, part))))
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(" "))
+        });
+    super::keykeeper_invite_names::checked(chosen.as_deref()).ok().flatten()
+}
+
 /// A user resource the directory sent (a POST or PUT body, or the result of a
 /// PATCH): its userName, externalId, active, and what's kept of the rest.
 struct UserFields {
@@ -756,7 +779,7 @@ fn keep(scim: &mut ScimUser, fields: &UserFields) {
 /// Invites someone as a regular member, exactly as the Members page's invite
 /// does on this server (its email, or without email, its no-mail rules), but
 /// with no invitation seal: no owner's or admin's browser chose this address.
-async fn invite(caller: &ScimCaller, email: &str, conn: &DbConn) -> Result<Membership, ScimError> {
+async fn invite(caller: &ScimCaller, email: &str, name: Option<&str>, conn: &DbConn) -> Result<Membership, ScimError> {
     let org = &caller.org;
     let mut status = MembershipStatus::Invited as i32;
     let mut created = None;
@@ -774,12 +797,17 @@ async fn invite(caller: &ScimCaller, email: &str, conn: &DbConn) -> Result<Membe
             if !CONFIG.mail_enabled() {
                 Invitation::new(email).save(conn).await?;
             }
-            let mut user = User::new(email, None);
+            // Keykeeper: named as the directory names them (D60).
+            let mut user = User::new(email, name.map(str::to_owned));
             user.save(conn).await?;
             created = Some(user.uuid.clone());
             user
         }
-        Some(user) => {
+        Some(mut user) => {
+            // Keykeeper: an invited address nobody has made the account for
+            // yet takes the directory's name; an account someone made keeps
+            // theirs (D60).
+            super::keykeeper_invite_names::name_unclaimed(&mut user, name, conn).await?;
             if !CONFIG.mail_enabled() {
                 if user.password_hash.is_empty() {
                     Invitation::new(email).save(conn).await?;
@@ -885,7 +913,7 @@ async fn create_user(caller: &ScimCaller, body: Value, conn: &DbConn) -> ScimRes
     if CREATES_TODAY.check_key(org.as_ref()).is_err() {
         return Err(ScimError::new(Status::TooManyRequests, None, "Too many new people today; try again later"));
     }
-    let mut member = invite(caller, &email, conn).await?;
+    let mut member = invite(caller, &email, directory_name(&fields.attributes).as_deref(), conn).await?;
     let mut scim = ScimUser::new(member.uuid.clone(), org.clone(), true);
     keep(&mut scim, &fields);
     // Microsoft doesn't provision someone who's turned off, but if a client
@@ -1597,6 +1625,22 @@ mod tests {
         assert_eq!(user_schemas(&a), vec![json!(USER_SCHEMA), json!(ENTERPRISE_USER_SCHEMA)]);
         let fields = user_fields(attrs(json!({ "userName": "ana@contoso.test", "€€x": "kept" }))).unwrap();
         assert_eq!(fields.attributes.get("€€x"), Some(&json!("kept")));
+    }
+
+    #[test]
+    fn the_invitations_name_is_the_display_name_then_the_formatted_name_then_the_parts() {
+        let both = attrs(json!({ "displayName": "Ana Ruiz", "name": { "formatted": "Ana M. Ruiz" } }));
+        assert_eq!(directory_name(&both).as_deref(), Some("Ana Ruiz"));
+        let formatted = attrs(json!({ "name": { "formatted": "Ana M. Ruiz", "givenName": "Ana" } }));
+        assert_eq!(directory_name(&formatted).as_deref(), Some("Ana M. Ruiz"));
+        let parts = attrs(json!({ "name": { "givenName": "Ana", "familyName": "Ruiz" } }));
+        assert_eq!(directory_name(&parts).as_deref(), Some("Ana Ruiz"));
+        let given = attrs(json!({ "name": { "givenName": "Ana" } }));
+        assert_eq!(directory_name(&given).as_deref(), Some("Ana"));
+        assert_eq!(directory_name(&attrs(json!({ "userName": "ana@contoso.test" }))), None);
+        // Not a name an account may have: left out, never refused.
+        assert_eq!(directory_name(&attrs(json!({ "displayName": "a".repeat(51) }))), None);
+        assert_eq!(directory_name(&attrs(json!({ "displayName": "Ana\nRuiz" }))), None);
     }
 
     #[test]

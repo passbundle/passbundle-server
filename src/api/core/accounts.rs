@@ -131,6 +131,13 @@ pub struct RegisterData {
     accept_emergency_access_invite_token: Option<String>,
     #[serde(alias = "token")]
     org_invite_token: Option<String>,
+
+    /// Keykeeper: the name the person kept or typed on the sign-up page from
+    /// an invitation or the install command, over the one the token or the
+    /// invitation gave. See DESIGN.md, "Joining without typing or clicking
+    /// (D60)".
+    #[serde(default)]
+    keykeeper_name: Option<String>,
 }
 
 impl RegisterData {
@@ -348,6 +355,12 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         }
     };
 
+    // Keykeeper: the name from the sign-up page wins, trimmed; a blank one
+    // leaves what the token or the invitation gave.
+    if let Some(kept) = super::keykeeper_invite_names::checked(data.keykeeper_name.as_deref())? {
+        name = Some(kept);
+    }
+
     // Check if the length of the username exceeds 50 characters (Same is Upstream Bitwarden)
     // This also prevents issues with very long usernames causing to large JWT's. See #2419
     if let Some(ref name) = name
@@ -378,6 +391,16 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
                 }
             } else if Invitation::take(&email, &conn).await {
                 accept_invitations_for_them(&user.uuid, &conn).await?;
+                user
+            } else if email_verified
+                && data.email_verification_token.is_some()
+                && !Membership::find_invited_by_user(&user.uuid, &conn).await.is_empty()
+            {
+                // Keykeeper: an invited address whose token proves it (the
+                // install command's code, or a verification link) makes its
+                // account as the invitation's own link would, on a server
+                // closed to new accounts too (DESIGN.md, "Joining without
+                // typing or clicking (D60)").
                 user
             } else if CONFIG.is_signup_allowed(&email)
                 || (CONFIG.emergency_access_allowed()

@@ -2325,6 +2325,7 @@ where
     reg!("email/keykeeper_event_stream_paused", ".html");
     reg!("email/keykeeper_plan_reminder", ".html");
     reg!("email/keykeeper_sso_linked", ".html");
+    reg!("email/keykeeper_address_code", ".html");
     reg!("email/keykeeper_new_device_code", ".html");
     reg!("email/keykeeper_new_device_denied", ".html");
     reg!("email/keykeeper_new_device_waiting", ".html");

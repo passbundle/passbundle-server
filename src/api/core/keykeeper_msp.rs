@@ -691,6 +691,10 @@ struct CreateClientData {
     /// owner. Needed where plans are enforced (DESIGN.md, "Every client names
     /// one of its own people as an owner").
     owner: Option<String>,
+    /// Keykeeper: that person's name, which the invitation's link and
+    /// sign-up page fill in (DESIGN.md, "Joining without typing or clicking
+    /// (D60)").
+    owner_name: Option<String>,
 }
 
 /// The sentences for naming a client's own owner.
@@ -734,9 +738,18 @@ async fn client_owner_email(
 /// so an owner confirms them by hand on its Members page, after comparing
 /// fingerprint phrases. Emailed where the server sends email; where it
 /// doesn't, an account that's there joins at once, as upstream has it.
-async fn invite_client_owner(org: &Organization, email: &str, headers: &Headers, conn: &DbConn) -> EmptyResult {
+async fn invite_client_owner(
+    org: &Organization,
+    email: &str,
+    name: Option<&str>,
+    headers: &Headers,
+    conn: &DbConn,
+) -> EmptyResult {
     let mut status = MembershipStatus::Invited as i32;
-    let user = if let Some(user) = User::find_by_mail(email, conn).await {
+    let user = if let Some(mut user) = User::find_by_mail(email, conn).await {
+        // Keykeeper: an invited address nobody has made the account for yet
+        // takes the name; an account someone made keeps theirs (D60).
+        super::keykeeper_invite_names::name_unclaimed(&mut user, name, conn).await?;
         if !CONFIG.mail_enabled() {
             if user.password_hash.is_empty() {
                 Invitation::new(email).save(conn).await?;
@@ -758,7 +771,7 @@ async fn invite_client_owner(org: &Organization, email: &str, headers: &Headers,
         if !CONFIG.mail_enabled() {
             Invitation::new(email).save(conn).await?;
         }
-        let mut user = User::new(email, None);
+        let mut user = User::new(email, name.map(str::to_owned));
         user.save(conn).await?;
         user
     };
@@ -833,6 +846,7 @@ async fn create_client(msp_id: MspId, headers: Headers, data: Json<CreateClientD
     // plans are enforced (DESIGN.md, "Every client names one of its own
     // people as an owner").
     let client_owner = client_owner_email(&msp_id, data.owner.as_deref(), CONFIG.plans_enforced(), &conn).await?;
+    let client_owner_name = super::keykeeper_invite_names::checked(data.owner_name.as_deref())?;
     // The staff it reaches may come under two-step login for admins there.
     let staff_ids = MspStaff::find_by_msp(&msp_id, &conn).await.into_iter().map(|s| s.user_uuid);
     let watch = keykeeper_two_step::Watch::users(staff_ids, &conn).await?;
@@ -891,7 +905,7 @@ async fn create_client(msp_id: MspId, headers: Headers, data: Json<CreateClientD
 
     // Keykeeper: the client's own owner, invited once its staff are in.
     if let Some(email) = &client_owner {
-        invite_client_owner(&org, email, &headers, &conn).await?;
+        invite_client_owner(&org, email, client_owner_name.as_deref(), &headers, &conn).await?;
     }
 
     Audit::by("client_created", &headers)

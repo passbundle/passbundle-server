@@ -52,7 +52,7 @@ pub fn routes() -> Vec<Route> {
     ]
 }
 
-const INVALID_TOKEN: &str = "This install link isn't valid anymore. Ask your IT team for a new one.";
+pub(super) const INVALID_TOKEN: &str = "This install link isn't valid anymore. Ask your IT team for a new one.";
 
 /// One of this MSP's clients, or "not found".
 async fn msp_client(msp_id: &MspId, org_id: &OrganizationId, conn: &DbConn) -> Result<MspClient, crate::error::Error> {
@@ -422,12 +422,12 @@ async fn set_org_enrollment_domains(
 
 /// What an install command joins: one of an MSP's clients, or a company's own
 /// organization.
-struct Target {
-    org_uuid: OrganizationId,
-    msp_uuid: Option<MspId>,
+pub(super) struct Target {
+    pub(super) org_uuid: OrganizationId,
+    pub(super) msp_uuid: Option<MspId>,
 }
 
-async fn target_by_token(token: &str, conn: &DbConn) -> Option<Target> {
+pub(super) async fn target_by_token(token: &str, conn: &DbConn) -> Option<Target> {
     if let Some(client) = MspClient::find_by_enrollment_token(token, conn).await {
         return Some(Target {
             org_uuid: client.org_uuid,

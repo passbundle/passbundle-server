@@ -132,6 +132,9 @@ pub async fn initialize_keys() -> Result<(), Error> {
     crate::api::core::keykeeper_sso::secret::init(secret.as_slice());
     crate::db::models::init_reporter_key(secret.as_slice());
     crate::db::models::init_install_token_key(secret.as_slice());
+    // Keykeeper: the key the install command's address codes are made with
+    // (DESIGN.md, "Joining without typing or clicking (D60)").
+    crate::api::core::keykeeper_address_codes::init_key(secret.as_slice());
     // Keykeeper: push to phones' VAPID key, made on the first start and kept
     // beside the RSA key (DESIGN.md, "Push to phones").
     crate::keykeeper_push::init_vapid(&operator).await?;
