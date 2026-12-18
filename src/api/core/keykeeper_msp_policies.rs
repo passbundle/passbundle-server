@@ -343,6 +343,14 @@ fn business_policies() -> Vec<(Kind, Value)> {
         // personal account. MSP staff are exempt (see
         // exempt_from_member_policies), so they still reach every client.
         (Kind::Policy(OrgPolicyType::SingleOrg), Value::Null),
+        // Remove individual vault (upstream's personal ownership, now
+        // "Enforce organization data ownership"): no personal items in a
+        // work account. Members' work logins go in the organization, each
+        // member's in a folder of their own (keykeeper_own_folders), so they
+        // stay when someone leaves; personal passwords go in a personal
+        // account the person owns. Owners, admins, and MSP staff are exempt
+        // (exempt_from_member_policies). DESIGN.md, "Work and personal" (D57.1).
+        (Kind::Policy(OrgPolicyType::PersonalOwnership), Value::Null),
         // A strong master password: at least 12 characters and a strength
         // score of 3 out of 4. Existing passwords aren't forced to change.
         (
@@ -1437,12 +1445,14 @@ mod tests {
             (OrgPolicyType::MaximumVaultTimeout, r#"{"type":"onSystemLock","minutes":null,"action":"lock"}"#),
         ];
         // Every upstream policy in the preset is one the migrations gave, with
-        // the same options. Two-step login for admins came after them, with
-        // no MSPs to migrate, so it's the one thing they don't have.
+        // the same options, but Remove individual vault (D57.1). Two-step
+        // login for admins came after them, with no MSPs to migrate, so it's
+        // the one thing they don't have.
         let preset = business_policies();
         let policies: Vec<_> = preset
             .iter()
             .filter_map(|(t, data)| match t {
+                Kind::Policy(OrgPolicyType::PersonalOwnership) => None,
                 Kind::Policy(t) => Some((*t, data)),
                 Kind::AdminTwoStep
                 | Kind::PasswordChangeOff
@@ -1457,9 +1467,27 @@ mod tests {
             assert_eq!(effect(true, &data.to_string()), effect(true, mdata));
         }
         assert_eq!(preset.iter().filter(|(t, _)| *t == Kind::AdminTwoStep).count(), 1);
-        // Members' own passwords came after them too.
+        // Members' own passwords came after them too, and so did Remove
+        // individual vault, with no MSPs to migrate (pre-launch).
         assert_eq!(preset.iter().filter(|(t, _)| *t == Kind::MemberHealth).count(), 1);
-        assert_eq!(preset.len(), migrated.len() + 2);
+        assert_eq!(preset.iter().filter(|(t, _)| *t == Kind::Policy(OrgPolicyType::PersonalOwnership)).count(), 1);
+        assert_eq!(preset.len(), migrated.len() + 3);
+    }
+
+    #[test]
+    fn the_business_preset_keeps_personal_items_out_of_work_accounts() {
+        // D57.1: on, with no options, so every new MSP's defaults, every
+        // client added with them, and every company's own business
+        // organization have it. Owners, admins, and MSP staff are exempt
+        // (exempt_from_member_policies).
+        let preset = business_policies();
+        let (_, data) = preset
+            .iter()
+            .find(|(t, _)| *t == Kind::Policy(OrgPolicyType::PersonalOwnership))
+            .expect("Remove individual vault in the Business preset");
+        assert_eq!(*data, Value::Null);
+        assert_eq!(effect(true, &data.to_string()), Some(json!({})));
+        assert!(offered().contains(&Kind::Policy(OrgPolicyType::PersonalOwnership)));
     }
 
     #[test]
