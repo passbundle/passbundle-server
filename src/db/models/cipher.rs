@@ -402,6 +402,18 @@ impl Cipher {
                 "delete": grid.delete,
                 "restore": grid.delete,
             });
+            // Keykeeper: when an import sorted it, to the person it was sorted
+            // for alone, so their apps offer moving it to their other account
+            // for 7 days (DESIGN.md, "Work and personal", "Fixing a sort").
+            let sorted_at = if let Some(cipher_sync_data) = cipher_sync_data {
+                cipher_sync_data.sorted.get(&self.uuid).copied()
+            } else {
+                super::SortedItem::find(&self.uuid, conn)
+                    .await
+                    .filter(|s| s.user_uuid == *user_uuid)
+                    .map(|s| s.sorted_at)
+            };
+            json_object["keykeeperSortedAt"] = sorted_at.map_or(Value::Null, |d| Value::String(format_date(&d)));
         }
 
         let key = match self.atype {

@@ -1244,7 +1244,7 @@ pub fn backoff(attempts: i32) -> TimeDelta {
 
 /// What kind of thing an event is about, its name in words, and how much a
 /// security team should care, by upstream's event type codes. Codes 1190 to
-/// 1193, 1590, 1591, 1680 to 1684, 1688, 1689, and 1690 to 1698 are ours.
+/// 1194, 1590, 1591, 1680 to 1684, 1688, 1689, and 1690 to 1698 are ours.
 pub fn describe(code: i32) -> (&'static str, &'static str, &'static str) {
     let (name, severity) = match code {
         1000 => ("Logged in", "low"),
@@ -1301,6 +1301,8 @@ pub fn describe(code: i32) -> (&'static str, &'static str, &'static str) {
         // and the people who use it need the new one.
         1192 => ("Changed an item's password on its website", "medium"),
         1193 => ("Put back an item's earlier password after a password change", "medium"),
+        // Medium, as a delete for good: the item left the organization.
+        1194 => ("Moved an item to its person's personal account", "medium"),
         1300 => ("Created a shared folder", "low"),
         1301 => ("Edited a shared folder", "low"),
         1302 => ("Deleted a shared folder", "medium"),
@@ -1862,6 +1864,12 @@ mod tests {
             assert_eq!((c, s), (code, "high"), "{action}");
             assert_eq!(priority(c, s), KEPT, "{action}");
         }
+    }
+
+    #[test]
+    fn moving_a_sorted_item_out_of_work_is_medium_and_never_merged() {
+        assert_eq!(describe(1194), ("item", "Moved an item to its person's personal account", "medium"));
+        assert!(!merges(1194));
     }
 
     #[test]

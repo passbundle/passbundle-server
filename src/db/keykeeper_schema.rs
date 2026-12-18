@@ -975,3 +975,20 @@ table! {
         server_sent_email -> Nullable<Bool>,
     }
 }
+
+// Keykeeper: an organization's work sites and the logins an import sorted
+// (DESIGN.md, "Work and personal").
+table! {
+    keykeeper_work_sites (org_uuid) {
+        org_uuid -> Text,
+        sites -> Text,
+    }
+}
+
+table! {
+    keykeeper_sorted_items (cipher_uuid) {
+        cipher_uuid -> Text,
+        user_uuid -> Text,
+        sorted_at -> Timestamp,
+    }
+}

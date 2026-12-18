@@ -48,6 +48,8 @@ mod keykeeper_stale_memberships;
 mod keykeeper_stale_saves;
 mod keykeeper_two_step;
 mod keykeeper_user_settings;
+// Keykeeper: work and personal accounts (DESIGN.md, "Work and personal").
+mod keykeeper_work_and_personal;
 mod org_policy;
 mod organization;
 mod send;
@@ -131,6 +133,7 @@ pub use self::keykeeper_plans::{
     Billed, FreeWhy, Plan, PlanName, PlanNow, PlanOwner, PlanState, PlanWrite, SetBy, Standing, Terms, may_manage_plan,
     not_enforced_json, people_a_plan_reaches, plan_at, put_on_organization, shared_items_closed_to,
 };
+pub use self::keykeeper_work_and_personal::{SORT_WINDOW_DAYS, SortedItem, WorkSites, work_sites};
 // Keykeeper: no save puts back an older copy's key, password, or stamp
 // (`src/db/models/keykeeper_stale_saves.rs`).
 #[cfg(test)]

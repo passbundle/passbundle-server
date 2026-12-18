@@ -43,6 +43,10 @@ table! {
         // Keykeeper: the folder's icon and color, encrypted with the
         // organization's key (DESIGN.md, "Folder icons").
         keykeeper_look -> Nullable<Text>,
+        // Keykeeper: a member's own folder, the membership it was made for
+        // and their email (DESIGN.md, "Work and personal").
+        keykeeper_own_member -> Nullable<Text>,
+        keykeeper_own_email -> Nullable<Text>,
     }
 }
 

@@ -464,6 +464,10 @@ impl Membership {
         // and those verified for single sign-on), for the desktop app's
         // import from browsers (EnrollmentDomains::for_members).
         let email_domains = super::EnrollmentDomains::for_members(&self.org_uuid, conn).await;
+        // Keykeeper: the work sites its owners and admins listed, for the
+        // classifier on the member's devices (DESIGN.md, "Work and
+        // personal", "Work sites").
+        let work_sites = super::WorkSites::for_org(&self.org_uuid, conn).await;
         // Keykeeper: whether this membership came from an MSP, which is what
         // exempt_from_member_policies goes by. Off when it can't be read, so
         // the apps keep applying the organization's member policies.
@@ -544,6 +548,11 @@ impl Membership {
             // when it offers to import passwords (DESIGN.md, "Which browser
             // profiles"). Upstream's apps ignore it.
             "keykeeperEmailDomains": email_domains,
+            // Keykeeper: the organization's work sites: a login for one
+            // counts as work, whatever its username (DESIGN.md, "Work and
+            // personal"). Only the classifier on the member's own devices
+            // reads them. Upstream's apps ignore it.
+            "keykeeperWorkSites": work_sites,
             // Keykeeper: this membership came from an MSP, so the apps leave
             // it out of the organization's policies exactly where the server
             // does: its member policies (exempt_from_member_policies) and
