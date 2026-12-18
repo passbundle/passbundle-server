@@ -20,6 +20,7 @@ mod keykeeper_joining;
 mod keykeeper_member_health;
 mod keykeeper_msp;
 mod keykeeper_msp_activity;
+mod keykeeper_msp_billing;
 mod keykeeper_msp_link;
 mod keykeeper_msp_own_company;
 mod keykeeper_msp_policies;
@@ -117,6 +118,7 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut keykeeper_folder_looks::routes());
     routes.append(&mut keykeeper_msp::routes());
     routes.append(&mut keykeeper_msp_activity::routes());
+    routes.append(&mut keykeeper_msp_billing::routes());
     routes.append(&mut keykeeper_msp_link::routes());
     routes.append(&mut keykeeper_msp_own_company::routes());
     routes.append(&mut keykeeper_msp_policies::routes());

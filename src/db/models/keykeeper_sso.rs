@@ -370,6 +370,19 @@ impl SsoLink {
         .await
     }
 
+    /// Whether any organization's single sign-on linked this account. Sign-up
+    /// refuses one that is, so a database error counts as linked.
+    pub async fn linked_anywhere(user_uuid: &UserId, conn: &DbConn) -> bool {
+        conn.run(move |conn| {
+            let links = keykeeper_sso_links::table
+                .filter(keykeeper_sso_links::user_uuid.eq(user_uuid))
+                .count()
+                .first::<i64>(conn);
+            !matches!(links, Ok(0))
+        })
+        .await
+    }
+
     pub async fn find_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
             keykeeper_sso_links::table

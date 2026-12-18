@@ -6,7 +6,7 @@
 // organization, so a month stays readable after a client leaves, is renamed,
 // or is deleted. See DESIGN.md, "Seats by client", in the meta repo.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use diesel::prelude::*;
 
@@ -98,23 +98,34 @@ pub async fn all_msps(conn: &DbConn) -> ApiResult<Vec<MspId>> {
     conn.run(move |conn| msps::table.select(msps::uuid).load::<MspId>(conn).map_res("Error loading MSPs")).await
 }
 
-/// An MSP's clients now that its pool covers, with their names, by name: not
-/// those that joined with a code, which keep their own plan until the owner
-/// decides who pays (DESIGN.md, "Plans and billing", decision 14).
-pub async fn clients_now(msp_uuid: &MspId, conn: &DbConn) -> ApiResult<Vec<(OrganizationId, String)>> {
+/// An MSP's clients now, with their names, by name, and whether each pays
+/// directly (DESIGN.md, "Who pays for a client"): the pool's reading counts
+/// such a client at 0, so a day it paid for itself is never the pool's, and
+/// still reads it, so a day the MSP has only such clients is a day with a
+/// reading rather than one taken from the days either side.
+pub async fn clients_now(msp_uuid: &MspId, conn: &DbConn) -> ApiResult<Vec<(OrganizationId, String, bool)>> {
     conn.run(move |conn| {
-        let ids = msp_clients::table
+        let paying: HashMap<OrganizationId, bool> = msp_clients::table
             .filter(msp_clients::msp_uuid.eq(msp_uuid))
-            .filter(msp_clients::joined_with_code.eq(false))
-            .select(msp_clients::org_uuid)
-            .load::<OrganizationId>(conn)
-            .map_res("Error loading an MSP's clients")?;
-        organizations::table
+            .select((msp_clients::org_uuid, msp_clients::client_pays))
+            .load::<(OrganizationId, bool)>(conn)
+            .map_res("Error loading an MSP's clients")?
+            .into_iter()
+            .collect();
+        let ids: Vec<OrganizationId> = paying.keys().cloned().collect();
+        let named = organizations::table
             .filter(organizations::uuid.eq_any(ids))
             .select((organizations::uuid, organizations::name))
             .order(organizations::name.asc())
             .load::<(OrganizationId, String)>(conn)
-            .map_res("Error loading an MSP's clients")
+            .map_res("Error loading an MSP's clients")?;
+        Ok(named
+            .into_iter()
+            .map(|(id, name)| {
+                let pays = paying.get(&id).copied().unwrap_or(false);
+                (id, name, pays)
+            })
+            .collect())
     })
     .await
 }
