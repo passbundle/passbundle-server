@@ -239,7 +239,7 @@ mod tests {
                 row("gone", Some("ana"), at(5, 9)),
                 // Two people at the same time: always the same answer.
                 row("wifi", Some("cy"), at(3, 9)),
-                (None, Some("ana"), Some(at(9, 9))),
+                (None, Some("ana".to_owned()), Some(at(9, 9))),
                 (Some("bank".to_owned()), Some("dee".to_owned()), None),
             ],
             &in_org,
