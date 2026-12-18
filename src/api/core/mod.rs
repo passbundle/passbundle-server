@@ -14,6 +14,7 @@ pub mod keykeeper_device_approval;
 mod keykeeper_enrollment;
 mod keykeeper_event_streaming;
 mod keykeeper_everyone;
+mod keykeeper_extension_inventory;
 mod keykeeper_family_link;
 mod keykeeper_folder_looks;
 mod keykeeper_joining;
@@ -110,6 +111,7 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut keykeeper_cipher_history::routes());
     routes.append(&mut keykeeper_joining::routes());
     routes.append(&mut keykeeper_member_health::routes());
+    routes.append(&mut keykeeper_extension_inventory::routes());
     routes.append(&mut keykeeper_event_streaming::routes());
     routes.append(&mut keykeeper_folder_looks::routes());
     routes.append(&mut keykeeper_msp::routes());
