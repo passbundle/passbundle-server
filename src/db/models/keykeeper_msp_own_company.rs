@@ -34,7 +34,7 @@ type Query<T> = Result<T, diesel::result::Error>;
 
 /// The client marked now, while it's a client the MSP's pool covers. Every
 /// caller goes through this, so a mark never counts for a client of another
-/// MSP or for one that joined with a code and pays for itself.
+/// MSP or for one that pays directly.
 fn marked(conn: &mut DbConnInner, msp: &MspId) -> Query<Option<OrganizationId>> {
     msp_own_company::table
         .inner_join(
@@ -43,7 +43,7 @@ fn marked(conn: &mut DbConnInner, msp: &MspId) -> Query<Option<OrganizationId>> 
                 .and(msp_clients::msp_uuid.eq(msp_own_company::msp_uuid))),
         )
         .filter(msp_own_company::msp_uuid.eq(msp))
-        .filter(msp_clients::joined_with_code.eq(false))
+        .filter(msp_clients::client_pays.eq(false))
         .select(msp_own_company::org_uuid)
         .first::<OrganizationId>(conn)
         .optional()
@@ -140,6 +140,7 @@ mod tests {
             enrollment_token_hash: None,
             client_seal: None,
             joined_with_code: false,
+            client_pays: false,
         }
         .insert(conn)
         .await
