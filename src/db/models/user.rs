@@ -114,8 +114,14 @@ pub struct UserStampException {
 
 /// Local methods
 impl User {
-    pub const CLIENT_KDF_TYPE_DEFAULT: i32 = UserKdfType::Pbkdf2 as i32;
-    pub const CLIENT_KDF_ITER_DEFAULT: i32 = 600_000;
+    /// Keykeeper: an account's KDF settings until its first master password sets its own (someone invited, or
+    /// joined with single sign-on), which is also what that first password is made with: a new account's,
+    /// Argon2id at 64 MiB, 6 passes, 4 lanes, so such an email answers the prelogin as a new account does
+    /// (DESIGN.md, "Password KDFs"). Upstream's are PBKDF2 at 600,000.
+    pub const CLIENT_KDF_TYPE_DEFAULT: i32 = UserKdfType::Argon2id as i32;
+    pub const CLIENT_KDF_ITER_DEFAULT: i32 = 6;
+    pub const CLIENT_KDF_MEMORY_DEFAULT: Option<i32> = Some(64);
+    pub const CLIENT_KDF_PARALLELISM_DEFAULT: Option<i32> = Some(4);
 
     pub fn new(email: &str, name: Option<String>) -> Self {
         let now = Utc::now().naive_utc();
@@ -154,8 +160,8 @@ impl User {
 
             client_kdf_type: Self::CLIENT_KDF_TYPE_DEFAULT,
             client_kdf_iter: Self::CLIENT_KDF_ITER_DEFAULT,
-            client_kdf_memory: None,
-            client_kdf_parallelism: None,
+            client_kdf_memory: Self::CLIENT_KDF_MEMORY_DEFAULT,
+            client_kdf_parallelism: Self::CLIENT_KDF_PARALLELISM_DEFAULT,
 
             api_key: None,
 
@@ -165,6 +171,18 @@ impl User {
 
             key_id: None,
         }
+    }
+
+    /// Keykeeper: the same account with the settings one made before new accounts defaulted to Argon2id has
+    /// (PBKDF2 at 600,000), for tests of what such an account keeps.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_pbkdf2(mut self) -> Self {
+        self.client_kdf_type = UserKdfType::Pbkdf2 as i32;
+        self.client_kdf_iter = 600_000;
+        self.client_kdf_memory = None;
+        self.client_kdf_parallelism = None;
+        self
     }
 
     pub fn check_valid_password(&self, password: &str) -> bool {
@@ -381,6 +399,12 @@ impl User {
         // set. With it off this adds `keykeeperPlan` and changes nothing
         // (DESIGN.md, "Plans and billing").
         super::put_in_profile(&mut profile, &self.uuid, conn).await;
+        // Keykeeper: whether they ask again before a passkey sign-in,
+        // `{"mode", "encryptedSites"}`, their chosen sites encrypted with
+        // their account's key (keykeeper_passkey_ask_again). Upstream's apps
+        // ignore it.
+        profile["keykeeperPasskeyAskAgain"] =
+            crate::api::core::keykeeper_passkey_ask_again::own_setting(&self.uuid, conn).await.to_json();
         profile
     }
 
