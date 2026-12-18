@@ -81,6 +81,9 @@ mod tests {
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
+        // A hybrid key in the form the server takes, which organization keys
+        // are wrapped to (keykeeper_hybrid).
+        user.keykeeper_kem_public_key = Some(crate::keykeeper_hybrid::stand_in::public_key(name));
         user.save(conn).await.unwrap();
         user
     }
@@ -150,9 +153,9 @@ mod tests {
     /// The owner's app confirms them, with the upstream route's own code.
     async fn confirm(owner: &User, org: &Organization, member: &Membership, conn: &DbConn) {
         let nt: crate::api::Notify<'_> = (&*WS_USERS).into();
-        confirm_invite_impl(&org.uuid, &member.uuid, "2.org-key|ct|mac", &headers(owner, org, conn).await, conn, &nt)
-            .await
-            .unwrap();
+        let recipient = User::find_by_uuid(&member.user_uuid, conn).await.unwrap().keykeeper_kem_public_key.unwrap();
+        let key = crate::keykeeper_hybrid::stand_in::wrap(&recipient);
+        confirm_invite_impl(&org.uuid, &member.uuid, &key, &headers(owner, org, conn).await, conn, &nt).await.unwrap();
         let confirmed = Membership::find_by_uuid(&member.uuid, conn).await.unwrap();
         assert_eq!(confirmed.status, MembershipStatus::Confirmed as i32);
     }

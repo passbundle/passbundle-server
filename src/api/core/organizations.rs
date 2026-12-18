@@ -115,6 +115,11 @@ struct OrgData {
     keys: Option<OrgKeyData>,
     #[allow(dead_code)]
     plan_type: NumberOrString, // Ignored, always use the same plan
+    /// Keykeeper: the new organization's id and its hybrid key pair
+    /// (keykeeper_orgs::NewOrganization).
+    keykeeper_id: Option<String>,
+    keykeeper_kem_public_key: Option<String>,
+    keykeeper_kem_private_key: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -276,8 +281,17 @@ async fn create_organization(headers: Headers, data: Json<OrgData>, conn: DbConn
     } else {
         (None, None)
     };
+    // Keykeeper: its id and hybrid key pair, and the owner's quantum-safe
+    // wrap of its key, checked before anything is written.
+    let new = super::keykeeper_orgs::NewOrganization::checked(
+        data.keykeeper_id.as_deref(),
+        data.keykeeper_kem_public_key.as_deref(),
+        data.keykeeper_kem_private_key.as_deref(),
+        &data.key,
+        &headers.user,
+    )?;
 
-    let org = Organization::new(data.name, &data.billing_email, private_key, public_key);
+    let org = new.organization(data.name, &data.billing_email, private_key, public_key);
     let mut member = Membership::new(headers.user.uuid, org.uuid.clone(), None);
     let collection = Collection::new(org.uuid.clone(), data.collection_name, None);
 
@@ -286,7 +300,8 @@ async fn create_organization(headers: Headers, data: Json<OrgData>, conn: DbConn
     member.atype = MembershipType::Owner as i32;
     member.status = MembershipStatus::Confirmed as i32;
 
-    org.save(&conn).await?;
+    // Keykeeper: only if no organization has its id.
+    org.insert_new(&conn).await?;
     member.save(&conn).await?;
     collection.save(&conn).await?;
     // Keykeeper: its trial starts now, where plans are enforced (DESIGN.md,
@@ -1876,6 +1891,18 @@ async fn confirm_invite_marked(
     // Keykeeper: a role the server accepted for its person waits for them to
     // accept it, where two-step login for admins covers it (keykeeper_two_step.rs).
     super::keykeeper_two_step::require_accepted_to_confirm(&member_to_confirm, conn).await?;
+    // Keykeeper: the organization's key only as a quantum-safe wrap for this
+    // person's current hybrid key, never one wrapped with RSA (DESIGN.md,
+    // "Quantum-safe encryption"; keykeeper_hybrid).
+    let recipient =
+        User::find_by_uuid(&member_to_confirm.user_uuid, conn).await.and_then(|user| user.keykeeper_kem_public_key);
+    if let Err(why) = crate::keykeeper_hybrid::wrap(
+        key,
+        crate::keykeeper_hybrid::Purpose::OrganizationKey,
+        recipient.as_deref().unwrap_or_default(),
+    ) {
+        err!(why)
+    }
 
     member_to_confirm.status = MembershipStatus::Confirmed as i32;
     member_to_confirm.akey = key.to_owned();
@@ -2357,7 +2384,10 @@ async fn bulk_public_keys(
                         "object": "organizationUserPublicKeyResponseModel",
                         "id": member_id,
                         "userId": user.uuid,
-                        "key": user.public_key
+                        "key": user.public_key,
+                        // Keykeeper: the hybrid key confirming them wraps the
+                        // organization's key to (keykeeper_hybrid).
+                        "keykeeperKemPublicKey": user.keykeeper_kem_public_key
                     }
                 )),
                 None => debug!("User doesn't exist"),
@@ -3804,10 +3834,23 @@ async fn get_organization_public_key(org_id: OrganizationId, headers: OrgMemberH
         err!("Organization not found")
     };
 
-    Ok(Json(json!({
+    Ok(Json(organization_keys_json(&org, &headers.membership)))
+}
+
+/// Keykeeper: an organization's public keys, with its hybrid key pair
+/// (keykeeper_hybrid): the public key for every member, and its private form,
+/// under the organization's key, only for its owners and admins, as its RSA
+/// private key is (keykeeper_seals, `get_org_private_key`). The private form
+/// opens what's wrapped to the organization (account recovery keys), so a
+/// member who holds the organization's key never gets it.
+fn organization_keys_json(org: &Organization, caller: &Membership) -> Value {
+    let manages = caller.atype == MembershipType::Owner as i32 || caller.atype == MembershipType::Admin as i32;
+    json!({
         "object": "organizationPublicKey",
         "publicKey": org.public_key,
-    })))
+        "keykeeperKemPublicKey": org.keykeeper_kem_public_key,
+        "keykeeperKemPrivateKey": org.keykeeper_kem_private_key.as_ref().filter(|_| manages),
+    })
 }
 
 // Obsolete - Renamed to public-key (2023.8), left for backwards compatibility with older clients
@@ -4469,5 +4512,191 @@ mod keykeeper_tests {
         let both: HashSet<CollectionId> =
             sync.cipher_collections.get(&in_both).into_iter().flatten().cloned().collect();
         assert_eq!(both, HashSet::from([reached, hidden]));
+    }
+
+    // Keykeeper: organization keys shared quantum-safe (keykeeper_hybrid;
+    // DESIGN.md, "Quantum-safe encryption").
+
+    fn nt() -> Notify<'static> {
+        (&*crate::api::WS_USERS).into()
+    }
+
+    /// Someone with a hybrid key, as every account has from its sign-up.
+    async fn person_with_key(name: &str, conn: &DbConn) -> User {
+        let mut user = User::new(&format!("{name}@example.test"), None);
+        user.keykeeper_kem_public_key = Some(crate::keykeeper_hybrid::stand_in::public_key(name));
+        user.save(conn).await.unwrap();
+        user
+    }
+
+    /// Someone with a hybrid key, waiting in an organization to be confirmed.
+    async fn waiting(name: &str, org: &Organization, conn: &DbConn) -> (User, Membership) {
+        waiting_as(person_with_key(name, conn).await, org, conn).await
+    }
+
+    async fn waiting_as(user: User, org: &Organization, conn: &DbConn) -> (User, Membership) {
+        let mut member = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
+        member.status = MembershipStatus::Accepted as i32;
+        member.save(conn).await.unwrap();
+        (user, member)
+    }
+
+    /// A confirm takes only a quantum-safe wrap of the organization's key for
+    /// the person's current hybrid key: never an RSA wrap (types 3 to 6),
+    /// anything else, or a wrap for another key; until then they wait. Bulk
+    /// confirm says why for each.
+    #[rocket::async_test]
+    async fn confirming_takes_only_a_quantum_safe_wrap_for_their_key() {
+        use crate::keykeeper_hybrid::{NOT_A_WRAP, OTHER_PURPOSE, OTHER_RECIPIENT, RSA_WRAP, stand_in};
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let olivia = person("olivia", &conn).await;
+        join(&olivia, &org, MembershipType::Owner, &conn).await;
+        let (bo, member) = waiting("bo", &org, &conn).await;
+        let owners = headers(&olivia, &org, MembershipType::Owner, &conn).await;
+        let bos_key = bo.keykeeper_kem_public_key.clone().unwrap();
+        let mut other_purpose = data_encoding::BASE64.decode(stand_in::wrap(&bos_key)[4..].as_bytes()).unwrap();
+        other_purpose[7] = 2;
+        let refusals = [
+            ("3.AAAA".to_owned(), RSA_WRAP),
+            ("4.AAAA".to_owned(), RSA_WRAP),
+            ("5.AAAA|AAAA".to_owned(), RSA_WRAP),
+            ("6.AAAA|AAAA".to_owned(), RSA_WRAP),
+            ("2.AAAA|AAAA|AAAA".to_owned(), NOT_A_WRAP),
+            ("pq1.AAAA".to_owned(), NOT_A_WRAP),
+            (format!("pq1.{}", data_encoding::BASE64.encode(&other_purpose)), OTHER_PURPOSE),
+            (stand_in::wrap(&stand_in::public_key("someone-else")), OTHER_RECIPIENT),
+        ];
+        for (key, why) in &refusals {
+            let refused = confirm_invite_impl(&org.uuid, &member.uuid, key, &owners, &conn, &nt()).await;
+            assert_eq!(refused.map_err(|e| e.message().to_owned()), Err((*why).to_owned()), "{key}");
+            let still = Membership::find_by_uuid(&member.uuid, &conn).await.unwrap();
+            assert_eq!((still.status, still.akey.as_str()), (MembershipStatus::Accepted as i32, ""));
+        }
+
+        let keys: Vec<Value> = refusals.iter().map(|(key, _)| json!({"id": member.uuid, "key": key})).collect();
+        let data: BulkConfirmData = serde_json::from_value(json!({ "keys": keys })).unwrap();
+        let answered =
+            bulk_confirm_invite(org.uuid.clone(), Json(data), owners, pool.get().await.unwrap(), nt()).await.unwrap();
+        let answered = answered.into_inner();
+        let errors: Vec<&Value> = answered["data"].as_array().unwrap().iter().map(|d| &d["error"]).collect();
+        let whys: Vec<Value> = refusals.iter().map(|(_, why)| json!(why)).collect();
+        assert_eq!(errors, whys.iter().collect::<Vec<&Value>>());
+
+        let key = stand_in::wrap(&bos_key);
+        let owners = headers(&olivia, &org, MembershipType::Owner, &conn).await;
+        confirm_invite_impl(&org.uuid, &member.uuid, &key, &owners, &conn, &nt()).await.unwrap();
+        let confirmed = Membership::find_by_uuid(&member.uuid, &conn).await.unwrap();
+        assert_eq!((confirmed.status, confirmed.akey), (MembershipStatus::Confirmed as i32, key));
+
+        // Someone with no hybrid key can't be confirmed.
+        let (_, keyless) = waiting_as(person("cy", &conn).await, &org, &conn).await;
+        let wrap = stand_in::wrap(&stand_in::public_key("cy"));
+        let refused = confirm_invite_impl(&org.uuid, &keyless.uuid, &wrap, &owners, &conn, &nt()).await;
+        assert_eq!(refused.map_err(|e| e.message().to_owned()), Err(OTHER_RECIPIENT.to_owned()));
+    }
+
+    /// The bulk confirm's keys, and an organization's keys, serve the hybrid
+    /// public keys; the organization's hybrid private form only to its owners
+    /// and admins.
+    #[rocket::async_test]
+    async fn the_hybrid_keys_served() {
+        use crate::keykeeper_hybrid::stand_in;
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let mut org =
+            Organization::new("Contoso".to_owned(), "billing@example.test", None, Some("org-public".to_owned()));
+        org.keykeeper_kem_public_key = Some(stand_in::public_key("contoso"));
+        org.keykeeper_kem_private_key = Some(stand_in::private_form("contoso"));
+        org.save(&conn).await.unwrap();
+        let olivia = person("olivia", &conn).await;
+        join(&olivia, &org, MembershipType::Owner, &conn).await;
+        let (bo, member) = waiting("bo", &org, &conn).await;
+
+        let owners = headers(&olivia, &org, MembershipType::Owner, &conn).await;
+        let ids: BulkMembershipIds = serde_json::from_value(json!({ "ids": [member.uuid] })).unwrap();
+        let served = bulk_public_keys(org.uuid.clone(), Json(ids), owners, pool.get().await.unwrap()).await;
+        let served = served.unwrap().into_inner();
+        assert_eq!(served["data"][0]["keykeeperKemPublicKey"], bo.keykeeper_kem_public_key.unwrap());
+
+        for (name, atype, sees) in [
+            ("owner", MembershipType::Owner, true),
+            ("admin", MembershipType::Admin, true),
+            ("manager", MembershipType::Manager, false),
+            ("user", MembershipType::User, false),
+        ] {
+            let user = person(&format!("{name}-keys"), &conn).await;
+            let membership = join(&user, &org, atype, &conn).await;
+            let keys = organization_keys_json(&org, &membership);
+            assert_eq!(keys["keykeeperKemPublicKey"], stand_in::public_key("contoso"), "{name}");
+            let private = if sees {
+                json!(stand_in::private_form("contoso"))
+            } else {
+                Value::Null
+            };
+            assert_eq!(keys["keykeeperKemPrivateKey"], private, "{name}");
+            assert_eq!(keys["publicKey"], "org-public", "{name}");
+        }
+    }
+
+    /// Upstream's way to make an organization takes the same id, hybrid key
+    /// pair, and owner's wrap as ours (keykeeper_orgs::NewOrganization), and
+    /// never an id in use.
+    #[rocket::async_test]
+    async fn upstreams_creation_takes_the_id_its_owners_app_made() {
+        use crate::keykeeper_hybrid::{NOT_AN_ORGANIZATION_ID, RSA_WRAP, stand_in};
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let ana = person_with_key("ana", &conn).await;
+        let id = "0a3d6f9c-2e5b-4a8d-b1c4-7f0a3d6e9b27";
+        let data = |id: &str, key: &str| -> Json<OrgData> {
+            Json(
+                serde_json::from_value(json!({
+                    "billingEmail": "billing@example.test",
+                    "collectionName": "2.everyone",
+                    "key": key,
+                    "name": "Acme",
+                    "keys": {"encryptedPrivateKey": "2.org-private-key", "publicKey": "org-public-key"},
+                    "planType": 0,
+                    "keykeeperId": id,
+                    "keykeeperKemPublicKey": stand_in::public_key("acme"),
+                    "keykeeperKemPrivateKey": stand_in::private_form("acme"),
+                }))
+                .unwrap(),
+            )
+        };
+        let signed_in = Headers {
+            host: "https://127.0.0.1".to_owned(),
+            device: Device::new(DeviceId::from(format!("d-{}", ana.uuid)), ana.uuid.clone(), "test".to_owned(), 9),
+            user: User::find_by_uuid(&ana.uuid, &conn).await.unwrap(),
+            ip: ClientIp {
+                ip: "127.0.0.1".parse().unwrap(),
+            },
+        };
+        let wrap = stand_in::wrap(&stand_in::public_key("ana"));
+        let make = async |id: &str, key: &str| {
+            let headers = Headers {
+                host: signed_in.host.clone(),
+                device: Device::new(signed_in.device.uuid.clone(), ana.uuid.clone(), "test".to_owned(), 9),
+                user: User::find_by_uuid(&ana.uuid, &pool.get().await.unwrap()).await.unwrap(),
+                ip: ClientIp {
+                    ip: signed_in.ip.ip,
+                },
+            };
+            create_organization(headers, data(id, key), pool.get().await.unwrap())
+                .await
+                .map(|org| org.into_inner()["id"].clone())
+                .map_err(|e| e.message().to_owned())
+        };
+        assert_eq!(make(&id.to_uppercase(), &wrap).await, Err(NOT_AN_ORGANIZATION_ID.to_owned()));
+        assert_eq!(make(id, "4.AAAA").await, Err(RSA_WRAP.to_owned()));
+        assert!(Organization::get_all(&conn).await.is_empty());
+        assert_eq!(make(id, &wrap).await, Ok(json!(id)));
+        assert_eq!(make(id, &wrap).await, Err(crate::db::models::ORGANIZATION_ID_TAKEN.to_owned()));
+        let org = Organization::find_by_uuid(&id.to_owned().into(), &conn).await.unwrap();
+        assert_eq!(org.keykeeper_kem_public_key, Some(stand_in::public_key("acme")));
+        assert_eq!(Organization::get_all(&conn).await.len(), 1);
     }
 }
