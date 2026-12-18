@@ -23,7 +23,7 @@ use crate::{
             AuthRequest, AuthRequestId, Cipher, CipherId, Credentials, Device, DeviceId, DeviceType,
             DeviceWithAuthRequest, EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation,
             ItemSave, KeyId, MAX_PENDING_AUTH_REQUESTS, Membership, MembershipId, OrgPolicy, OrgPolicyType,
-            Organization, OrganizationId, Send, SendId, SignedIn, User, UserId, UserKdfType,
+            Organization, OrganizationId, Send, SendId, SignedIn, SsoLink, SsoUser, User, UserId, UserKdfType,
         },
     },
     mail,
@@ -374,9 +374,14 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     let password_hint = clean_password_hint(data.master_password_hint.as_ref());
     enforce_password_hint_setting(password_hint.as_ref())?;
 
-    let mut user = match User::find_by_mail(&email, &conn).await {
-        Some(user) => {
-            if !user.password_hash.is_empty() {
+    let mut user = match SsoUser::find_by_mail(&email, &conn).await {
+        Some((user, sso_user)) => {
+            // An account that an identity provider is linked to gets its master password after logging in with SSO
+            // (upstream's edcbb6a2). Keykeeper: so does one an organization's single sign-on linked before it had
+            // one (keykeeper_sso_links): its person sets it after signing in with single sign-on, never through
+            // sign-up. See DESIGN.md, "First sign-in with single sign-on".
+            if !user.password_hash.is_empty() || sso_user.is_some() || SsoLink::linked_anywhere(&user.uuid, &conn).await
+            {
                 err!("Registration not allowed or user already exists")
             }
 

@@ -36,6 +36,7 @@ table! {
         enrollment_token_hash -> Nullable<Text>,
         client_seal -> Nullable<Text>,
         joined_with_code -> Bool,
+        client_pays -> Bool,
     }
 }
 
