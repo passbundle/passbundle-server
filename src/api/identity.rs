@@ -45,7 +45,8 @@ use crate::{
         models::{
             AuthRequest, AuthRequestId, Device, DeviceId, EventType, Invitation, OIDCCodeResponseError,
             OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser, TwoFactor, TwoFactorIncomplete,
-            TwoFactorType, User, UserId,
+            TwoFactorType, User, UserId, keykeeper_recovery::RequestSecondStep,
+            keykeeper_recovery_sign_ins::KeptSignIn,
         },
     },
     error::MapResult,
@@ -404,10 +405,13 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
     // Set the user_uuid here to be passed back used for event logging.
     *user_id = Some(user.uuid.clone());
 
+    // Keykeeper: for the sign-in history.
+    let second_step = counted_second_step(&user, &data, conn).await;
+
     // We passed 2FA get auth tokens
     let auth_tokens = sso::redeem(&device, &user, data.client_id, sso_user, sso_auth, user_infos, conn).await?;
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip).await
+    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, second_step, conn, ip).await
 }
 
 /// Keykeeper: a sign-in with an organization's own single sign-on, once the
@@ -458,8 +462,9 @@ async fn keykeeper_sso_login(
     keykeeper_two_step::check_sign_in(&user, sso_org.as_ref(), device.atype, conn).await?;
 
     keykeeper_sso::finish_login(&login, &user, device.atype, &ip.ip, conn).await?;
+    let second_step = counted_second_step(&user, &data, conn).await;
     let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Sso, data.client_id).with_sso_org(sso_org);
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip).await
+    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, second_step, conn, ip).await
 }
 
 async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbConn, ip: &ClientIp) -> JsonResult {
@@ -736,9 +741,27 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     } else {
         AuthMethod::Password
     };
+    let second_step = counted_second_step(&user, &data, conn).await;
     let auth_tokens = auth::AuthTokens::new(&device, &user, method, data.client_id);
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token.or(device_token), conn, ip).await
+    authenticated_response(&user, &mut device, auth_tokens, twofactor_token.or(device_token), second_step, conn, ip)
+        .await
+}
+
+/// Keykeeper: the second step a sign-in passed, once two-step login let it
+/// through, where it's one that counts on the ways back (H-D: an
+/// authenticator app's code, or a security key or passkey): what the sign-in
+/// history keeps of it. Only a method the account has on, since two-step
+/// login then checked it (`twofactor_auth`); what a sign-in sends without one
+/// was never looked at.
+async fn counted_second_step(user: &User, data: &ConnectData, conn: &DbConn) -> Option<RequestSecondStep> {
+    let provider = data.two_factor_provider?;
+    let (method, counted) = match TwoFactorType::from_i32(provider)? {
+        method @ TwoFactorType::Authenticator => (method, RequestSecondStep::Authenticator),
+        method @ TwoFactorType::Webauthn => (method, RequestSecondStep::SecurityKey),
+        _ => return None,
+    };
+    TwoFactor::find_by_user_and_type(&user.uuid, method, conn).await.filter(|kept| kept.enabled).map(|_| counted)
 }
 
 async fn authenticated_response(
@@ -746,15 +769,18 @@ async fn authenticated_response(
     device: &mut Device,
     auth_tokens: auth::AuthTokens,
     twofactor_token: Option<String>,
+    second_step: Option<RequestSecondStep>,
     conn: &DbConn,
     ip: &ClientIp,
 ) -> JsonResult {
     // Keykeeper: the sign-in history keeps each sign-in that gets a session,
-    // and tells the person of a new device itself once it's built
-    // (keykeeper_sign_in_history::signed_in). Until then upstream's email
-    // goes as before.
-    let told = keykeeper_sign_in_history::signed_in(user, device, &auth_tokens.refresh_claims.sub, &ip.ip, conn).await;
-    if !told && CONFIG.mail_enabled() && device.is_new() {
+    // in the transaction that saves the session (Device::save_signed_in), and
+    // tells the person of a new device itself, with a "This wasn't me" link
+    // (keykeeper_sign_in_history::signing_in). Upstream's email goes only when
+    // that one couldn't.
+    let method = &auth_tokens.refresh_claims.sub;
+    let told = keykeeper_sign_in_history::signing_in(user, device, method, second_step, &ip.ip).await;
+    if !told.by_email && CONFIG.mail_enabled() && device.is_new() {
         let now = Utc::now().naive_utc();
         if let Err(e) = mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, device).await {
             error!("Error sending new device email: {e:#?}");
@@ -770,7 +796,7 @@ async fn authenticated_response(
         }
     }
 
-    signed_in_answer(user, device, &auth_tokens, twofactor_token, conn, ip).await
+    signed_in_answer(user, device, &auth_tokens, twofactor_token, told.kept, conn, ip).await
 }
 
 /// Keykeeper: the sign-in a finished recovery ends in (DESIGN.md,
@@ -805,7 +831,7 @@ pub async fn recovered_sign_in(
     }
     keykeeper_two_step::check_sign_in(user, None, device.atype, conn).await?;
     let auth_tokens = auth::AuthTokens::new(device, user, AuthMethod::Password, client_id);
-    let answer = signed_in_answer(user, device, &auth_tokens, Some(device_token), conn, ip).await?;
+    let answer = signed_in_answer(user, device, &auth_tokens, Some(device_token), None, conn, ip).await?;
     log_user_event(EventType::UserLoggedIn, &user.uuid, device.atype, &ip.ip, conn).await;
     Ok(answer)
 }
@@ -817,6 +843,7 @@ async fn signed_in_answer(
     device: &mut Device,
     auth_tokens: &auth::AuthTokens,
     twofactor_token: Option<String>,
+    kept: Option<KeptSignIn>,
     conn: &DbConn,
     ip: &ClientIp,
 ) -> JsonResult {
@@ -826,7 +853,9 @@ async fn signed_in_answer(
     }
 
     // Save to update `device.updated_at` to track usage and toggle new status
-    device.save(true, conn).await?;
+    // Keykeeper: the session, with the sign-in's row in the history
+    // (Device::save_signed_in): both or neither.
+    device.save_signed_in(user, kept, conn).await?;
 
     let master_password_policy = identity_master_password_policy(user, conn).await;
 
@@ -971,8 +1000,8 @@ async fn user_api_key_login(
 
     // Keykeeper: the sign-in history, as for every other sign-in
     // (authenticated_response).
-    let told = keykeeper_sign_in_history::signed_in(&user, &device, &AuthMethod::UserApiKey, &ip.ip, conn).await;
-    if !told && CONFIG.mail_enabled() && device.is_new() {
+    let told = keykeeper_sign_in_history::signing_in(&user, &device, &AuthMethod::UserApiKey, None, &ip.ip).await;
+    if !told.by_email && CONFIG.mail_enabled() && device.is_new() {
         let now = Utc::now().naive_utc();
         if let Err(e) = mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, &device).await {
             error!("Error sending new device email: {e:#?}");
@@ -997,7 +1026,8 @@ async fn user_api_key_login(
     let access_claims = auth::LoginJwtClaims::default(&device, &user, &AuthMethod::UserApiKey, data.client_id);
 
     // Save to update `device.updated_at` to track usage and toggle new status
-    device.save(true, conn).await?;
+    // Keykeeper: with the sign-in's row in the history, both or neither.
+    device.save_signed_in(&user, told.kept, conn).await?;
 
     info!("User {} logged in successfully via API key. IP: {}", user.email, ip.ip);
 
@@ -1836,14 +1866,96 @@ mod keykeeper_tests {
     use data_encoding::BASE32;
     use serde_json::Value;
 
-    use super::{ConnectData, twofactor_auth};
+    use super::{ConnectData, password_login, twofactor_auth};
     use crate::{
         auth::ClientIp,
         db::{
             DbPool,
-            models::{Device, DeviceId, TwoFactor, TwoFactorType, User, keykeeper_recovery::AccountRecovery},
+            models::{
+                Device, DeviceId, TwoFactor, TwoFactorType, User,
+                keykeeper_recovery::{AccountRecovery, RecoveryRequest, RequestKind, RequestState},
+                keykeeper_recovery_sign_ins::SignInRecord,
+                keykeeper_recovery_steps::DeviceOut,
+                sso_hash,
+            },
         },
     };
+
+    const SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+
+    /// The authenticator app's code `ago` seconds ago.
+    fn totp(ago: i64) -> String {
+        let at = u64::try_from(Utc::now().timestamp() - ago).unwrap();
+        totp_lite::totp_custom::<totp_lite::Sha1>(30, 6, &BASE32.decode(SECRET.as_bytes()).unwrap(), at)
+    }
+
+    /// Someone signs in with their master password through the token
+    /// endpoint's own code, alone or with an authenticator app's code after
+    /// it: the history has it, and the cancel email's "sign that device out"
+    /// refuses the device they signed in on since the request started, and
+    /// not the one they last used before.
+    async fn a_password_sign_in_is_proof(pool: DbPool) {
+        crate::auth::signing_key_for_tests();
+        let conn = pool.get().await.unwrap();
+        for (n, with_second_step) in [(1, false), (2, true)] {
+            let mut user = User::new(&format!("signs-in-{n}@example.test"), None);
+            user.password_iterations = 1_000;
+            user.set_password("cGFzc3dvcmQ=", Some("2.key".to_owned()), false, None, &conn).await.unwrap();
+            user.private_key = Some("2.private-key".to_owned());
+            user.save(&conn).await.unwrap();
+            if with_second_step {
+                let method = TwoFactor::new(user.uuid.clone(), TwoFactorType::Authenticator, SECRET.to_owned());
+                method.save(&conn).await.unwrap();
+            }
+            let signs_in = async |device: &str, code_from: i64| {
+                let ip = ClientIp {
+                    ip: format!("203.0.{n}.7").parse().unwrap(),
+                };
+                let data = ConnectData {
+                    grant_type: "password".to_owned(),
+                    username: Some(user.email.clone()),
+                    password: Some("cGFzc3dvcmQ=".to_owned()),
+                    scope: Some("api offline_access".to_owned()),
+                    client_id: Some("web".to_owned()),
+                    device_identifier: Some(DeviceId::from(device.to_owned())),
+                    device_name: Some("firefox".to_owned()),
+                    device_type: Some("10".to_owned()),
+                    two_factor_provider: with_second_step.then_some(0),
+                    two_factor_token: with_second_step.then(|| totp(code_from)),
+                    ..ConnectData::default()
+                };
+                password_login(data, &mut None, &conn, &ip).await.unwrap()
+            };
+            let canceled_from = async |device: &str| {
+                let device = DeviceId::from(device.to_owned());
+                let now = Utc::now().naive_utc();
+                let (kind, state) = (RequestKind::SecondStep, RequestState::Waiting);
+                let request = RecoveryRequest::new(&user.uuid, kind, state, None, "203.0.113.7", now);
+                request.insert(&conn).await.unwrap();
+                RecoveryRequest::cancel_from(&user.uuid, &request.uuid, &device, sso_hash("out"), now, &conn)
+                    .await
+                    .unwrap();
+                request
+            };
+            let link = async |request: &RecoveryRequest, device: &str| {
+                let (device, now) = (DeviceId::from(device.to_owned()), Utc::now().naive_utc());
+                RecoveryRequest::sign_device_out(&user.uuid, &device, Some(&request.uuid), now, &conn).await.unwrap()
+            };
+
+            signs_in("laptop", 30).await;
+            let request = canceled_from("laptop").await;
+            signs_in("laptop", 0).await;
+            let history = SignInRecord::find_by_user(&user.uuid, &conn).await.unwrap();
+            let second_step = with_second_step.then_some("authenticator");
+            let kept: Vec<_> = history.iter().map(|s| (s.how.as_str(), s.second_step.as_deref())).collect();
+            assert_eq!(kept, [("password", second_step), ("password", second_step)]);
+            assert!(matches!(link(&request, "laptop").await, DeviceOut::ProvedItself), "{with_second_step}");
+            let request = canceled_from("laptop").await;
+            assert!(matches!(link(&request, "laptop").await, DeviceOut::SignedOut(_)), "nothing since this one");
+        }
+    }
+
+    crate::on_each_database!(password_sign_in, 1, a_password_sign_in_is_proof);
 
     const VECTORS: &str = include_str!("../keykeeper_recovery/vectors/recovery-code-v1.json");
 
@@ -1881,7 +1993,6 @@ mod keykeeper_tests {
     /// used up by trying. Without the tick, the same authenticator code passes.
     #[rocket::async_test]
     async fn only_a_passkey_gets_past_stricts_tick() {
-        const SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
         crate::auth::signing_key_for_tests();
         let conn = DbPool::for_test().await;
         let ip = ClientIp {
@@ -1902,10 +2013,7 @@ mod keykeeper_tests {
         (account.strict, account.strict_passkey_only) = (true, true);
         account.save(&conn).await.unwrap();
 
-        let totp = || {
-            let now = u64::try_from(Utc::now().timestamp()).unwrap();
-            totp_lite::totp_custom::<totp_lite::Sha1>(30, 6, &BASE32.decode(SECRET.as_bytes()).unwrap(), now)
-        };
+        let totp = || totp(0);
         let with = |provider: i32, token: String| ConnectData {
             two_factor_provider: Some(provider),
             two_factor_token: Some(token),

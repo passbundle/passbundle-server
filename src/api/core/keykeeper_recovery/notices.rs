@@ -18,19 +18,19 @@ use super::{
 };
 use crate::{
     CONFIG,
-    api::{ApiResult, JsonResult, UpdateType, WS_USERS, core::keykeeper_new_device::describe_device},
+    api::{JsonResult, UpdateType, WS_USERS, core::keykeeper_new_device::describe_device},
     auth::{ClientIp, Headers},
     db::{
         DbConn,
         models::{
-            Device, DeviceId, User, UserId,
+            Device, DeviceId, User,
             keykeeper_recovery::{
                 AccountRecovery, CANCELED_BY_EMAIL_CHANGE, CANCELED_BY_EMAIL_LINK, CANCELED_BY_KEY_CHANGE,
                 CANCELED_BY_NO_EMAIL, CANCELED_BY_NOT_ME, CANCELED_BY_PASSWORD_CHANGE, CANCELED_BY_POLICY,
                 CANCELED_BY_SIGN_OUT, ENDED_ONLY_OWNER, POLICY_CANCEL_REFUSED, RecoveryRequest, RequestKind,
                 RequestState, StateChange, StateChanged, Waits,
             },
-            keykeeper_recovery_sign_ins::{SignInHow, SignInRecord},
+            keykeeper_recovery_steps::DeviceOut,
             sso_hash, sso_random,
         },
     },
@@ -295,21 +295,12 @@ async fn cancel_by_email(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> Js
 /// the request it canceled started (M2).
 pub const PROVED_ITSELF: &str = "That device has shown your master password since this started, so it can't be signed out from an email. If it isn't yours, change your master password.";
 
-/// Whether `device` signed in with the master password, or finished getting
-/// back in, at or after `since`, by the account's sign-in history.
-pub async fn proved_since(user: &UserId, device: &DeviceId, since: NaiveDateTime, conn: &DbConn) -> ApiResult<bool> {
-    Ok(SignInRecord::find_by_user(user, conn).await?.iter().any(|sign_in| {
-        sign_in.device_uuid == *device
-            && sign_in.created_at >= since
-            && matches!(SignInHow::parse(&sign_in.how), Some(SignInHow::Password | SignInHow::Recovery))
-    }))
-}
-
 /// "That wasn't me: sign that device out", from the cancel email: ends the
 /// session of the device that canceled, forgets it, and cancels every request
 /// it started, with the email's token alone, once. Not a device that has
-/// shown the master password since the request started (M2): whoever holds the
-/// mailbox gets that email too.
+/// shown the master password, or a second step that counts, since the request
+/// started (M2), by the sign-in history, read under the same locks: whoever
+/// holds the mailbox gets that email too.
 #[post("/keykeeper/recovery/sign-out-by-email", data = "<data>")]
 async fn sign_out_by_email(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult {
     ratelimit::check_limit_recovery(&ip.ip)?;
@@ -325,10 +316,11 @@ async fn sign_out_by_email(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> 
     ) else {
         err_code!(LINK_DOESNT_WORK, 404)
     };
-    if proved_since(&user.uuid, &device.uuid, found.created_at, &conn).await? {
-        err!(PROVED_ITSELF)
-    }
-    let ended = RecoveryRequest::sign_device_out(&user.uuid, &device.uuid, Some(&found.uuid), now, &conn).await?;
+    let ended = match RecoveryRequest::sign_device_out(&user.uuid, &device.uuid, Some(&found.uuid), now, &conn).await? {
+        DeviceOut::SignedOut(ended) => ended,
+        DeviceOut::ProvedItself => err!(PROVED_ITSELF),
+        DeviceOut::LinkUsed => err_code!(LINK_DOESNT_WORK, 404),
+    };
     crate::api::core::forget_reload_keys(&user.uuid);
     canceled(&user.email, &ended, CanceledBy::SignOut, None).await;
     tell_devices(&user, &conn).await;

@@ -1,0 +1,543 @@
+//! The sign-in history, "Sign out this device", and "This wasn't me", on a
+//! real database. A unit test's server sends no email, so the emails and
+//! their links go through the meta repo's end-to-end tests; here a link's
+//! token is made as its email would carry it.
+
+use chrono::{NaiveDateTime, TimeDelta, Utc};
+use diesel::prelude::*;
+
+use super::{
+    super::keykeeper_recovery::{
+        clock,
+        tests::{account, authenticator, ip, message, refused, signed_in as session, state, waiting},
+    },
+    *,
+};
+use crate::{
+    api::ApiResult,
+    db::{
+        DbPool,
+        keykeeper_schema::{keykeeper_not_me_tokens, keykeeper_sign_in_history, new_device_checks},
+        models::{
+            AuthRequest, KnownDeviceToken, UserId,
+            keykeeper_recovery::{
+                AccountRecovery, CANCELED_BY_NOT_ME, RecoveryRequest, RecoverySession, RequestKind, RequestState,
+            },
+            keykeeper_recovery_steps::DeviceOut,
+            sso_hash,
+        },
+        schema::{auth_requests, devices},
+    },
+};
+
+const ADDRESS: &str = "203.0.113.7";
+
+fn link(token: &str) -> Json<LinkData> {
+    Json(LinkData {
+        token: token.to_owned(),
+    })
+}
+
+async fn history(user: &User, conn: &DbConn) -> Vec<SignInRecord> {
+    SignInRecord::find_by_user(&user.uuid, conn).await.unwrap()
+}
+
+/// A sign-in on `device` at `at`, with its "This wasn't me" token.
+async fn signed_in_at(user: &User, device: &Device, how: SignInHow, at: NaiveDateTime, conn: &DbConn) -> String {
+    let sign_in = SignInRecord::new(&user.uuid, device, how, ADDRESS, at);
+    sign_in.insert(conn).await.unwrap();
+    let (not_me, token) = NotMeToken::new(&sign_in, at);
+    not_me.insert(conn).await.unwrap();
+    token
+}
+
+async fn must_change(user: &UserId, conn: &DbConn) -> bool {
+    AccountRecovery::find(user, conn).await.unwrap().is_some_and(|a| a.must_change_password)
+}
+
+/// Each way to sign in adds its row, with how, the address, and a second step
+/// that counts; an organization's API key signs nobody in.
+async fn every_sign_in_is_kept(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let mut laptop = session(&ana, "laptop", &conn).await.device;
+    let from: IpAddr = ADDRESS.parse().unwrap();
+    for (method, second_step) in [
+        (AuthMethod::Password, None),
+        (AuthMethod::Sso, Some(RequestSecondStep::SecurityKey)),
+        (AuthMethod::AuthRequest, Some(RequestSecondStep::Authenticator)),
+        (AuthMethod::UserApiKey, None),
+        (AuthMethod::OrgApiKey, None),
+    ] {
+        let told = signing_in(&ana, &laptop, &method, second_step, &from).await;
+        assert!(!told.by_email, "this server sends no email, so it told nobody: {method:?}");
+        assert_eq!(told.kept.is_some(), method != AuthMethod::OrgApiKey);
+        laptop.save_signed_in(&ana, told.kept, &conn).await.unwrap();
+    }
+    let mut kept: Vec<(String, Option<String>)> =
+        history(&ana, &conn).await.into_iter().map(|s| (s.how, s.second_step)).collect();
+    kept.sort();
+    let text = |s: &str| Some(s.to_owned());
+    assert_eq!(
+        kept,
+        [
+            ("api-key".to_owned(), None),
+            ("device".to_owned(), text("authenticator")),
+            ("password".to_owned(), None),
+            ("sso".to_owned(), text("security-key")),
+        ]
+    );
+    let row = &history(&ana, &conn).await[0];
+    assert_eq!((row.ip.as_str(), row.device_type, row.device_name.as_str()), (ADDRESS, 10, "firefox"));
+}
+
+crate::on_each_database!(kept, 1, every_sign_in_is_kept);
+
+/// A sign-in's session and its row are saved together or not at all: not when
+/// the row can't be kept, when the master password it was checked with was
+/// changed meanwhile, or when its device was signed out meanwhile, which stays
+/// signed out.
+async fn a_session_and_its_row_are_one(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    session(&ana, "laptop", &conn).await;
+    let laptop = DeviceId::from("laptop".to_owned());
+    let read = async || Device::find_by_uuid_and_user(&laptop, &ana.uuid, &conn).await;
+    let now = Utc::now().naive_utc();
+    let row = |device: &Device| SignInRecord::new(&ana.uuid, device, SignInHow::Password, ADDRESS, now);
+    let kept = |sign_in: SignInRecord| {
+        let (link, _) = NotMeToken::new(&sign_in, now);
+        Some(KeptSignIn {
+            sign_in,
+            not_me: Some(link),
+        })
+    };
+
+    let mut device = read().await.unwrap();
+    let good = row(&device);
+    device.save_signed_in(&ana, kept(good.clone()), &conn).await.unwrap();
+    assert_eq!(history(&ana, &conn).await.len(), 1);
+
+    // The same row again can't be kept.
+    let before = conn.every_row().await;
+    let mut device = read().await.unwrap();
+    device.refresh_token = "another session".to_owned();
+    assert!(device.save_signed_in(&ana, kept(good), &conn).await.is_err());
+    assert_eq!(conn.every_row().await, before, "no session without its row");
+
+    let mut stale = User::find_by_uuid(&ana.uuid, &conn).await.unwrap();
+    stale.security_stamp = "an older stamp".to_owned();
+    let refused = device.save_signed_in(&stale, kept(row(&device)), &conn).await.unwrap_err();
+    assert_eq!(refused.message(), "Your account changed while you were signing in. Try again.");
+    assert_eq!((refused.status_code(), conn.every_row().await), (400, before));
+
+    RecoveryRequest::sign_device_out(&ana.uuid, &laptop, None, now, &conn).await.unwrap();
+    let before = conn.every_row().await;
+    assert!(device.save_signed_in(&ana, kept(row(&device)), &conn).await.is_err());
+    assert_eq!(conn.every_row().await, before);
+}
+
+crate::on_each_database!(one_transaction, 1, a_session_and_its_row_are_one);
+
+/// A sign-in with the master password and the cancel email's link at the same
+/// moment: the link waits for the sign-in, sees it, and refuses.
+async fn a_sign_in_and_the_link_at_once(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let mut laptop = session(&ana, "laptop", &conn).await.device;
+    let request = waiting(&ana, RequestKind::Code, None, &conn).await;
+    let now = Utc::now().naive_utc();
+    RecoveryRequest::cancel_from(&ana.uuid, &request.uuid, &laptop.uuid, sso_hash("out"), now, &conn).await.unwrap();
+
+    let other = pool.another_request().await;
+    let sign_in = SignInRecord::new(&ana.uuid, &laptop, SignInHow::Password, ADDRESS, Utc::now().naive_utc());
+    let kept = KeptSignIn {
+        sign_in,
+        not_me: None,
+    };
+    laptop.save_signed_in(&ana, Some(kept), &other).await.unwrap();
+    let committed = other.commit_after(std::time::Duration::from_millis(300));
+    let out = RecoveryRequest::sign_device_out(&ana.uuid, &laptop.uuid, Some(&request.uuid), now, &conn).await;
+    committed.await.unwrap();
+    assert!(matches!(out.unwrap(), DeviceOut::ProvedItself));
+    assert!(Device::find_by_uuid_and_user(&laptop.uuid, &ana.uuid, &conn).await.is_some());
+}
+
+crate::on_each_database!(at_once, 2, a_sign_in_and_the_link_at_once);
+
+/// The history is the session's own account's, newest first, and only the
+/// last 90 days, whether or not the job has run; the job deletes the rest,
+/// and links that ran out, and nothing else.
+async fn the_last_90_days_of_her_own(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let ben = account("ben@example.test", None, &conn).await;
+    let laptop = session(&ana, "laptop", &conn).await.device;
+    let gone = Device::new(DeviceId::from("gone".to_owned()), ana.uuid.clone(), "firefox".to_owned(), 10);
+    let bens = session(&ben, "bens", &conn).await.device;
+    let now = Utc::now().naive_utc();
+    let ago = |days: i64| now - TimeDelta::days(days);
+    let late = ago(90) - TimeDelta::minutes(1);
+    signed_in_at(&ana, &laptop, SignInHow::Password, late, &conn).await;
+    signed_in_at(&ana, &gone, SignInHow::SingleSignOn, ago(89), &conn).await;
+    signed_in_at(&ana, &laptop, SignInHow::Password, ago(1), &conn).await;
+    signed_in_at(&ben, &bens, SignInHow::Password, ago(2), &conn).await;
+
+    let shown = sign_ins(session(&ana, "laptop", &conn).await, pool.get().await.unwrap()).await.unwrap().into_inner();
+    let rows: Vec<(&str, &str, bool, bool)> = shown["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["deviceIdentifier"].as_str().unwrap(),
+                row["how"].as_str().unwrap(),
+                row["thisDevice"].as_bool().unwrap(),
+                row["canSignOut"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(rows, [("laptop", "password", true, true), ("gone", "sso", false, false)]);
+    let first = &shown["data"][0];
+    assert_eq!((&first["device"], &first["ipAddress"]), (&json!("Web vault in Firefox"), &json!(ADDRESS)));
+    assert!(!shown.to_string().contains("bens"), "nobody else's");
+
+    let counts = async || {
+        conn.run(|conn| {
+            let rows: i64 = keykeeper_sign_in_history::table.count().get_result(conn).unwrap();
+            let links: i64 = keykeeper_not_me_tokens::table.count().get_result(conn).unwrap();
+            (rows, links)
+        })
+        .await
+    };
+    assert_eq!(counts().await, (4, 4));
+    clock::run(now, &conn).await;
+    // The row past 90 days took its link with it, and the one from 89 days
+    // ago lost its link, good for 7.
+    assert_eq!(counts().await, (3, 2));
+    clock::run(now + TimeDelta::days(1) + TimeDelta::minutes(1), &conn).await;
+    assert_eq!(counts().await, (2, 2));
+    ana.delete(&conn).await.unwrap();
+    assert_eq!(counts().await, (1, 1), "her history goes with her account, and Ben's stays");
+}
+
+crate::on_each_database!(ninety_days, 2, the_last_90_days_of_her_own);
+
+/// "Sign out this device": the device goes with its session, the token it's
+/// known by, and an approval it hasn't used, and every request it started is
+/// canceled (M1). Nothing of another device's, and no other account's device.
+async fn signing_a_device_out(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let ben = account("ben@example.test", None, &conn).await;
+    let laptop = session(&ana, "laptop", &conn).await.device;
+    let phone = session(&ana, "phone", &conn).await.device;
+    session(&ben, "bens", &conn).await;
+    let now = Utc::now().naive_utc();
+    let known = KnownDeviceToken::issue(&ana.uuid, &laptop.uuid, now, &conn).await;
+    for device in ["laptop", "phone"] {
+        let approved = AuthRequest::new(
+            ana.uuid.clone(),
+            DeviceId::from(device.to_owned()),
+            10,
+            ADDRESS.to_owned(),
+            "an access code".to_owned(),
+            "a public key".to_owned(),
+        );
+        approved.save(&conn).await.unwrap();
+    }
+    let laptops = waiting(&ana, RequestKind::PinReset, Some(&laptop), &conn).await;
+    let phones = waiting(&ana, RequestKind::PinReset, Some(&phone), &conn).await;
+
+    for other in ["bens", "nothing"] {
+        let before = conn.every_row().await;
+        let headers = session(&ana, "phone", &conn).await;
+        let answer = sign_out(DeviceId::from(other.to_owned()), headers, pool.get().await.unwrap()).await;
+        let (status, body) = refused(answer);
+        assert_eq!((status, body["message"].as_str()), (404, Some(NOT_SIGNED_IN)), "{other}");
+        assert_eq!(conn.every_row().await, before, "{other}");
+    }
+
+    let headers = session(&ana, "phone", &conn).await;
+    let out = sign_out(laptop.uuid.clone(), headers, pool.get().await.unwrap()).await.unwrap().into_inner();
+    assert_eq!(out["signedOut"], "Web vault in Firefox");
+    assert!(Device::find_by_uuid_and_user(&laptop.uuid, &ana.uuid, &conn).await.is_none());
+    assert!(!KnownDeviceToken::matches(&ana.uuid, &laptop.uuid, &known, &conn).await);
+    assert_eq!(state(&laptops, &conn).await, Some(RequestState::Canceled));
+    assert_eq!(state(&phones, &conn).await, Some(RequestState::Waiting));
+    let left: Vec<String> = conn
+        .run(|conn| auth_requests::table.select(auth_requests::request_device_identifier).load(conn).unwrap())
+        .await;
+    // PostgreSQL keeps these at a fixed 36 characters, a real id's length.
+    let left: Vec<&str> = left.iter().map(|id| id.trim_end()).collect();
+    assert_eq!(left, ["phone"], "an approval it hadn't used");
+    assert!(Device::find_by_uuid_and_user(&phone.uuid, &ana.uuid, &conn).await.is_some());
+
+    // A device signs itself out the same way.
+    let headers = session(&ana, "phone", &conn).await;
+    sign_out(phone.uuid.clone(), headers, pool.get().await.unwrap()).await.unwrap();
+    assert!(Device::find_by_uuid_and_user(&phone.uuid, &ana.uuid, &conn).await.is_none());
+    assert_eq!(state(&phones, &conn).await, Some(RequestState::Canceled));
+    assert!(!must_change(&ana.uuid, &conn).await);
+}
+
+crate::on_each_database!(sign_out_device, 2, signing_a_device_out);
+
+/// "This wasn't me": the page learns what the link is about and changes
+/// nothing; then the device goes, every request is canceled, waiting or
+/// released, with its recovery sessions, and the account's next unlock asks
+/// for a new master password. Once, for 7 days, and only with that token.
+async fn this_wasnt_me(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let laptop = session(&ana, "laptop", &conn).await.device;
+    let phone = session(&ana, "phone", &conn).await.device;
+    let now = Utc::now().naive_utc();
+    let token = signed_in_at(&ana, &laptop, SignInHow::Password, now, &conn).await;
+    let old = signed_in_at(&ana, &laptop, SignInHow::Password, now - TimeDelta::days(7), &conn).await;
+    let phones = waiting(&ana, RequestKind::Code, Some(&phone), &conn).await;
+    let (recovery, _) = RecoverySession::new(&phones.uuid, now);
+    recovery.insert(&conn).await.unwrap();
+    let by_policy = {
+        let mut request = waiting(&ana, RequestKind::StrictOff, None, &conn).await;
+        request.started_by_policy = true;
+        let id = request.uuid.clone();
+        conn.run(move |conn| {
+            use crate::db::keykeeper_schema::keykeeper_recovery_requests as requests;
+            diesel::update(requests::table.filter(requests::uuid.eq(id)))
+                .set(requests::started_by_policy.eq(true))
+                .execute(conn)
+                .unwrap()
+        })
+        .await;
+        request
+    };
+
+    let before = conn.every_row().await;
+    for wrong in ["", "nothing", &sso_hash(&token), &old] {
+        for about in [true, false] {
+            let (data, conn) = (link(wrong), pool.get().await.unwrap());
+            let answer = if about {
+                not_me_about(data, ip(), conn).await
+            } else {
+                not_me(data, ip(), conn).await
+            };
+            let (status, body) = refused(answer);
+            assert_eq!((status, body["message"].as_str()), (404, Some(LINK_DOESNT_WORK)), "{wrong}");
+        }
+    }
+    let about = not_me_about(link(&token), ip(), pool.get().await.unwrap()).await.unwrap().into_inner();
+    assert_eq!(
+        (&about["device"], &about["how"], &about["newPasswordSet"]),
+        (&json!("Web vault in Firefox"), &json!("password"), &json!(false))
+    );
+    assert_eq!(conn.every_row().await, before, "asking what it's about changes nothing");
+
+    let done = not_me(link(&token), ip(), pool.get().await.unwrap()).await.unwrap().into_inner();
+    assert_eq!(
+        (&done["signedOut"], &done["mustChangePassword"], &done["newPasswordSet"]),
+        (&json!("Web vault in Firefox"), &json!(true), &json!(false))
+    );
+    assert!(Device::find_by_uuid_and_user(&laptop.uuid, &ana.uuid, &conn).await.is_none());
+    assert!(Device::find_by_uuid_and_user(&phone.uuid, &ana.uuid, &conn).await.is_some(), "only that device");
+    let canceled = RecoveryRequest::find(&phones.uuid, &conn).await.unwrap().unwrap();
+    assert_eq!(
+        (canceled.state(), canceled.canceled_by.as_deref()),
+        (Some(RequestState::Canceled), Some(CANCELED_BY_NOT_ME))
+    );
+    assert!(canceled.new_password.is_none());
+    assert_eq!(state(&by_policy, &conn).await, Some(RequestState::Waiting), "only the policy cancels its own");
+    assert!(must_change(&ana.uuid, &conn).await);
+    let mut profile = json!({});
+    crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &ana.uuid, &conn).await;
+    assert_eq!(profile["keykeeperMustChangePassword"], true);
+    assert_eq!(message(not_me(link(&token), ip(), pool.get().await.unwrap()).await), LINK_DOESNT_WORK, "once");
+    assert_eq!(history(&ana, &conn).await.len(), 2, "her history stays");
+}
+
+crate::on_each_database!(wasnt_me, 2, this_wasnt_me);
+
+/// After someone else's recovery, the same link signs their device out and
+/// says a new master password was set. An account with no master password
+/// isn't asked to change one.
+async fn after_a_recovery_and_without_a_password(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let stranger = session(&ana, "stranger", &conn).await.device;
+    let now = Utc::now().naive_utc();
+    let token = signed_in_at(&ana, &stranger, SignInHow::Recovery, now, &conn).await;
+    let done = not_me(link(&token), ip(), pool.get().await.unwrap()).await.unwrap().into_inner();
+    assert_eq!((&done["newPasswordSet"], &done["mustChangePassword"]), (&json!(true), &json!(true)));
+    assert!(Device::find_by_uuid_and_user(&stranger.uuid, &ana.uuid, &conn).await.is_none());
+
+    let mut bo = User::new("bo@example.test", None);
+    bo.save(&conn).await.unwrap();
+    let laptop = session(&bo, "laptop", &conn).await.device;
+    let token = signed_in_at(&bo, &laptop, SignInHow::SingleSignOn, now, &conn).await;
+    let done = not_me(link(&token), ip(), pool.get().await.unwrap()).await.unwrap().into_inner();
+    assert_eq!(done["mustChangePassword"], false);
+    assert!(!must_change(&bo.uuid, &conn).await);
+}
+
+crate::on_each_database!(after_recovery, 2, after_a_recovery_and_without_a_password);
+
+/// Each emailed link does its one thing: the token that cancels a request, the
+/// one that signs the canceler out, and a "This wasn't me" one are never each
+/// other.
+async fn each_link_does_one_thing(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let laptop = session(&ana, "laptop", &conn).await.device;
+    let now = Utc::now().naive_utc();
+    let not_me_token = signed_in_at(&ana, &laptop, SignInHow::DeviceApproval, now, &conn).await;
+    let mut open = waiting(&ana, RequestKind::PinReset, Some(&laptop), &conn).await;
+    let cancel_token = open.new_cancel_token();
+    super::super::keykeeper_recovery::tests::set_links(&open, &conn).await;
+    let other = waiting(&ana, RequestKind::Code, None, &conn).await;
+    RecoveryRequest::cancel_from(&ana.uuid, &other.uuid, &laptop.uuid, sso_hash("out"), now, &conn).await.unwrap();
+
+    for token in [cancel_token.as_str(), "out"] {
+        assert!(NotMeLink::find(token, now, &conn).await.unwrap().is_none(), "{token}");
+    }
+    for token in [not_me_token.as_str(), "out"] {
+        assert!(RecoveryRequest::find_by_cancel_link(&sso_hash(token), &conn).await.unwrap().is_none(), "{token}");
+    }
+    for token in [not_me_token.as_str(), &cancel_token] {
+        assert!(RecoveryRequest::find_by_sign_out_link(&sso_hash(token), now, &conn).await.unwrap().is_none());
+    }
+    assert!(RecoveryRequest::find_by_cancel_link(&sso_hash(&cancel_token), &conn).await.unwrap().is_some());
+    assert!(NotMeLink::find(&not_me_token, now, &conn).await.unwrap().is_some());
+}
+
+crate::on_each_database!(one_thing, 1, each_link_does_one_thing);
+
+/// The cancel email's "sign that device out" refuses a device that has shown
+/// the master password, or a second step that counts, since the request
+/// started (M2), leaves the link as it is, and signs any other out, once.
+async fn who_an_email_can_sign_out(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    for (n, how, second_step, minutes, proved) in [
+        (0, SignInHow::Password, None, 1, true),
+        (1, SignInHow::Recovery, None, 1, true),
+        (2, SignInHow::SingleSignOn, Some(RequestSecondStep::SecurityKey), 1, true),
+        (3, SignInHow::DeviceApproval, Some(RequestSecondStep::Authenticator), 1, true),
+        (4, SignInHow::Password, Some(RequestSecondStep::SecurityKey), -1, false),
+        (5, SignInHow::SingleSignOn, None, 1, false),
+        (6, SignInHow::DeviceApproval, None, 1, false),
+        (7, SignInHow::ApiKey, None, 1, false),
+    ] {
+        let user = account(&format!("person-{n}@example.test"), None, &conn).await;
+        let laptop = session(&user, "laptop", &conn).await.device;
+        let phone = session(&user, "phone", &conn).await.device;
+        let request = waiting(&user, RequestKind::Code, None, &conn).await;
+        let now = Utc::now().naive_utc();
+        RecoveryRequest::cancel_from(&user.uuid, &request.uuid, &laptop.uuid, sso_hash("out"), now, &conn)
+            .await
+            .unwrap();
+        let at = request.created_at + TimeDelta::minutes(minutes);
+        for (device, how, second_step) in [
+            (&laptop, how, second_step),
+            // Another device's proof is its own.
+            (&phone, SignInHow::Password, Some(RequestSecondStep::Authenticator)),
+        ] {
+            let sign_in = SignInRecord::new(&user.uuid, device, how, ADDRESS, at).with_second_step(second_step);
+            sign_in.insert(&conn).await.unwrap();
+        }
+        let before = conn.every_row().await;
+        let out = async || {
+            RecoveryRequest::sign_device_out(&user.uuid, &laptop.uuid, Some(&request.uuid), now, &conn).await.unwrap()
+        };
+        if proved {
+            assert!(matches!(out().await, DeviceOut::ProvedItself), "{how:?} {second_step:?}");
+            assert_eq!(conn.every_row().await, before, "{how:?}: nothing changes, the link included");
+        } else {
+            assert!(matches!(out().await, DeviceOut::SignedOut(_)), "{how:?} {second_step:?} {minutes}");
+            assert!(Device::find_by_uuid_and_user(&laptop.uuid, &user.uuid, &conn).await.is_none());
+            assert!(Device::find_by_uuid_and_user(&phone.uuid, &user.uuid, &conn).await.is_some());
+            assert!(matches!(out().await, DeviceOut::LinkUsed), "once");
+        }
+    }
+}
+
+crate::on_each_database!(by_email, 1, who_an_email_can_sign_out);
+
+/// A request that read the device just before it was signed out, a refresh
+/// or a new push address, doesn't bring it back, or an old refresh token.
+async fn a_session_that_ended_stays_ended(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let now = Utc::now().naive_utc();
+    let copy = async |id: &str| Device::find_by_uuid_and_user(&DeviceId::from(id.to_owned()), &ana.uuid, &conn).await;
+
+    let laptop = session(&ana, "laptop", &conn).await.device;
+    let mut read = copy("laptop").await.unwrap();
+    assert!(read.session_used(&conn).await.unwrap() && read.save_push(&conn).await.unwrap());
+    RecoveryRequest::sign_device_out(&ana.uuid, &laptop.uuid, None, now, &conn).await.unwrap();
+    assert!(!read.session_used(&conn).await.unwrap() && !read.save_push(&conn).await.unwrap());
+    assert!(copy("laptop").await.is_none(), "still signed out");
+
+    session(&ana, "phone", &conn).await;
+    let mut read = copy("phone").await.unwrap();
+    let tokens = crate::auth::AuthTokens::new(&read, &ana, AuthMethod::Password, Some("web".to_owned()));
+    let refresh = async || -> ApiResult<()> {
+        crate::auth::refresh_tokens(&ip(), &tokens.refresh_token(), Some("web".to_owned()), &conn).await.map(drop)
+    };
+    refresh().await.unwrap();
+    let mut other = User::find_by_uuid(&ana.uuid, &conn).await.unwrap();
+    other.end_sessions_now(&conn).await.unwrap();
+    assert!(!read.session_used(&conn).await.unwrap() && !read.save_push(&conn).await.unwrap());
+    assert_ne!(copy("phone").await.unwrap().refresh_token, read.refresh_token);
+    assert!(refresh().await.is_err());
+}
+
+crate::on_each_database!(stays_ended, 1, a_session_that_ended_stays_ended);
+
+/// A device that was signed out is a new one the next time, so what the
+/// account's two-step login or new-device check let through before counts for
+/// nothing: its row, its remembered two-step login, and a check of its own
+/// that was approved and not used.
+async fn a_new_device_the_next_time(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    authenticator(&ana, &conn).await;
+    let mut laptop = session(&ana, "laptop", &conn).await.device;
+    laptop.twofactor_remember = Some("remembered".to_owned());
+    laptop.save(true, &conn).await.unwrap();
+    let now = Utc::now().naive_utc();
+    let (id, user) = (laptop.uuid.clone(), ana.uuid.clone());
+    conn.run(move |conn| {
+        diesel::insert_into(new_device_checks::table)
+            .values((
+                new_device_checks::uuid.eq("a-check"),
+                new_device_checks::user_uuid.eq(user),
+                new_device_checks::device_uuid.eq(id),
+                new_device_checks::device_type.eq(10),
+                new_device_checks::device_name.eq("firefox"),
+                new_device_checks::ip.eq(ADDRESS),
+                new_device_checks::token_hash.eq("hash"),
+                new_device_checks::number.eq(42),
+                new_device_checks::created_at.eq(now),
+                new_device_checks::expires_at.eq(now + TimeDelta::minutes(10)),
+                new_device_checks::approved_at.eq(Some(now)),
+                new_device_checks::code_sends.eq(0),
+                new_device_checks::code_tries.eq(0),
+            ))
+            .execute(conn)
+            .unwrap()
+    })
+    .await;
+    let token = signed_in_at(&ana, &laptop, SignInHow::Password, now, &conn).await;
+    not_me(link(&token), ip(), pool.get().await.unwrap()).await.unwrap();
+    let left: (i64, i64) = conn
+        .run(|conn| {
+            (
+                new_device_checks::table.count().get_result(conn).unwrap(),
+                devices::table.count().get_result(conn).unwrap(),
+            )
+        })
+        .await;
+    assert_eq!(left, (0, 0));
+}
+
+crate::on_each_database!(new_again, 2, a_new_device_the_next_time);

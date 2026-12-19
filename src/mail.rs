@@ -802,7 +802,7 @@ fn new_device_check_text(
 /// and where, and what to do if it wasn't the person. The words are all here,
 /// so a notice reads the same whichever route sends it (keykeeper_recovery,
 /// keykeeper_sign_in_history, and keykeeper_unlocked_reset).
-#[allow(dead_code, reason = "The sign-in history sends the rest (DESIGN.md, \"Build order\", W2-2), and helpers")]
+#[allow(dead_code, reason = "Helpers, the second part, send the rest (DESIGN.md, \"Two parts\")")]
 #[derive(Clone, Copy, Debug)]
 pub enum RecoveryNotice<'a> {
     /// A request's code by email: 8 digits, good for 10 minutes.
@@ -924,7 +924,7 @@ pub enum RecoveryNotice<'a> {
 }
 
 /// Why a request was canceled.
-#[allow(dead_code, reason = "The sign-in history sends the rest (DESIGN.md, \"Build order\", W2-2), and helpers")]
+#[allow(dead_code, reason = "Helpers, the second part, send the rest (DESIGN.md, \"Two parts\")")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanceledBy<'a> {
     /// From a session on this device.
@@ -941,7 +941,7 @@ pub enum CanceledBy<'a> {
 }
 
 /// One of an account's waits.
-#[allow(dead_code, reason = "The sign-in history sends the rest (DESIGN.md, \"Build order\", W2-2), and helpers")]
+#[allow(dead_code, reason = "Helpers, the second part, send the rest (DESIGN.md, \"Two parts\")")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitName {
     Code,

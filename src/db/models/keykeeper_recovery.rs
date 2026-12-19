@@ -12,10 +12,7 @@
 // DESIGN.md, "Getting back into a personal account", in the meta repo, whose
 // vectors are copied in src/keykeeper_recovery/vectors/. The steps that change
 // several of these in one transaction are keykeeper_recovery_steps.rs.
-#![allow(
-    dead_code,
-    reason = "Resets from a device that still unlocks use the rest (DESIGN.md, \"Build order\", W2-2), and helpers"
-)]
+#![allow(dead_code, reason = "Helpers, the second part, use the rest (DESIGN.md, \"Two parts\")")]
 
 use std::cmp::Ordering;
 
@@ -1502,6 +1499,13 @@ impl AccountRecovery {
             .set(keykeeper_account_recovery::must_change_password.eq(false))
             .execute(conn)
             .map(drop)
+    }
+
+    /// "This wasn't me": the next unlock on any device asks for a new master
+    /// password (`keykeeperMustChangePassword`), until one is set
+    /// (`password_was_changed`), in the caller's transaction.
+    pub(super) fn must_change_password(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+        write_account_columns!(conn, user, must_change_password = true)
     }
 
     /// A second step was set up at `now`: the check-up a week later counts

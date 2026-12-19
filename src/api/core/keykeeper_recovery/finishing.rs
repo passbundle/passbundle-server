@@ -70,13 +70,13 @@ pub struct NewKdf {
 impl NewKdf {
     /// `type:iterations:memory:parallelism`, as the signature covers them:
     /// the last two empty for PBKDF2, which has none.
-    fn signed(&self) -> String {
+    pub fn signed(&self) -> String {
         let part = |value: Option<i32>| value.map(|v| v.to_string()).unwrap_or_default();
         let (memory, parallelism) = self.argon2id_only();
         format!("{}:{}:{}:{}", self.kdf_type, self.iterations, part(memory), part(parallelism))
     }
 
-    fn argon2id_only(&self) -> (Option<i32>, Option<i32>) {
+    pub fn argon2id_only(&self) -> (Option<i32>, Option<i32>) {
         if self.kdf_type == UserKdfType::Argon2id as i32 {
             (self.memory, self.parallelism)
         } else {

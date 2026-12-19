@@ -42,14 +42,15 @@ use crate::{
     },
 };
 
-const VECTORS: &str = include_str!("../../../keykeeper_recovery/vectors/recovery-code-v1.json");
-const PASSWORD: &str = "cGFzc3dvcmQ=";
-const NEW_PASSWORD: &str = "bmV3IHBhc3N3b3Jk";
+pub(in crate::api::core) const VECTORS: &str =
+    include_str!("../../../keykeeper_recovery/vectors/recovery-code-v1.json");
+pub(in crate::api::core) const PASSWORD: &str = "cGFzc3dvcmQ=";
+pub(in crate::api::core) const NEW_PASSWORD: &str = "bmV3IHBhc3N3b3Jk";
 const SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 
 /// One of the vectors' recovery codes: its proof, the proof's hash, and the
 /// wrap.
-fn code(n: usize) -> (String, String, String) {
+pub(in crate::api::core) fn code(n: usize) -> (String, String, String) {
     let v: Value = serde_json::from_str(VECTORS).unwrap();
     let code = &v["codes"][n];
     let text = |name: &str| code[name].as_str().unwrap().to_owned();
@@ -57,7 +58,7 @@ fn code(n: usize) -> (String, String, String) {
 }
 
 /// An address nobody else calls from, on a network of its own.
-fn ip() -> ClientIp {
+pub(in crate::api::core) fn ip() -> ClientIp {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let [_, a, b, c] = (n << 8 | 7).to_be_bytes();
@@ -67,21 +68,21 @@ fn ip() -> ClientIp {
 }
 
 /// A user key's signing key, as a device derives it: here a random one.
-struct Signer(EcdsaKeyPair);
+pub(in crate::api::core) struct Signer(EcdsaKeyPair);
 
 impl Signer {
-    fn new() -> Self {
+    pub(in crate::api::core) fn new() -> Self {
         let random = SystemRandom::new();
         let made = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &random).unwrap();
         Self(EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, made.as_ref(), &random).unwrap())
     }
 
-    fn public_key(&self) -> String {
+    pub(in crate::api::core) fn public_key(&self) -> String {
         BASE64.encode(self.0.public_key().as_ref())
     }
 
     /// The message put together here on its own, from the design.
-    fn sign(&self, purpose: &str, user: &UserId, challenge: &str, hash: &[u8]) -> String {
+    pub(in crate::api::core) fn sign(&self, purpose: &str, user: &UserId, challenge: &str, hash: &[u8]) -> String {
         let mut message = format!("passbundle user key proof v1\0{purpose}\0{user}\0").into_bytes();
         message.extend(BASE64.decode(challenge.as_bytes()).unwrap());
         message.extend(hash);
@@ -96,7 +97,7 @@ impl Signer {
 
 /// An account with a master password, and, with `signer`, its signing key
 /// registered and the vectors' first recovery code.
-async fn account(email: &str, signer: Option<&Signer>, conn: &DbConn) -> User {
+pub(in crate::api::core) async fn account(email: &str, signer: Option<&Signer>, conn: &DbConn) -> User {
     let mut user = User::new(email, None);
     // Fewer of the server's own rounds than its default, to keep these quick.
     user.password_iterations = 1_000;
@@ -113,17 +114,17 @@ async fn account(email: &str, signer: Option<&Signer>, conn: &DbConn) -> User {
     user
 }
 
-async fn authenticator(user: &User, conn: &DbConn) {
+pub(in crate::api::core) async fn authenticator(user: &User, conn: &DbConn) {
     TwoFactor::new(user.uuid.clone(), TwoFactorType::Authenticator, SECRET.to_owned()).save(conn).await.unwrap();
 }
 
 /// The authenticator app's code now.
-fn totp() -> String {
+pub(in crate::api::core) fn totp() -> String {
     let now = u64::try_from(Utc::now().timestamp()).unwrap();
     totp_lite::totp_custom::<totp_lite::Sha1>(30, 6, &BASE32.decode(SECRET.as_bytes()).unwrap(), now)
 }
 
-async fn signed_in(user: &User, device: &str, conn: &DbConn) -> Headers {
+pub(in crate::api::core) async fn signed_in(user: &User, device: &str, conn: &DbConn) -> Headers {
     let id = DeviceId::from(device.to_owned());
     let device = if let Some(device) = Device::find_by_uuid_and_user(&id, &user.uuid, conn).await {
         device
@@ -157,12 +158,12 @@ fn fields<'a>(device: &'a DeviceId, email: &'a str, proof: &'a str) -> GrantFiel
 }
 
 /// A refusal as it's sent: its status, and its body.
-fn refused(answer: JsonResult) -> (u16, Value) {
+pub(in crate::api::core) fn refused(answer: JsonResult) -> (u16, Value) {
     let error = answer.map(|body| body.into_inner()).expect_err("refused");
     (error.status_code(), serde_json::from_str(&error.to_string()).unwrap())
 }
 
-fn message(answer: JsonResult) -> String {
+pub(in crate::api::core) fn message(answer: JsonResult) -> String {
     let (_, body) = refused(answer);
     body["message"].as_str().or(body["error_description"].as_str()).unwrap().to_owned()
 }
@@ -179,7 +180,7 @@ async fn request(id: &Value, conn: &DbConn) -> RecoveryRequest {
 }
 
 /// As if the request's wait had ended a minute ago.
-async fn end_wait(id: &str, conn: &DbConn) {
+pub(in crate::api::core) async fn end_wait(id: &str, conn: &DbConn) {
     let (id, ended) = (id.to_owned(), Utc::now().naive_utc() - TimeDelta::minutes(1));
     conn.run(move |conn| {
         diesel::update(keykeeper_recovery_requests::table.filter(keykeeper_recovery_requests::uuid.eq(id)))
@@ -191,7 +192,12 @@ async fn end_wait(id: &str, conn: &DbConn) {
 }
 
 /// A request of `kind` whose wait started, straight into the database.
-async fn waiting(user: &User, kind: RequestKind, device: Option<&Device>, conn: &DbConn) -> RecoveryRequest {
+pub(in crate::api::core) async fn waiting(
+    user: &User,
+    kind: RequestKind,
+    device: Option<&Device>,
+    conn: &DbConn,
+) -> RecoveryRequest {
     let now = Utc::now().naive_utc();
     let mut request = RecoveryRequest::new(&user.uuid, kind, RequestState::Email, device, "203.0.113.7", now);
     request.set_second_step(RequestSecondStep::NoTwoStep);
@@ -205,11 +211,11 @@ async fn waiting(user: &User, kind: RequestKind, device: Option<&Device>, conn: 
     }
 }
 
-async fn state(request: &RecoveryRequest, conn: &DbConn) -> Option<RequestState> {
+pub(in crate::api::core) async fn state(request: &RecoveryRequest, conn: &DbConn) -> Option<RequestState> {
     RecoveryRequest::find(&request.uuid, conn).await.unwrap().and_then(|r| r.state())
 }
 
-async fn fresh(user: &User, conn: &DbConn) -> User {
+pub(in crate::api::core) async fn fresh(user: &User, conn: &DbConn) -> User {
     User::find_by_uuid(&user.uuid, conn).await.expect("the account")
 }
 
@@ -822,6 +828,18 @@ async fn set_token(request: &RecoveryRequest, conn: &DbConn) {
     .unwrap();
 }
 
+/// Keeps a request's link hashes as this copy has them.
+pub(in crate::api::core) async fn set_links(request: &RecoveryRequest, conn: &DbConn) {
+    let (id, hash) = (request.uuid.clone(), request.cancel_token_hash.clone());
+    conn.run(move |conn| {
+        diesel::update(keykeeper_recovery_requests::table.filter(keykeeper_recovery_requests::uuid.eq(id)))
+            .set(keykeeper_recovery_requests::cancel_token_hash.eq(hash))
+            .execute(conn)
+    })
+    .await
+    .unwrap();
+}
+
 crate::on_each_database!(lost_step, 1, a_lost_second_step);
 
 // ---------------------------------------------------------------------------
@@ -1058,18 +1076,14 @@ async fn canceling_and_signing_the_canceler_out(pool: DbPool) {
     assert_eq!(found.canceled_by.as_deref(), Some("laptop"));
     let later = now + TimeDelta::days(8);
     assert!(RecoveryRequest::find_by_sign_out_link(&sso_hash("out"), later, &conn).await.unwrap().is_none());
-    let since = found.created_at;
-    assert!(!notices::proved_since(&ana.uuid, &laptop.uuid, since, &conn).await.unwrap());
-    for (how, when, proved) in [
-        (SignInHow::Password, since - TimeDelta::minutes(1), false),
-        (SignInHow::DeviceApproval, since + TimeDelta::minutes(1), false),
-        (SignInHow::Password, since + TimeDelta::minutes(1), true),
-    ] {
-        SignInRecord::new(&ana.uuid, &laptop, how, "203.0.113.7", when).insert(&conn).await.unwrap();
-        assert_eq!(notices::proved_since(&ana.uuid, &laptop.uuid, since, &conn).await.unwrap(), proved, "{how:?}");
-    }
-
-    let ended = RecoveryRequest::sign_device_out(&ana.uuid, &laptop.uuid, Some(&found.uuid), now, &conn).await.unwrap();
+    // What counts as proof since is the sign-in history's
+    // (keykeeper_sign_in_history/tests.rs).
+    let before = found.created_at - TimeDelta::minutes(1);
+    SignInRecord::new(&ana.uuid, &laptop, SignInHow::Password, "203.0.113.7", before).insert(&conn).await.unwrap();
+    let out = RecoveryRequest::sign_device_out(&ana.uuid, &laptop.uuid, Some(&found.uuid), now, &conn).await.unwrap();
+    let DeviceOut::SignedOut(ended) = out else {
+        panic!("it hasn't shown the master password since: {out:?}")
+    };
     assert_eq!(ended.iter().map(|r| &r.uuid).collect::<Vec<_>>(), [&laptops.uuid]);
     assert!(Device::find_by_uuid_and_user(&laptop.uuid, &ana.uuid, &conn).await.is_none());
     assert!(RecoveryRequest::find_by_sign_out_link(&sso_hash("out"), now, &conn).await.unwrap().is_none(), "once");

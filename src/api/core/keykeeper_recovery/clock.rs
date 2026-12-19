@@ -2,10 +2,12 @@
 // (RECOVERY_SCHEDULE; DESIGN.md, "Getting back into a personal account", in
 // the meta repo): the reminder a day before a wait ends; what finishes by
 // itself when its wait does (a delete by the emailed link, and Strict or its
-// passkey tick turned off); organizations' Strict policies, for members who
-// joined since; requests that need email on a server that stopped sending it;
-// and what nobody went on with. A recovery code's request and a lost second
-// step finish only when their device comes back.
+// passkey tick turned off, and a new master password from a device that still
+// unlocks, keykeeper_unlocked_reset.rs); organizations' Strict policies, for
+// members who joined since; requests that need email on a server that stopped
+// sending it; what nobody went on with; and sign-ins older than the history
+// keeps (keykeeper_sign_in_history.rs). A recovery code's request and a lost
+// second step finish only when their device comes back.
 //
 // Each request changes under its own row's lock, so two servers on one
 // database, or a Cancel at the same moment, never both win.
@@ -19,7 +21,10 @@ use super::{
 };
 use crate::{
     CONFIG,
-    api::EmptyResult,
+    api::{
+        EmptyResult,
+        core::{keykeeper_sign_in_history, keykeeper_unlocked_reset},
+    },
     db::{
         DbConn, DbPool,
         models::{
@@ -50,10 +55,12 @@ pub async fn run(now: NaiveDateTime, conn: &DbConn) {
     apply_strict_policies(conn).await;
     logged("sending reminders", remind(now, conn).await);
     logged("finishing what ended", finish_ended(now, conn).await);
+    logged("saving new master passwords", keykeeper_unlocked_reset::save_ended(now, conn).await);
     logged("ending what nobody went on with", RecoveryRequest::end_stale(now, conn).await);
     logged("cleaning up recovery sessions", RecoverySession::delete_expired(now, conn).await);
     logged("cleaning up challenges", RecoveryChallenge::delete_expired(now, conn).await);
     logged("cleaning up wrong second steps", RecoveryAttempts::delete_older(now, conn).await);
+    logged("cleaning up the sign-in history", keykeeper_sign_in_history::clean_up(now, conn).await);
 }
 
 fn logged(what: &str, done: EmptyResult) {

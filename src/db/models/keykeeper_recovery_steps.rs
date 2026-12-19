@@ -19,10 +19,7 @@ use crate::{
     crypto::ct_eq,
     db::{
         DbConn, DbConnInner,
-        keykeeper_schema::{
-            keykeeper_not_me_tokens, keykeeper_recovery_requests, keykeeper_sign_in_history, known_device_tokens,
-            push_endpoints,
-        },
+        keykeeper_schema::{keykeeper_not_me_tokens, keykeeper_recovery_requests, keykeeper_sign_in_history},
         schema::{devices, twofactor, users},
         write_locked,
     },
@@ -38,7 +35,7 @@ use super::{
         RecoveryChallenge, RecoveryCode, RecoveryRequest, RecoverySession, RequestKind, RequestSecondStep,
         RequestState, StateChange, StateChanged, Strict, WaitChange, WaitHours, Waits, lock_request,
     },
-    keykeeper_recovery_sign_ins::{NotMeToken, SignInRecord},
+    keykeeper_recovery_sign_ins::{NotMeToken, SignInRecord, end_device},
     keykeeper_stale_saves::{ACCOUNT_CHANGED, lock_account, write_account},
 };
 
@@ -85,7 +82,7 @@ pub fn lock_open_requests(user: &UserId, conn: &mut DbConnInner) -> QueryResult<
 }
 
 /// The account's requests that haven't ended, in the caller's transaction.
-fn open_requests(user: &UserId, conn: &mut DbConnInner) -> QueryResult<Vec<RecoveryRequest>> {
+pub(super) fn open_requests(user: &UserId, conn: &mut DbConnInner) -> QueryResult<Vec<RecoveryRequest>> {
     keykeeper_recovery_requests::table
         .filter(keykeeper_recovery_requests::user_uuid.eq(user))
         .filter(keykeeper_recovery_requests::state.eq_any(OPEN_STATES))
@@ -193,6 +190,19 @@ pub enum Finished {
     Gone,
 }
 
+/// What came of signing a device out.
+#[derive(Debug)]
+pub enum DeviceOut {
+    /// It's out, with the requests it started, canceled.
+    SignedOut(Vec<RecoveryRequest>),
+    /// From the cancel email's link only: the device has shown the master
+    /// password, or a second step that counts, since the request that was
+    /// canceled started (M2).
+    ProvedItself,
+    /// The link was used meanwhile.
+    LinkUsed,
+}
+
 /// What finishing a recovery saves, all of it in one transaction.
 pub struct Finish {
     pub request: String,
@@ -224,7 +234,7 @@ fn turn_two_step_off(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
 impl RecoveryRequest {
     /// Runs `step` on the request under its row's lock, in one transaction.
     /// `step` writes what it changes. None if there's no such request.
-    async fn locked<T: Send + 'static>(
+    pub(super) async fn locked<T: Send + 'static>(
         id: &str,
         conn: &DbConn,
         step: impl FnOnce(Self, &mut DbConnInner) -> QueryResult<T> + Send,
@@ -243,7 +253,7 @@ impl RecoveryRequest {
 
     /// Runs `step` in one transaction that holds the locks of the account's
     /// open requests and of the account.
-    async fn account_locked<T: Send + 'static>(
+    pub(super) async fn account_locked<T: Send + 'static>(
         user: &UserId,
         conn: &DbConn,
         step: impl FnOnce(&mut DbConnInner) -> QueryResult<T> + Send,
@@ -270,7 +280,7 @@ impl RecoveryRequest {
 
     /// Whether it got no further than its second step or its code by email,
     /// and has run out at `now`.
-    fn unstarted_too_long(&self, now: NaiveDateTime) -> bool {
+    pub(super) fn unstarted_too_long(&self, now: NaiveDateTime) -> bool {
         matches!(self.state(), Some(RequestState::Email | RequestState::SecondStep))
             && self.created_at + TimeDelta::hours(UNSTARTED_HOURS) <= now
     }
@@ -289,7 +299,12 @@ impl RecoveryRequest {
 
     /// Ends it without finishing, with its recovery sessions, in the caller's
     /// transaction, which holds its lock.
-    fn expire_locked(&mut self, why: Option<&str>, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<()> {
+    pub(super) fn expire_locked(
+        &mut self,
+        why: Option<&str>,
+        now: NaiveDateTime,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<()> {
         RequestState::Expired.as_str().clone_into(&mut self.state);
         self.canceled_at = Some(now);
         self.canceled_by = why.map(str::to_owned);
@@ -511,7 +526,7 @@ impl RecoveryRequest {
     /// Starts its wait, in the caller's transaction, which holds its lock:
     /// with the account's waits in effect at `now`, read in the same
     /// transaction, and refused while the account is set to Strict.
-    fn start_locked(
+    pub(super) fn start_locked(
         mut self,
         cancel_token_hash: String,
         now: NaiveDateTime,
@@ -885,42 +900,40 @@ impl RecoveryRequest {
         .map_res("Error reading a recovery request")
     }
 
-    /// Signs `device` out of the account, in one transaction: the device
-    /// itself goes, so its session ends at once, with the token it's known
-    /// by, its remembered two-step login, and its push address; and every
-    /// request it started is canceled (M1). With the request whose link asked
-    /// for it, the link is used up. Gives back the requests it canceled.
+    /// Signs `device` out of the account, in one transaction (`end_device`),
+    /// and cancels every request it started (M1). With the request whose
+    /// cancel email's link asked for it, the link has to work still, the
+    /// device must not have proved itself since that request started (M2),
+    /// and the link is used up: all read under the same locks that sign it
+    /// out.
     pub async fn sign_device_out(
         user: &UserId,
         device: &DeviceId,
         link_of: Option<&str>,
         now: NaiveDateTime,
         conn: &DbConn,
-    ) -> ApiResult<Vec<Self>> {
+    ) -> ApiResult<DeviceOut> {
         let (owner, device, link_of) = (user.clone(), device.clone(), link_of.map(str::to_owned));
         Self::account_locked(user, conn, move |conn| {
-            diesel::delete(
-                push_endpoints::table
-                    .filter(push_endpoints::user_uuid.eq(&owner))
-                    .filter(push_endpoints::device_uuid.eq(&device)),
-            )
-            .execute(conn)?;
-            diesel::delete(
-                known_device_tokens::table
-                    .filter(known_device_tokens::user_uuid.eq(&owner))
-                    .filter(known_device_tokens::device_uuid.eq(&device)),
-            )
-            .execute(conn)?;
-            diesel::delete(devices::table.filter(devices::user_uuid.eq(&owner)).filter(devices::uuid.eq(&device)))
-                .execute(conn)?;
-            if let Some(request) = link_of {
-                diesel::update(
-                    keykeeper_recovery_requests::table.filter(keykeeper_recovery_requests::uuid.eq(request)),
-                )
-                .set(keykeeper_recovery_requests::cancel_token_hash.eq(None::<String>))
-                .execute(conn)?;
+            if let Some(id) = link_of {
+                let works = |r: &Self| {
+                    r.user_uuid == owner
+                        && r.state() == Some(RequestState::Canceled)
+                        && r.canceled_by.as_deref() == Some(device.to_string().as_str())
+                        && r.cancel_token_hash.is_some()
+                };
+                let Some(mut request) = Self::read(&id, conn)?.filter(works) else {
+                    return Ok(DeviceOut::LinkUsed);
+                };
+                if SignInRecord::proved_since(&owner, &device, request.created_at, conn)? {
+                    return Ok(DeviceOut::ProvedItself);
+                }
+                request.cancel_token_hash = None;
+                request.write(conn)?;
             }
+            end_device(&owner, &device, conn)?;
             cancel_open(&owner, CANCELED_BY_SIGN_OUT, |r| r.device_uuid.as_ref() == Some(&device), now, conn)
+                .map(DeviceOut::SignedOut)
         })
         .await
     }

@@ -15,15 +15,17 @@
 // wait starts and ends, and where it finishes: the last three read it in the
 // transaction that changes the request, under its row's lock.
 
-mod clock;
+pub(super) mod clock;
 mod deleting;
-mod finishing;
+// The sign-in history and resets from a device that still unlocks use these
+// three too.
+pub(super) mod finishing;
 mod grants;
-mod notices;
+pub(super) mod notices;
 mod settings;
-mod signing;
+pub(super) mod signing;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use chrono::{TimeDelta, Utc};
 use num_traits::FromPrimitive;
@@ -49,7 +51,7 @@ use crate::{
                 AccountRecovery, CANCELED_BY_KEY_CHANGE, RecoveryCode, RecoveryRequest, RequestKind, RequestState,
                 Strict,
             },
-            keykeeper_recovery_steps::{ENDED_DAYS, KeyChangeRecovery, Started},
+            keykeeper_recovery_steps::{DeviceOut, ENDED_DAYS, KeyChangeRecovery, Started},
             sso_hash, sso_random,
         },
     },
@@ -70,7 +72,7 @@ pub fn routes() -> Vec<Route> {
 /// one, an account set to Strict, and an email with no account.
 const NOT_RIGHT: &str = "That recovery code isn't right.";
 const NO_SIGNING_KEY: &str = "This account can't be recovered with its code yet. It needs one unlock with its master password in an up-to-date PassBundle app first.";
-const STRICT_REFUSED: &str = "This account is set to Strict, so this way back is off.";
+pub(super) const STRICT_REFUSED: &str = "This account is set to Strict, so this way back is off.";
 const NO_CODE_UNDER_STRICT: &str = "This account is set to Strict, so it has no recovery code.";
 const NOT_A_CODE: &str = "That isn't a recovery code this server can keep. Update the app, then try again.";
 const CANCELED: &str = "This was canceled from one of your devices or your email.";
@@ -372,10 +374,12 @@ async fn start_turning_off(user: &User, kind: RequestKind, headers: &Headers, co
 /// with its session, and every request it started that hasn't ended is
 /// canceled and told (M1); a reset from a device that still unlocks is saved
 /// at its end only while its device's session is alive.
-#[allow(dead_code, reason = "Called by the sign-in history's route (DESIGN.md, \"Build order\", W2-2)")]
 pub async fn sign_device_out(user: &User, device: &DeviceId, conn: &DbConn) -> EmptyResult {
     let now = Utc::now().naive_utc();
-    let canceled = RecoveryRequest::sign_device_out(&user.uuid, device, None, now, conn).await?;
+    let canceled = match RecoveryRequest::sign_device_out(&user.uuid, device, None, now, conn).await? {
+        DeviceOut::SignedOut(canceled) => canceled,
+        DeviceOut::ProvedItself | DeviceOut::LinkUsed => Vec::new(),
+    };
     crate::api::core::forget_reload_keys(&user.uuid);
     notices::canceled(&user.email, &canceled, CanceledBy::SignOut, None).await;
     if !canceled.is_empty() {

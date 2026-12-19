@@ -36,8 +36,10 @@ mod keykeeper_plans;
 mod keykeeper_push;
 // Keykeeper: getting back into a personal account (keykeeper_recovery.rs, and
 // its steps that change several things at once, keykeeper_recovery_steps.rs),
-// and the sign-in history (keykeeper_recovery_sign_ins.rs).
+// the sign-in history (keykeeper_recovery_sign_ins.rs), and resets from a
+// device that still unlocks (keykeeper_recovery_resets.rs).
 pub mod keykeeper_recovery;
+pub mod keykeeper_recovery_resets;
 pub mod keykeeper_recovery_sign_ins;
 pub mod keykeeper_recovery_steps;
 pub mod keykeeper_roles;

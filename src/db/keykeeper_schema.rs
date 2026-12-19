@@ -958,6 +958,7 @@ table! {
         device_name -> Text,
         how -> Text,
         ip -> Text,
+        second_step -> Nullable<Text>,
     }
 }
 

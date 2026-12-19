@@ -49,6 +49,9 @@ const SIGNATURE_LEN: usize = 96;
 pub enum Purpose {
     Register,
     Finish,
+    /// A new master password from a device that still unlocks
+    /// (keykeeper_unlocked_reset.rs).
+    WithoutCurrent,
 }
 
 impl Purpose {
@@ -56,6 +59,7 @@ impl Purpose {
         match self {
             Self::Register => "register",
             Self::Finish => "finish",
+            Self::WithoutCurrent => "without-current",
         }
     }
 }
