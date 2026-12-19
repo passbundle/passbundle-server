@@ -30,6 +30,7 @@ mod keykeeper_offboarding;
 mod keykeeper_orgs;
 mod keykeeper_passkey_ask_again;
 mod keykeeper_password_change;
+mod keykeeper_perks;
 mod keykeeper_plan_clock;
 mod keykeeper_plan_invoices;
 mod keykeeper_plans;
@@ -71,7 +72,7 @@ pub use self::favorite::Favorite;
 pub use self::folder::{Folder, FolderCipher, FolderId};
 pub use self::group::{CollectionGroup, Group, GroupId, GroupUser};
 pub use self::keykeeper_billing::{
-    BillingCustomer, BillingEvent, ProviderAnswer, plans_a_provider_set, write_provider_answer,
+    BillingCustomer, BillingEvent, PaidPeriod, ProviderAnswer, plans_a_provider_set, write_provider_answer,
 };
 pub use self::keykeeper_browser_autofill::{BrowserAutofillMode, OrgBrowserAutofill};
 #[cfg(test)]
@@ -127,6 +128,13 @@ pub use self::keykeeper_passkey_ask_again::{
     AskAgain, AskAgainMode, OrgPasskeyAskAgain, OwnAskAgain, UserPasskeyAskAgain, chosen_sites as passkey_chosen_sites,
 };
 pub use self::keykeeper_password_change::OrgPasswordChange;
+// Keykeeper: perks, perk codes, referral codes, and the price lock
+// (`src/api/core/keykeeper_perks.rs`, and the admin page's Perks).
+pub use self::keykeeper_perks::{
+    Checked as CodeChecked, Perk, PerkCode, PerkKind, Redeemed as CodeRedeemed, ReferralReport, after_provider_answer,
+    end_perks_due, family_made, locked_price, locked_seat_prices, perk_shown_for_client, perks_overview,
+    referral_code_for, referral_rate, referral_tree, set_referral_rate,
+};
 pub use self::keykeeper_plans::{
     Billed, FreeWhy, Plan, PlanName, PlanNow, PlanOwner, PlanState, PlanWrite, SetBy, Standing, Terms, may_manage_plan,
     not_enforced_json, people_a_plan_reaches, plan_at, put_on_organization, shared_items_closed_to,

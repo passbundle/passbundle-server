@@ -132,6 +132,10 @@ pub struct RegisterData {
     #[serde(alias = "token")]
     org_invite_token: Option<String>,
 
+    // Keykeeper: an invite or referral code, optional (DESIGN.md, "Perks,
+    // referral codes and the price lock").
+    keykeeper_code: Option<String>,
+
     /// Keykeeper: the account's hybrid key pair (keykeeper_hybrid), which
     /// every account gets at sign-up.
     #[serde(default)]
@@ -505,9 +509,16 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         }
     }
 
-    Ok(Json(json!({
+    // Keykeeper: the code they signed up with, redeemed now that the account
+    // is saved, and never stopping it: the answer says whether it was used.
+    let mut answer = json!({
       "object": "registerFinish",
-    })))
+    });
+    if let Some(code) = super::keykeeper_perks::code_at_sign_up(&user.uuid, data.keykeeper_code.as_deref(), &conn).await
+    {
+        answer["keykeeperCode"] = code;
+    }
+    Ok(Json(answer))
 }
 
 /// Upstream's acceptance of every invitation waiting for an account, on a

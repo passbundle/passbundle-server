@@ -1,0 +1,185 @@
+<main class="container-xxl">
+    <div id="codes-block" class="my-3 p-3 rounded shadow">
+        <h6 class="border-bottom pb-2 mb-3">Perk codes</h6>
+        <p class="small text-body-secondary">Anyone who signs up with a code gets its perk at once, until it's used up or switched off. Perks never pass along referrals.{{#unless page_data.enforced}} This server doesn't enforce plans (PLANS_ENFORCED), so a perk is recorded and changes nothing anyone gets.{{/unless}}</p>
+        <div class="table-responsive-xl small">
+            <table id="codes-table" class="table table-sm table-striped table-hover">
+                <thead>
+                    <tr>
+                        <th>Code</th>
+                        <th>Perk</th>
+                        <th>Uses</th>
+                        <th>Left</th>
+                        <th>On</th>
+                        <th>Note</th>
+                        <th>Made</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {{#each page_data.codes}}
+                    <tr>
+                        <td><strong class="font-monospace">{{code}}</strong></td>
+                        <td data-vw-perk="{{perk}}">{{perk}}</td>
+                        <td>{{uses}} of {{useLimit}}</td>
+                        <td>{{left}}</td>
+                        <td>{{#if on}}Yes{{else}}No{{/if}}</td>
+                        <td>{{note}}</td>
+                        <td>{{createdAt}}</td>
+                        <td data-vw-perk-code="{{code}}">
+                            {{#if on}}
+                            <button type="button" class="btn btn-sm btn-outline-danger py-0" vw-perk-code-switch="false">Switch off</button>
+                            {{else}}
+                            <button type="button" class="btn btn-sm btn-outline-primary py-0" vw-perk-code-switch="true">Switch on</button>
+                            {{/if}}
+                        </td>
+                    </tr>
+                    {{/each}}
+                </tbody>
+            </table>
+        </div>
+        <form id="code-form" class="row g-2 align-items-end small">
+            <div class="col-auto">
+                <label for="code-text" class="form-label">Code</label>
+                <input id="code-text" class="form-control form-control-sm" required maxlength="32" pattern="[A-Za-z0-9]{3,32}" placeholder="FAMILY">
+            </div>
+            <div class="col-auto">
+                <label for="code-perk" class="form-label">Perk</label>
+                <select id="code-perk" class="form-select form-select-sm">
+                    <option value="premium">Premium free for life</option>
+                    <option value="families">Families free for life</option>
+                    <option value="priceLock">Price locked for life</option>
+                </select>
+            </div>
+            <div class="col-auto">
+                <label for="code-limit" class="form-label">Use limit</label>
+                <input id="code-limit" type="number" min="1" max="100000" value="10" class="form-control form-control-sm" required>
+            </div>
+            <div class="col">
+                <label for="code-note" class="form-label">Note</label>
+                <input id="code-note" class="form-control form-control-sm" maxlength="500">
+            </div>
+            <div class="col-auto">
+                <button type="submit" class="btn btn-sm btn-primary">Make code</button>
+            </div>
+        </form>
+    </div>
+
+    <div id="perks-block" class="my-3 p-3 rounded shadow">
+        <h6 class="border-bottom pb-2 mb-3">Who has a perk</h6>
+        <div class="table-responsive-xl small">
+            <table id="perks-table" class="table table-sm table-striped table-hover">
+                <thead>
+                    <tr>
+                        <th>Who</th>
+                        <th>Perk</th>
+                        <th>From</th>
+                        <th>When</th>
+                        <th>Ends</th>
+                        <th>Covers</th>
+                        <th>Locked price</th>
+                        <th>Note</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {{#each page_data.perks}}
+                    <tr>
+                        <td>{{who}}</td>
+                        <td>{{perk}}</td>
+                        <td>{{#if code}}<span class="font-monospace">{{code}}</span>{{else}}{{from}}{{/if}}</td>
+                        <td>{{grantedAt}}</td>
+                        <td>{{#if endsAt}}{{endsAt}}{{else}}Never{{/if}}</td>
+                        <td>{{covers}}</td>
+                        <td>{{#if lockedAt}}{{lockedPrice}} {{lockedAmountCents}} {{lockedCurrency}} {{lockedInterval}} ({{lockedAt}}){{/if}}</td>
+                        <td>{{note}}</td>
+                        <td data-vw-perk-id="{{id}}" data-vw-perk-who="{{who}}">
+                            <button type="button" class="btn btn-sm btn-outline-danger py-0" vw-perk-remove>Remove</button>
+                        </td>
+                    </tr>
+                    {{/each}}
+                </tbody>
+            </table>
+        </div>
+        <form id="grant-form" class="row g-2 align-items-end small">
+            <div class="col-auto">
+                <label for="grant-who" class="form-label">Account email, or organization or MSP id</label>
+                <input id="grant-who" class="form-control form-control-sm" required>
+            </div>
+            <div class="col-auto">
+                <label for="grant-kind" class="form-label">Who it is</label>
+                <select id="grant-kind" class="form-select form-select-sm">
+                    <option value="email">An account</option>
+                    <option value="organization">An organization</option>
+                    <option value="msp">An MSP</option>
+                </select>
+            </div>
+            <div class="col-auto">
+                <label for="grant-perk" class="form-label">Perk</label>
+                <select id="grant-perk" class="form-select form-select-sm">
+                    <option value="premium">Premium free for life</option>
+                    <option value="families">Families free for life</option>
+                    <option value="priceLock">Price locked for life</option>
+                </select>
+            </div>
+            <div class="col-auto">
+                <label for="grant-ends" class="form-label">Ends (optional)</label>
+                <input id="grant-ends" type="date" class="form-control form-control-sm">
+            </div>
+            <div class="col">
+                <label for="grant-note" class="form-label">Note</label>
+                <input id="grant-note" class="form-control form-control-sm" maxlength="500">
+            </div>
+            <div class="col-auto">
+                <button type="submit" class="btn btn-sm btn-primary">Give perk</button>
+            </div>
+        </form>
+    </div>
+
+    <div id="referrals-block" class="my-3 p-3 rounded shadow">
+        <h6 class="border-bottom pb-2 mb-3">Referrals</h6>
+        <p class="small text-body-secondary">New referrals get <strong id="share-now">{{page_data.sharePercent}}%</strong> of what the customer pays, for as long as they pay. A change applies only to referrals recorded after it. A payment counts once it's 30 days old, and less than $25 owed rolls into the next month.</p>
+        <form id="share-form" class="row g-2 align-items-end small mb-3">
+            <div class="col-auto">
+                <label for="share-percent" class="form-label">Share for new referrals (%)</label>
+                <input id="share-percent" type="number" min="0" max="100" value="{{page_data.sharePercent}}" class="form-control form-control-sm" required>
+            </div>
+            <div class="col-auto">
+                <button type="submit" class="btn btn-sm btn-outline-primary">Change share</button>
+            </div>
+        </form>
+        <form id="tree-form" class="row g-2 align-items-end small mb-2">
+            <div class="col-auto">
+                <label for="tree-who" class="form-label">Account email, or organization or MSP id</label>
+                <input id="tree-who" class="form-control form-control-sm" required>
+            </div>
+            <div class="col-auto">
+                <label for="tree-kind" class="form-label">Who it is</label>
+                <select id="tree-kind" class="form-select form-select-sm">
+                    <option value="email">An account</option>
+                    <option value="organization">An organization</option>
+                    <option value="msp">An MSP</option>
+                </select>
+            </div>
+            <div class="col-auto">
+                <button type="submit" class="btn btn-sm btn-outline-primary">Show referral tree</button>
+            </div>
+        </form>
+        <div id="tree" class="small mb-3"></div>
+        <form id="report-form" class="row g-2 align-items-end small mb-2">
+            <div class="col-auto">
+                <label for="report-month" class="form-label">Month</label>
+                <input id="report-month" type="month" value="{{page_data.month}}" class="form-control form-control-sm" required>
+            </div>
+            <div class="col-auto">
+                <button type="submit" class="btn btn-sm btn-outline-primary">Show the month's report</button>
+            </div>
+            <div class="col-auto">
+                <a id="report-csv" class="btn btn-sm btn-link" href="#">Download CSV</a>
+            </div>
+        </form>
+        <div id="report" class="small"></div>
+    </div>
+</main>
+
+<script src="{{urlpath}}/vw_static/admin_perks.js"></script>

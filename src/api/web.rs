@@ -303,6 +303,7 @@ pub static STATIC_FILES: LazyLock<HashMap<&'static str, StaticFile>> = LazyLock:
             &include_bytes!("../static/scripts/admin_organizations.js")[..],
         ),
         ("admin_sites.js", ContentType::JavaScript, &include_bytes!("../static/scripts/admin_sites.js")[..]),
+        ("admin_perks.js", ContentType::JavaScript, &include_bytes!("../static/scripts/admin_perks.js")[..]),
         (
             "admin_diagnostics.js",
             ContentType::JavaScript,

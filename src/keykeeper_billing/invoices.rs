@@ -175,6 +175,30 @@ impl SeatPrices {
     }
 }
 
+/// What a month comes to at the seat prices `whose` is locked to, if its
+/// price is locked for this plan.
+async fn locked_charge(
+    whose: &PlanOwner,
+    name: PlanName,
+    figures: &InvoiceFigures,
+    conn: &DbConn,
+) -> Option<(i64, i64)> {
+    let (plan, text) = crate::db::models::locked_seat_prices(whose, conn).await?;
+    if plan != name {
+        return None;
+    }
+    let setting = if name == PlanName::Msp {
+        MSP_PRICES
+    } else {
+        BUSINESS_PRICES
+    };
+    let Ok(prices) = SeatPrices::parse(setting, &text) else {
+        warn!("The seat prices {whose} is locked to can't be read, so the month is billed at today's.");
+        return None;
+    };
+    prices.charge(figures)
+}
+
 /// The month before the one `day` is in, as `YYYY-MM`: the month that has
 /// just ended.
 pub fn month_before(day: NaiveDate) -> String {
@@ -428,6 +452,13 @@ pub async fn invoice_plan<P: Provider>(
     let Some((price, amount)) = prices.charge(&figures) else {
         error!("The {month} invoice of {whose} comes to more than the server can bill, so it wasn't sent.");
         return Invoiced::Failed;
+    };
+    // Keykeeper: a price lock keeps the seat prices of the day it was
+    // locked, and the price never goes up: the month is billed at whichever
+    // comes to less (DESIGN.md, "Perks, referral codes and the price lock").
+    let (price, amount) = match locked_charge(&whose, name, &figures, conn).await {
+        Some((locked_price, locked_amount)) if locked_amount < amount => (locked_price, locked_amount),
+        _ => (price, amount),
     };
     let (org_uuid, msp_uuid) = match &whose {
         PlanOwner::Organization(id) => (Some(id.clone()), None),
@@ -752,6 +783,7 @@ mod tests {
             _plan: PlanName,
             _customer: Option<&str>,
             _back: &str,
+            _locked: Option<&str>,
         ) -> Result<PayPage, Unreachable> {
             Err(Unreachable)
         }

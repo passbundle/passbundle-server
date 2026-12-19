@@ -25,7 +25,7 @@ use crate::{
     api::notifications::WebSocketUsers,
     db::{
         DbConn, DbPool,
-        models::{DueReminder, FreeWhy, PlanName, PlanNotice, PlanOwner, Reminder, run_clock},
+        models::{DueReminder, FreeWhy, PlanName, PlanNotice, PlanOwner, Reminder, end_perks_due, run_clock},
     },
     mail,
 };
@@ -41,7 +41,13 @@ pub async fn plan_clock_job(pool: DbPool) {
         error!("Failed to get a database connection for the plans' clock");
         return;
     };
-    run(Utc::now().naive_utc(), &conn, &crate::api::WS_USERS).await;
+    let now = Utc::now().naive_utc();
+    // Keykeeper: perks whose end date passed go, with the usual notices and
+    // grace (DESIGN.md, "Perks, referral codes and the price lock").
+    for whose in end_perks_due(now, &conn).await {
+        tell_people_to_sync(&whose, &conn, &crate::api::WS_USERS).await;
+    }
+    run(now, &conn, &crate::api::WS_USERS).await;
 }
 
 async fn run(at: NaiveDateTime, conn: &DbConn, ws: &WebSocketUsers) {
