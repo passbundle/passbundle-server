@@ -741,7 +741,8 @@ make_config! {
         /// The default for new users. If changed, it will be updated during login for existing users.
         password_iterations:    i32,    true,   def,    600_000;
         /// Allow password hints |> Controls whether users can set or show password hints. This setting applies globally to all users.
-        password_hints_allowed: bool,   true,   def,    true;
+        // Keykeeper: off (DESIGN.md, "No master password hint (D64)"). PassBundle's clients and apps have no hint.
+        password_hints_allowed: bool,   true,   def,    false;
         /// Show password hint (Know the risks!) |> Controls whether a password hint should be shown directly in the web page
         /// if SMTP service is not configured and password hints are allowed. Not recommended for publicly-accessible instances
         /// because this provides unauthenticated access to potentially sensitive data.
@@ -2459,6 +2460,12 @@ mod keykeeper_tests {
                 _config_file_status: ConfigFileStatus::NotFound,
             }),
         }
+    }
+
+    #[test]
+    fn master_password_hints_are_off_unless_the_operator_turns_them_on() {
+        assert!(!config(|_| {}).password_hints_allowed());
+        assert!(config(|b| b.password_hints_allowed = Some(true)).password_hints_allowed());
     }
 
     #[test]
