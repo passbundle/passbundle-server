@@ -973,7 +973,6 @@ mod tests {
         file(&shared, &format!("{who}-shared"), conn).await;
 
         UserSettings::save(&user.uuid, None, "old:settings", conn).await.unwrap();
-        LastUsedDays::save(&user.uuid, None, "old:last-used", conn).await.unwrap();
         let mut laptop = device(&user);
         laptop.refresh_token = "old:refresh-token".to_owned();
         laptop.twofactor_remember = Some("old:remembered".to_owned());
@@ -1194,6 +1193,9 @@ mod tests {
     async fn a_good_key_change_saves_everything(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mia = mia("good", &conn).await;
+        // Here rather than in `mia`: its table is newer than the migrations
+        // other tests run again, which make it anew, empty.
+        LastUsedDays::save(&mia.user.uuid, None, "old:last-used", &conn).await.unwrap();
         let before = conn.every_row().await;
         let stamp = User::find_by_uuid(&mia.user.uuid, &conn).await.unwrap().security_stamp;
         assert_eq!(change_key(&mia, mia.key_change("new"), &pool).await, Ok(()));
@@ -1477,6 +1479,9 @@ mod tests {
     async fn a_database_error_at_any_step_undoes_a_key_change(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mia = mia("failed", &conn).await;
+        // Here rather than in `mia`: its table is newer than the migrations
+        // other tests run again, which make it anew, empty.
+        LastUsedDays::save(&mia.user.uuid, None, "old:last-used", &conn).await.unwrap();
         let before = conn.every_row().await;
         let last_item = format!("NEW.uuid = '{}'", mia.card.uuid);
         let last_archived = format!("NEW.cipher_uuid = '{}'", mia.card.uuid);
