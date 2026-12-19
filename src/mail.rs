@@ -801,8 +801,8 @@ fn new_device_check_text(
 /// and Cancel", in the meta repo). Each says what happened, from which device
 /// and where, and what to do if it wasn't the person. The words are all here,
 /// so a notice reads the same whichever route sends it (keykeeper_recovery,
-/// keykeeper_sign_in_history, and keykeeper_unlocked_reset, in the next wave).
-#[allow(dead_code, reason = "Sent from the next wave's routes (DESIGN.md, \"Build order\", W2-1, W2-2)")]
+/// keykeeper_sign_in_history, and keykeeper_unlocked_reset).
+#[allow(dead_code, reason = "The sign-in history sends the rest (DESIGN.md, \"Build order\", W2-2), and helpers")]
 #[derive(Clone, Copy, Debug)]
 pub enum RecoveryNotice<'a> {
     /// A request's code by email: 8 digits, good for 10 minutes.
@@ -883,6 +883,12 @@ pub enum RecoveryNotice<'a> {
     CodeTurnedOff {
         device: &'a str,
     },
+    /// A key change without a new code stopped the one there was.
+    CodeStopped,
+    /// The user key's signing key was replaced by another (L-b).
+    SigningKeyReplaced {
+        device: &'a str,
+    },
     WaitChanged {
         wait: WaitName,
         change: WaitChange,
@@ -918,7 +924,7 @@ pub enum RecoveryNotice<'a> {
 }
 
 /// Why a request was canceled.
-#[allow(dead_code, reason = "Sent from the next wave's routes (DESIGN.md, \"Build order\", W2-1, W2-2)")]
+#[allow(dead_code, reason = "The sign-in history sends the rest (DESIGN.md, \"Build order\", W2-2), and helpers")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanceledBy<'a> {
     /// From a session on this device.
@@ -930,10 +936,12 @@ pub enum CanceledBy<'a> {
     NotMe,
     /// The device that started it was signed out.
     SignOut,
+    /// An organization's policy.
+    Policy,
 }
 
 /// One of an account's waits.
-#[allow(dead_code, reason = "Sent from the next wave's routes (DESIGN.md, \"Build order\", W2-1, W2-2)")]
+#[allow(dead_code, reason = "The sign-in history sends the rest (DESIGN.md, \"Build order\", W2-2), and helpers")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitName {
     Code,
@@ -942,7 +950,6 @@ pub enum WaitName {
 }
 
 /// Sends a recovery notice to `address`.
-#[allow(dead_code, reason = "Sent from the next wave's routes (DESIGN.md, \"Build order\", W2-1, W2-2)")]
 pub async fn send_recovery_notice(address: &str, notice: &RecoveryNotice<'_>) -> EmptyResult {
     let (subject, body_html, body_text) = recovery_notice_text(notice, &location_fields)?;
     send_email(address, &subject, body_html, body_text).await
@@ -1311,6 +1318,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 CanceledBy::SignOut => {
                     "It was canceled because the device that started it was signed out.".to_owned()
                 }
+                CanceledBy::Policy => "It was canceled by your organization's policy.".to_owned(),
             };
             let words = NoticeWords::new(subject).says(format!("{what} {why}"));
             let words = if after_release {
@@ -1390,6 +1398,14 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 "Your PassBundle account's recovery code was turned off on {device}. Without a recovery code, a forgotten master password can only be recovered from a device that still unlocks, or not at all."
             ))
             .then(IF_NOT_YOU_CHANGE_PASSWORD),
+        RecoveryNotice::CodeStopped => NoticeWords::new("Your recovery code stopped working")
+            .says("Your recovery code stopped working when your encryption key changed. Make a new one.")
+            .then("Make a new recovery code in Settings, Getting back in."),
+        RecoveryNotice::SigningKeyReplaced {
+            device,
+        } => NoticeWords::new("The key that confirms your account's recoveries was replaced").says(format!(
+            "The key that confirms your account's recoveries was replaced on {device}. If you didn't just unlock PassBundle there, change your master password."
+        )),
         RecoveryNotice::WaitChanged {
             wait,
             change,
@@ -1924,6 +1940,7 @@ mod tests {
                 CanceledBy::EmailChange,
                 CanceledBy::NotMe,
                 CanceledBy::SignOut,
+                CanceledBy::Policy,
             ] {
                 notices.push(RecoveryNotice::Canceled {
                     kind,
@@ -1948,6 +1965,10 @@ mod tests {
             device,
         });
         notices.push(RecoveryNotice::CodeTurnedOff {
+            device,
+        });
+        notices.push(RecoveryNotice::CodeStopped);
+        notices.push(RecoveryNotice::SigningKeyReplaced {
             device,
         });
         for wait in [WaitName::Code, WaitName::SecondStep, WaitName::Helper] {
@@ -2049,6 +2070,9 @@ mod tests {
             "* Device: Web vault in Firefox",
             "12345678",
             "It was canceled from Pixel 9.",
+            "It was canceled by your organization's policy.",
+            "Your recovery code stopped working when your encryption key changed. Make a new one.",
+            "The key that confirms your account's recoveries was replaced on Web vault in Firefox. If you didn't just unlock PassBundle there, change your master password.",
             "with your master password.",
             "Your recovery code was used on Web vault in Firefox, but the second step after it was wrong. If that wasn't you, someone has your recovery code: make a new one.",
             "Someone has your recovery code. Make a new one",

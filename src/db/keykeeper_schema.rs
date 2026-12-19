@@ -916,6 +916,8 @@ table! {
         finished_at -> Nullable<Timestamp>,
         cancel_token_hash -> Nullable<Text>,
         new_password -> Nullable<Text>,
+        reminder_token_hash -> Nullable<Text>,
+        released_token_hash -> Nullable<Text>,
     }
 }
 
@@ -977,5 +979,6 @@ table! {
         must_change_password -> Bool,
         second_step_worked_at -> Nullable<Timestamp>,
         server_sent_email -> Nullable<Bool>,
+        second_step_set_up_at -> Nullable<Timestamp>,
     }
 }

@@ -145,7 +145,7 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
         // "Using it"). Each of its steps is answered here, as a sign-in's
         // are, so the second step works as it does at sign-in.
         "keykeeper_recovery_code" => {
-            keykeeper_recovery::code_grant(&recovery_fields(&data), &client_header.ip.ip, &conn).await
+            keykeeper_recovery::code_grant(&recovery_fields(&data), &client_header.ip, &conn).await
         }
         t => err!("Invalid type", t.escape_debug().to_string()),
     };
@@ -626,12 +626,19 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     let two_step_on = TwoFactor::find_by_user(&user.uuid, conn).await.iter().any(|tf| tf.enabled);
 
     // Keykeeper: a lost second step (DESIGN.md, "A lost second step"). Once
-    // the master password has checked out, its request starts, takes its
-    // code by email, and waits; once it's released, the sign-in goes on
-    // without the second step (keykeeper_recovery::lost_second_step).
-    let released = keykeeper_recovery::lost_second_step(&recovery_fields(&data), &user, &device, &ip.ip, conn).await?;
-    let twofactor_token = if released {
+    // the master password has checked out (a device's approval doesn't prove
+    // it), its request starts, takes its code by email, and waits; once its
+    // wait has ended, two-step login is off, and the sign-in goes on with the
+    // token this device is known by from now on
+    // (keykeeper_recovery::lost_second_step).
+    let past_second_step = if data.auth_request.is_none() {
+        keykeeper_recovery::lost_second_step(&recovery_fields(&data), &mut user, &mut device, ip, conn).await?
+    } else {
         None
+    };
+    let recovered = past_second_step.is_some();
+    let twofactor_token = if recovered {
+        past_second_step
     } else {
         twofactor_auth(&mut user, &data, &mut device, ip, conn).await?
     };
@@ -661,7 +668,7 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
                 user: &user,
                 device: &device,
                 ip: &ip.ip,
-                two_step_on,
+                two_step_on: two_step_on || recovered,
                 remembered: data
                     .two_factor_token
                     .as_deref()
@@ -758,6 +765,56 @@ async fn authenticated_response(
         }
     }
 
+    signed_in_answer(user, device, &auth_tokens, twofactor_token, conn, ip).await
+}
+
+/// Keykeeper: the sign-in a finished recovery ends in (DESIGN.md,
+/// "Finishing"): what a password sign-in's is once the password and two-step
+/// login checked out. An organization that requires its single sign-on still
+/// sends them there, and a rule that requires two-step login of them gives a
+/// setup session, both as at a password sign-in. The finish keeps the sign-in
+/// in the history itself, and told the person.
+pub async fn recovered_sign_in(
+    user: &User,
+    device: &mut Device,
+    device_token: String,
+    client_id: Option<String>,
+    ip: &ClientIp,
+    conn: &DbConn,
+) -> JsonResult {
+    if let Some(
+        keykeeper_sso::PasswordRequirement::UseSso(identifier)
+        | keykeeper_sso::PasswordRequirement::LinkFirst(_, identifier),
+    ) = keykeeper_sso::password_requirement(&user.uuid, conn).await
+    {
+        let message = "Your organization requires you to sign in with single sign-on.";
+        err_json!(
+            json!({
+                "error": "invalid_grant",
+                "error_description": message,
+                "SsoOrganizationIdentifier": identifier,
+                "ErrorModel": { "Message": message, "Object": "error" },
+            }),
+            format!("IP: {}. Username: {}. Recovered; single sign-on required.", ip.ip, user.email)
+        )
+    }
+    keykeeper_two_step::check_sign_in(user, None, device.atype, conn).await?;
+    let auth_tokens = auth::AuthTokens::new(device, user, AuthMethod::Password, client_id);
+    let answer = signed_in_answer(user, device, &auth_tokens, Some(device_token), conn, ip).await?;
+    log_user_event(EventType::UserLoggedIn, &user.uuid, device.atype, &ip.ip, conn).await;
+    Ok(answer)
+}
+
+/// Keykeeper: the rest of `authenticated_response`, which a finished recovery
+/// answers with too (`recovered_sign_in`).
+async fn signed_in_answer(
+    user: &User,
+    device: &mut Device,
+    auth_tokens: &auth::AuthTokens,
+    twofactor_token: Option<String>,
+    conn: &DbConn,
+    ip: &ClientIp,
+) -> JsonResult {
     // register push device
     if !device.is_new() {
         register_push_device(device, conn).await?;
@@ -1077,13 +1134,21 @@ async fn twofactor_auth(
     if keykeeper_two_step::email_codes_refused(&user.uuid, conn).await {
         twofactor_ids.retain(|t| *t != TwoFactorType::Email as i32);
     }
+    // Keykeeper: with Strict's tick for only a passkey or security key, no
+    // other method is offered or taken, nor a remembered device or the
+    // two-step recovery code (DESIGN.md, "Strict: no way back").
+    let passkey_only = keykeeper_recovery::passkey_only(&user.uuid, conn).await?;
+    if passkey_only {
+        twofactor_ids.retain(|t| *t == TwoFactorType::Webauthn as i32);
+    }
     if twofactor_ids.is_empty() {
         err!("No enabled and usable two factor providers are available for this account")
     }
 
     let selected_id = data.two_factor_provider.unwrap_or(twofactor_ids[0]); // If we aren't given a two factor provider, assume the first one
     // Ignore Remember and RecoveryCode Types during this check, these are special
-    if ![TwoFactorType::Remember as i32, TwoFactorType::RecoveryCode as i32].contains(&selected_id)
+    // Keykeeper: unless only a passkey or security key is taken.
+    if (passkey_only || ![TwoFactorType::Remember as i32, TwoFactorType::RecoveryCode as i32].contains(&selected_id))
         && !twofactor_ids.contains(&selected_id)
     {
         err_json!(json_err_twofactor(&twofactor_ids, user, data, conn).await?, "Invalid two factor provider")
@@ -1762,9 +1827,18 @@ async fn authorize_confirm(
 
 #[cfg(test)]
 mod keykeeper_tests {
+    use chrono::Utc;
+    use data_encoding::BASE32;
     use serde_json::Value;
 
-    use crate::db::models::User;
+    use super::{ConnectData, twofactor_auth};
+    use crate::{
+        auth::ClientIp,
+        db::{
+            DbPool,
+            models::{Device, DeviceId, TwoFactor, TwoFactorType, User, keykeeper_recovery::AccountRecovery},
+        },
+    };
 
     const VECTORS: &str = include_str!("../keykeeper_recovery/vectors/recovery-code-v1.json");
 
@@ -1794,5 +1868,55 @@ mod keykeeper_tests {
             assert_eq!(User::two_step_recovery_canonical(&typed).as_deref(), Some(canonical), "{typed:?}");
             assert!(user.check_valid_recovery_code(&typed), "{typed:?}");
         }
+    }
+
+    /// With Strict's tick for only a passkey or security key (D54), a sign-in
+    /// takes no other second step: not a right authenticator code, a
+    /// remembered device, or the two-step recovery code, and none of them is
+    /// used up by trying. Without the tick, the same authenticator code passes.
+    #[rocket::async_test]
+    async fn only_a_passkey_gets_past_stricts_tick() {
+        const SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+        crate::auth::signing_key_for_tests();
+        let conn = DbPool::for_test().await;
+        let ip = ClientIp {
+            ip: "203.0.113.7".parse().unwrap(),
+        };
+        let v: Value = serde_json::from_str(VECTORS).unwrap();
+        let code = &v["twoStep"]["codes"][0];
+        let mut user = User::new("only-a-passkey@example.test", None);
+        user.save(&conn).await.unwrap();
+        user.save_recovery_code(code["stored"].as_str().map(str::to_owned), false, &conn).await.unwrap();
+        for (kind, data) in [(TwoFactorType::Authenticator, SECRET), (TwoFactorType::Webauthn, r#"[{"id":1}]"#)] {
+            TwoFactor::new(user.uuid.clone(), kind, data.to_owned()).save(&conn).await.unwrap();
+        }
+        let mut device = Device::new(DeviceId::from("laptop".to_owned()), user.uuid.clone(), "firefox".to_owned(), 10);
+        let remembered = device.refresh_twofactor_remember();
+        device.save(true, &conn).await.unwrap();
+        let mut account = AccountRecovery::new(&user.uuid);
+        (account.strict, account.strict_passkey_only) = (true, true);
+        account.save(&conn).await.unwrap();
+
+        let totp = || {
+            let now = u64::try_from(Utc::now().timestamp()).unwrap();
+            totp_lite::totp_custom::<totp_lite::Sha1>(30, 6, &BASE32.decode(SECRET.as_bytes()).unwrap(), now)
+        };
+        let with = |provider: i32, token: String| ConnectData {
+            two_factor_provider: Some(provider),
+            two_factor_token: Some(token),
+            ..ConnectData::default()
+        };
+        for (provider, token) in [(0, totp()), (5, remembered.clone()), (8, code["typed"].as_str().unwrap().to_owned())]
+        {
+            let refused = twofactor_auth(&mut user, &with(provider, token), &mut device, &ip, &conn).await;
+            assert!(refused.is_err(), "provider {provider}");
+        }
+        assert_eq!(TwoFactor::find_by_user(&user.uuid, &conn).await.len(), 2, "two-step login is as it was");
+        assert_eq!(device.twofactor_remember, Some(remembered.clone()));
+
+        account.strict_passkey_only = false;
+        account.save(&conn).await.unwrap();
+        twofactor_auth(&mut user, &with(5, remembered), &mut device, &ip, &conn).await.unwrap();
+        twofactor_auth(&mut user, &with(0, totp()), &mut device, &ip, &conn).await.unwrap();
     }
 }

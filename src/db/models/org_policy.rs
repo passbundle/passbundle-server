@@ -61,6 +61,25 @@ pub enum OrgPolicyType {
     OrganizationUserNotification = 20,
     // SendControls = 21, // Not supported yet
     FillAssist = 22,
+    // Keykeeper: whether members may be set to Strict, no way back into their
+    // account (DESIGN.md, "Strict: no way back"). Its number is ours, after
+    // the kinds keykeeper_msp_policies keeps elsewhere (1000 to 1004).
+    Strict = 1005,
+}
+
+/// Keykeeper: what an organization's Strict policy says of its members'
+/// accounts, `{"strict": "on"}` or `{"strict": "off"}` while it's enabled.
+/// Without it, members choose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StrictRule {
+    On,
+    Off,
+}
+
+#[derive(Deserialize)]
+pub struct StrictPolicyData {
+    pub strict: StrictRule,
 }
 
 // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Core/AdminConsole/Models/Data/Organizations/Policies/SendOptionsPolicyData.cs#L5
@@ -240,6 +259,19 @@ impl OrgPolicy {
                 .filter(org_policies::atype.eq(policy_type as i32))
                 .first::<Self>(conn)
                 .ok()
+        })
+        .await
+    }
+
+    /// Keykeeper: every organization's policy of this type that's on, for the
+    /// job that applies Strict's to members who joined since.
+    pub async fn find_active_by_type(policy_type: OrgPolicyType, conn: &DbConn) -> Vec<Self> {
+        conn.run(move |conn| {
+            org_policies::table
+                .filter(org_policies::atype.eq(policy_type as i32))
+                .filter(org_policies::enabled.eq(true))
+                .load::<Self>(conn)
+                .expect("Error loading org_policy")
         })
         .await
     }

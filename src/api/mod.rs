@@ -23,6 +23,8 @@ pub use crate::api::{
     core::purge_trashed_ciphers,
     // Keykeeper: the daily reading of MSP clients' seats.
     core::record_client_seats_job,
+    // Keykeeper: requests to get back into an account, as their waits end.
+    core::recovery_job,
     core::routes as core_routes,
     core::two_factor::send_incomplete_2fa_notifications,
     // Keykeeper: the daily look for attachments whose file never came.

@@ -34,7 +34,11 @@ use crate::{
     util::get_uuid,
 };
 
-use super::{Attachment, AuthRequest, CipherId, EmergencyAccess, Folder, KeyId, Membership, Send, User, UserId};
+use super::{
+    Attachment, AuthRequest, CipherId, EmergencyAccess, Folder, KeyId, Membership, Send, User, UserId,
+    keykeeper_recovery::{AccountRecovery, CANCELED_BY_PASSWORD_CHANGE, RecoveryRequest},
+    keykeeper_recovery_steps::{cancel_open, lock_open_requests},
+};
 
 /// An account changed between a request's read and its save.
 pub const ACCOUNT_CHANGED: &str =
@@ -97,7 +101,7 @@ impl Credentials {
 /// so saves of one account go one at a time and a save of an item, which
 /// holds its saver's row `FOR KEY SHARE`, never waits for it. On SQLite the
 /// transaction holds the write lock already.
-fn lock_account(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+pub(super) fn lock_account(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
     match conn {
         #[cfg(postgresql)]
         DbConnInner::Postgresql(pg) => users::table
@@ -115,6 +119,28 @@ fn lock_account(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
     }
 }
 
+/// `User::save_from`'s writes, in the caller's transaction, which holds the
+/// account's lock: the account whole, if what only its own saves change is
+/// still `read`, with the end of its sessions for a new security stamp. From
+/// an older copy it's `NotFound`, which undoes the transaction. A new account
+/// is added.
+pub(super) fn write_account(user: &User, read: &Credentials, conn: &mut DbConnInner) -> QueryResult<()> {
+    match users::table.filter(users::uuid.eq(&user.uuid)).first::<User>(conn).optional()? {
+        None => diesel::insert_into(users::table).values(user).execute(conn).map(drop),
+        Some(stored) if Credentials::of(&stored) == *read => {
+            // Sessions first: an email change then takes the stronger lock on
+            // the account last.
+            if user.security_stamp != read.security_stamp {
+                crate::api::core::end_sessions(&user.uuid, conn)?;
+            }
+            diesel::update(users::table.filter(users::uuid.eq(&user.uuid))).set(user).execute(conn)?;
+            Ok(())
+        }
+        // Not as the request read it: nothing is saved.
+        Some(_) => Err(NotFound),
+    }
+}
+
 impl User {
     /// Saves the account whole, if what only its own saves change
     /// (`Credentials`) is still `read`, what the request read: a password
@@ -126,6 +152,21 @@ impl User {
     /// transaction, and the web vault tabs' reload keys once it's saved, so a
     /// refused save signs nobody out.
     pub async fn save_from(&mut self, read: &Credentials, conn: &DbConn) -> EmptyResult {
+        self.save_canceling(read, None, conn).await.map(drop)
+    }
+
+    /// `save_from`, for a new master password or email: every request to get
+    /// back in that hasn't ended is canceled by `cancel` in the same
+    /// transaction, waiting or released, with its recovery sessions (DESIGN.md,
+    /// "At a key change, an email change, ..."), so none can finish once the
+    /// change is saved, and none is canceled if it's refused. Gives back the
+    /// ones it canceled, for their notices.
+    pub async fn save_canceling(
+        &mut self,
+        read: &Credentials,
+        cancel: Option<&'static str>,
+        conn: &DbConn,
+    ) -> ApiResult<Vec<RecoveryRequest>> {
         // As `User::save` checks.
         if !crate::util::is_valid_email(&self.email) {
             err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
@@ -137,33 +178,36 @@ impl User {
             .run(move |conn| {
                 write_locked(
                     conn,
-                    |conn| lock_account(&user.uuid, conn),
-                    |conn| match users::table.filter(users::uuid.eq(&user.uuid)).first::<User>(conn).optional()? {
-                        None => diesel::insert_into(users::table).values(user).execute(conn).map(drop),
-                        Some(stored) if Credentials::of(&stored) == read => {
-                            // Sessions first: an email change then takes the
-                            // stronger lock on the account last.
-                            if new_stamp {
-                                crate::api::core::end_sessions(&user.uuid, conn)?;
-                            }
-                            diesel::update(users::table.filter(users::uuid.eq(&user.uuid))).set(user).execute(conn)?;
-                            Ok(())
+                    |conn| {
+                        // The requests first, as every transaction that takes
+                        // both locks them.
+                        if cancel.is_some() {
+                            lock_open_requests(&user.uuid, conn)?;
                         }
-                        // Not as the request read it: nothing is saved.
-                        Some(_) => Err(NotFound),
+                        lock_account(&user.uuid, conn)
+                    },
+                    |conn| {
+                        write_account(user, &read, conn)?;
+                        let Some(by) = cancel else {
+                            return Ok(Vec::new());
+                        };
+                        if by == CANCELED_BY_PASSWORD_CHANGE {
+                            AccountRecovery::password_was_changed(&user.uuid, conn)?;
+                        }
+                        cancel_open(&user.uuid, by, |_| true, user.updated_at, conn)
                     },
                 )
             })
             .await;
         match saved {
-            Ok(()) => {
+            Ok(canceled) => {
                 if new_stamp {
                     crate::api::core::forget_reload_keys(&self.uuid);
                 }
-                Ok(())
+                Ok(canceled)
             }
             Err(NotFound) => err!(ACCOUNT_CHANGED),
-            Err(e) => Err::<(), _>(e).map_res("Error saving user"),
+            Err(e) => Err::<Vec<RecoveryRequest>, _>(e).map_res("Error saving user"),
         }
     }
 

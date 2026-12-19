@@ -362,6 +362,12 @@ async fn inner_delete_webauthns(
 
     let mut keys: Vec<WebauthnRegistration> = serde_json::from_str(&tf.data)?;
     let keys_id: Vec<i32> = keys.iter().map(|r| r.id).collect();
+    // Keykeeper: with Strict's tick for only a passkey or security key, the
+    // last one stays: without it, the second step would be gone at once,
+    // which the tick's 7 days are there to prevent (keykeeper_recovery).
+    if !keys.iter().any(&retain) && crate::api::core::keykeeper_recovery::passkey_only(&user.uuid, conn).await? {
+        err!(crate::api::core::keykeeper_recovery::LAST_KEY_STAYS)
+    }
 
     two_factor::validate_webauthn(token, &user.uuid, &keys_id, true)?;
     // Keykeeper: their last method that counts for two-step login for admins
