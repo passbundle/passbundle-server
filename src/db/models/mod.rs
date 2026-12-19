@@ -155,7 +155,7 @@ pub use self::keykeeper_stale_memberships::{
 };
 // Keykeeper: the trial clock and the reminders (`src/api/core/keykeeper_plan_clock.rs`).
 pub use self::keykeeper_plan_clock::{
-    DueReminder, PlanNotice, Reminder, after_leaving_msp, run_clock, start_trial_now,
+    DueReminder, PlanNotice, Reminder, after_leaving_msp, run_clock, start_trial_at, start_trial_now,
 };
 // Keykeeper: invoices by the day (`src/keykeeper_billing/invoices.rs`).
 pub use self::keykeeper_plan_invoices::{OrgSeats, PlanInvoice, business_orgs_of_their_own, plans_billed_by_the_day};
@@ -168,7 +168,7 @@ pub use self::keykeeper_scim::{
 pub use self::keykeeper_script_access::{ScriptGrant, ScriptRead, ScriptToken, parse_networks};
 pub use self::keykeeper_seals::{
     JoinSeal, JoiningSeal, JoiningSealSource, SealKind, joining_seal_source, valid_enc_string, valid_encrypted_secret,
-    valid_expiring_seal, valid_seal,
+    valid_expiring_seal, valid_join_proof, valid_seal,
 };
 pub use self::keykeeper_site_fixes::{
     Fix, FixField, MspSiteFixReport, MspSiteRule, ProblemField, SiteFix, SiteProblem, init_reporter_key,
@@ -184,6 +184,8 @@ pub use self::keykeeper_two_step::{
 };
 pub use self::keykeeper_user_settings::{UserSettings, valid_settings};
 pub use self::org_policy::{FillAssistPolicyData, OrgPolicy, OrgPolicyId, OrgPolicyType};
+#[cfg(test)]
+pub use self::organization::ORGANIZATION_ID_TAKEN;
 pub use self::organization::{
     Membership, MembershipId, MembershipStatus, MembershipType, OrgApiKeyId, Organization, OrganizationApiKey,
     OrganizationId,

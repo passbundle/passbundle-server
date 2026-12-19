@@ -23,7 +23,7 @@ use crate::{
             AuthRequest, AuthRequestId, Cipher, CipherId, Credentials, Device, DeviceId, DeviceType,
             DeviceWithAuthRequest, EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation,
             ItemSave, KeyId, MAX_PENDING_AUTH_REQUESTS, Membership, MembershipId, OrgPolicy, OrgPolicyType,
-            Organization, OrganizationId, Send, SendId, SignedIn, User, UserId, UserKdfType,
+            Organization, OrganizationId, Send, SendId, SignedIn, SsoLink, SsoUser, User, UserId, UserKdfType,
         },
     },
     mail,
@@ -135,6 +135,13 @@ pub struct RegisterData {
     // Keykeeper: an invite or referral code, optional (DESIGN.md, "Perks,
     // referral codes and the price lock").
     keykeeper_code: Option<String>,
+
+    /// Keykeeper: the account's hybrid key pair (keykeeper_hybrid), which
+    /// every account gets at sign-up.
+    #[serde(default)]
+    keykeeper_kem_public_key: Option<String>,
+    #[serde(default)]
+    keykeeper_kem_private_key: Option<String>,
 }
 
 impl RegisterData {
@@ -213,6 +220,12 @@ impl RegisterDataCompat {
 pub(super) struct KeysData {
     encrypted_private_key: String,
     public_key: String,
+    /// Keykeeper: the account's hybrid key pair, where it first gets its keys
+    /// (`post_keys`).
+    #[serde(default)]
+    keykeeper_kem_public_key: Option<String>,
+    #[serde(default)]
+    keykeeper_kem_private_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,6 +261,32 @@ pub struct SetPasswordData {
     master_password_hash: String,
     master_password_hint: Option<String>,
     org_identifier: Option<String>,
+    /// Keykeeper: the account's hybrid key pair: someone who joined with
+    /// single sign-on gets their keys here.
+    #[serde(default)]
+    keykeeper_kem_public_key: Option<String>,
+    #[serde(default)]
+    keykeeper_kem_private_key: Option<String>,
+}
+
+/// Keykeeper: an account's hybrid key pair from a request, each half in its
+/// form (keykeeper_hybrid::pair). `None` when neither came.
+fn hybrid_pair(public: Option<&str>, private: Option<&str>) -> ApiResult<Option<(String, String)>> {
+    match crate::keykeeper_hybrid::pair(public, private) {
+        Ok(pair) => Ok(pair),
+        Err(why) => err!(why),
+    }
+}
+
+/// Keykeeper: the same where an account first gets its keys, which needs one:
+/// every account has a hybrid key pair (DESIGN.md, "Quantum-safe encryption",
+/// "Keys"). Upstream's apps and earlier builds of ours make none, so they
+/// can't make an account on this server.
+fn new_account_pair(public: Option<&str>, private: Option<&str>) -> ApiResult<(String, String)> {
+    let Some(pair) = hybrid_pair(public, private)? else {
+        err!(crate::keykeeper_hybrid::NO_PAIR)
+    };
+    Ok(pair)
 }
 
 /// Trims whitespace from password hints, and converts blank password hints to `None`.
@@ -294,6 +333,9 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     // Keykeeper: the KDF settings first, so that a refused registration keeps its invitation (taken below), as
     // the password hint check does.
     data.kdf().check()?;
+    // Keykeeper: and the account's hybrid key pair, before anything else, for
+    // the same reason.
+    let kem = new_account_pair(data.keykeeper_kem_public_key.as_deref(), data.keykeeper_kem_private_key.as_deref())?;
 
     // First, validate the provided verification tokens
     let mut email_verified = match (
@@ -365,9 +407,14 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     let password_hint = clean_password_hint(data.master_password_hint.as_ref());
     enforce_password_hint_setting(password_hint.as_ref())?;
 
-    let mut user = match User::find_by_mail(&email, &conn).await {
-        Some(user) => {
-            if !user.password_hash.is_empty() {
+    let mut user = match SsoUser::find_by_mail(&email, &conn).await {
+        Some((user, sso_user)) => {
+            // An account that an identity provider is linked to gets its master password after logging in with SSO
+            // (upstream's edcbb6a2). Keykeeper: so does one an organization's single sign-on linked before it had
+            // one (keykeeper_sso_links): its person sets it after signing in with single sign-on, never through
+            // sign-up. See DESIGN.md, "First sign-in with single sign-on".
+            if !user.password_hash.is_empty() || sso_user.is_some() || SsoLink::linked_anywhere(&user.uuid, &conn).await
+            {
                 err!("Registration not allowed or user already exists")
             }
 
@@ -428,6 +475,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         user.private_key = Some(keys.encrypted_private_key);
         user.public_key = Some(keys.public_key);
     }
+    (user.keykeeper_kem_public_key, user.keykeeper_kem_private_key) = (Some(kem.0), Some(kem.1));
 
     if email_verified {
         user.verified_at = Some(Utc::now().naive_utc());
@@ -505,6 +553,8 @@ pub(super) async fn post_set_password(data: Json<SetPasswordData>, headers: Head
     enforce_password_hint_setting(password_hint.as_ref())?;
 
     set_kdf_data(&mut user, &data.kdf)?;
+    // Keykeeper: and its hybrid key pair.
+    let kem = new_account_pair(data.keykeeper_kem_public_key.as_deref(), data.keykeeper_kem_private_key.as_deref())?;
 
     user.set_password(
         &data.master_password_hash,
@@ -520,6 +570,7 @@ pub(super) async fn post_set_password(data: Json<SetPasswordData>, headers: Head
         user.private_key = Some(keys.encrypted_private_key);
         user.public_key = Some(keys.public_key);
     }
+    (user.keykeeper_kem_public_key, user.keykeeper_kem_private_key) = (Some(kem.0), Some(kem.1));
 
     // Keykeeper: an invitation to an organization that enrolls everyone in
     // account recovery isn't accepted here, without the recovery key: the
@@ -638,6 +689,9 @@ async fn get_public_keys(user_id: UserId, _headers: Headers, conn: DbConn) -> Js
     Ok(Json(json!({
         "userId": user.uuid,
         "publicKey": user.public_key,
+        // Keykeeper: the hybrid key that keys shared with them are wrapped
+        // to (keykeeper_hybrid), or none.
+        "keykeeperKemPublicKey": user.keykeeper_kem_public_key,
         "object":"userKey"
     })))
 }
@@ -656,6 +710,8 @@ fn get_keys(headers: Headers) -> JsonResult {
         "publicKey": user.public_key,
         "privateKey": user.private_key,
         "accountKeys": user.account_keys_json(),
+        "keykeeperKemPublicKey": user.keykeeper_kem_public_key,
+        "keykeeperKemPrivateKey": user.keykeeper_kem_private_key,
         "object": "keys",
     })))
 }
@@ -671,6 +727,16 @@ pub(super) async fn post_keys(data: Json<KeysData>, headers: Headers, conn: DbCo
     if user.private_key.is_some() || user.public_key.is_some() {
         err!("User has existing keypair")
     }
+    // Keykeeper: its hybrid key pair too, if it has none yet; one it has is
+    // never replaced.
+    match hybrid_pair(data.keykeeper_kem_public_key.as_deref(), data.keykeeper_kem_private_key.as_deref())? {
+        Some(_) if user.keykeeper_kem_public_key.is_some() => err!("User has existing keypair"),
+        Some((public, private)) => {
+            (user.keykeeper_kem_public_key, user.keykeeper_kem_private_key) = (Some(public), Some(private));
+        }
+        None if user.keykeeper_kem_public_key.is_none() => err!(crate::keykeeper_hybrid::NO_PAIR),
+        None => {}
+    }
 
     user.private_key = Some(data.encrypted_private_key);
     user.public_key = Some(data.public_key);
@@ -680,6 +746,8 @@ pub(super) async fn post_keys(data: Json<KeysData>, headers: Headers, conn: DbCo
     Ok(Json(json!({
         "privateKey": user.private_key,
         "publicKey": user.public_key,
+        "keykeeperKemPublicKey": user.keykeeper_kem_public_key,
+        "keykeeperKemPrivateKey": user.keykeeper_kem_private_key,
         "object":"keys"
     })))
 }
@@ -934,6 +1002,12 @@ pub(super) struct KeyData {
     account_keys: RotateAccountKeys,
     account_data: RotateAccountData,
     old_master_key_authentication_hash: String,
+    /// Keykeeper: the account's hybrid key pair, here or in `accountKeys`
+    /// (`rotated_kem_private_key`).
+    #[serde(default)]
+    keykeeper_kem_public_key: Option<String>,
+    #[serde(default)]
+    keykeeper_kem_private_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -961,7 +1035,45 @@ struct MasterPasswordUnlockData {
 struct RotateAccountKeys {
     user_key_encrypted_account_private_key: String,
     account_public_key: String,
+    #[serde(default)]
+    keykeeper_kem_public_key: Option<String>,
+    #[serde(default)]
+    keykeeper_kem_private_key: Option<String>,
 }
+
+/// Keykeeper: a key change keeps the account's hybrid key pair (DESIGN.md,
+/// "Quantum-safe encryption", "Keys"): the same seed, its private form under
+/// the new user key, which must come with the change when the account has a
+/// pair; the public key never changes. Taken at the request's top level or in
+/// `accountKeys`; both, they must agree. `None` for an account with no pair.
+fn rotated_kem_private_key(data: &KeyData, user: &User) -> ApiResult<Option<String>> {
+    let keys = &data.account_keys;
+    let public = match (&data.keykeeper_kem_public_key, &keys.keykeeper_kem_public_key) {
+        (Some(a), Some(b)) if a != b => err!("Changing the asymmetric keypair is not possible during key rotation"),
+        (a, b) => a.as_ref().or(b.as_ref()),
+    };
+    let private = match (&data.keykeeper_kem_private_key, &keys.keykeeper_kem_private_key) {
+        (Some(a), Some(b)) if a != b => err!(crate::keykeeper_hybrid::NOT_A_PRIVATE_KEY),
+        (a, b) => a.as_ref().or(b.as_ref()),
+    };
+    let Some(stored) = &user.keykeeper_kem_public_key else {
+        return Ok(None);
+    };
+    if public.is_some_and(|public| public != stored) {
+        err!("Changing the asymmetric keypair is not possible during key rotation")
+    }
+    let Some(private) = private else {
+        err!(KEM_KEY_WITH_THE_CHANGE)
+    };
+    if let Err(why) = crate::keykeeper_hybrid::private_form(private) {
+        err!(why)
+    }
+    Ok(Some(private.clone()))
+}
+
+/// A key change without the account's hybrid private key under the new key.
+const KEM_KEY_WITH_THE_CHANGE: &str =
+    "This account's quantum-safe key has to come with its new key. Update the app, then try again.";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1091,6 +1203,7 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
         &existing_sends,
         &headers.user,
     )?;
+    let kem_private_key = rotated_kem_private_key(&data, &headers.user)?;
 
     // Update folder data
     for folder_data in data.account_data.folders {
@@ -1175,6 +1288,7 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
             &unlock.master_key_authentication_hash,
             unlock.master_key_encrypted_user_key,
             data.account_keys.user_key_encrypted_account_private_key,
+            kem_private_key,
             &conn,
         )
         .await?;
@@ -2404,7 +2518,7 @@ mod tests {
         ] {
             let token =
                 crate::auth::encode_jwt(&crate::auth::generate_register_verify_claims(email.to_owned(), None, true));
-            let data: RegisterData = serde_json::from_value(json!({
+            let mut data = json!({
                 "email": email,
                 "emailVerificationToken": token,
                 "masterPasswordAuthentication": {
@@ -2414,8 +2528,9 @@ mod tests {
                 },
                 "masterPasswordUnlock": {"kdf": kdf, "salt": email, "masterKeyWrappedUserKey": "2.key"},
                 "userAsymmetricKeys": {"publicKey": "public-key", "encryptedPrivateKey": "2.private-key"}
-            }))
-            .unwrap();
+            });
+            data.as_object_mut().unwrap().extend(kem_pair(email).as_object().unwrap().clone());
+            let data: RegisterData = serde_json::from_value(data).unwrap();
             register(Json(data), pool.get().await.unwrap()).await.unwrap();
             let (settings, _) = prelogin_of(email, pool.get().await.unwrap()).await;
             assert_eq!(settings, expected, "{email}");
@@ -2551,8 +2666,20 @@ mod tests {
     }
 
     fn registration(iterations: i32, current_format: bool) -> RegisterData {
+        registration_with(iterations, current_format, &kem_pair("ana"))
+    }
+
+    /// Keykeeper: the hybrid key pair every account gets at sign-up.
+    fn kem_pair(name: &str) -> Value {
+        json!({
+            "keykeeperKemPublicKey": stand_in::public_key(name),
+            "keykeeperKemPrivateKey": stand_in::private_form(name),
+        })
+    }
+
+    fn registration_with(iterations: i32, current_format: bool, kem: &Value) -> RegisterData {
         let email = "ana@example.test";
-        serde_json::from_value(if current_format {
+        let mut data = if current_format {
             json!({
                 "email": email,
                 "masterPasswordAuthentication": {
@@ -2570,8 +2697,9 @@ mod tests {
                 "kdf": 0,
                 "kdfIterations": iterations
             })
-        })
-        .unwrap()
+        };
+        data.as_object_mut().unwrap().extend(kem.as_object().unwrap().clone());
+        serde_json::from_value(data).unwrap()
     }
 
     /// Registration, in both formats the apps send: 599,999 iterations is refused first, before the invitation
@@ -2601,7 +2729,9 @@ mod tests {
                 "keys": null,
                 "masterPasswordHash": "hash",
                 "masterPasswordHint": null,
-                "orgIdentifier": null
+                "orgIdentifier": null,
+                "keykeeperKemPublicKey": stand_in::public_key("sso"),
+                "keykeeperKemPrivateKey": stand_in::private_form("sso")
             }))
             .unwrap(),
         )
@@ -2706,7 +2836,11 @@ mod tests {
     }
 
     fn rotation(email: &str, iterations: i32) -> KeyData {
-        serde_json::from_value(json!({
+        serde_json::from_value(rotation_json(email, iterations)).unwrap()
+    }
+
+    fn rotation_json(email: &str, iterations: i32) -> Value {
+        json!({
             "accountUnlockData": {
                 "emergencyAccessUnlockData": [],
                 "masterPasswordUnlockData": {
@@ -2723,8 +2857,7 @@ mod tests {
             "accountKeys": {"userKeyEncryptedAccountPrivateKey": "2.private-key", "accountPublicKey": "public-key"},
             "accountData": {"ciphers": [], "folders": [], "sends": []},
             "oldMasterKeyAuthenticationHash": "hash"
-        }))
-        .unwrap()
+        })
     }
 
     /// Key rotation keeps the account's KDF settings, and checks them as every other path does: 599,999
@@ -2736,5 +2869,193 @@ mod tests {
         let check = |data: &KeyData| validate_keydata(data, &[], &[], &[], &[], &[], &max);
         assert_eq!(refusal(check(&rotation(&max.email, 599_999))), TOO_FEW);
         assert!(check(&rotation(&max.email, 600_000)).is_ok());
+    }
+
+    // Keykeeper: every account gets its hybrid key pair where it first gets
+    // its keys, and keeps it through a key change (keykeeper_hybrid; DESIGN.md,
+    // "Quantum-safe encryption", "Keys").
+
+    use crate::keykeeper_hybrid::{NO_PAIR, NOT_A_PRIVATE_KEY, NOT_A_PUBLIC_KEY, stand_in};
+
+    /// The ways a pair can be missing or not one, each with what refuses it.
+    fn broken_pairs(public: &str, private: &str) -> Vec<(Value, &'static str)> {
+        vec![
+            (json!({}), NO_PAIR),
+            (json!({"keykeeperKemPublicKey": public}), NOT_A_PRIVATE_KEY),
+            (json!({"keykeeperKemPrivateKey": private}), NOT_A_PUBLIC_KEY),
+            (json!({"keykeeperKemPublicKey": "AAAA", "keykeeperKemPrivateKey": private}), NOT_A_PUBLIC_KEY),
+            (json!({"keykeeperKemPublicKey": public, "keykeeperKemPrivateKey": "2.AAAA|AAAA|AAAA"}), NOT_A_PRIVATE_KEY),
+            (json!({"keykeeperKemPublicKey": private, "keykeeperKemPrivateKey": public}), NOT_A_PUBLIC_KEY),
+        ]
+    }
+
+    /// Sign-up refuses an account without a hybrid key pair, or with one
+    /// that isn't, in both formats the apps send, before anything is written
+    /// or any invitation taken; with one, it goes on to the verification
+    /// token this request doesn't have. (That a sign-up stores the pair, the
+    /// end-to-end tests show: a unit test can't sign the token.)
+    #[rocket::async_test]
+    async fn signing_up_needs_a_hybrid_key_pair() {
+        let (public, private) = (stand_in::public_key("ivy"), stand_in::private_form("ivy"));
+        for current_format in [true, false] {
+            for (kem, why) in broken_pairs(&public, &private) {
+                let data = registration_with(600_000, current_format, &kem);
+                let refused = register(Json(data), DbPool::for_test().await).await;
+                assert_eq!(refusal(refused), why, "{kem}");
+            }
+            let data = registration_with(600_000, current_format, &kem_pair("ivy"));
+            let next = register(Json(data), DbPool::for_test().await).await;
+            assert_eq!(refusal(next), "Registration is missing required parameters");
+        }
+    }
+
+    /// The profile, which every sync reads, has the account's hybrid key pair.
+    #[rocket::async_test]
+    async fn the_profile_has_the_hybrid_key_pair() {
+        let conn = DbPool::for_test().await;
+        let mut ivy = User::new("ivy@example.test", None);
+        ivy.keykeeper_kem_public_key = Some(stand_in::public_key("ivy"));
+        ivy.keykeeper_kem_private_key = Some(stand_in::private_form("ivy"));
+        ivy.save(&conn).await.unwrap();
+        let profile = profile(headers(&ivy.uuid, &conn).await, conn).await.into_inner();
+        assert_eq!(profile["keykeeperKemPublicKey"], stand_in::public_key("ivy"));
+        assert_eq!(profile["keykeeperKemPrivateKey"], stand_in::private_form("ivy"));
+    }
+
+    /// Someone who joined with single sign-on sets their first master password
+    /// and keys: without a hybrid key pair, or with one that isn't, it's
+    /// refused and nothing is set.
+    #[rocket::async_test]
+    async fn a_first_password_needs_a_hybrid_key_pair() {
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let mut sso = User::new("sso-kem@example.test", None);
+        sso.save(&conn).await.unwrap();
+        let (public, private) = (stand_in::public_key("sso"), stand_in::private_form("sso"));
+        for (kem, why) in broken_pairs(&public, &private) {
+            let mut data = json!({
+                "kdf": 0, "kdfIterations": 600_000, "key": "2.key", "keys": null, "masterPasswordHash": "hash",
+            });
+            data.as_object_mut().unwrap().extend(kem.as_object().unwrap().clone());
+            let conn = pool.get().await.unwrap();
+            let refused =
+                post_set_password(Json(serde_json::from_value(data).unwrap()), headers(&sso.uuid, &conn).await, conn)
+                    .await;
+            assert_eq!(refusal(refused), why, "{kem}");
+        }
+        let stored = User::find_by_uuid(&sso.uuid, &conn).await.unwrap();
+        assert_eq!((stored.password_hash, stored.keykeeper_kem_public_key), (Vec::new(), None));
+
+        post_set_password(first_password(600_000), headers(&sso.uuid, &conn).await, pool.get().await.unwrap())
+            .await
+            .unwrap();
+        let stored = User::find_by_uuid(&sso.uuid, &conn).await.unwrap();
+        assert_eq!((stored.keykeeper_kem_public_key, stored.keykeeper_kem_private_key), (Some(public), Some(private)));
+    }
+
+    /// An account's first key pair (`POST /accounts/keys`) comes with a hybrid
+    /// key pair, unless it has one; one it has is never replaced.
+    #[rocket::async_test]
+    async fn a_first_key_pair_comes_with_a_hybrid_key_pair() {
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let ivo = account("ivo@example.test", "hash", &conn).await;
+        let (public, private) = (stand_in::public_key("ivo"), stand_in::private_form("ivo"));
+        let keys = |kem: &Value| -> Json<KeysData> {
+            let mut data = json!({"encryptedPrivateKey": "2.private-key", "publicKey": "public-key"});
+            data.as_object_mut().unwrap().extend(kem.as_object().unwrap().clone());
+            Json(serde_json::from_value(data).unwrap())
+        };
+        for (kem, why) in broken_pairs(&public, &private) {
+            let refused = post_keys(keys(&kem), headers(&ivo.uuid, &conn).await, pool.get().await.unwrap()).await;
+            assert_eq!(refusal(refused), why, "{kem}");
+        }
+        let kem = json!({"keykeeperKemPublicKey": public, "keykeeperKemPrivateKey": private});
+        let made = post_keys(keys(&kem), headers(&ivo.uuid, &conn).await, pool.get().await.unwrap()).await.unwrap();
+        assert_eq!(made.into_inner()["keykeeperKemPublicKey"], stand_in::public_key("ivo"));
+        let stored = User::find_by_uuid(&ivo.uuid, &conn).await.unwrap();
+        assert_eq!((stored.keykeeper_kem_public_key, stored.keykeeper_kem_private_key), (Some(public), Some(private)));
+    }
+
+    /// A key change keeps the account's hybrid key pair: its private form
+    /// under the new key must come with it, in its form, and is saved with
+    /// the rest; the public key never changes. An account without a pair
+    /// changes its key as before.
+    #[rocket::async_test]
+    async fn a_key_change_keeps_the_hybrid_key_pair() {
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let mut max = account("max-kem@example.test", "hash", &conn).await;
+        let read = Credentials::of(&max);
+        max.public_key = Some("public-key".to_owned());
+        max.private_key = Some("2.private-key".to_owned());
+        max.keykeeper_kem_public_key = Some(stand_in::public_key("max"));
+        max.keykeeper_kem_private_key = Some(stand_in::private_form("max-old"));
+        max.save_from(&read, &conn).await.unwrap();
+        let nt: Notify<'_> = (&*crate::api::WS_USERS).into();
+        let change = |at_top: Value, in_keys: Value| -> KeyData {
+            let mut data = rotation_json(&max.email, 600_000);
+            data.as_object_mut().unwrap().extend(at_top.as_object().unwrap().clone());
+            data["accountKeys"].as_object_mut().unwrap().extend(in_keys.as_object().unwrap().clone());
+            serde_json::from_value(data).unwrap()
+        };
+        let new_form = stand_in::private_form("max-new");
+        let refusals = [
+            (json!({}), json!({}), KEM_KEY_WITH_THE_CHANGE),
+            (json!({"keykeeperKemPrivateKey": "2.AAAA|AAAA|AAAA"}), json!({}), NOT_A_PRIVATE_KEY),
+            (json!({}), json!({"keykeeperKemPrivateKey": stand_in::public_key("max")}), NOT_A_PRIVATE_KEY),
+            (
+                json!({"keykeeperKemPrivateKey": new_form}),
+                json!({"keykeeperKemPrivateKey": stand_in::private_form("other")}),
+                NOT_A_PRIVATE_KEY,
+            ),
+            (
+                json!({"keykeeperKemPrivateKey": new_form, "keykeeperKemPublicKey": stand_in::public_key("other")}),
+                json!({}),
+                "Changing the asymmetric keypair is not possible during key rotation",
+            ),
+            (
+                json!({"keykeeperKemPrivateKey": new_form}),
+                json!({"keykeeperKemPublicKey": stand_in::public_key("other")}),
+                "Changing the asymmetric keypair is not possible during key rotation",
+            ),
+        ];
+        for (at_top, in_keys, why) in refusals {
+            let refused = post_rotatekey(
+                Json(change(at_top, in_keys)),
+                headers(&max.uuid, &conn).await,
+                pool.get().await.unwrap(),
+                nt,
+            )
+            .await;
+            assert_eq!(refusal(refused), why);
+            let stored = User::find_by_uuid(&max.uuid, &conn).await.unwrap();
+            assert_eq!(stored.keykeeper_kem_private_key, Some(stand_in::private_form("max-old")));
+            assert!(stored.check_valid_password("hash"));
+        }
+
+        let same_public = json!({"keykeeperKemPublicKey": stand_in::public_key("max")});
+        let data = change(same_public, json!({"keykeeperKemPrivateKey": new_form}));
+        post_rotatekey(Json(data), headers(&max.uuid, &conn).await, pool.get().await.unwrap(), nt).await.unwrap();
+        let stored = User::find_by_uuid(&max.uuid, &conn).await.unwrap();
+        assert_eq!(
+            (stored.keykeeper_kem_public_key.as_deref(), stored.keykeeper_kem_private_key.as_deref()),
+            (Some(stand_in::public_key("max").as_str()), Some(new_form.as_str()))
+        );
+        assert!(stored.check_valid_password("new"));
+    }
+
+    /// Someone's public keys, as anyone signed in reads them to wrap a key to
+    /// them: the hybrid one too.
+    #[rocket::async_test]
+    async fn the_public_keys_served_include_the_hybrid_one() {
+        let conn = DbPool::for_test().await;
+        let mut ann = User::new("ann-kem@example.test", None);
+        ann.public_key = Some("public-key".to_owned());
+        ann.keykeeper_kem_public_key = Some(stand_in::public_key("ann"));
+        ann.save(&conn).await.unwrap();
+        let reader = account("reader-kem@example.test", "hash", &conn).await;
+        let served = get_public_keys(ann.uuid.clone(), headers(&reader.uuid, &conn).await, conn).await.unwrap();
+        assert_eq!(served.into_inner()["keykeeperKemPublicKey"], stand_in::public_key("ann"));
     }
 }

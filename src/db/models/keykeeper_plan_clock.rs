@@ -131,6 +131,16 @@ pub async fn start_trial_now(whose: &PlanOwner, conn: &DbConn) -> ApiResult<()> 
     conn.run(move |conn| start_trial(conn, whose, at, days).map(|_| ()).map_res("Error starting a trial")).await
 }
 
+/// An MSP's client its MSP's admins just set to pay directly (DESIGN.md,
+/// "Who pays for a client"): with no row of its own, it gets a trial of
+/// `days` from `at`; a row it already has (from before it was a client, from
+/// leaving an MSP, or from an earlier switch) stays as it is, so switching
+/// back and forth never gives more free days. The caller checks that plans
+/// are enforced.
+pub async fn start_trial_at(whose: &PlanOwner, at: NaiveDateTime, days: i64, conn: &DbConn) -> ApiResult<()> {
+    conn.run(move |conn| start_trial(conn, whose, at, days).map(|_| ()).map_res("Error starting a trial")).await
+}
+
 /// A client that leaves its MSP gets `days` from `at` to make its own
 /// arrangement: its own row's `free_until` moves out to then, unless it was
 /// later already, and it gets a trial if it has no row. A plan of its own
@@ -170,7 +180,7 @@ pub async fn after_leaving_msp(org: &OrganizationId, conn: &DbConn) -> ApiResult
 /// Every organization that isn't an MSP's client, and every MSP, with no row
 /// gets a trial from `at`: the job finds them, so the clock starts for an
 /// organization nobody has opened since enforcement was turned on. A client
-/// that joined with a code keeps its own plan (pool_clients), so it counts as
+/// that pays directly has a plan of its own (pool_clients), so it counts as
 /// an organization here.
 fn start_missing_trials(conn: &mut DbConnInner, at: NaiveDateTime, days: i64) -> Query<usize> {
     let with_rows: HashSet<String> = plans::table
@@ -308,12 +318,12 @@ fn owner_of(row: &Plan) -> Option<PlanOwner> {
     }
 }
 
-/// The clients an MSP's pool covers: every MSP's client except those that
-/// joined with a code, which keep their own plan until the owner decides who
-/// pays (DESIGN.md, "Plans and billing", decision 14).
+/// The clients an MSP's pool covers: every MSP's client except those the
+/// MSP's admins chose to have pay directly, whose own plan applies (DESIGN.md,
+/// "Who pays for a client").
 fn pool_clients(conn: &mut DbConnInner) -> Query<HashSet<OrganizationId>> {
     Ok(msp_clients::table
-        .filter(msp_clients::joined_with_code.eq(false))
+        .filter(msp_clients::client_pays.eq(false))
         .select(msp_clients::org_uuid)
         .load::<OrganizationId>(conn)?
         .into_iter()
@@ -445,7 +455,7 @@ fn due_reminders_at(conn: &mut DbConnInner, at: NaiveDateTime, grace_days: i64) 
                     msps::table.filter(msps::uuid.eq(msp)).select(msps::name).first::<String>(conn).optional()?;
                 let clients = msp_clients::table
                     .filter(msp_clients::msp_uuid.eq(msp))
-                    .filter(msp_clients::joined_with_code.eq(false))
+                    .filter(msp_clients::client_pays.eq(false))
                     .count()
                     .get_result::<i64>(conn)?;
                 (name, usize::try_from(clients).unwrap_or(0))
@@ -742,6 +752,7 @@ mod database_tests {
             enrollment_token_hash: None,
             client_seal: None,
             joined_with_code: false,
+            client_pays: false,
         }
         .insert(conn)
         .await

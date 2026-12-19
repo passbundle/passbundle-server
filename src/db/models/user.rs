@@ -77,6 +77,13 @@ pub struct User {
     pub external_id: Option<String>, // Todo: Needs to be removed in the future, this is not used anymore.
 
     pub key_id: Option<KeyId>,
+
+    /// Keykeeper: the account's hybrid key pair (DESIGN.md, "Quantum-safe
+    /// encryption", "Keys"): its public key (base64, 1,668 bytes), which
+    /// organization keys are wrapped to, and its private form, a type 2
+    /// string under the user key that the server can't open.
+    pub keykeeper_kem_public_key: Option<String>,
+    pub keykeeper_kem_private_key: Option<String>,
 }
 
 #[derive(Identifiable, Queryable, Insertable)]
@@ -170,6 +177,9 @@ impl User {
             external_id: None, // Todo: Needs to be removed in the future, this is not used anymore.
 
             key_id: None,
+
+            keykeeper_kem_public_key: None,
+            keykeeper_kem_private_key: None,
         }
     }
 
@@ -384,6 +394,9 @@ impl User {
             "twoFactorEnabled": twofactor_enabled,
             "key": self.akey,
             "privateKey": self.private_key,
+            // Keykeeper: the account's hybrid key pair (keykeeper_hybrid).
+            "keykeeperKemPublicKey": self.keykeeper_kem_public_key,
+            "keykeeperKemPrivateKey": self.keykeeper_kem_private_key,
             "securityStamp": self.security_stamp,
             "organizations": orgs_json,
             "organizationsNew": orgs_new_json,

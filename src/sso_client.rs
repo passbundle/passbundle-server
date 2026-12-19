@@ -5,7 +5,7 @@ use openidconnect::{
     AuthorizationRequest, ClientId, ClientSecret, CsrfToken, EmptyAdditionalClaims, EmptyExtraTokenFields,
     EndpointNotSet, EndpointSet, HttpClientError, HttpRequest, HttpResponse, IdTokenClaims, IdTokenFields, Nonce,
     OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RefreshToken, ResponseType, Scope, StandardErrorResponse,
-    StandardTokenResponse,
+    StandardTokenResponse, SubjectIdentifier,
     core::{
         CoreAuthDisplay, CoreAuthPrompt, CoreClient, CoreClientAuthMethod, CoreErrorResponseType, CoreGenderClaim,
         CoreIdTokenVerifier, CoreJsonWebKey, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
@@ -100,6 +100,22 @@ impl<'c> AsyncHttpClient<'c> for OidcHttpClient {
             }
             builder.body(body.to_vec()).map_err(HttpClientError::Http)
         })
+    }
+}
+
+/// Keykeeper: the userinfo request, with the HTTP client that sends it as a
+/// parameter so a unit test can answer it. With an expected subject (the ID
+/// token's), an answer about anyone else is refused, as OpenID Connect Core
+/// 1.0, 5.3.2, requires (upstream's 8835ccb2).
+async fn user_info_with<'c, C: AsyncHttpClient<'c>>(
+    core_client: &'c CustomClient,
+    http_client: &'c C,
+    access_token: AccessToken,
+    expected_subject: Option<SubjectIdentifier>,
+) -> ApiResult<CoreUserInfoClaims> {
+    match core_client.user_info(access_token, expected_subject).request_async(http_client).await {
+        Err(err) => err!(format!("Request to user_info endpoint failed: {err}")),
+        Ok(user_info) => Ok(user_info),
     }
 }
 
@@ -279,16 +295,18 @@ impl Client {
         }
     }
 
-    pub async fn user_info(&self, access_token: AccessToken) -> ApiResult<CoreUserInfoClaims> {
-        match self.core_client.user_info(access_token, None).request_async(&self.http_client).await {
-            Err(err) => err!(format!("Request to user_info endpoint failed: {err}")),
-            Ok(user_info) => Ok(user_info),
-        }
+    pub async fn user_info(
+        &self,
+        access_token: AccessToken,
+        expected_subject: Option<SubjectIdentifier>,
+    ) -> ApiResult<CoreUserInfoClaims> {
+        user_info_with(&self.core_client, &self.http_client, access_token, expected_subject).await
     }
 
     pub async fn check_validity(access_token: String) -> EmptyResult {
         let client = Client::cached().await?;
-        match client.user_info(AccessToken::new(access_token)).await {
+        // No expected subject to verify against since only the access_token is kept after login
+        match client.user_info(AccessToken::new(access_token), None).await {
             Err(err) => {
                 err_silent!(format!("Failed to retrieve user info, token has probably been invalidated: {err}"))
             }
@@ -349,5 +367,67 @@ impl<'a, AD: AuthDisplay, P: AuthPrompt, RT: ResponseType> AuthorizationRequestE
             self = self.add_extra_param(key, value);
         }
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::Future, pin::Pin};
+
+    use openidconnect::{
+        AccessToken, AsyncHttpClient, AuthUrl, ClientId, HttpClientError, HttpRequest, HttpResponse, IssuerUrl,
+        SubjectIdentifier, TokenUrl, UserInfoUrl,
+        core::{CoreClient, CoreJsonWebKeySet},
+        http,
+    };
+
+    use super::{CustomClient, user_info_with};
+
+    /// A userinfo endpoint that answers every request with the same claims.
+    struct UserInfoEndpoint(&'static str);
+
+    impl<'c> AsyncHttpClient<'c> for UserInfoEndpoint {
+        type Error = HttpClientError<reqwest::Error>;
+        type Future = Pin<Box<dyn Future<Output = Result<HttpResponse, Self::Error>> + Send + Sync + 'c>>;
+
+        fn call(&'c self, _request: HttpRequest) -> Self::Future {
+            let body = self.0.as_bytes().to_vec();
+            Box::pin(async move {
+                http::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .map_err(HttpClientError::Http)
+            })
+        }
+    }
+
+    /// Whether the userinfo answer `claims` is taken for a sign-in whose ID
+    /// token's subject is `expected`.
+    async fn taken(claims: &'static str, expected: Option<&str>) -> bool {
+        let core_client: CustomClient = CoreClient::new(
+            ClientId::new("passbundle".to_owned()),
+            IssuerUrl::new("https://idp.example.test".to_owned()).unwrap(),
+            CoreJsonWebKeySet::new(Vec::new()),
+        )
+        .set_auth_uri(AuthUrl::new("https://idp.example.test/authorize".to_owned()).unwrap())
+        .set_token_uri(TokenUrl::new("https://idp.example.test/token".to_owned()).unwrap())
+        .set_user_info_url(UserInfoUrl::new("https://idp.example.test/userinfo".to_owned()).unwrap());
+        let endpoint = UserInfoEndpoint(claims);
+        let expected = expected.map(|sub| SubjectIdentifier::new(sub.to_owned()));
+        user_info_with(&core_client, &endpoint, AccessToken::new("access-token".to_owned()), expected).await.is_ok()
+    }
+
+    // Upstream's 8835ccb2: a userinfo answer about someone other than the
+    // person whose ID token this is never supplies their email or name.
+    #[rocket::async_test]
+    async fn userinfo_about_someone_else_is_refused() {
+        let about_mallory = r#"{"sub":"mallory","email":"alice@example.test","email_verified":true}"#;
+        let about_alice = r#"{"sub":"alice","email":"alice@example.test","email_verified":true}"#;
+        assert!(!taken(about_mallory, Some("alice")).await);
+        assert!(taken(about_alice, Some("alice")).await);
+        // Only the validity check after a sign-in, which has no ID token, asks
+        // without one.
+        assert!(taken(about_mallory, None).await);
     }
 }

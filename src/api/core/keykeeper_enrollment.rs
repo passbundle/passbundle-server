@@ -135,6 +135,15 @@ pub(super) fn checked_seal(seal: Option<&String>) -> Result<Option<&str>, crate:
     }
 }
 
+/// A join proof from an app, checked to look like one: version 2 only
+/// (`valid_join_proof`). None when there isn't one.
+pub(super) fn checked_join_proof(proof: Option<&String>) -> Result<Option<&str>, crate::error::Error> {
+    match proof {
+        Some(proof) if !crate::db::models::valid_join_proof(proof) => err!("That seal isn't one"),
+        proof => Ok(proof.map(String::as_str)),
+    }
+}
+
 /// A joining seal from an app, checked to look like one (version 3, which
 /// says where the setting comes from and when it was sealed) and, with
 /// `from`, to say it comes from there, as the change it comes with makes it:
@@ -513,8 +522,9 @@ struct JoinData {
     /// the organization enrolls members in account recovery automatically.
     reset_password_key: Option<String>,
     /// That the extension knew the command's join secret, bound to the
-    /// person's public key, for the apps that confirm. See DESIGN.md, "Joins a
-    /// hacked server can't forge".
+    /// person's hybrid public key, for the apps that confirm: version 2
+    /// (`checked_join_proof`). See DESIGN.md, "Joins a hacked server can't
+    /// forge".
     proof: Option<String>,
 }
 
@@ -523,7 +533,7 @@ struct JoinData {
 #[post("/keykeeper/enrollment/join", data = "<data>")]
 async fn join(data: Json<JoinData>, headers: Headers, conn: DbConn) -> JsonResult {
     let data = data.into_inner();
-    let proof = checked_seal(data.proof.as_ref())?.map(str::to_owned);
+    let proof = checked_join_proof(data.proof.as_ref())?.map(str::to_owned);
     let Some(target) = target_by_token(&data.token, &conn).await else {
         err_code!(INVALID_TOKEN, rocket::http::Status::NotFound.code)
     };

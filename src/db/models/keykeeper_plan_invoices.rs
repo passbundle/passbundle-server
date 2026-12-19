@@ -41,6 +41,11 @@ pub struct OrgSeats {
     pub org_uuid: OrganizationId,
     pub day: String,
     pub seats: i32,
+    /// Whether its own plan was in effect at this reading: in a trial, paid,
+    /// or in grace. A day it wasn't isn't billed (DESIGN.md, "Plans and
+    /// billing", "Learning who has paid"). True while an MSP's pool covers
+    /// it, when its own reading is 0.
+    pub in_effect: bool,
 }
 
 impl OrgSeats {
@@ -88,9 +93,8 @@ impl OrgSeats {
 
 /// The organizations the seats job reads each day: each with a Business plan
 /// of its own, and whether an MSP's pool covers it now, when its seats are the
-/// MSP's and its own reading is 0. A client that joined with a code keeps its
-/// own plan (DESIGN.md, "Plans and billing", decision 14), so it's read as its
-/// own.
+/// MSP's and its own reading is 0. A client that pays directly has its own
+/// plan (DESIGN.md, "Who pays for a client"), so it's read as its own.
 pub async fn business_orgs_of_their_own(conn: &DbConn) -> ApiResult<Vec<(OrganizationId, bool)>> {
     conn.run(move |conn| {
         let orgs = plans::table
@@ -99,7 +103,7 @@ pub async fn business_orgs_of_their_own(conn: &DbConn) -> ApiResult<Vec<(Organiz
             .select(plans::org_uuid.assume_not_null())
             .load::<OrganizationId>(conn)?;
         let clients: HashSet<OrganizationId> = msp_clients::table
-            .filter(msp_clients::joined_with_code.eq(false))
+            .filter(msp_clients::client_pays.eq(false))
             .select(msp_clients::org_uuid)
             .load::<OrganizationId>(conn)?
             .into_iter()
@@ -152,9 +156,11 @@ pub struct PlanInvoice {
     pub month: String,
     /// `msp` or `business`.
     pub plan: String,
-    /// The month's seat-days that are billed: days before `free_until` aren't.
+    /// The month's seat-days that are billed: days before `free_until`
+    /// aren't, and neither are days the plan had ended.
     pub seat_days: i64,
-    /// How many of the month's days weren't billed.
+    /// How many of the month's first days were free: those before
+    /// `free_until`.
     pub free_days: i32,
     /// 28 to 31: what the seat-days are divided by, whatever was free.
     pub days_in_month: i32,
@@ -177,6 +183,10 @@ pub struct PlanInvoice {
     /// invoice's second line, at zero (DESIGN.md, "An MSP's own company").
     /// `seat_days`, `prorated`, and `amount_cents` don't include them.
     pub own_free_seat_days: i64,
+    /// How many of the month's days after its free ones weren't billed
+    /// because the plan had ended then (DESIGN.md, "Plans and billing",
+    /// "Learning who has paid").
+    pub ended_days: i32,
 }
 
 fn owner_filter(whose: &PlanOwner) -> Option<(Option<OrganizationId>, Option<MspId>)> {
@@ -246,6 +256,7 @@ impl PlanInvoice {
             "month": self.month,
             "seatDays": self.seat_days,
             "freeDays": self.free_days,
+            "endedDays": self.ended_days,
             "daysInMonth": self.days_in_month,
             "prorated": crate::api::core::keykeeper_msp_seats::hundredths_value(self.prorated),
             "priceCents": self.price_cents,

@@ -36,6 +36,7 @@ table! {
         enrollment_token_hash -> Nullable<Text>,
         client_seal -> Nullable<Text>,
         joined_with_code -> Bool,
+        client_pays -> Bool,
     }
 }
 
@@ -647,6 +648,7 @@ table! {
         seats -> Integer,
         org_name -> Text,
         own_company -> Bool,
+        in_effect -> Bool,
     }
 }
 
@@ -767,6 +769,7 @@ table! {
         org_uuid -> Text,
         day -> Text,
         seats -> Integer,
+        in_effect -> Bool,
     }
 }
 
@@ -790,6 +793,7 @@ table! {
         created_at -> Timestamp,
         sent_at -> Nullable<Timestamp>,
         own_free_seat_days -> BigInt,
+        ended_days -> Integer,
     }
 }
 

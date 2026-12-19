@@ -16,11 +16,11 @@
 // - The month job (BILLING_INVOICE_SCHEDULE): after each month ends, for each
 //   plan billed by the day whose card the provider has had, the month's
 //   figures from the same readings and the same arithmetic as the seat report
-//   (`month_to_invoice` in keykeeper_msp_seats.rs), one `plan_invoices` row
-//   written first, then the provider asked (call 3), then the row completed
-//   with the provider's id. One invoice for each plan and month, ever: a crash
-//   or a rerun at any step finds the row, sends what it says, with the same
-//   key, and never makes a second.
+//   (`month_to_invoice` in keykeeper_msp_seats.rs), for the days the plan was
+//   in effect, one `plan_invoices` row written first, then the provider asked
+//   (call 3), then the row completed with the provider's id. One invoice for
+//   each plan and month, ever: a crash or a rerun at any step finds the row,
+//   sends what it says, with the same key, and never makes a second.
 //
 // All of it only where PLANS_ENFORCED and BILLING_PROVIDER are both set and
 // BILLING_INVOICE_SCHEDULE isn't blank (`super::by_the_day`).
@@ -254,19 +254,30 @@ fn lines(invoice: &PlanInvoice) -> Vec<InvoiceLine> {
 }
 
 /// The line that's billed, as the person paying reads it: the plan and the
-/// month, the seat-days, the days in the month, the prorated seats to two
-/// decimals, and the price a seat. Beside free seats, it also says which
-/// seats set that price.
+/// month, the seat-days, the days in the month and which of them weren't
+/// billed, the prorated seats to two decimals, and the price a seat. Beside
+/// free seats, it also says which seats set that price.
 pub fn description(invoice: &PlanInvoice) -> String {
     let plan = if invoice.plan == PlanName::Msp.as_str() {
         "MSP seat pool"
     } else {
         "Business"
     };
-    let free = match invoice.free_days {
-        0 => String::new(),
-        1 => " (its first day free)".to_owned(),
-        days => format!(" (its first {days} days free)"),
+    let mut not_billed = Vec::new();
+    match invoice.free_days {
+        0 => {}
+        1 => not_billed.push("its first day free".to_owned()),
+        days => not_billed.push(format!("its first {days} days free")),
+    }
+    match invoice.ended_days {
+        0 => {}
+        1 => not_billed.push("1 day the plan had ended, not billed".to_owned()),
+        days => not_billed.push(format!("{days} days the plan had ended, not billed")),
+    }
+    let unbilled = if not_billed.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", not_billed.join("; "))
     };
     let pool = if invoice.own_free_seat_days > 0 {
         format!(", the price for {} seats with your own company's free ones", seats_text(invoice.pool_prorated()))
@@ -274,7 +285,7 @@ pub fn description(invoice: &PlanInvoice) -> String {
         String::new()
     };
     format!(
-        "{plan}, {}: {} seat-days over the month's {} days{free}, {} seats at {} a seat{pool}",
+        "{plan}, {}: {} seat-days over the month's {} days{unbilled}, {} seats at {} a seat{pool}",
         month_in_words(&invoice.month),
         invoice.seat_days,
         invoice.days_in_month,
@@ -462,6 +473,7 @@ pub async fn invoice_plan<P: Provider>(
         plan: name.as_str().to_owned(),
         seat_days: figures.seat_days,
         free_days: i32::try_from(figures.free_days).unwrap_or(0),
+        ended_days: i32::try_from(figures.ended_days).unwrap_or(0),
         days_in_month: i32::try_from(figures.days_in_month).unwrap_or(0),
         prorated: figures.prorated,
         price_cents: price,
@@ -691,6 +703,7 @@ mod tests {
             created_at: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap().and_hms_opt(0, 35, 0).unwrap(),
             sent_at: None,
             own_free_seat_days: 0,
+            ended_days: 0,
         }
     }
 
@@ -711,6 +724,19 @@ mod tests {
         assert_eq!(
             description(&business),
             "Business, November 2026: 311 seat-days over the month's 30 days (its first day free), 0.07 seats at $2.00 a seat"
+        );
+        // Days the plan had ended aren't billed, and the line says how many.
+        let mut ended = invoice("2026-11", 4);
+        ended.ended_days = 10;
+        assert_eq!(
+            description(&ended),
+            "MSP seat pool, November 2026: 311 seat-days over the month's 30 days (its first 4 days free; 10 days the plan had ended, not billed), 10.37 seats at $1.50 a seat"
+        );
+        ended.free_days = 0;
+        ended.ended_days = 1;
+        assert_eq!(
+            description(&ended),
+            "MSP seat pool, November 2026: 311 seat-days over the month's 30 days (1 day the plan had ended, not billed), 10.37 seats at $1.50 a seat"
         );
         // The key is whose plan and the month, the same every time.
         assert_eq!(invoice("2026-11", 0).key(), "passbundle-invoice-msp-northwind-2026-11");
@@ -850,6 +876,7 @@ mod tests {
             enrollment_token_hash: None,
             client_seal: None,
             joined_with_code: false,
+            client_pays: false,
         }
         .insert(conn)
         .await
@@ -877,6 +904,7 @@ mod tests {
                 },
                 org_name: "Acme".to_owned(),
                 own_company: false,
+                in_effect: true,
             });
         }
         ClientSeats::record(rows, conn).await.unwrap();
@@ -964,6 +992,47 @@ mod tests {
         assert_eq!(PlanInvoice::find(&whose, "2026-11", &conn).await.unwrap(), None);
     }
 
+    /// Only the days the plan was in effect are billed (DESIGN.md, "Learning
+    /// who has paid"): a trial that ended on the 5th with no card, and a card
+    /// on file from the 15th. The days in between aren't billed, and the line
+    /// and the Plan page say how many there were.
+    #[rocket::async_test]
+    async fn days_the_plan_had_ended_arent_billed() {
+        let conn = DbPool::for_test().await;
+        let (whose, plan) = pool(&conn, Some(at(11, 5, 0))).await;
+        let PlanOwner::Msp(msp) = &whose else {
+            panic!("a pool");
+        };
+        // The readings from the 5th to the 14th said the pool had ended.
+        let read = ClientSeats::find_between(msp, "2026-11-05", "2026-11-15", &conn).await.unwrap();
+        assert_eq!(read.len(), 10);
+        let ended = read
+            .into_iter()
+            .map(|row| ClientSeats {
+                in_effect: false,
+                ..row
+            })
+            .collect();
+        ClientSeats::record(ended, &conn).await.unwrap();
+
+        let fake = Fake::default();
+        assert_eq!(run(&fake, &plan, &conn).await, Invoiced::Sent);
+        let row = PlanInvoice::find(&whose, "2026-11", &conn).await.unwrap().unwrap();
+        // The 15th to the 19th at 10 and the 20th to the 30th at 11: 171
+        // seat-days over 30 days, 5.70 seats at $1.50, $8.55.
+        assert_eq!(
+            (row.seat_days, row.free_days, row.ended_days, row.days_in_month, row.prorated),
+            (5 * 10 + 11 * 11, 4, 10, 30, 570)
+        );
+        assert_eq!(row.amount_cents, 855);
+        assert_eq!(
+            description(&row),
+            "MSP seat pool, November 2026: 171 seat-days over the month's 30 days (its first 4 days free; 10 days the plan had ended, not billed), 5.70 seats at $1.50 a seat"
+        );
+        assert_eq!(fake.made.lock().unwrap().get(&row.key()).unwrap().4, description(&row));
+        assert_eq!(row.to_json()["endedDays"], 10);
+    }
+
     #[rocket::async_test]
     async fn the_provider_unreachable_before_it_makes_the_invoice_leaves_the_row_and_the_next_run_sends_it() {
         let conn = DbPool::for_test().await;
@@ -988,6 +1057,7 @@ mod tests {
                 seats: 500,
                 org_name: "Acme".to_owned(),
                 own_company: false,
+                in_effect: true,
             }],
             &conn,
         )
@@ -1103,6 +1173,7 @@ mod tests {
                 } else {
                     3
                 },
+                in_effect: true,
             })
             .collect();
         OrgSeats::record(rows, &conn).await.unwrap();
@@ -1160,13 +1231,22 @@ mod tests {
             .await
             .unwrap();
         take_on(&msp, &client, &conn).await;
+        // A client that pays directly is read as its own (DESIGN.md, "Who
+        // pays for a client").
+        let direct = Organization::new("Direct".to_owned(), "billing@example.test", None, None);
+        direct.save(&conn).await.unwrap();
+        Plan::set(&PlanOwner::Organization(direct.uuid.clone()), business(at(12, 1, 0)), SetBy::Server, &conn)
+            .await
+            .unwrap();
+        take_on(&msp, &direct, &conn).await;
+        MspClient::set_client_pays(&direct.uuid, true, &conn).await.unwrap();
         let mut read = crate::db::models::business_orgs_of_their_own(&conn).await.unwrap();
         read.sort_by_key(|(org, _)| org.to_string());
-        let mut expected = vec![(own.uuid.clone(), false), (client.uuid.clone(), true)];
+        let mut expected = vec![(own.uuid.clone(), false), (client.uuid.clone(), true), (direct.uuid.clone(), false)];
         expected.sort_by_key(|(org, _)| org.to_string());
         assert_eq!(read, expected);
         // An organization with no plan of its own, and a family, aren't read.
-        assert_eq!(read.len(), 2);
+        assert_eq!(read.len(), 3);
     }
 
     // An MSP's own company (DESIGN.md, "An MSP's own company").
@@ -1231,6 +1311,7 @@ mod tests {
                     seats: *seats,
                     org_name: org.name.clone(),
                     own_company: marked.as_ref() == Some(&org.uuid),
+                    in_effect: true,
                 })
                 .collect();
             ClientSeats::record(rows, conn).await.unwrap();
@@ -1376,10 +1457,13 @@ mod tests {
                 client.joined_with_code = true;
                 client.insert(&conn).await.unwrap();
                 assert_eq!(MspOwnCompany::find(&new_msp.uuid, &conn).await.unwrap(), None);
-                // Even a mark saved for it would count for nothing: it pays for itself.
+                // A mark the new MSP saves for it is the new MSP's, never the old one's.
                 MspOwnCompany::set(&new_msp.uuid, Some(&shop.own.uuid), &conn).await.unwrap();
-                assert_eq!(MspOwnCompany::find(&new_msp.uuid, &conn).await.unwrap(), None);
+                assert_eq!(MspOwnCompany::find(&new_msp.uuid, &conn).await.unwrap().as_ref(), Some(&shop.own.uuid));
                 assert_eq!(MspOwnCompany::find(&shop.msp.uuid, &conn).await.unwrap(), None);
+                // And while it pays directly, a mark counts for nothing.
+                MspClient::set_client_pays(&shop.own.uuid, true, &conn).await.unwrap();
+                assert_eq!(MspOwnCompany::find(&new_msp.uuid, &conn).await.unwrap(), None);
             }
             for day in 16..=30 {
                 shop.read(day, &[(&shop.client, 100)], &conn).await;
@@ -1561,6 +1645,7 @@ mod tests {
             org_uuid: org.uuid.clone(),
             day: format!("2026-11-{day:02}"),
             seats: 100,
+            in_effect: true,
         });
         OrgSeats::record(rows.collect(), &conn).await.unwrap();
         let (_, plan) = card_on_file(&whose, PlanName::Business, None, &conn).await;
@@ -1622,6 +1707,7 @@ mod tests {
                         seats: (count + pick(0, 2) - 1).max(0),
                         name: format!("Client {client}"),
                         own_company: client == own,
+                        in_effect: true,
                     });
                 }
             }
