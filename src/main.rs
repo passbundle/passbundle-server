@@ -105,6 +105,11 @@ async fn main() -> Result<(), Error> {
     // the environment, before any route is mounted or job scheduled.
     keykeeper_billing::init();
     schedule_jobs(pool.clone());
+    // Keykeeper: without email, some ways back into an account are off, which
+    // the admin page says too (DESIGN.md, "A server that sends no email").
+    if !CONFIG.mail_enabled() {
+        warn!("{}", api::core::keykeeper_recovery::EMAIL_NOT_SET_UP);
+    }
     // Keykeeper: sends queued events to organizations' security tools.
     keykeeper_streaming::start(pool.clone());
     // Keykeeper: push to phones reaches the database from its own tasks.
@@ -838,6 +843,14 @@ fn schedule_jobs(pool: db::DbPool) {
             if !CONFIG.plan_reminders_schedule().is_empty() {
                 sched.add(Job::new(CONFIG.plan_reminders_schedule().parse().unwrap(), || {
                     runtime.spawn(api::plan_clock_job(pool.clone()));
+                }));
+            }
+
+            // Keykeeper: requests to get back into an account: reminders, and
+            // what finishes by itself once its wait ends (default every minute).
+            if !CONFIG.recovery_schedule().is_empty() {
+                sched.add(Job::new(CONFIG.recovery_schedule().parse().unwrap(), || {
+                    runtime.spawn(api::recovery_job(pool.clone()));
                 }));
             }
 

@@ -28,7 +28,8 @@ use crate::{
             Attachment, AttachmentId, Cipher, CipherId, CipherVersion, Collection, CollectionId, Device, DeviceId,
             EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, Folder, FolderId, History, Membership,
             MembershipId, OrganizationId, Send, SendId, SignedIn, User, UserId, UserSettings, check_signed_in,
-            keykeeper_recovery, lock_own_items,
+            keykeeper_recovery_steps::{self, KeyChangeRecovery},
+            lock_own_items,
         },
         schema::{
             archives, attachments, ciphers, ciphers_collections, collections, devices, emergency_access, favorites,
@@ -511,6 +512,8 @@ pub struct KeyChange {
     pub sends: Vec<Send>,
     /// All of its own items, encrypted with the new key.
     pub items: Vec<PreparedItem>,
+    /// The new recovery code and signing key, for getting back in.
+    pub recovery: KeyChangeRecovery,
 }
 
 impl KeyChange {
@@ -527,6 +530,7 @@ impl KeyChange {
             memberships: Vec::new(),
             sends: Vec::new(),
             items: Vec::new(),
+            recovery: KeyChangeRecovery::default(),
         }
     }
 
@@ -562,7 +566,12 @@ impl KeyChange {
             .run(move |conn| {
                 write_locked(
                     conn,
-                    |conn| lock_account(&id, conn),
+                    |conn| {
+                        // The requests to get back in first, as every
+                        // transaction that takes both locks them.
+                        keykeeper_recovery_steps::lock_open_requests(&id, conn)?;
+                        lock_account(&id, conn)
+                    },
                     |conn| {
                         self.check_again(conn)?;
                         self.write(conn)
@@ -672,8 +681,8 @@ impl KeyChange {
         end_sessions(&user.uuid, conn)?;
         // Getting back in, in this transaction: every request canceled, and
         // the new recovery code and signing key in place of the old ones
-        // (DESIGN.md, "At a key change"; keykeeper_recovery::at_key_change).
-        keykeeper_recovery::at_key_change(&user.uuid, conn)?;
+        // (DESIGN.md, "At a key change"; keykeeper_recovery_steps).
+        keykeeper_recovery_steps::at_key_change(&user.uuid, self.recovery, now, conn)?;
 
         // What nothing can open with the new key: the synced settings, which
         // the next app to save them writes anew (keykeeper_user_settings),

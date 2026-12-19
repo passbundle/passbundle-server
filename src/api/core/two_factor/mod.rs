@@ -7,7 +7,10 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{EmptyResult, JsonResult, PasswordOrOtpData, core::log_event},
+    api::{
+        EmptyResult, JsonResult, PasswordOrOtpData,
+        core::{keykeeper_recovery, log_event},
+    },
     auth::Headers,
     crypto,
     db::{
@@ -112,6 +115,11 @@ async fn get_recover(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
+    // Keykeeper: none with Strict's tick for only a passkey or security key
+    // (DESIGN.md, "Strict: no way back").
+    if keykeeper_recovery::passkey_only(&user.uuid, &conn).await? {
+        err!(keykeeper_recovery::NO_TWO_STEP_CODE)
+    }
     data.validate(&user, true, &conn).await?;
 
     let made = new_recovery_code();
@@ -145,7 +153,11 @@ pub fn new_recovery_code() -> NewRecoveryCode {
 /// account that has none). Keykeeper: returns the code when this request
 /// made it, for its answer (`show_recovery_code`), the one time it's shown.
 async fn generate_recover_code(user: &mut User, conn: &DbConn) -> Option<String> {
-    if user.totp_recover.is_some() {
+    // Keykeeper: a second step was set up, so its check-up counts from now
+    // (keykeeper_recovery::second_step_set_up); and with Strict's tick for
+    // only a passkey or security key there's no code.
+    keykeeper_recovery::second_step_set_up(&user.uuid, conn).await;
+    if user.totp_recover.is_some() || keykeeper_recovery::passkey_only(&user.uuid, conn).await.unwrap_or(true) {
         return None;
     }
     let made = new_recovery_code();

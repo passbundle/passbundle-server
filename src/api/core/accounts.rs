@@ -138,6 +138,15 @@ pub struct RegisterData {
     keykeeper_kem_public_key: Option<String>,
     #[serde(default)]
     keykeeper_kem_private_key: Option<String>,
+
+    /// Keykeeper: a personal account's recovery code, or Strict chosen
+    /// instead (keykeeper_recovery::SignUp).
+    #[serde(default)]
+    keykeeper_recovery_code_proof_hash: Option<String>,
+    #[serde(default)]
+    keykeeper_recovery_code_wrap: Option<String>,
+    #[serde(default)]
+    keykeeper_strict: bool,
 }
 
 impl RegisterData {
@@ -332,6 +341,12 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     // Keykeeper: and the account's hybrid key pair, before anything else, for
     // the same reason.
     let kem = new_account_pair(data.keykeeper_kem_public_key.as_deref(), data.keykeeper_kem_private_key.as_deref())?;
+    // Keykeeper: and its recovery code, or Strict, never both.
+    let recovery = super::keykeeper_recovery::SignUp::check(
+        data.keykeeper_recovery_code_proof_hash.as_deref(),
+        data.keykeeper_recovery_code_wrap.as_deref(),
+        data.keykeeper_strict,
+    )?;
 
     // First, validate the provided verification tokens
     let mut email_verified = match (
@@ -496,7 +511,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
 
     // Keykeeper: a personal account's recovery code, which its sign-up
     // carries (keykeeper_recovery::signed_up).
-    super::keykeeper_recovery::signed_up(&user, &conn).await?;
+    super::keykeeper_recovery::signed_up(&user, recovery, &conn).await?;
 
     // accept any open emergency access invitations
     if !CONFIG.mail_enabled() && CONFIG.emergency_access_allowed() {
@@ -811,11 +826,12 @@ pub(super) async fn post_password(
 
     // Keykeeper: a refused change signs nobody out, and isn't logged as a
     // change (keykeeper_stale_saves).
-    user.save_from(&read, &conn).await?;
-    log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
-    // Keykeeper: a new master password cancels every request to get back in
+    // And it cancels every request to get back in, in the same transaction
     // (keykeeper_recovery::password_changed).
-    super::keykeeper_recovery::password_changed(&user, &conn).await?;
+    let cancel = Some(super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE);
+    let canceled = user.save_canceling(&read, cancel, &conn).await?;
+    log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+    super::keykeeper_recovery::password_changed(&user, &canceled).await;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
@@ -997,6 +1013,10 @@ pub(super) struct KeyData {
     keykeeper_kem_public_key: Option<String>,
     #[serde(default)]
     keykeeper_kem_private_key: Option<String>,
+    /// Keykeeper: the new recovery code and the new user key's signing key
+    /// (keykeeper_recovery::KeyChangeData).
+    #[serde(default)]
+    keykeeper_recovery: super::keykeeper_recovery::KeyChangeData,
 }
 
 #[derive(Deserialize)]
@@ -1193,6 +1213,10 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
         &headers.user,
     )?;
     let kem_private_key = rotated_kem_private_key(&data, &headers.user)?;
+    // Keykeeper: the new recovery code and signing key, checked with the rest
+    // (keykeeper_recovery::key_change).
+    let recovery = super::keykeeper_recovery::key_change(&data.keykeeper_recovery, &headers, &conn).await?;
+    let told = super::keykeeper_recovery::KeyChangeNotices::before(&headers.user, &recovery, &conn).await?;
 
     // Update folder data
     for folder_data in data.account_data.folders {
@@ -1271,6 +1295,7 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
     change.memberships = existing_memberships;
     change.sends = existing_sends;
     change.items = items;
+    change.recovery = recovery;
     let unlock = data.account_unlock_data.master_password_unlock_data;
     let user = change
         .save(
@@ -1281,6 +1306,8 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
             &conn,
         )
         .await?;
+    // Keykeeper: the requests it canceled, and a recovery code that stopped.
+    told.send(&user, &conn).await;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
@@ -1462,10 +1489,11 @@ pub(super) async fn post_email(
     user.set_password(&data.new_master_password_hash, Some(data.key), true, None, &conn).await?;
 
     // Keykeeper: a refused change signs nobody out (keykeeper_stale_saves).
-    user.save_from(&read, &conn).await?;
-    // Keykeeper: a new email cancels every request to get back in, and both
-    // addresses are told (keykeeper_recovery::email_changed).
-    super::keykeeper_recovery::email_changed(&user, &old_email, &conn).await?;
+    // A new email cancels every request to get back in, in the same
+    // transaction, and both addresses are told (keykeeper_recovery::email_changed).
+    let cancel = Some(super::keykeeper_recovery::CANCELED_BY_EMAIL_CHANGE);
+    let canceled = user.save_canceling(&read, cancel, &conn).await?;
+    super::keykeeper_recovery::email_changed(&user, &old_email, &canceled).await;
 
     nt.send_logout(&user, None, &conn).await;
 
@@ -1535,14 +1563,11 @@ async fn post_delete_recover(data: Json<DeleteRecoverData>, ip: ClientIp, conn: 
     let data: DeleteRecoverData = data.into_inner();
 
     if CONFIG.mail_enabled() {
-        // Keykeeper: at most 3 links a day (keykeeper_recovery::delete_link_may_send).
-        if let Some(user) = User::find_by_mail(&data.email, &conn).await
-            && super::keykeeper_recovery::delete_link_may_send(&user, &conn).await
-            && let Err(e) = mail::send_delete_account(&user.email, &user.uuid).await
-        {
-            error!("Error sending delete account email: {e:#?}");
-        }
-        Ok(())
+        // Keykeeper: at most 3 links a day, none for an account set to Strict,
+        // and the email goes from a task of its own, so neither the answer nor
+        // how long it takes says whether the address has an account
+        // (keykeeper_recovery::send_delete_link).
+        super::keykeeper_recovery::send_delete_link(&data.email, &conn).await
     } else {
         // We don't support sending emails, but we shouldn't allow anybody
         // to delete accounts without at least logging in... And if the user
@@ -1560,12 +1585,9 @@ struct DeleteRecoverTokenData {
 }
 
 #[post("/accounts/delete-recover-token", data = "<data>")]
-async fn post_delete_recover_token(
-    data: Json<DeleteRecoverTokenData>,
-    ip: ClientIp,
-    conn: DbConn,
-    nt: Notify<'_>,
-) -> EmptyResult {
+async fn post_delete_recover_token(data: Json<DeleteRecoverTokenData>, ip: ClientIp, conn: DbConn) -> EmptyResult {
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
+
     let data: DeleteRecoverTokenData = data.into_inner();
 
     let Ok(claims) = decode_delete(&data.token) else {
@@ -1583,19 +1605,7 @@ async fn post_delete_recover_token(
     // Keykeeper: the emailed link starts a request that waits 7 days, with
     // its notices and Cancel, instead of deleting the account at once
     // (keykeeper_recovery::delete_link_followed).
-    if super::keykeeper_recovery::delete_link_followed(&user, &ip.ip, &conn).await? {
-        return Ok(());
-    }
-
-    // The devices are deleted together with the user, so check for push devices beforehand
-    let has_push_device = CONFIG.push_enabled() && Device::check_user_has_push_device(&user.uuid, &conn).await;
-    user.delete(&conn).await?;
-
-    nt.send_logout(&user, None, &conn).await;
-    if has_push_device {
-        push_logout_to_relay(&user, None);
-    }
-    Ok(())
+    super::keykeeper_recovery::delete_link_followed(&user, &ip.ip, &conn).await
 }
 
 #[post("/accounts/delete", data = "<data>")]
@@ -1613,10 +1623,11 @@ async fn delete_account(data: Json<PasswordOrOtpData>, headers: Headers, conn: D
     let data: PasswordOrOtpData = data.into_inner();
     let user = headers.user;
 
-    data.validate(&user, true, &conn).await?;
-    // Keykeeper: deleting at once takes the master password typed for it
+    // Keykeeper: deleting at once takes the master password typed for it,
+    // checked before a one-time code could be spent
     // (keykeeper_recovery::deleting).
-    super::keykeeper_recovery::deleting(&user, data.master_password_hash.is_some(), &conn).await?;
+    super::keykeeper_recovery::deleting(data.master_password_hash.as_deref())?;
+    data.validate(&user, true, &conn).await?;
 
     // The devices are deleted together with the user, so check for push devices beforehand
     let has_push_device = CONFIG.push_enabled() && Device::check_user_has_push_device(&user.uuid, &conn).await;

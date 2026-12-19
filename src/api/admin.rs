@@ -265,6 +265,9 @@ struct AdminTemplateData {
     logged_in: bool,
     urlpath: String,
     sso_enabled: bool,
+    /// Keykeeper: what's off while email isn't set up, at the top of every
+    /// page (DESIGN.md, "A server that sends no email").
+    email_not_set_up: Option<&'static str>,
 }
 
 impl AdminTemplateData {
@@ -275,6 +278,8 @@ impl AdminTemplateData {
             logged_in: true,
             urlpath: CONFIG.domain_path(),
             sso_enabled: CONFIG.sso_enabled(),
+            email_not_set_up: (!CONFIG.mail_enabled())
+                .then_some(crate::api::core::keykeeper_recovery::EMAIL_NOT_SET_UP),
         }
     }
 

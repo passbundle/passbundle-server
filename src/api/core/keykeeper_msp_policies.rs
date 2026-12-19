@@ -324,6 +324,7 @@ fn policy_name(kind: Kind) -> &'static str {
         OrgPolicyType::RequireSso => "Require single sign-on",
         OrgPolicyType::AutotypeDefaultSetting => "Desktop Autotype default setting",
         OrgPolicyType::FillAssist => "Activate fill assist",
+        OrgPolicyType::Strict => "Strict",
     }
 }
 
