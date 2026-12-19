@@ -1937,8 +1937,12 @@ async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: H
     }
 
     device.push_token = Some(token);
-    if let Err(e) = device.save(true, &conn).await {
-        err!(format!("An error occurred while trying to save the device push token: {e}"));
+    // Keykeeper: only while the device's session lasts, so this can't bring
+    // back a device that was signed out meanwhile (Device::session_used).
+    match device.save_push(&conn).await {
+        Ok(true) => {}
+        Ok(false) => err_code!("Your session has ended. Sign in again.", 401),
+        Err(e) => err!(format!("An error occurred while trying to save the device push token: {e}")),
     }
 
     register_push_device(&mut device, &conn).await?;

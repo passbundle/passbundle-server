@@ -5,7 +5,7 @@ use diesel::prelude::*;
 use serde_json::Value;
 
 use crate::{
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     crypto,
     db::{DbConn, schema::devices},
     error::MapResult,
@@ -169,6 +169,54 @@ impl Device {
                 ).map_res("Error saving device")
             }
         }
+    }
+
+    /// Keykeeper: the device's session was used now. Only `updated_at`, and
+    /// only while the device is still the account's, with the refresh token
+    /// this copy has: `save` adds a device that isn't there and puts back an
+    /// old refresh token, so a request that read the device just before it
+    /// was signed out, or its account's sessions ended, would bring the
+    /// session back. False once the session has ended.
+    pub async fn session_used(&mut self, conn: &DbConn) -> ApiResult<bool> {
+        self.updated_at = Utc::now().naive_utc();
+        let device = &*self;
+        conn.run(move |conn| {
+            diesel::update(
+                devices::table
+                    .filter(devices::uuid.eq(&device.uuid))
+                    .filter(devices::user_uuid.eq(&device.user_uuid))
+                    .filter(devices::refresh_token.eq(&device.refresh_token)),
+            )
+            .set(devices::updated_at.eq(device.updated_at))
+            .execute(conn)
+        })
+        .await
+        .map(|updated| updated == 1)
+        .map_res("Error saving device")
+    }
+
+    /// Keykeeper: keeps the device's push address and id, and that it was
+    /// used, only while its session lasts (`session_used`).
+    pub async fn save_push(&mut self, conn: &DbConn) -> ApiResult<bool> {
+        self.updated_at = Utc::now().naive_utc();
+        let device = &*self;
+        conn.run(move |conn| {
+            diesel::update(
+                devices::table
+                    .filter(devices::uuid.eq(&device.uuid))
+                    .filter(devices::user_uuid.eq(&device.user_uuid))
+                    .filter(devices::refresh_token.eq(&device.refresh_token)),
+            )
+            .set((
+                devices::push_uuid.eq(&device.push_uuid),
+                devices::push_token.eq(&device.push_token),
+                devices::updated_at.eq(device.updated_at),
+            ))
+            .execute(conn)
+        })
+        .await
+        .map(|updated| updated == 1)
+        .map_res("Error saving device")
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {

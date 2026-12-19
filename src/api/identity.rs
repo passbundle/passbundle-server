@@ -198,7 +198,12 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
         }
         Ok((mut device, auth_tokens)) => {
             // Save to update `device.updated_at` to track usage and toggle new status
-            device.save(true, conn).await?;
+            // Keykeeper: only while the session is still the device's
+            // (Device::session_used): a device signed out, or an account
+            // whose sessions ended, while this was answered gets no tokens.
+            if !device.session_used(conn).await? {
+                err_json!(json!({"error": "invalid_grant"}), "The session ended while it was refreshed")
+            }
 
             let result = json!({
                 "refresh_token": auth_tokens.refresh_token(),

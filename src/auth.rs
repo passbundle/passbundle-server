@@ -782,6 +782,13 @@ impl<'r> FromRequest<'r> for Headers {
         let Some(device) = Device::find_by_uuid_and_user(&device_id, &user_id, &conn).await else {
             err_handler!("Invalid device id")
         };
+        // Keykeeper: a device signed out from another one goes, and comes back
+        // as a new one when it signs in again (keykeeper_recovery::
+        // sign_device_out). A token from before that was for a session that
+        // ended.
+        if claims.nbf < device.created_at.and_utc().timestamp() {
+            err_handler!("This device was signed out since")
+        }
 
         let Some(user) = User::find_by_uuid(&user_id, &conn).await else {
             err_handler!("Device has no user associated")
@@ -1679,7 +1686,12 @@ pub async fn refresh_tokens(
     };
 
     // Save to update `updated_at`.
-    device.save(true, conn).await?;
+    // Keykeeper: only while the session is still the device's, so a refresh
+    // that read the device just before it was signed out doesn't bring it
+    // back (Device::session_used).
+    if !device.session_used(conn).await? {
+        err!("Invalid refresh token")
+    }
 
     let Some(user) = User::find_by_uuid(&device.user_uuid, conn).await else {
         err!("Impossible to find user")
