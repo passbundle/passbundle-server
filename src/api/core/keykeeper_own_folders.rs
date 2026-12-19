@@ -381,6 +381,7 @@ mod tests {
             enrollment_token_hash: None,
             client_seal: None,
             joined_with_code: false,
+            client_pays: false,
         };
         let client = business(true, &conn).await;
         client_of(&client).insert(&conn).await.unwrap();
