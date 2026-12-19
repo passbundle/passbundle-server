@@ -654,10 +654,18 @@ async fn the_migration_deletes_links_to_another_organizations_folder(pool: DbPoo
     let before = conn.every_row().await;
     conn.migrate_again_from("2026-12-02-000000").await;
     let after = conn.every_row().await;
-    // Besides when the migration ran.
+    // Besides when the migration ran. Running it again here undoes the later
+    // ones too, so a table one of them makes is dropped and made again,
+    // empty, which no server does: it runs each migration once, and never
+    // undoes one. So `mia` has no rows in a table newer than this migration
+    // (a test that needs one saves it itself), and every table is compared.
     let mut what_changed = changed(&before, &after);
     what_changed.retain(|table| table != "__diesel_schema_migrations");
-    assert_eq!(what_changed, vec!["ciphers_collections".to_owned()], "only links change");
+    assert_eq!(
+        what_changed,
+        vec!["ciphers_collections".to_owned()],
+        "only links change (a table newer than this migration is made again, empty: keep its rows out of `mia`)"
+    );
     let gone: Vec<&String> =
         before["ciphers_collections"].iter().filter(|r| !after["ciphers_collections"].contains(r)).collect();
     assert_eq!(gone.len(), 2, "the two stale links: {gone:?}");
