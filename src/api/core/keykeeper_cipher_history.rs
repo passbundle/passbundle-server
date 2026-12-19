@@ -147,6 +147,7 @@ fn no_sync_data() -> CipherSyncData {
         cipher_archives: HashMap::new(),
         members: HashMap::new(),
         access: Access::default(),
+        sorted: HashMap::new(),
     }
 }
 

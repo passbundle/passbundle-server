@@ -474,6 +474,7 @@ async fn a_refused_new_item_leaves_nothing(pool: DbPool) {
             "event",
             "favorites",
             "folders_ciphers",
+            "keykeeper_cipher_creators",
             "keykeeper_cipher_saves",
             "users"
         ]

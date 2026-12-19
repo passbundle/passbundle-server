@@ -568,6 +568,8 @@ async fn get_org_collections_details(org_id: OrganizationId, headers: ManagerHea
         };
 
         let mut json_object = col.to_json_with_grid(access.in_collection(&org_id, &col.uuid));
+        // Keykeeper: a member's own folder by its member's email, except to them.
+        col.hide_own_email(&mut json_object, Some(&member.uuid));
         json_object["assigned"] = json!(assigned);
         json_object["users"] = json!(users);
         json_object["groups"] = json!(groups);
@@ -1491,7 +1493,7 @@ async fn send_invite(
                 // Keykeeper: the organization's invitation lifetime, and
                 // whether its admins see members' own passwords' numbers.
                 invite_hours(&org_id, &conn).await,
-                crate::db::models::OrgMemberHealth::enabled(&org_id, &conn).await?,
+                &super::keykeeper_own_folders::invite_notes(&org_id, &conn).await?,
             )
             .await
             {
@@ -1654,7 +1656,7 @@ async fn reinvite_member_impl(
         // Keykeeper: the organization's invitation lifetime, and whether its
         // admins see members' own passwords' numbers.
         let hours = invite_hours(org_id, conn).await;
-        let member_health = crate::db::models::OrgMemberHealth::enabled(org_id, conn).await?;
+        let notes = super::keykeeper_own_folders::invite_notes(org_id, conn).await?;
         mail::send_invite(
             &user,
             org_id.clone(),
@@ -1662,7 +1664,7 @@ async fn reinvite_member_impl(
             &org_name,
             Some(invited_by_email.to_owned()),
             hours,
-            member_health,
+            &notes,
         )
         .await?;
     } else if user.password_hash.is_empty() {
@@ -1762,12 +1764,19 @@ struct ConfirmData {
     // word for the log: it changes nothing about the confirm.
     #[serde(default)]
     keykeeper_automatic: bool,
+    // Keykeeper: upstream's name for the member's own folder ("My items",
+    // encrypted with the organization's key), which upstream's apps send
+    // with every confirm; the server makes the folder with it where the
+    // organization keeps items out of Personal (keykeeper_own_folders.rs).
+    default_user_collection_name: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BulkConfirmData {
     keys: Option<Vec<ConfirmData>>,
+    // Keykeeper: one name for every member's own folder, as above.
+    default_user_collection_name: Option<String>,
 }
 
 #[post("/organizations/<org_id>/users/confirm", data = "<data>")]
@@ -1782,6 +1791,7 @@ async fn bulk_confirm_invite(
         err!("Organization not found", "Organization id's do not match");
     }
     let data = data.into_inner();
+    let folder_name = data.default_user_collection_name.as_deref();
 
     let mut bulk_response = Vec::new();
     match data.keys {
@@ -1791,7 +1801,10 @@ async fn bulk_confirm_invite(
                     err!("Member id is required")
                 };
                 let user_key = invite.key.unwrap_or_default();
-                let err_msg = match confirm_invite_impl(&org_id, &member_id, &user_key, &headers, &conn, &nt).await {
+                let confirmed =
+                    confirm_invite_marked(&org_id, &member_id, &user_key, false, folder_name, &headers, &conn, &nt)
+                        .await;
+                let err_msg = match confirmed {
                     Ok(()) => String::new(),
                     Err(e) => {
                         warn!("Unable to confirm member {}: {e:?}", member_id.escape_debug());
@@ -1829,10 +1842,22 @@ async fn confirm_invite(
 ) -> EmptyResult {
     let data = data.into_inner();
     let user_key = data.key.unwrap_or_default();
-    confirm_invite_marked(&org_id, &member_id, &user_key, data.keykeeper_automatic, &headers, &conn, &nt).await
+    confirm_invite_marked(
+        &org_id,
+        &member_id,
+        &user_key,
+        data.keykeeper_automatic,
+        data.default_user_collection_name.as_deref(),
+        &headers,
+        &conn,
+        &nt,
+    )
+    .await
 }
 
 // Keykeeper: visible to its siblings, whose tests confirm members with it.
+// Only tests do: the routes above name the member's own folder (or not).
+#[cfg(test)]
 pub(super) async fn confirm_invite_impl(
     org_id: &OrganizationId,
     member_id: &MembershipId,
@@ -1841,16 +1866,34 @@ pub(super) async fn confirm_invite_impl(
     conn: &DbConn,
     nt: &Notify<'_>,
 ) -> EmptyResult {
-    confirm_invite_marked(org_id, member_id, key, false, headers, conn, nt).await
+    confirm_invite_marked(org_id, member_id, key, false, None, headers, conn, nt).await
+}
+
+// Keykeeper: as confirm_invite_impl, with the name the app sent for the
+// member's own folder, as upstream's apps send it (keykeeper_own_folders.rs).
+#[cfg(test)]
+pub(super) async fn confirm_invite_named(
+    org_id: &OrganizationId,
+    member_id: &MembershipId,
+    key: &str,
+    own_folder_name: Option<&str>,
+    headers: &AdminHeaders,
+    conn: &DbConn,
+    nt: &Notify<'_>,
+) -> EmptyResult {
+    confirm_invite_marked(org_id, member_id, key, false, own_folder_name, headers, conn, nt).await
 }
 
 // Keykeeper: upstream's confirm, with whether the confirming app did it on
-// its own (`automatic`), for the MSP's activity log only.
+// its own (`automatic`), for the MSP's activity log only, and the name for
+// the member's own folder, if the app sent one (keykeeper_own_folders.rs).
+#[allow(clippy::too_many_arguments)]
 async fn confirm_invite_marked(
     org_id: &OrganizationId,
     member_id: &MembershipId,
     key: &str,
     automatic: bool,
+    own_folder_name: Option<&str>,
     headers: &AdminHeaders,
     conn: &DbConn,
     nt: &Notify<'_>,
@@ -1955,6 +1998,11 @@ async fn confirm_invite_marked(
     // Keykeeper: and everyone who joins as a member gets its Everyone
     // collection, invited by email or any other way (keykeeper_everyone.rs).
     super::keykeeper_everyone::give_everyone(&member_to_confirm, conn).await?;
+    // Keykeeper: and, where the organization keeps items out of Personal, a
+    // folder of their own, named by the app that confirmed them, which holds
+    // the organization's key (DESIGN.md, "Work and personal"). Never fails
+    // the confirm: an owner's or admin's app makes a missing one later.
+    super::keykeeper_own_folders::make_at_confirm(&member_to_confirm, own_folder_name, headers, conn).await;
     // Keykeeper: an approval settles an earlier removal, and the invitation's
     // seal has done its work (keykeeper_offboarding.rs).
     super::keykeeper_offboarding::after_confirm(&member_to_confirm, conn).await?;

@@ -2322,7 +2322,9 @@ pub enum CipherDeleteOptions {
     HardMulti,
 }
 
-async fn delete_cipher_by_uuid(
+// Keykeeper: visible to its siblings, for moving a sorted item out of Work
+// (keykeeper_sorted_items.rs), which deletes it as this does.
+pub(super) async fn delete_cipher_by_uuid(
     cipher_id: &CipherId,
     headers: &Headers,
     conn: &DbConn,
@@ -2675,6 +2677,10 @@ pub struct CipherSyncData {
     /// and in organizations where they reach every folder (DESIGN.md,
     /// "Folders and permissions").
     pub access: Access,
+    /// Keykeeper: when an import sorted each of the person's items that one
+    /// sorted for them, for 7 days of moving it to the other account
+    /// (DESIGN.md, "Work and personal", "Fixing a sort").
+    pub sorted: HashMap<CipherId, NaiveDateTime>,
 }
 
 #[derive(Eq, PartialEq)]
@@ -2737,6 +2743,12 @@ impl CipherSyncData {
         // per-collection rows.
         let access = Access::of(user_id, conn).await?;
 
+        // Keykeeper: the person's own sorted items, only in their own sync.
+        let sorted = match sync_type {
+            CipherSyncType::User => crate::db::models::SortedItem::for_user(user_id, conn).await,
+            CipherSyncType::Organization => HashMap::new(),
+        };
+
         Ok(Self {
             cipher_attachments,
             cipher_folders,
@@ -2745,6 +2757,7 @@ impl CipherSyncData {
             cipher_archives,
             members,
             access,
+            sorted,
         })
     }
 }

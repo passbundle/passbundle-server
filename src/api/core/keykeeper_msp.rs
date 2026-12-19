@@ -29,9 +29,9 @@ use crate::{
         DbConn,
         models::{
             Collection, CustomRole, EventType, Invitation, MemberHealth, Membership, MembershipId, MembershipStatus,
-            MembershipType, Msp, MspClient, MspEvent, MspId, MspInvite, MspMembership, MspRole, MspStaff,
-            OrgMemberHealth, OrgSetup, Organization, OrganizationId, RemovalRecord, RemovedMember, TechnicianAccess,
-            User, UserId, effective_joining, invite_hours,
+            MembershipType, Msp, MspClient, MspEvent, MspId, MspInvite, MspMembership, MspRole, MspStaff, OrgSetup,
+            Organization, OrganizationId, RemovalRecord, RemovedMember, TechnicianAccess, User, UserId,
+            effective_joining, invite_hours,
             keykeeper_roles::{self, CustomPermissions, Permission},
         },
     },
@@ -792,7 +792,7 @@ async fn invite_client_owner(org: &Organization, email: &str, headers: &Headers,
             &org.name,
             Some(headers.user.email.clone()),
             invite_hours(&org.uuid, conn).await,
-            OrgMemberHealth::enabled(&org.uuid, conn).await?,
+            &super::keykeeper_own_folders::invite_notes(&org.uuid, conn).await?,
         )
         .await
     {

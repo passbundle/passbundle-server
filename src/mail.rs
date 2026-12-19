@@ -283,11 +283,25 @@ pub async fn send_single_org_removed_from_org(address: &str, org_name: &str) -> 
     send_email(address, &subject, body_html, body_text).await
 }
 
+/// Keykeeper: what an organization's invitation says about the organization.
+#[derive(Debug, Default)]
+pub struct InviteNotes {
+    /// It has "Members' own passwords" on: its admins will see how many of
+    /// the person's own passwords are weak, reused, or exposed (DESIGN.md,
+    /// "Members' own passwords").
+    pub member_health: bool,
+    /// It has "Remove individual vault" on, so the account they join with is
+    /// a work account, whose contents its admins can see; the invitation's
+    /// page says so (DESIGN.md, "Saying plainly what's the company's").
+    pub work_account: bool,
+    /// Its MSP's name, for an MSP's client that's a work account, whose
+    /// staff can see the account's contents too.
+    pub msp_name: Option<String>,
+}
+
 // Keykeeper: expire_hours is the organization's invitation lifetime, which the
-// email states. See DESIGN.md, "Joining". With member_health (the
-// organization has "Members' own passwords" on), it also says its admins will
-// see how many of the person's own passwords are weak, reused, or exposed.
-// See DESIGN.md, "Members' own passwords".
+// email states. See DESIGN.md, "Joining". The notes say what the email and
+// the invitation's page say about the organization (InviteNotes).
 pub async fn send_invite(
     user: &User,
     org_id: OrganizationId,
@@ -295,7 +309,7 @@ pub async fn send_invite(
     org_name: &str,
     invited_by_email: Option<String>,
     expire_hours: i64,
-    member_health: bool,
+    notes: &InviteNotes,
 ) -> EmptyResult {
     let claims = generate_invite_claims(
         user.uuid.clone(),
@@ -306,18 +320,43 @@ pub async fn send_invite(
         expire_hours,
     )?;
     let invite_token = encode_jwt(&claims);
+    let url = invite_url(user, &org_id, &member_id, org_name, &invite_token, notes)?;
+    let (subject, body_html, body_text) = invite_text(&url, org_name, expire_hours, notes.member_health)?;
+
+    send_email(&user.email, &subject, body_html, body_text).await
+}
+
+/// Keykeeper: an invitation's link, upstream's, with what the invitation's
+/// page says about a work account: `keykeeperWorkAccount=1`, and for an MSP's
+/// client `keykeeperMspName`, only for a work account. They're only words on
+/// that page, so a link someone changed can't do more than leave them out.
+fn invite_url(
+    user: &User,
+    org_id: &OrganizationId,
+    member_id: &MembershipId,
+    org_name: &str,
+    invite_token: &str,
+    notes: &InviteNotes,
+) -> Result<String, Error> {
     let mut query = url::Url::parse("https://query.builder").unwrap();
     {
         let mut query_params = query.query_pairs_mut();
         query_params
             .append_pair("email", &user.email)
             .append_pair("organizationName", org_name)
-            .append_pair("organizationId", &org_id)
-            .append_pair("organizationUserId", &member_id)
-            .append_pair("token", &invite_token);
+            .append_pair("organizationId", org_id)
+            .append_pair("organizationUserId", member_id)
+            .append_pair("token", invite_token);
+
+        if notes.work_account {
+            query_params.append_pair("keykeeperWorkAccount", "1");
+            if let Some(msp_name) = &notes.msp_name {
+                query_params.append_pair("keykeeperMspName", msp_name);
+            }
+        }
 
         if CONFIG.sso_enabled() && CONFIG.sso_only() {
-            query_params.append_pair("orgSsoIdentifier", &org_id);
+            query_params.append_pair("orgSsoIdentifier", org_id);
         }
 
         // The web vault requires both of these parameters to be present.
@@ -338,10 +377,7 @@ pub async fn send_invite(
     };
 
     // `url.Url` would place the anchor `#` after the query parameters
-    let url = format!("{}/#/accept-organization/?{query_string}", CONFIG.domain());
-    let (subject, body_html, body_text) = invite_text(&url, org_name, expire_hours, member_health)?;
-
-    send_email(&user.email, &subject, body_html, body_text).await
+    Ok(format!("{}/#/accept-organization/?{query_string}", CONFIG.domain()))
 }
 
 /// Keykeeper: an invitation's subject and its HTML and plain text.
@@ -1799,6 +1835,53 @@ mod tests {
         }
         assert!(text.contains("You have been invited to join the *Harbor Dental* organization."), "{text}");
         assert!(text.contains(&format!("Click here to join: {url}")), "{text}");
+    }
+
+    // DESIGN.md, "Saying plainly what's the company's": the invitation's
+    // link says the account is a work account, and names an MSP's client's
+    // MSP, only where "Remove individual vault" is on.
+    #[test]
+    fn an_invitations_link_says_when_its_account_is_a_work_account() {
+        let user = User::new("ana@example.test", None);
+        let org = OrganizationId::from("org-harbor".to_owned());
+        let member = MembershipId::from("member-ana".to_owned());
+        let link = |notes: &InviteNotes| invite_url(&user, &org, &member, "Harbor Dental", "t", notes).unwrap();
+
+        let plain = link(&InviteNotes::default());
+        assert!(!plain.contains("keykeeperWorkAccount"), "{plain}");
+        assert!(!plain.contains("keykeeperMspName"), "{plain}");
+        assert!(plain.contains("organizationName=Harbor+Dental"), "{plain}");
+
+        let work = link(&InviteNotes {
+            work_account: true,
+            ..InviteNotes::default()
+        });
+        assert!(work.contains("&keykeeperWorkAccount=1"), "{work}");
+        assert!(!work.contains("keykeeperMspName"), "{work}");
+
+        let client = link(&InviteNotes {
+            work_account: true,
+            msp_name: Some("Northwind IT & Co".to_owned()),
+            ..InviteNotes::default()
+        });
+        assert!(client.contains("&keykeeperWorkAccount=1"), "{client}");
+        assert!(client.contains("&keykeeperMspName=Northwind+IT+%26+Co"), "{client}");
+
+        // An MSP's name alone, without the policy, says nothing.
+        let not_work = link(&InviteNotes {
+            msp_name: Some("Northwind IT".to_owned()),
+            ..InviteNotes::default()
+        });
+        assert!(!not_work.contains("keykeeper"), "{not_work}");
+
+        // The email's text and its HTML carry the link as it is.
+        let (_, html, text) = invite_text(&client, "Harbor Dental", 120, false).unwrap();
+        assert!(text.contains(&format!("Click here to join: {client}")), "{text}");
+        assert!(html.contains(&format!("href=\"{client}\"")), "{html}");
+        let (_, html, text) = invite_text(&plain, "Harbor Dental", 120, false).unwrap();
+        for body in [&html, &text] {
+            assert!(!body.contains("keykeeperWorkAccount"), "{body}");
+        }
     }
 
     fn message_to(address: &str, subject: &str, text: &str) -> Message {

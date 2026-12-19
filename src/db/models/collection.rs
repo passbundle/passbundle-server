@@ -36,6 +36,13 @@ pub struct Collection {
     /// organization's key by the apps as its name is, or none for the plain
     /// folder (DESIGN.md, "Folder icons"). The server only keeps it.
     pub keykeeper_look: Option<String>,
+    /// Keykeeper: the membership this is the own folder of, and that
+    /// member's email when it was made (DESIGN.md, "Work and personal",
+    /// "Each member's own folder"). A folder with an email is upstream's
+    /// "default user collection" (type 1) in every answer; it keeps the email
+    /// when its member leaves, so it stays recognizable.
+    pub keykeeper_own_member: Option<MembershipId>,
+    pub keykeeper_own_email: Option<String>,
 }
 
 #[derive(Identifiable, Queryable, Insertable)]
@@ -66,6 +73,8 @@ impl Collection {
             name,
             external_id: None,
             keykeeper_look: None,
+            keykeeper_own_member: None,
+            keykeeper_own_email: None,
         };
 
         new_model.set_external_id(external_id);
@@ -73,16 +82,20 @@ impl Collection {
     }
 
     pub fn to_json(&self) -> Value {
+        // Keykeeper: a member's own folder is a default user collection.
+        let collection_type = i32::from(self.keykeeper_own_email.is_some());
         json!({
             "externalId": self.external_id,
             "id": self.uuid,
             "organizationId": self.org_uuid,
             "name": self.name,
-            // Collection types are either 0: SharedCollection or 1: DefaultUserCollection, of which we do not yet support DefaultUserCollection.
+            // Collection types are either 0: SharedCollection or 1: DefaultUserCollection.
             // See (v2026.7.0): https://github.com/bitwarden/server/blob/5d4461aa42cadbacfef8fe2166c5453a5c52773a/src/Core/AdminConsole/Enums/CollectionType.cs
-            "type": 0,
-            // This is only used together with MyItems/DefaultUserCollection, which we do not yet support.
-            "defaultUserCollectionEmail": null,
+            // Keykeeper: a member's own folder is a default user collection
+            // (DESIGN.md, "Work and personal"), named by its member's email to
+            // everyone but its member (hide_own_email).
+            "type": collection_type,
+            "defaultUserCollectionEmail": self.keykeeper_own_email,
             // Keykeeper: encrypted, as the name is; upstream's apps ignore it.
             "keykeeperLook": self.keykeeper_look,
             "object": "collection",
@@ -104,6 +117,21 @@ impl Collection {
         }
     }
 
+    /// Keykeeper: whether this is the own folder of this membership.
+    pub fn is_own_folder_of(&self, member: &MembershipId) -> bool {
+        self.keykeeper_own_member.as_ref() == Some(member)
+    }
+
+    /// Keykeeper: a member's own folder is named by its member's email to
+    /// everyone but its member, whose apps show the name it was made with
+    /// (upstream's "My items"). `viewer` is the membership the answer is for,
+    /// in the folder's organization.
+    pub fn hide_own_email(&self, json: &mut Value, viewer: Option<&MembershipId>) {
+        if viewer.is_some_and(|m| self.is_own_folder_of(m)) {
+            json["defaultUserCollectionEmail"] = Value::Null;
+        }
+    }
+
     /// The collection with the person's own capabilities in it. Keykeeper:
     /// upstream's three fields are the closest preset of their grid, which
     /// goes beside them (DESIGN.md, "Folders and permissions").
@@ -113,6 +141,15 @@ impl Collection {
         cipher_sync_data: Option<&crate::api::core::CipherSyncData>,
         conn: &DbConn,
     ) -> Value {
+        // Keykeeper: the person's membership here, for their own folder's
+        // name (hide_own_email). Asked only for an own folder.
+        let viewer = if self.keykeeper_own_member.is_none() {
+            None
+        } else if let Some(cipher_sync_data) = cipher_sync_data {
+            cipher_sync_data.members.get(&self.org_uuid).map(|m| m.uuid.clone())
+        } else {
+            Membership::find_by_user_and_org(user_uuid, &self.org_uuid, conn).await.map(|m| m.uuid)
+        };
         let grid = if let Some(cipher_sync_data) = cipher_sync_data {
             cipher_sync_data.access.in_collection(&self.org_uuid, &self.uuid)
         } else {
@@ -123,7 +160,9 @@ impl Collection {
                 .ok()
                 .flatten()
         };
-        self.to_json_with_grid(grid)
+        let mut json_object = self.to_json_with_grid(grid);
+        self.hide_own_email(&mut json_object, viewer.as_ref());
+        json_object
     }
 
     /// As to_json_details, with the person's capabilities already known.
@@ -318,6 +357,47 @@ impl Collection {
                 .filter(collections::org_uuid.eq(org_uuid))
                 .load::<Self>(conn)
                 .expect("Error loading collections")
+        })
+        .await
+    }
+
+    /// Keykeeper: a membership's own folder, if it has one (DESIGN.md, "Work
+    /// and personal").
+    pub async fn find_own_by_member(member: &MembershipId, conn: &DbConn) -> Option<Self> {
+        conn.run(move |conn| {
+            collections::table
+                .filter(collections::keykeeper_own_member.eq(member))
+                .select(collections::all_columns)
+                .first::<Self>(conn)
+                .ok()
+        })
+        .await
+    }
+
+    /// Keykeeper: the memberships that have an own folder in an organization.
+    pub async fn own_members_of_org(org_uuid: &OrganizationId, conn: &DbConn) -> Vec<MembershipId> {
+        conn.run(move |conn| {
+            collections::table
+                .filter(collections::org_uuid.eq(org_uuid))
+                .filter(collections::keykeeper_own_member.is_not_null())
+                .select(collections::keykeeper_own_member)
+                .load::<Option<MembershipId>>(conn)
+                .map(|members| members.into_iter().flatten().collect())
+                .unwrap_or_default()
+        })
+        .await
+    }
+
+    /// Keykeeper: whether an item is in this folder.
+    pub async fn holds(&self, cipher: &CipherId, conn: &DbConn) -> bool {
+        let collection = self.uuid.clone();
+        conn.run(move |conn| {
+            ciphers_collections::table
+                .filter(ciphers_collections::collection_uuid.eq(collection))
+                .filter(ciphers_collections::cipher_uuid.eq(cipher))
+                .count()
+                .first::<i64>(conn)
+                .is_ok_and(|n| n > 0)
         })
         .await
     }
