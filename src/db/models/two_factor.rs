@@ -5,7 +5,7 @@ use webauthn_rs_core::proto::CredentialV3;
 use webauthn_rs_proto::{AttestationFormat, RegisteredExtensions};
 
 use crate::{
-    api::{EmptyResult, core::two_factor::webauthn::WebauthnRegistration},
+    api::{ApiResult, EmptyResult, core::two_factor::webauthn::WebauthnRegistration},
     db::{DbConn, schema::twofactor},
     error::MapResult,
 };
@@ -144,6 +144,23 @@ impl TwoFactor {
                 .filter(twofactor::atype.eq(atype as i32))
                 .first::<Self>(conn)
                 .ok()
+        })
+        .await
+    }
+
+    /// Keykeeper: uses `time_step` of the account's authenticator app, if it's
+    /// later than the last one used, compared and saved in one statement.
+    /// False if it isn't: the code was used.
+    pub async fn use_time_step(user_uuid: &UserId, time_step: i64, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::update(twofactor::table)
+                .filter(twofactor::user_uuid.eq(user_uuid))
+                .filter(twofactor::atype.eq(TwoFactorType::Authenticator as i32))
+                .filter(twofactor::last_used.lt(time_step))
+                .set(twofactor::last_used.eq(time_step))
+                .execute(conn)
+                .map(|updated| updated > 0)
+                .map_res("Error saving twofactor")
         })
         .await
     }
