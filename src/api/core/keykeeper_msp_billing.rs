@@ -142,7 +142,7 @@ async fn set_locked(
         // With no plan of its own, it gets the trial from now, once: a row it
         // already has stays as it is.
         let whose = PlanOwner::Organization(org_id.clone());
-        start_trial_at(&whose, Utc::now().naive_utc(), CONFIG.plan_trial_days(), conn).await?;
+        start_trial_at(&whose, Utc::now().naive_utc(), conn).await?;
     }
     let event = if client_pays {
         PAYS_DIRECTLY
@@ -287,7 +287,7 @@ mod tests {
     }
 
     fn about(free_until: Option<NaiveDateTime>, from: NaiveDateTime, to: NaiveDateTime) -> bool {
-        let days = TimeDelta::try_days(CONFIG.plan_trial_days()).unwrap();
+        let days = TimeDelta::try_days(30).unwrap();
         free_until.is_some_and(|free_until| free_until >= from + days && free_until <= to + days)
     }
 

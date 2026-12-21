@@ -32,7 +32,9 @@ use crate::{
     util::format_date,
 };
 
-use super::{MembershipStatus, MembershipType, MspId, MspRole, OrganizationId, UserId};
+use super::{
+    MembershipStatus, MembershipType, MspId, MspRole, OrganizationId, UserId, keykeeper_plan_clock::TrialDays,
+};
 
 /// Whose plan it is.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -411,8 +413,8 @@ pub struct Terms {
     /// being in effect its members can still open its shared items. After
     /// that, until it's paid for, only its own owners can.
     pub owners_only_days: i64,
-    /// PLAN_TRIAL_DAYS
-    pub trial_days: i64,
+    /// PLAN_TRIAL_DAYS, and PLAN_MSP_TRIAL_DAYS for an MSP's pool
+    pub trial_days: TrialDays,
     /// Whether an organization or an MSP found with no row gets a trial from
     /// that moment ("The trial clock"): only where plans are enforced, so
     /// turning enforcement on never ends anything on the spot. Off, nothing
@@ -436,7 +438,7 @@ impl Terms {
         Self {
             grace_days: CONFIG.plan_grace_days(),
             owners_only_days: CONFIG.plan_owners_only_days(),
-            trial_days: CONFIG.plan_trial_days(),
+            trial_days: TrialDays::from_config(),
             starts_trials: CONFIG.plans_enforced(),
             premium_storage_gb: CONFIG.plan_premium_storage_gb(),
             families_people: CONFIG.plan_families_people(),
@@ -1584,7 +1586,10 @@ mod tests {
         Terms {
             grace_days: 14,
             owners_only_days: 30,
-            trial_days: 30,
+            trial_days: TrialDays {
+                organization: 30,
+                msp: 60,
+            },
             // As on a server that doesn't enforce plans, so the tests here see
             // the rows they wrote and no others. `trials` turns it on.
             starts_trials: false,
@@ -2048,7 +2053,7 @@ mod tests {
         let owner = person("owner", &conn).await;
         join(&owner, &acme, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
         let found = noon();
-        let ends = found + TimeDelta::days(CONFIG.plan_trial_days());
+        let ends = found + TimeDelta::days(30);
 
         // Where plans aren't enforced, nothing is written: no plan.
         let off = gets_with(&owner, found, Terms::from_config(), &conn).await;
@@ -2095,6 +2100,8 @@ mod tests {
         // The pool has the trial, and the client none of its own.
         let pool = Plan::find(&of_msp(&northwind), &conn).await.unwrap().unwrap();
         assert_eq!((pool.plan.as_str(), pool.free_why.as_deref()), ("msp", Some("trial")));
+        // An MSP's 60 days, though it was a member of its client who asked.
+        assert_eq!(pool.free_until, Some(noon() + TimeDelta::days(60)));
         assert_eq!(Plan::find(&of_org(&clinic), &conn).await.unwrap(), None);
         assert_eq!(gets.organizations[&clinic.uuid].row.as_ref(), Some(&pool));
         // Its staff are covered by it too.
@@ -2119,7 +2126,9 @@ mod tests {
         let ends = left + TimeDelta::days(30);
         leave(&clinic, &conn).await;
         let id = clinic.uuid.clone();
-        conn.run(move |conn| super::super::keykeeper_plan_clock::left_msp(conn, &id, left, 30)).await.unwrap();
+        conn.run(move |conn| super::super::keykeeper_plan_clock::left_msp(conn, &id, left, TrialDays::from_config()))
+            .await
+            .unwrap();
 
         let gets = gets_with(&owner, left, trials(), &conn).await;
         let plan = &gets.organizations[&clinic.uuid];

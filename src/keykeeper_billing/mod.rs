@@ -1170,7 +1170,7 @@ mod tests {
         let terms = Terms {
             grace_days: 14,
             owners_only_days: 30,
-            trial_days: 30,
+            trial_days: Terms::from_config().trial_days,
             // As these tests ask only how a plan reads, never a trial started.
             starts_trials: false,
             premium_storage_gb: 5,

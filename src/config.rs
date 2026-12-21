@@ -700,8 +700,10 @@ make_config! {
         plan_grace_days:        i64,    true,   def,    7;
         /// Owners only after (days) |> PassBundle: how many days after an organization's plan stops being in effect its members can still open its shared items. After that, until it's paid for, only its own owners can (for an MSP's client, its own owners, not the MSP's staff). Nothing is deleted, and its own owners can always export it. Only where plans are enforced.
         plan_owners_only_days:  i64,    true,   def,    30;
-        /// Trial (days) |> PassBundle: how many days a new organization, a new MSP's pool, and a client that leaves its MSP have before anything has to be paid. Nothing is asked for and nothing is billed during them. Only where plans are enforced.
+        /// Trial (days) |> PassBundle: how many days a new organization, and a client that leaves its MSP or is first set to pay directly, have before anything has to be paid. Nothing is asked for and nothing is billed during them. Only where plans are enforced.
         plan_trial_days:        i64,    true,   def,    30;
+        /// MSP trial (days) |> PassBundle: how many days a new MSP's pool, which covers its clients, has before anything has to be paid. Only where plans are enforced.
+        plan_msp_trial_days:    i64,    true,   def,    60;
         /// Premium storage (GB) |> PassBundle: the attachments a Premium plan gives a person, in GB. Only where plans are enforced.
         plan_premium_storage_gb: i64,   true,   def,    5;
         /// Families plan people |> PassBundle: how many people a Families plan covers. Only where plans are enforced.
@@ -1622,6 +1624,9 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
     }
     if !(1..=366).contains(&cfg.plan_trial_days) {
         err!("`PLAN_TRIAL_DAYS` must be between 1 and 366")
+    }
+    if !(1..=366).contains(&cfg.plan_msp_trial_days) {
+        err!("`PLAN_MSP_TRIAL_DAYS` must be between 1 and 366")
     }
     if !cfg.plan_reminders_schedule.is_empty() && cfg.plan_reminders_schedule.parse::<Schedule>().is_err() {
         err!("`PLAN_REMINDERS_SCHEDULE` is not a valid cron expression")
