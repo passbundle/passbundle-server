@@ -7,27 +7,29 @@
 
 use std::net::IpAddr;
 
-use chrono::{NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 
 use super::notices;
 use crate::{
     CONFIG,
     api::{EmptyResult, WS_USERS, push_logout_to_relay},
+    auth::DeleteJwtClaims,
     db::{
         DbConn,
         models::{
             Device, Membership, MembershipType, Organization, User, UserId,
             keykeeper_recovery::{ENDED_ONLY_OWNER, RecoveryRequest, RequestKind, RequestState, Strict},
-            keykeeper_recovery_steps::Started,
+            keykeeper_recovery_steps::{DeleteLink, Started},
             sso_hash, sso_random,
         },
     },
     mail::{self, RecoveryNotice},
-    ratelimit,
+    ratelimit::{self, RecoveryCall},
     util::get_uuid,
 };
 
 const NO_LINK_UNDER_STRICT: &str = "Your account is set to Strict, so it can't be deleted from an email link. Delete it in PassBundle's Settings, with your master password.";
+const LINK_ENDED: &str = "This link doesn't work any more. Ask for a new one from the sign-in page.";
 const TYPE_IT: &str = "Type your master password to delete your account. A code by email isn't enough.";
 
 /// Deleting from a signed-in session takes the master password typed for it
@@ -59,7 +61,7 @@ pub async fn send_delete_link(email: &str, conn: &DbConn) -> EmptyResult {
         let sent = if strict.on {
             mail::send_recovery_notice(&user.email, &RecoveryNotice::DeleteLinkStrict).await
         } else {
-            mail::send_delete_account(&user.email, &user.uuid).await
+            mail::send_delete_account(&user).await
         };
         if let Err(e) = sent {
             error!("Error sending delete account email: {e:#?}");
@@ -81,16 +83,26 @@ async fn only_owner_of(user: &UserId, conn: &DbConn) -> Option<String> {
     None
 }
 
-/// The emailed link was followed, from `ip`: its request starts, and the
-/// account is deleted when its 7 days end, unless it's canceled. Following it
-/// again while one waits changes nothing.
-pub async fn delete_link_followed(user: &User, ip: &IpAddr, conn: &DbConn) -> EmptyResult {
-    ratelimit::check_limit_recovery_named(&user.uuid.to_string())?;
+/// The emailed link `claims` came from was followed, from `ip`: its request
+/// starts, and the account is deleted when its 7 days end, unless it's
+/// canceled. Following it again while one waits changes nothing. The link
+/// stops working when the account's email or security stamp changes, and at a
+/// Cancel, so nobody starts the same delete again with it.
+pub async fn delete_link_followed(user: &User, claims: DeleteJwtClaims, ip: &IpAddr, conn: &DbConn) -> EmptyResult {
+    let made_at = DateTime::from_timestamp_millis(claims.keykeeper_made_at);
+    let (true, Some(made_at)) = (claims.sub == user.uuid.to_string(), made_at) else {
+        err!(LINK_ENDED)
+    };
+    let link = DeleteLink {
+        made_at: made_at.naive_utc(),
+        account: claims.keykeeper_account,
+    };
+    ratelimit::check_limit_recovery_call(RecoveryCall::DeleteLink, &user.uuid.to_string())?;
     let now = Utc::now().naive_utc();
     let token = sso_random();
     let request =
         RecoveryRequest::new(&user.uuid, RequestKind::Delete, RequestState::Email, None, &ip.to_string(), now);
-    match request.start_now(sso_hash(&token), now, conn).await? {
+    match request.start_delete(link, sso_hash(&token), now, conn).await? {
         Started::Waiting(request) => {
             let ends = request.ends_at.unwrap_or(now);
             let only_owner = only_owner_of(&user.uuid, conn).await;
@@ -106,31 +118,31 @@ pub async fn delete_link_followed(user: &User, ip: &IpAddr, conn: &DbConn) -> Em
         }
         Started::TooMany => Ok(()),
         Started::Strict => err!(NO_LINK_UNDER_STRICT),
-        Started::Gone => err!("Your account couldn't be changed. Try again."),
+        Started::Gone => err!(LINK_ENDED),
     }
 }
 
 /// A delete's 7 days have passed: the account goes, through the same locked
 /// state change a Cancel takes, so it's one or the other. An organization's
-/// only owner is kept, and told (R6). `request` may be one taken before whose
-/// deletion didn't finish.
+/// only owner is kept, and told (R6), one who became it only since the delete
+/// was taken included. `request` may be one taken before whose deletion didn't
+/// finish.
 pub async fn finish_delete(request: &RecoveryRequest, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
     let Some(user) = User::find_by_uuid(&request.user_uuid, conn).await else {
         return Ok(());
     };
-    if request.state() == Some(RequestState::Waiting) {
-        if let Some(family) = only_owner_of(&user.uuid, conn).await {
-            if RecoveryRequest::end_delete(&request.uuid, ENDED_ONLY_OWNER, now, conn).await? {
-                let notice = RecoveryNotice::NotDeleted {
-                    family: &family,
-                };
-                notices::tell(&user, &notice, conn).await;
-            }
-            return Ok(());
+    if let Some(family) = only_owner_of(&user.uuid, conn).await {
+        if RecoveryRequest::end_delete(&request.uuid, ENDED_ONLY_OWNER, now, conn).await? {
+            let notice = RecoveryNotice::NotDeleted {
+                family: &family,
+            };
+            notices::tell(&user, &notice, conn).await;
         }
-        if !RecoveryRequest::take_delete(&request.uuid, now, conn).await? {
-            return Ok(());
-        }
+        return Ok(());
+    }
+    if request.state() == Some(RequestState::Waiting) && !RecoveryRequest::take_delete(&request.uuid, now, conn).await?
+    {
+        return Ok(());
     }
     // The devices are deleted together with the user, so check for push devices beforehand
     let has_push_device = CONFIG.push_enabled() && Device::check_user_has_push_device(&user.uuid, conn).await;

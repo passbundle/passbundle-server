@@ -19,8 +19,11 @@ use crate::{
     crypto::ct_eq,
     db::{
         DbConn, DbConnInner,
-        keykeeper_schema::{keykeeper_not_me_tokens, keykeeper_recovery_requests, keykeeper_sign_in_history},
-        schema::{devices, twofactor, users},
+        keykeeper_schema::{
+            keykeeper_not_me_tokens, keykeeper_recovery_job, keykeeper_recovery_requests, keykeeper_sign_in_history,
+            known_device_tokens,
+        },
+        schema::{auth_requests, devices, twofactor, users},
         write_locked,
     },
     error::MapResult,
@@ -37,6 +40,7 @@ use super::{
     },
     keykeeper_recovery_sign_ins::{NotMeToken, SignInRecord, end_device},
     keykeeper_stale_saves::{ACCOUNT_CHANGED, lock_account, write_account},
+    sso_hash,
 };
 
 /// A code by email: good for 10 minutes, at most 3 sends and 5 tries, as the
@@ -58,6 +62,11 @@ pub const UNCLAIMED_DAYS: i64 = 30;
 pub const SIGN_OUT_LINK_DAYS: i64 = 7;
 /// How long a request that ended is kept.
 pub const ENDED_DAYS: i64 = 90;
+/// How long before a wait's end its reminder goes.
+pub const REMINDER_HOURS: i64 = 24;
+/// How late the job that ends waits has to be for the server to count as
+/// having been down: every wait stood still meanwhile.
+pub const OUTAGE_HOURS: i64 = 2;
 
 /// On PostgreSQL, locks for update every request of the account's that hasn't
 /// ended, in the order of their ids: the first lock of every transaction that
@@ -112,6 +121,34 @@ pub(super) fn cancel_open(
         }
     }
     Ok(canceled)
+}
+
+/// On PostgreSQL, locks the row that says when the job last ran, so two
+/// servers on one database count an outage once.
+fn lock_last_run(conn: &mut DbConnInner) -> QueryResult<()> {
+    match conn {
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(pg) => {
+            keykeeper_recovery_job::table.select(keykeeper_recovery_job::id).for_update().load::<i32>(pg).map(drop)
+        }
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(_) => Ok(()),
+    }
+}
+
+/// Everyone's requests whose wait was going at `at`, in the caller's
+/// transaction, which on PostgreSQL locks them, in the order of their ids.
+fn waits_going_at(at: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<Vec<RecoveryRequest>> {
+    let going = keykeeper_recovery_requests::table
+        .filter(keykeeper_recovery_requests::state.eq(RequestState::Waiting.as_str()))
+        .filter(keykeeper_recovery_requests::ends_at.gt(at))
+        .order(keykeeper_recovery_requests::uuid);
+    match conn {
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(pg) => going.for_update().load(pg),
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(sqlite) => going.load(sqlite),
+    }
 }
 
 /// What came of starting a request's wait.
@@ -203,6 +240,52 @@ pub enum DeviceOut {
     LinkUsed,
 }
 
+/// The emailed link that starts deleting an account, as it was made
+/// (auth.rs, `DeleteJwtClaims`).
+#[derive(Clone, Debug)]
+pub struct DeleteLink {
+    pub made_at: NaiveDateTime,
+    /// `DeleteLink::account`'s, when it was made.
+    pub account: String,
+}
+
+impl DeleteLink {
+    /// What of the account a link holds for: its email and its security
+    /// stamp, which a new master password or email, a key change, and
+    /// "Deauthorize sessions" change. Hashed, as whoever has the mailbox can
+    /// read it.
+    pub fn account(email: &str, security_stamp: &str) -> String {
+        sso_hash(&format!("passbundle delete link v1\0{email}\0{security_stamp}"))
+    }
+
+    /// Whether the link still works at `now`, in the caller's transaction,
+    /// which holds the account's lock: the account is as it was, and no
+    /// request to delete it was canceled since, so a link someone else has
+    /// ends with the Cancel.
+    fn works(&self, user: &UserId, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<bool> {
+        // As long as a request that ended is kept, which says so.
+        if self.made_at + TimeDelta::days(ENDED_DAYS) <= now {
+            return Ok(false);
+        }
+        let account = users::table
+            .filter(users::uuid.eq(user))
+            .select((users::email, users::security_stamp))
+            .first::<(String, String)>(conn)
+            .optional()?;
+        if account.is_none_or(|(email, stamp)| !ct_eq(Self::account(&email, &stamp), &self.account)) {
+            return Ok(false);
+        }
+        let canceled = keykeeper_recovery_requests::table
+            .filter(keykeeper_recovery_requests::user_uuid.eq(user))
+            .filter(keykeeper_recovery_requests::kind.eq(RequestKind::Delete.as_str()))
+            .filter(keykeeper_recovery_requests::state.eq(RequestState::Canceled.as_str()))
+            .filter(keykeeper_recovery_requests::canceled_at.ge(self.made_at))
+            .count()
+            .get_result::<i64>(conn)?;
+        Ok(canceled == 0)
+    }
+}
+
 /// What finishing a recovery saves, all of it in one transaction.
 pub struct Finish {
     pub request: String,
@@ -226,6 +309,20 @@ fn turn_two_step_off(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
     diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(user))).execute(conn)?;
     diesel::update(users::table.filter(users::uuid.eq(user)))
         .set(users::totp_recover.eq(None::<String>))
+        .execute(conn)
+        .map(drop)
+}
+
+/// Ends every other way into the account that was there before it was
+/// recovered, in the caller's transaction, which ends its sessions too: the
+/// sign-ins other devices asked for, approved ones among them; the personal
+/// API key; every device it's known by, so each passes the new-device check
+/// or the second step again; and what a stamp exception still let through.
+fn end_other_ways_in(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+    diesel::delete(auth_requests::table.filter(auth_requests::user_uuid.eq(user))).execute(conn)?;
+    diesel::delete(known_device_tokens::table.filter(known_device_tokens::user_uuid.eq(user))).execute(conn)?;
+    diesel::update(users::table.filter(users::uuid.eq(user)))
+        .set((users::api_key.eq(None::<String>), users::stamp_exception.eq(None::<String>)))
         .execute(conn)
         .map(drop)
 }
@@ -525,13 +622,16 @@ impl RecoveryRequest {
 
     /// Starts its wait, in the caller's transaction, which holds its lock:
     /// with the account's waits in effect at `now`, read in the same
-    /// transaction, and refused while the account is set to Strict.
+    /// transaction, and refused while the account is set to Strict. Under the
+    /// account's lock too, taken after the request's, so of two that start at
+    /// once the second counts the first.
     pub(super) fn start_locked(
         mut self,
         cancel_token_hash: String,
         now: NaiveDateTime,
         conn: &mut DbConnInner,
     ) -> QueryResult<Started> {
+        lock_account(&self.user_uuid, conn)?;
         let ways_in = [RequestKind::Code, RequestKind::SecondStep, RequestKind::Helper, RequestKind::PinReset];
         if self.kind().is_some_and(|kind| ways_in.contains(&kind)) {
             let waiting = keykeeper_recovery_requests::table
@@ -564,22 +664,47 @@ impl RecoveryRequest {
     /// so. Turning off what isn't on is `Started::Gone`.
     pub async fn start_now(self, cancel_token_hash: String, now: NaiveDateTime, conn: &DbConn) -> ApiResult<Started> {
         let user = self.user_uuid.clone();
+        Self::account_locked(&user, conn, move |conn| self.start_now_locked(cancel_token_hash, now, conn)).await
+    }
+
+    /// `start_now`, for a delete by its emailed link: nothing starts, and
+    /// it's `Started::Gone`, if the link doesn't work any more.
+    pub async fn start_delete(
+        self,
+        link: DeleteLink,
+        cancel_token_hash: String,
+        now: NaiveDateTime,
+        conn: &DbConn,
+    ) -> ApiResult<Started> {
+        let user = self.user_uuid.clone();
         Self::account_locked(&user, conn, move |conn| {
-            let strict = Strict::read(&self.user_uuid, conn)?;
-            match self.kind() {
-                Some(RequestKind::Delete) if strict.on => return Ok(Started::Strict),
-                Some(RequestKind::Delete) => {}
-                Some(RequestKind::StrictOff) if strict.on => {}
-                Some(RequestKind::PasskeyOnlyOff) if strict.passkey_only => {}
-                _ => return Ok(Started::Gone),
+            if !link.works(&self.user_uuid, now, conn)? {
+                return Ok(Started::Gone);
             }
-            if open_requests(&self.user_uuid, conn)?.iter().any(|r| r.kind == self.kind) {
-                return Ok(Started::TooMany);
-            }
-            diesel::insert_into(keykeeper_recovery_requests::table).values(&self).execute(conn)?;
-            self.start_locked(cancel_token_hash, now, conn)
+            self.start_now_locked(cancel_token_hash, now, conn)
         })
         .await
+    }
+
+    fn start_now_locked(
+        self,
+        cancel_token_hash: String,
+        now: NaiveDateTime,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<Started> {
+        let strict = Strict::read(&self.user_uuid, conn)?;
+        match self.kind() {
+            Some(RequestKind::Delete) if strict.on => return Ok(Started::Strict),
+            Some(RequestKind::Delete) => {}
+            Some(RequestKind::StrictOff) if strict.on => {}
+            Some(RequestKind::PasskeyOnlyOff) if strict.passkey_only => {}
+            _ => return Ok(Started::Gone),
+        }
+        if open_requests(&self.user_uuid, conn)?.iter().any(|r| r.kind == self.kind) {
+            return Ok(Started::TooMany);
+        }
+        diesel::insert_into(keykeeper_recovery_requests::table).values(&self).execute(conn)?;
+        self.start_locked(cancel_token_hash, now, conn)
     }
 
     /// A recovery code's request, whose device came back with the code's
@@ -657,10 +782,10 @@ impl RecoveryRequest {
     /// Finishes a recovery: only a released request, with its recovery
     /// session still good, and the account still as it was read. The new
     /// master password and user key wrap, the new security stamp with the end
-    /// of every session, the new recovery code, two-step login off where the
-    /// path ends so, the sign-in it ends in, and the request done: all of it,
-    /// or nothing. Every other request of the account is canceled, as at any
-    /// new master password.
+    /// of every session and every other way in (`end_other_ways_in`), the new
+    /// recovery code, two-step login off where the path ends so, the sign-in it
+    /// ends in, and the request done: all of it, or nothing. Every other
+    /// request of the account is canceled, as at any new master password.
     pub async fn finish_recovery(finish: Finish, now: NaiveDateTime, conn: &DbConn) -> ApiResult<Finished> {
         let user = finish.user.uuid.clone();
         Self::account_locked(&user, conn, move |conn| {
@@ -690,6 +815,7 @@ impl RecoveryRequest {
                 StateChanged::Gone => return Ok(Finished::Gone),
             }
             write_account(&user, &read, conn)?;
+            end_other_ways_in(&user.uuid, conn)?;
             if ends_two_step {
                 turn_two_step_off(&user.uuid, conn)?;
             }
@@ -732,7 +858,8 @@ impl RecoveryRequest {
 
     /// Finishes a lost second step (D47.4) once its wait has ended: released
     /// and done in one transaction with two-step login turned off and a new
-    /// security stamp, which ends every session.
+    /// security stamp, which ends every session, and every other way in
+    /// (`end_other_ways_in`).
     pub async fn finish_second_step(user: &UserId, id: &str, now: NaiveDateTime, conn: &DbConn) -> ApiResult<Finished> {
         let (id, owner) = (id.to_owned(), user.clone());
         Self::account_locked(user, conn, move |conn| {
@@ -757,6 +884,7 @@ impl RecoveryRequest {
             }
             turn_two_step_off(&owner, conn)?;
             crate::api::core::end_sessions(&owner, conn)?;
+            end_other_ways_in(&owner, conn)?;
             diesel::update(users::table.filter(users::uuid.eq(&owner)))
                 .set((users::security_stamp.eq(get_uuid()), users::updated_at.eq(now)))
                 .execute(conn)?;
@@ -802,10 +930,18 @@ impl RecoveryRequest {
     /// row's lock, so a Cancel comes either before it, and the account stays,
     /// or after it, and finds it done. The caller deletes the account, which
     /// deletes the request with it; one still there had its deletion fail, and
-    /// is taken again (`unfinished_deletes`).
+    /// is taken again (`unfinished_deletes`). One whose reminder never went
+    /// out (the server was down that whole day, or a backup brought the
+    /// request back) isn't taken: it ends a day from `now` instead, and its
+    /// reminder goes first.
     pub async fn take_delete(id: &str, now: NaiveDateTime, conn: &DbConn) -> ApiResult<bool> {
-        let taken = Self::locked(id, conn, move |row, conn| {
+        let taken = Self::locked(id, conn, move |mut row, conn| {
             if row.kind() != Some(RequestKind::Delete) {
+                return Ok(false);
+            }
+            if row.state() == Some(RequestState::Waiting) && row.reminder_token_hash.is_none() {
+                row.ends_at = row.ends_at.max(Some(now + TimeDelta::hours(REMINDER_HOURS)));
+                row.write(conn)?;
                 return Ok(false);
             }
             let StateChanged::Changed(row) = row.change_locked(StateChange::Release, now, conn)? else {
@@ -817,10 +953,12 @@ impl RecoveryRequest {
     }
 
     /// Ends a delete whose account can't be deleted, its only owner's of an
-    /// organization. True if it was waiting.
+    /// organization, one taken already included. True if it hadn't ended.
     pub async fn end_delete(id: &str, why: &'static str, now: NaiveDateTime, conn: &DbConn) -> ApiResult<bool> {
         let ended = Self::locked(id, conn, move |mut row, conn| {
-            if row.state() != Some(RequestState::Waiting) {
+            if row.kind() != Some(RequestKind::Delete)
+                || !matches!(row.state(), Some(RequestState::Waiting | RequestState::Done))
+            {
                 return Ok(false);
             }
             row.expire_locked(Some(why), now, conn)?;
@@ -834,7 +972,9 @@ impl RecoveryRequest {
 impl RecoveryRequest {
     /// Canceled from a session of the account on `device`, with the token
     /// hash of the cancel email's link that signs that device out, in place
-    /// of the link that canceled it.
+    /// of the link that canceled it. Not for a delete by the emailed link,
+    /// which the mailbox alone starts: with a link of its own there, the
+    /// mailbox alone could sign the person's devices out.
     pub async fn cancel_from(
         user: &UserId,
         id: &str,
@@ -852,7 +992,7 @@ impl RecoveryRequest {
                 by,
             };
             match row.change_locked(cancel, now, conn)? {
-                StateChanged::Changed(mut row) => {
+                StateChanged::Changed(mut row) if row.kind() != Some(RequestKind::Delete) => {
                     row.cancel_token_hash = Some(sign_out_token_hash);
                     row.write(conn)?;
                     Ok(StateChanged::Changed(row))
@@ -941,6 +1081,73 @@ impl RecoveryRequest {
 
 /// What the scheduled job looks for.
 impl RecoveryRequest {
+    /// The scheduled job runs at `now`, and that's kept. If it's hours late,
+    /// by when `next_run` says it was due after its last run (the server was
+    /// down, or a backup from then was restored), nobody could see or cancel
+    /// a request meanwhile, so every wait that was going then ends as much
+    /// later as it stood still. A delete also gets a day and a reminder of its
+    /// own again, since a restored one may be one the person canceled. All in
+    /// one transaction, so an outage counts once. Gives back how many waits
+    /// it moved.
+    pub async fn job_runs(
+        now: NaiveDateTime,
+        next_run: impl Fn(NaiveDateTime) -> Option<NaiveDateTime> + Send + 'static,
+        conn: &DbConn,
+    ) -> ApiResult<usize> {
+        conn.run(move |conn| {
+            write_locked(conn, lock_last_run, |conn| {
+                let last = keykeeper_recovery_job::table
+                    .select(keykeeper_recovery_job::ran_at)
+                    .first::<NaiveDateTime>(conn)
+                    .optional()?;
+                let ran = (keykeeper_recovery_job::id.eq(1), keykeeper_recovery_job::ran_at.eq(now));
+                crate::on_its_database!(
+                    conn,
+                    diesel::insert_into(keykeeper_recovery_job::table)
+                        .values(ran)
+                        .on_conflict(keykeeper_recovery_job::id)
+                        .do_update()
+                        .set(keykeeper_recovery_job::ran_at.eq(now))
+                        .execute(conn)
+                )?;
+                let due = last.and_then(next_run).filter(|due| *due + TimeDelta::hours(OUTAGE_HOURS) <= now);
+                let Some(stopped) = due else {
+                    return Ok(0);
+                };
+                let going = waits_going_at(stopped, conn)?;
+                for mut row in going.clone() {
+                    let from = row.started_at.map_or(stopped, |started| started.max(stopped));
+                    row.ends_at = row.ends_at.map(|end| end + (now - from).max(TimeDelta::zero()));
+                    if row.kind() == Some(RequestKind::Delete) && row.reminder_token_hash.is_some() {
+                        // The reminder that went keeps its link, in the place
+                        // of the notice a delete never has.
+                        row.released_token_hash = row.reminder_token_hash.take();
+                        row.ends_at = row.ends_at.max(Some(now + TimeDelta::hours(REMINDER_HOURS)));
+                    }
+                    row.write(conn)?;
+                }
+                Ok(going.len())
+            })
+        })
+        .await
+        .map_res("Error keeping when the job for recovery requests ran")
+    }
+
+    /// An organization's policy turns Strict off, and its person had started
+    /// that themselves: the request goes on as the policy's, with the end it
+    /// has, so they can't cancel it. None if it ended meanwhile.
+    pub async fn take_for_policy(id: &str, conn: &DbConn) -> ApiResult<Option<Self>> {
+        let taken = Self::locked(id, conn, |mut row, conn| {
+            if row.kind() != Some(RequestKind::StrictOff) || row.state() != Some(RequestState::Waiting) {
+                return Ok(None);
+            }
+            row.started_by_policy = true;
+            row.write(conn)?;
+            Ok(Some(row))
+        });
+        Ok(taken.await?.flatten())
+    }
+
     /// Waiting requests whose wait has ended at `now` and that finish by
     /// themselves: a delete by the emailed link, and turning Strict or its
     /// passkey tick off.
@@ -965,7 +1172,7 @@ impl RecoveryRequest {
                 keykeeper_recovery_requests::table
                     .filter(keykeeper_recovery_requests::state.eq(RequestState::Waiting.as_str()))
                     .filter(keykeeper_recovery_requests::ends_at.gt(now))
-                    .filter(keykeeper_recovery_requests::ends_at.le(now + TimeDelta::hours(24)))
+                    .filter(keykeeper_recovery_requests::ends_at.le(now + TimeDelta::hours(REMINDER_HOURS)))
                     .filter(keykeeper_recovery_requests::reminder_token_hash.is_null())
                     .load::<Self>(conn)
             })
@@ -987,6 +1194,26 @@ impl RecoveryRequest {
             Ok(Some(row))
         });
         Ok(marked.await?.flatten())
+    }
+
+    /// The reminder with the link whose hash is `token_hash` couldn't be
+    /// sent. A delete never comes without one, so it's tried again an hour
+    /// later, and the account stays at least a day after the one that goes
+    /// out. Every other kind goes on as it was.
+    pub async fn reminder_not_sent(id: &str, token_hash: String, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        Self::locked(id, conn, move |mut row, conn| {
+            if row.kind() != Some(RequestKind::Delete)
+                || row.state() != Some(RequestState::Waiting)
+                || row.reminder_token_hash.as_ref() != Some(&token_hash)
+            {
+                return Ok(());
+            }
+            row.reminder_token_hash = None;
+            row.ends_at = row.ends_at.max(Some(now + TimeDelta::hours(REMINDER_HOURS + 1)));
+            row.write(conn)
+        })
+        .await
+        .map(drop)
     }
 
     /// Everyone's requests that haven't ended and `which` picks.
@@ -1035,7 +1262,12 @@ impl RecoveryRequest {
             diesel::delete(
                 keykeeper_recovery_requests::table
                     .filter(keykeeper_recovery_requests::state.eq_any(ended))
-                    .filter(keykeeper_recovery_requests::kind.ne(RequestKind::Delete.as_str()))
+                    // A delete that was taken is deleted with its account.
+                    .filter(
+                        keykeeper_recovery_requests::kind
+                            .ne(RequestKind::Delete.as_str())
+                            .or(keykeeper_recovery_requests::state.ne(RequestState::Done.as_str())),
+                    )
                     .filter(
                         keykeeper_recovery_requests::finished_at
                             .lt(now - TimeDelta::days(ENDED_DAYS))
@@ -1094,30 +1326,42 @@ impl AccountRecovery {
     ) -> ApiResult<StrictTurnedOn> {
         let (owner, by) = (user.clone(), by.to_owned());
         RecoveryRequest::account_locked(user, conn, move |conn| {
-            let before = Strict::read(&owner, conn)?;
-            let after = Strict {
-                on: true,
-                passkey_only: before.passkey_only || passkey_only,
-            };
-            Self::write_strict(&owner, after, conn)?;
-            RecoveryCode::remove(&owner, conn)?;
-            let ticked = after.passkey_only && !before.passkey_only;
-            if ticked {
-                diesel::update(users::table.filter(users::uuid.eq(&owner)))
-                    .set(users::totp_recover.eq(None::<String>))
-                    .execute(conn)?;
-                diesel::update(devices::table.filter(devices::user_uuid.eq(&owner)))
-                    .set(devices::twofactor_remember.eq(None::<String>))
-                    .execute(conn)?;
-            }
-            let canceled = cancel_open(&owner, &by, |_| true, now, conn)?;
-            Ok(StrictTurnedOn {
-                newly: !before.on,
-                ticked,
-                canceled,
-            })
+            Self::turn_strict_on_locked(&owner, passkey_only, &by, now, conn)
         })
         .await
+    }
+
+    /// `turn_strict_on`'s writes, in the caller's transaction, which holds the
+    /// locks of the account's open requests and of the account.
+    pub fn turn_strict_on_locked(
+        owner: &UserId,
+        passkey_only: bool,
+        by: &str,
+        now: NaiveDateTime,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<StrictTurnedOn> {
+        let before = Strict::read(owner, conn)?;
+        let after = Strict {
+            on: true,
+            passkey_only: before.passkey_only || passkey_only,
+        };
+        Self::write_strict(owner, after, conn)?;
+        RecoveryCode::remove(owner, conn)?;
+        let ticked = after.passkey_only && !before.passkey_only;
+        if ticked {
+            diesel::update(users::table.filter(users::uuid.eq(owner)))
+                .set(users::totp_recover.eq(None::<String>))
+                .execute(conn)?;
+            diesel::update(devices::table.filter(devices::user_uuid.eq(owner)))
+                .set(devices::twofactor_remember.eq(None::<String>))
+                .execute(conn)?;
+        }
+        let canceled = cancel_open(owner, by, |_| true, now, conn)?;
+        Ok(StrictTurnedOn {
+            newly: !before.on,
+            ticked,
+            canceled,
+        })
     }
 
     /// Keeps the user key's signing public key, from a session that hasn't
@@ -1160,27 +1404,57 @@ impl AccountRecovery {
     }
 }
 
+/// What making a new recovery code, or turning it off, did.
+#[derive(Debug)]
+pub struct CodeChanged {
+    /// It was saved, or there was one to turn off.
+    pub changed: bool,
+    /// The requests with the code it had, which it canceled.
+    pub canceled: Vec<RecoveryRequest>,
+}
+
 impl RecoveryCode {
     /// Saves a code made in Settings, or turned off with None, from a session
     /// that hasn't ended: the wrap holds the user key that session has, so
     /// one from before a key change is never kept. None is kept for an
-    /// account set to Strict.
-    pub async fn change(signed_in: &SignedIn, code: Option<Self>, conn: &DbConn) -> ApiResult<Result<bool, NotMade>> {
-        let signed_in = signed_in.clone();
+    /// account set to Strict. Every request made with the code it had is
+    /// canceled by `by` in the same transaction, one that was released
+    /// included: a sheet someone else has stops working wherever it got to.
+    pub async fn change(
+        signed_in: &SignedIn,
+        code: Option<Self>,
+        by: &str,
+        now: NaiveDateTime,
+        conn: &DbConn,
+    ) -> ApiResult<Result<CodeChanged, NotMade>> {
+        let (signed_in, by) = (signed_in.clone(), by.to_owned());
         let saved = conn
             .run(move |conn| {
                 write_locked(
                     conn,
-                    |conn| check_signed_in(&signed_in, conn),
                     |conn| {
-                        let Some(code) = code else {
-                            return Self::remove(&signed_in.user, conn).map(Ok);
+                        // The requests first, as every transaction that takes
+                        // both locks them.
+                        lock_open_requests(&signed_in.user, conn)?;
+                        check_signed_in(&signed_in, conn)
+                    },
+                    |conn| {
+                        let user = &signed_in.user;
+                        let changed = if let Some(code) = code {
+                            if Strict::read(user, conn)?.on {
+                                return Ok(Err(NotMade::Strict));
+                            }
+                            code.write(conn)?;
+                            true
+                        } else {
+                            Self::remove(user, conn)?
                         };
-                        if Strict::read(&signed_in.user, conn)?.on {
-                            return Ok(Err(NotMade::Strict));
-                        }
-                        code.write(conn)?;
-                        Ok(Ok(true))
+                        let with_it = |r: &RecoveryRequest| r.kind() == Some(RequestKind::Code);
+                        let canceled = cancel_open(user, &by, with_it, now, conn)?;
+                        Ok(Ok(CodeChanged {
+                            changed,
+                            canceled,
+                        }))
                     },
                 )
             })

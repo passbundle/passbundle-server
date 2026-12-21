@@ -995,6 +995,9 @@ async fn user_api_key_login(
     // Keykeeper: an API key skips two-step login, so it doesn't sign in
     // someone whose role requires two-step login and who hasn't set it up.
     keykeeper_two_step::check_api_key(&user, conn).await?;
+    // Nor, with Strict's tick, someone who takes only a passkey or security
+    // key: the API key would be a way past it (keykeeper_recovery).
+    keykeeper_recovery::check_api_key(&user, conn).await?;
 
     let mut device = get_device(&data, conn, &user).await?;
 
@@ -1300,7 +1303,9 @@ async fn twofactor_auth(
     keykeeper_recovery::second_step_worked(&user.uuid, selected_id, conn).await;
 
     let remember = data.two_factor_remember.unwrap_or(0);
-    let two_factor = if !CONFIG.disable_2fa_remember() && remember == 1 {
+    // Keykeeper: no device is remembered while Strict's tick takes only a
+    // passkey or security key: it would skip that once the tick is off.
+    let two_factor = if !CONFIG.disable_2fa_remember() && remember == 1 && !passkey_only {
         Some(device.refresh_twofactor_remember())
     } else {
         None
@@ -1381,6 +1386,7 @@ async fn json_err_twofactor(providers: &[i32], user: &User, data: &ConnectData, 
                 | TwoFactorType::U2fRegisterChallenge
                 | TwoFactorType::Webauthn
                 | TwoFactorType::WebauthnLoginChallenge
+                | TwoFactorType::WebauthnCheckUpChallenge
                 | TwoFactorType::WebauthnRegisterChallenge,
             ) => { /* Nothing special to do for these providers */ }
         }
@@ -1866,13 +1872,14 @@ mod keykeeper_tests {
     use data_encoding::BASE32;
     use serde_json::Value;
 
-    use super::{ConnectData, password_login, twofactor_auth};
+    use super::{ConnectData, json_err_twofactor, password_login, twofactor_auth, user_api_key_login};
     use crate::{
+        api::core::two_factor::webauthn::TestKey,
         auth::ClientIp,
         db::{
-            DbPool,
+            DbConn, DbPool,
             models::{
-                Device, DeviceId, TwoFactor, TwoFactorType, User,
+                AuthRequest, Credentials, Device, DeviceId, TwoFactor, TwoFactorType, User,
                 keykeeper_recovery::{AccountRecovery, RecoveryRequest, RequestKind, RequestState},
                 keykeeper_recovery_sign_ins::SignInRecord,
                 keykeeper_recovery_steps::DeviceOut,
@@ -1880,6 +1887,121 @@ mod keykeeper_tests {
             },
         },
     };
+
+    const LAPTOP: &str = "5f0e1d2c-3b4a-4958-8675-647382910abc";
+
+    fn ip() -> ClientIp {
+        ClientIp {
+            ip: "203.0.113.7".parse().unwrap(),
+        }
+    }
+
+    /// An account with a master password that signs in on `LAPTOP`, and what
+    /// that sign-in sends.
+    async fn signs_in(email: &str, conn: &DbConn) -> (User, ConnectData) {
+        crate::auth::signing_key_for_tests();
+        let mut user = User::new(email, None);
+        user.password_iterations = 1_000;
+        user.set_password("cGFzc3dvcmQ=", Some("2.key".to_owned()), false, None, conn).await.unwrap();
+        user.private_key = Some("2.private-key".to_owned());
+        user.save(conn).await.unwrap();
+        let data = ConnectData {
+            username: Some(email.to_owned()),
+            password: Some("cGFzc3dvcmQ=".to_owned()),
+            scope: Some("api offline_access".to_owned()),
+            client_id: Some("web".to_owned()),
+            device_identifier: Some(DeviceId::from(LAPTOP.to_owned())),
+            device_name: Some("firefox".to_owned()),
+            device_type: Some("10".to_owned()),
+            ..ConnectData::default()
+        };
+        (user, data)
+    }
+
+    /// Another device's approval proves no master password, so a sign-in with
+    /// one never starts a lost second step: it's asked for the second step,
+    /// and nothing starts.
+    async fn an_approval_doesnt_lose_a_second_step(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let (user, data) = signs_in("approved@example.test", &conn).await;
+        TwoFactor::new(user.uuid.clone(), TwoFactorType::Webauthn, TestKey::new().kept()).save(&conn).await.unwrap();
+        let mut request = AuthRequest::new(
+            user.uuid.clone(),
+            DeviceId::from(LAPTOP.to_owned()),
+            10,
+            ip().ip.to_string(),
+            "access-code".to_owned(),
+            "key".to_owned(),
+        );
+        request.approved = Some(true);
+        request.save(&conn).await.unwrap();
+        let data = ConnectData {
+            password: Some("access-code".to_owned()),
+            auth_request: Some(request.uuid.clone()),
+            keykeeper_lost_second_step: Some("start".to_owned()),
+            ..data
+        };
+        let refused = password_login(data, &mut None, &conn, &ip()).await.expect_err("the second step is asked for");
+        let body: Value = serde_json::from_str(&refused.to_string()).unwrap();
+        assert_eq!(body["TwoFactorProviders"], json!(["7"]), "{body}");
+        assert!(RecoveryRequest::find_by_user(&user.uuid, &conn).await.unwrap().is_empty());
+    }
+
+    crate::on_each_database!(approval, 1, an_approval_doesnt_lose_a_second_step);
+
+    /// With Strict's tick for only a passkey or security key, the personal
+    /// API key, which skips the second step, doesn't sign in, and a sign-in
+    /// with the key leaves no remembered device to skip it later. Without the
+    /// tick, both work.
+    async fn nothing_skips_the_passkey_under_stricts_tick(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let (mut user, data) = signs_in("no-way-past@example.test", &conn).await;
+        let read = Credentials::of(&user);
+        user.api_key = Some("the-api-key".to_owned());
+        user.save_from(&read, &conn).await.unwrap();
+        let key = TestKey::new();
+        TwoFactor::new(user.uuid.clone(), TwoFactorType::Webauthn, key.kept()).save(&conn).await.unwrap();
+        let mut account = AccountRecovery::new(&user.uuid);
+        account.save(&conn).await.unwrap();
+        let with_api_key = async || {
+            let data = ConnectData {
+                scope: Some("api".to_owned()),
+                client_id: Some(format!("user.{}", user.uuid)),
+                client_secret: Some("the-api-key".to_owned()),
+                device_identifier: Some(DeviceId::from("script".to_owned())),
+                device_name: Some("cli".to_owned()),
+                device_type: Some("8".to_owned()),
+                ..ConnectData::default()
+            };
+            user_api_key_login(data, &mut None, &conn, &ip()).await
+        };
+        let with_the_key = async || {
+            let mut user = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+            let mut device =
+                Device::new(DeviceId::from(LAPTOP.to_owned()), user.uuid.clone(), "firefox".to_owned(), 10);
+            let asked = json_err_twofactor(&[7], &user, &data, &conn).await.unwrap();
+            let data = ConnectData {
+                two_factor_provider: Some(7),
+                two_factor_token: Some(key.touch(&asked["TwoFactorProviders2"]["7"])),
+                two_factor_remember: Some(1),
+                ..ConnectData::default()
+            };
+            twofactor_auth(&mut user, &data, &mut device, &ip(), &conn).await.unwrap()
+        };
+
+        with_api_key().await.expect("without the tick, it signs in");
+        assert!(with_the_key().await.is_some(), "without the tick, the device is remembered");
+        (account.strict, account.strict_passkey_only) = (true, true);
+        account.save(&conn).await.unwrap();
+        let refused = with_api_key().await.expect_err("the API key skips the passkey");
+        assert!(refused.message().contains("only a passkey or security key"), "{}", refused.message());
+        assert_eq!(with_the_key().await, None, "nothing remembers this device");
+        account.strict_passkey_only = false;
+        account.save(&conn).await.unwrap();
+        with_api_key().await.expect("Strict alone leaves the API key as it was");
+    }
+
+    crate::on_each_database!(under_the_tick, 1, nothing_skips_the_passkey_under_stricts_tick);
 
     const SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 

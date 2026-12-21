@@ -55,7 +55,7 @@ use crate::{
         },
     },
     mail::{self, CanceledBy, RecoveryNotice},
-    ratelimit,
+    ratelimit::{self, RecoveryCall},
     util::format_date,
 };
 
@@ -264,7 +264,7 @@ async fn may_start(headers: &Headers, signed_in: &SignInMethod, conn: &DbConn) -
     }
     let user = &headers.user.uuid;
     // A key of its own, which only the account's own sessions spend.
-    ratelimit::check_limit_recovery_named(&format!("reset {user}"))?;
+    ratelimit::check_limit_recovery_call(RecoveryCall::Reset, &user.to_string())?;
     if Strict::of(user, conn).await?.on {
         err!(STRICT_REFUSED)
     }
@@ -309,7 +309,7 @@ pub async fn challenge(
         && data.two_factor_provider == Some(EMAIL)
         && offered.iter().any(|(provider, kept)| *provider == EMAIL && !same_mailbox(user, kept))
     {
-        ratelimit::check_limit_recovery_email(&user.uuid, &device.uuid)?;
+        ratelimit::check_limit_recovery_email(&user.uuid, &headers.ip.ip)?;
         email::send_token(&user.uuid, &conn).await?;
     }
 
@@ -343,7 +343,7 @@ async fn email_code(
     conn: &DbConn,
 ) -> ApiResult<(RecoveryRequest, bool)> {
     if request.email_code_sends == 0 {
-        ratelimit::check_limit_recovery_email(&user.uuid, &headers.device.uuid)?;
+        ratelimit::check_limit_recovery_email(&user.uuid, &headers.ip.ip)?;
     }
     let code = crypto::generate_email_token(EMAIL_CODE_DIGITS);
     let request = match RecoveryRequest::reset_code(&request.uuid, sso_hash(&code), another, now, conn).await? {

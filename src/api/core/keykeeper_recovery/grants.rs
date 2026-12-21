@@ -13,15 +13,20 @@ use rocket::{Route, serde::json::Json};
 use serde_json::Value;
 
 use super::{
-    CANCELED, ENDED, NO_EMAIL, NO_SIGNING_KEY, NOT_RIGHT, SECOND_STEP_TOO_OFTEN, STRICT_REFUSED, notices, second_steps,
+    CANCELED, EMAIL_STOPPED, ENDED, NO_EMAIL, NO_SIGNING_KEY, NOT_RIGHT, SECOND_STEP_TOO_OFTEN, STRICT_REFUSED,
+    notices, second_steps, sends_email,
 };
 use crate::{
-    CONFIG,
     api::{
         ApiResult, EmptyResult, JsonResult, WS_USERS,
         core::{
             keykeeper_two_step, log_user_event,
-            two_factor::{authenticator, email::obscure_email, enforce_2fa_policy, webauthn},
+            two_factor::{
+                authenticator,
+                email::obscure_email,
+                enforce_2fa_policy,
+                webauthn::{self, ChallengeFor},
+            },
         },
         identity_master_password_policy,
     },
@@ -40,7 +45,7 @@ use crate::{
         },
     },
     mail::{self, RecoveryNotice},
-    ratelimit,
+    ratelimit::{self, RecoveryCall},
     util::{format_date, get_uuid},
 };
 
@@ -144,7 +149,7 @@ fn waiting_stage(request: &RecoveryRequest, token: Option<&str>) -> JsonResult {
 /// What a device is told of a request it can't go on with.
 fn why_ended(request: &RecoveryRequest) -> &'static str {
     match (request.state(), request.canceled_by.as_deref()) {
-        (Some(RequestState::Canceled), Some(CANCELED_BY_NO_EMAIL)) => super::EMAIL_STOPPED,
+        (Some(RequestState::Canceled), Some(CANCELED_BY_NO_EMAIL)) => EMAIL_STOPPED,
         (Some(RequestState::Canceled), _) => CANCELED,
         _ => ENDED,
     }
@@ -152,11 +157,16 @@ fn why_ended(request: &RecoveryRequest) -> &'static str {
 
 /// What asks for a second step: the same 400 as a password sign-in gets, with
 /// only these methods, and a security key's challenge.
-pub async fn second_step_asked(user: &User, providers: &[i32], conn: &DbConn) -> ApiResult<Value> {
+pub async fn second_step_asked(
+    user: &User,
+    providers: &[i32],
+    asked_for: ChallengeFor,
+    conn: &DbConn,
+) -> ApiResult<Value> {
     let mut asked = json!({});
     for provider in providers {
         asked[provider.to_string()] = if *provider == TwoFactorType::Webauthn as i32 {
-            webauthn::generate_webauthn_login(&user.uuid, conn).await?.0
+            webauthn::webauthn_challenge(&user.uuid, asked_for, conn).await?.0
         } else {
             Value::Null
         };
@@ -217,12 +227,13 @@ async fn after_second_step(
     user: &User,
     request: RecoveryRequest,
     second_step: RequestSecondStep,
+    ip: &ClientIp,
     strict: &'static str,
     conn: &DbConn,
 ) -> JsonResult {
     let now = Utc::now().naive_utc();
     let token = sso_random();
-    if !CONFIG.mail_enabled() {
+    if !sends_email() {
         let cancel_token = sso_random();
         let started = RecoveryRequest::start_without_email(
             &request.uuid,
@@ -235,9 +246,7 @@ async fn after_second_step(
         let request = wait_started(user, started.await?, &cancel_token, strict, conn).await?;
         return waiting_stage(&request, Some(&token));
     }
-    if let Some(device) = &request.device_uuid {
-        ratelimit::check_limit_recovery_email(&user.uuid, device)?;
-    }
+    ratelimit::check_limit_recovery_email(&user.uuid, &ip.ip)?;
     let code = crypto::generate_email_token(EMAIL_CODE_DIGITS);
     match request.ask_email_code(second_step, sso_hash(&token), sso_hash(&code), now, conn).await? {
         EmailAsked::Asked(request) => {
@@ -281,6 +290,10 @@ async fn go_on_with_email(
     strict: &'static str,
     conn: &DbConn,
 ) -> JsonResult {
+    // The job cancels it at its next run.
+    if !sends_email() {
+        err!(EMAIL_STOPPED)
+    }
     let now = Utc::now().naive_utc();
     let Some(code) = fields.email_code.map(str::trim).filter(|code| !code.is_empty()) else {
         let code = crypto::generate_email_token(EMAIL_CODE_DIGITS);
@@ -374,20 +387,38 @@ async fn begin_with_code(fields: &GrantFields<'_>, asking: &AskingDevice, ip: &C
         Some(second_step) => second_step,
         None => pass_second_step(&user, &request, fields, ip, conn).await?,
     };
-    after_second_step(&user, request, second_step, NOT_RIGHT, conn).await
+    after_second_step(&user, request, second_step, ip, NOT_RIGHT, conn).await
 }
 
 /// The ways past a lost second step: not on a server that sends no email
 /// (R5), or for someone a two-step rule covers (R2).
 async fn may_lose_second_step(user: &User, conn: &DbConn) -> EmptyResult {
-    if !CONFIG.mail_enabled() {
+    if !sends_email() {
         err!(NO_EMAIL)
     }
-    let required_by = keykeeper_two_step::required_by(&user.uuid, conn).await?;
+    no_rule_covers(&user.uuid, conn).await
+}
+
+/// Refuses what skips the second step for someone a two-step rule covers.
+async fn no_rule_covers(user: &UserId, conn: &DbConn) -> EmptyResult {
+    let required_by = keykeeper_two_step::required_by(user, conn).await?;
     if !required_by.is_empty() {
         err!(keykeeper_two_step::cannot_be_skipped(&required_by))
     }
     Ok(())
+}
+
+/// A recovery code's request that got past the second step without one that
+/// counts, and so ends with two-step login off, goes on only while no two-step
+/// rule covers its person, one that came since it started included (R2,
+/// "People a two-step rule covers"). Someone who has no method that counts
+/// here to use instead, such as an admin whose only one is Duo, goes on: they
+/// set one up at their next sign-in.
+pub(super) async fn may_still_skip(request: &RecoveryRequest, conn: &DbConn) -> EmptyResult {
+    if !request.ends_two_step() || second_steps(&request.user_uuid, conn).await.counting.is_empty() {
+        return Ok(());
+    }
+    no_rule_covers(&request.user_uuid, conn).await
 }
 
 /// The second step that counts here: an authenticator app's code (provider 0)
@@ -406,7 +437,7 @@ async fn pass_second_step(
     let chosen = fields.two_factor_provider.and_then(|p| steps.counting.iter().find(|(provider, _)| *provider == p));
     let (Some(token), Some((provider, secret))) = (token, chosen) else {
         let providers: Vec<i32> = steps.counting.iter().map(|(provider, _)| *provider).collect();
-        let mut asked = second_step_asked(user, &providers, conn).await?;
+        let mut asked = second_step_asked(user, &providers, ChallengeFor::SignIn, conn).await?;
         asked["KeykeeperRecovery"] = json!({
             "stage": "second-step",
             "lostSecondStep": may_lose_second_step(user, conn).await.is_ok(),
@@ -458,11 +489,11 @@ async fn own_request(
     asking: &AskingDevice,
     conn: &DbConn,
 ) -> ApiResult<RecoveryRequest> {
-    ratelimit::check_limit_recovery_named(id)?;
     let found = RecoveryRequest::find(id, conn).await?;
     let Some(request) = found.filter(|r| r.kind() == Some(kind) && r.token_matches(token) && asking.started(r)) else {
         err!(ENDED)
     };
+    ratelimit::check_limit_recovery_call(RecoveryCall::Step, &request.uuid)?;
     Ok(request)
 }
 
@@ -496,6 +527,9 @@ async fn go_on_with_code(
 /// key.
 async fn release(user: &User, request: &RecoveryRequest, proof: &str, ip: &ClientIp, conn: &DbConn) -> JsonResult {
     let now = Utc::now().naive_utc();
+    if request.ends_at.is_some_and(|end| end <= now) {
+        may_still_skip(request, conn).await?;
+    }
     let cancel_token = sso_random();
     let released = RecoveryRequest::release_code(&request.uuid, proof, sso_hash(&cancel_token), now, conn).await?;
     match released {
@@ -573,9 +607,9 @@ pub async fn lost_second_step(
         }
         may_lose_second_step(user, conn).await?;
         let now = Utc::now().naive_utc();
-        let ip = ip.ip.to_string();
-        let request = RecoveryRequest::asking(&user.uuid, RequestKind::SecondStep, device, &ip, now, conn).await?;
-        let answer = after_second_step(user, request, RequestSecondStep::NotCounted, STRICT_REFUSED, conn);
+        let from = ip.ip.to_string();
+        let request = RecoveryRequest::asking(&user.uuid, RequestKind::SecondStep, device, &from, now, conn).await?;
+        let answer = after_second_step(user, request, RequestSecondStep::NotCounted, ip, STRICT_REFUSED, conn);
         return answer.await.map(|_| None);
     };
 
@@ -606,11 +640,12 @@ async fn finish_second_step(
 ) -> ApiResult<String> {
     let now = Utc::now().naive_utc();
     refuse_unless_done(RecoveryRequest::may_finish(&request.uuid, now, conn).await?)?;
-    // A rule that came to cover them since the request started (R2).
-    let required_by = keykeeper_two_step::required_by(&user.uuid, conn).await?;
-    if !required_by.is_empty() {
-        err!(keykeeper_two_step::cannot_be_skipped(&required_by))
+    // It rests on email (R5), and on no rule covering them, one that came
+    // since the request started included (R2).
+    if !sends_email() {
+        err!(EMAIL_STOPPED)
     }
+    no_rule_covers(&user.uuid, conn).await?;
     let words = notices::device_of(request);
     let notice = RecoveryNotice::Finished {
         kind: RequestKind::SecondStep,
@@ -658,20 +693,20 @@ fn refuse_unless_done(finished: Finished) -> EmptyResult {
 // The waiting page.
 
 #[derive(Deserialize)]
-struct StatusData {
-    token: String,
+pub(super) struct StatusData {
+    pub(super) token: String,
 }
 
 /// Where a request is, for the device that asked, which shows its end and
 /// whether it was canceled. The same 404 for one that never was and one that
 /// isn't this token's.
 #[post("/keykeeper/recovery/requests/<id>/status", data = "<data>")]
-async fn status(id: &str, data: Json<StatusData>, ip: ClientIp, conn: DbConn) -> JsonResult {
+pub(super) async fn status(id: &str, data: Json<StatusData>, ip: ClientIp, conn: DbConn) -> JsonResult {
     ratelimit::check_limit_new_device_status(&ip.ip)?;
-    ratelimit::check_limit_recovery_named(id)?;
     let Some(request) = RecoveryRequest::find(id, &conn).await?.filter(|r| r.token_matches(&data.token)) else {
         err_code!(ENDED, 404)
     };
+    ratelimit::check_limit_recovery_call(RecoveryCall::Status, &request.uuid)?;
     let open = request.state().is_some_and(RequestState::is_open);
     Ok(Json(json!({
         "id": request.uuid,

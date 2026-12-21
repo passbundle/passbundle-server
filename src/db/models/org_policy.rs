@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{EmptyResult, core::two_factor},
+    api::{ApiResult, EmptyResult, core::two_factor},
     db::{
         DbConn,
         schema::{org_policies, users_organizations},
@@ -265,13 +265,13 @@ impl OrgPolicy {
 
     /// Keykeeper: every organization's policy of this type that's on, for the
     /// job that applies Strict's to members who joined since.
-    pub async fn find_active_by_type(policy_type: OrgPolicyType, conn: &DbConn) -> Vec<Self> {
+    pub async fn find_active_by_type(policy_type: OrgPolicyType, conn: &DbConn) -> ApiResult<Vec<Self>> {
         conn.run(move |conn| {
             org_policies::table
                 .filter(org_policies::atype.eq(policy_type as i32))
                 .filter(org_policies::enabled.eq(true))
                 .load::<Self>(conn)
-                .expect("Error loading org_policy")
+                .map_res("Error loading org_policy")
         })
         .await
     }

@@ -909,6 +909,10 @@ impl RecoveryRequest {
                 }
                 self.canceled_at = Some(now);
                 self.canceled_by = Some(by);
+                // Its first email's link is over. A Cancel from a device puts
+                // that device's sign-out link in its place (`cancel_from`),
+                // and nothing else may (M2).
+                self.cancel_token_hash = None;
                 RequestState::Canceled
             }
             StateChange::Finish => {

@@ -63,6 +63,7 @@ pub fn is_twofactor_provider_usable(provider_type: &TwoFactorType, provider_data
         | TwoFactorType::EmailVerificationChallenge
         | TwoFactorType::WebauthnRegisterChallenge
         | TwoFactorType::WebauthnLoginChallenge
+        | TwoFactorType::WebauthnCheckUpChallenge
         | TwoFactorType::ProtectedActions => false,
     }
 }
@@ -391,6 +392,45 @@ mod tests {
     }
 
     crate::on_each_database!(first_method_code, 2, the_first_method_makes_a_code_and_shows_it_once);
+
+    /// With Strict's tick for only a passkey or security key there's no
+    /// two-step recovery code: turning a method on makes none, and "Make a new
+    /// recovery code" is refused, with the master password too.
+    async fn no_recovery_code_under_stricts_tick(pool: DbPool) {
+        use crate::{
+            auth::ClientIp,
+            db::models::{Device, DeviceId, TwoFactorType, keykeeper_recovery::AccountRecovery},
+        };
+
+        let conn = pool.get().await.unwrap();
+        let mut user = User::new("no-code@example.test", None);
+        user.password_iterations = 1_000;
+        user.set_password("cGFzc3dvcmQ=", None, false, None, &conn).await.unwrap();
+        user.save(&conn).await.unwrap();
+        let key = webauthn::TestKey::new();
+        TwoFactor::new(user.uuid.clone(), TwoFactorType::Webauthn, key.kept()).save(&conn).await.unwrap();
+        let now = Utc::now().naive_utc();
+        AccountRecovery::turn_strict_on(&user.uuid, true, "laptop", now, &conn).await.unwrap();
+
+        assert_eq!(generate_recover_code(&mut user, &conn).await, None);
+        let id = user.uuid.clone();
+        let headers = Headers {
+            host: "http://localhost".to_owned(),
+            device: Device::new(DeviceId::from("laptop".to_owned()), user.uuid.clone(), "firefox".to_owned(), 10),
+            user,
+            ip: ClientIp {
+                ip: "203.0.113.7".parse().unwrap(),
+            },
+        };
+        drop(conn);
+        let data = serde_json::from_value(json!({ "masterPasswordHash": "cGFzc3dvcmQ=" })).unwrap();
+        let refused = get_recover(Json(data), headers, pool.get().await.unwrap()).await;
+        assert_eq!(refused.expect_err("refused").message(), keykeeper_recovery::NO_TWO_STEP_CODE);
+        let conn = pool.get().await.unwrap();
+        assert_eq!(User::find_by_uuid(&id, &conn).await.unwrap().totp_recover, None);
+    }
+
+    crate::on_each_database!(no_code_under_the_tick, 1, no_recovery_code_under_stricts_tick);
 
     /// The migration of 2026-12-15 clears codes kept in the clear from before,
     /// which match nothing now, and leaves hashes and accounts without one.

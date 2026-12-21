@@ -14,7 +14,9 @@ use rocket::{
 };
 
 use super::{
-    CANCELED, ENDED, NO_SIGNING_KEY, NOT_A_CODE, STRICT_REFUSED, notices,
+    CANCELED, ENDED, NO_SIGNING_KEY, NOT_A_CODE, STRICT_REFUSED,
+    grants::may_still_skip,
+    notices,
     signing::{self, NewValues, Purpose},
 };
 use crate::{
@@ -36,7 +38,7 @@ use crate::{
         },
     },
     mail::{CanceledBy, RecoveryNotice},
-    ratelimit,
+    ratelimit::{self, RecoveryCall},
 };
 
 pub fn routes() -> Vec<Route> {
@@ -119,7 +121,7 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
     let Some(request) = RecoveryRequest::find(&session.request_uuid, conn).await? else {
         err_code!(SESSION_ENDED, 401)
     };
-    ratelimit::check_limit_recovery_named(&request.user_uuid.to_string())?;
+    ratelimit::check_limit_recovery_call(RecoveryCall::Finish, &request.uuid)?;
     let Some(user) = User::find_by_uuid(&request.user_uuid, conn).await.filter(|user| user.enabled) else {
         err!(ENDED)
     };
@@ -162,6 +164,7 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
         } => {}
         refused => return refuse(refused),
     }
+    may_still_skip(&request, conn).await?;
 
     // The account as a password change saves it.
     let read = Credentials::of(&user);

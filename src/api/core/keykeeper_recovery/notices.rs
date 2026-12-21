@@ -256,25 +256,26 @@ async fn cancel(id: &str, headers: Headers, conn: DbConn) -> JsonResult {
         StateChanged::Refused(_) | StateChanged::Strict(_) | StateChanged::Gone => err_code!(NO_SUCH_REQUEST, 404),
     };
     let device = describe_device(headers.device.atype, &headers.device.name);
-    canceled(&user.email, std::slice::from_ref(&request), CanceledBy::Device(&device), Some(&token)).await;
+    // The link that signs this device out, if the Cancel kept one.
+    let sign_out = request.cancel_token_hash.is_some().then_some(token.as_str());
+    canceled(&user.email, std::slice::from_ref(&request), CanceledBy::Device(&device), sign_out).await;
     tell_devices(user, &conn).await;
     Ok(Json(after_cancel(&request)))
 }
 
 #[derive(Deserialize)]
-struct LinkData {
-    token: String,
+pub(super) struct LinkData {
+    pub(super) token: String,
 }
 
 /// "This wasn't me: cancel it", from an email: the token alone. A link that
 /// never was, and one whose request has ended, get the same answer.
 #[post("/keykeeper/recovery/cancel-by-email", data = "<data>")]
-async fn cancel_by_email(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult {
+pub(super) async fn cancel_by_email(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult {
     ratelimit::check_limit_recovery(&ip.ip)?;
     let Some(found) = RecoveryRequest::find_by_cancel_link(&sso_hash(&data.token), &conn).await? else {
         err_code!(LINK_DOESNT_WORK, 404)
     };
-    ratelimit::check_limit_recovery_named(&found.user_uuid.to_string())?;
     let cancel = StateChange::Cancel {
         by: CANCELED_BY_EMAIL_LINK.to_owned(),
     };
@@ -302,13 +303,12 @@ pub const PROVED_ITSELF: &str = "That device has shown your master password sinc
 /// started (M2), by the sign-in history, read under the same locks: whoever
 /// holds the mailbox gets that email too.
 #[post("/keykeeper/recovery/sign-out-by-email", data = "<data>")]
-async fn sign_out_by_email(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult {
+pub(super) async fn sign_out_by_email(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult {
     ratelimit::check_limit_recovery(&ip.ip)?;
     let now = Utc::now().naive_utc();
     let Some(found) = RecoveryRequest::find_by_sign_out_link(&sso_hash(&data.token), now, &conn).await? else {
         err_code!(LINK_DOESNT_WORK, 404)
     };
-    ratelimit::check_limit_recovery_named(&found.user_uuid.to_string())?;
     let device = DeviceId::from(found.canceled_by.clone().unwrap_or_default());
     let (Some(user), Some(device)) = (
         User::find_by_uuid(&found.user_uuid, &conn).await,

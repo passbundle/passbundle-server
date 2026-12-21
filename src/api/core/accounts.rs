@@ -507,11 +507,9 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         }
     }
 
-    user.save_from(&read, &conn).await?;
-
-    // Keykeeper: a personal account's recovery code, which its sign-up
-    // carries (keykeeper_recovery::signed_up).
-    super::keykeeper_recovery::signed_up(&user, recovery, &conn).await?;
+    // Keykeeper: with a personal account's recovery code, or Strict, which its
+    // sign-up carries, in the same transaction (keykeeper_recovery::sign_up).
+    super::keykeeper_recovery::sign_up(&mut user, &read, recovery, &conn).await?;
 
     // accept any open emergency access invitations
     if !CONFIG.mail_enabled() && CONFIG.emergency_access_allowed() {
@@ -967,8 +965,12 @@ pub(super) async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: 
         &conn,
     )
     .await?;
-    // Keykeeper: a refused change signs nobody out (keykeeper_stale_saves).
-    user.save_from(&read, &conn).await?;
+    // Keykeeper: a refused change signs nobody out (keykeeper_stale_saves). It
+    // took the master password, so it cancels every request to get back in, as
+    // a new one does (keykeeper_recovery::kdf_changed).
+    let by = headers.device.uuid.to_string();
+    let canceled = user.save_canceling(&read, Some(&by), &conn).await?;
+    super::keykeeper_recovery::kdf_changed(&user, &headers.device, &canceled).await;
 
     nt.send_logout(&user, Some(&headers.device), &conn).await;
 
@@ -1605,7 +1607,7 @@ async fn post_delete_recover_token(data: Json<DeleteRecoverTokenData>, ip: Clien
     // Keykeeper: the emailed link starts a request that waits 7 days, with
     // its notices and Cancel, instead of deleting the account at once
     // (keykeeper_recovery::delete_link_followed).
-    super::keykeeper_recovery::delete_link_followed(&user, &ip.ip, &conn).await
+    super::keykeeper_recovery::delete_link_followed(&user, claims, &ip.ip, &conn).await
 }
 
 #[post("/accounts/delete", data = "<data>")]
