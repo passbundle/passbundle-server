@@ -348,10 +348,10 @@ async fn own_company_rule(
     Ok(Some(OwnCompanyRule::new(terms, MspOwnCompany::msp_made_at(msp, conn).await?, first)))
 }
 
-/// The month job for one plan billed by the day: first any month of its the
-/// provider doesn't have yet, oldest first, then `month` (`YYYY-MM`, one that
-/// has ended), worked out from the readings and the row's free days, written,
-/// sent, and completed. Every step can be run again: the row is found, its
+/// The month job for one plan billed by the day: `month` (`YYYY-MM`, one that
+/// has ended), worked out from the readings and the row's free days and
+/// written, then every month of its the provider doesn't have yet, oldest
+/// first, sent and completed. Every step can be run again: the row is found, its
 /// figures are sent as they were written, and the key is the same.
 pub async fn invoice_plan<P: Provider>(
     provider_name: &str,
@@ -376,8 +376,13 @@ pub async fn invoice_plan<P: Provider>(
         }
     };
 
-    // A month written down and never sent goes first, so the provider gets
-    // them in order.
+    // The month that has just ended is written down first, whatever happens
+    // to the months before it: a month the provider couldn't be asked about
+    // never keeps a later one from being worked out. Each month's row is
+    // written once, by its plan and month.
+    let prepared = prepare_month(provider_name, rates, plan, &whose, name, customer, month, now, conn).await;
+    // Then every month written down and not sent, oldest first, so the
+    // provider gets them in order.
     match PlanInvoice::unsent(&whose, conn).await {
         Ok(unsent) => {
             for invoice in unsent {
@@ -391,48 +396,80 @@ pub async fn invoice_plan<P: Provider>(
             return Invoiced::Failed;
         }
     }
-    match PlanInvoice::find(&whose, month, conn).await {
-        Ok(Some(_)) => return Invoiced::Sent,
+    match prepared {
+        Month::Written => Invoiced::Sent,
+        Month::Nothing => Invoiced::Nothing,
+        Month::Failed => Invoiced::Failed,
+    }
+}
+
+/// What working out a month came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Month {
+    /// Its row is written down, now or before.
+    Written,
+    /// Nothing to bill for it.
+    Nothing,
+    /// It couldn't be worked out or written, and the next run tries again.
+    Failed,
+}
+
+/// Works out `month` for `whose` plan and writes its row, once, without
+/// sending it.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_month(
+    provider_name: &str,
+    rates: Rates<'_>,
+    plan: &Plan,
+    whose: &PlanOwner,
+    name: PlanName,
+    customer: String,
+    month: &str,
+    now: NaiveDateTime,
+    conn: &DbConn,
+) -> Month {
+    match PlanInvoice::find(whose, month, conn).await {
+        Ok(Some(_)) => return Month::Written,
         Ok(None) => {}
         Err(e) => {
             error!("Couldn't load the {month} invoice of {whose}: {e:#?}");
-            return Invoiced::Failed;
+            return Month::Failed;
         }
     }
 
-    let readings = match readings(&whose, month, conn).await {
+    let readings = match readings(whose, month, conn).await {
         Ok(readings) => readings,
         Err(e) => {
             error!("Couldn't load the seats of {whose} for {month}: {e:#?}");
-            return Invoiced::Failed;
+            return Month::Failed;
         }
     };
     // If it can't be read, the month waits for the next run rather than being
     // billed without its free seats.
-    let rule = match own_company_rule(&whose, month, rates.own_company, conn).await {
+    let rule = match own_company_rule(whose, month, rates.own_company, conn).await {
         Ok(rule) => rule,
         Err(e) => {
             error!("Couldn't work out {month} for {whose}: {e:#?}");
-            return Invoiced::Failed;
+            return Month::Failed;
         }
     };
     let Some(figures) = month_to_invoice(month, &readings, plan.free_until, rule) else {
-        return Invoiced::Nothing;
+        return Month::Nothing;
     };
     if figures.seat_days <= 0 {
-        return Invoiced::Nothing;
+        return Month::Nothing;
     }
     let Some(prices) = rates.prices.prices(name) else {
-        return Invoiced::Nothing;
+        return Month::Nothing;
     };
     let Some((price, amount)) = prices.charge(&figures) else {
         error!("The {month} invoice of {whose} comes to more than the server can bill, so it wasn't sent.");
-        return Invoiced::Failed;
+        return Month::Failed;
     };
-    let (org_uuid, msp_uuid) = match &whose {
+    let (org_uuid, msp_uuid) = match whose {
         PlanOwner::Organization(id) => (Some(id.clone()), None),
         PlanOwner::Msp(id) => (None, Some(id.clone())),
-        PlanOwner::User(_) => return Invoiced::Nothing,
+        PlanOwner::User(_) => return Month::Nothing,
     };
     let row = PlanInvoice {
         uuid: crate::util::get_uuid(),
@@ -457,17 +494,13 @@ pub async fn invoice_plan<P: Provider>(
     };
     // Written before the provider is asked: from here on, every run sends
     // this row and nothing else for the month.
-    let row = match PlanInvoice::write_once(row, conn).await {
-        Ok(row) => row,
+    match PlanInvoice::write_once(row, conn).await {
+        Ok(_) => Month::Written,
         Err(e) => {
             error!("The {month} invoice of {whose} couldn't be written down, so it wasn't sent: {e:#?}");
-            return Invoiced::Failed;
+            Month::Failed
         }
-    };
-    if row.sent() {
-        return Invoiced::Sent;
     }
-    send(provider, &row, now, conn).await
 }
 
 /// One run of the month job at a time: a run that's still going when the
@@ -1097,6 +1130,69 @@ mod tests {
         );
     }
 
+    /// The provider couldn't be asked from November to the start of January:
+    /// each month is still written down when it ends, and January's run sends
+    /// October, November, and December, once each, in that order.
+    #[rocket::async_test]
+    async fn a_month_is_written_down_however_long_an_earlier_one_waits() {
+        let conn = DbPool::for_test().await;
+        let msp = msp(&conn).await;
+        let client = Organization::new("Acme".to_owned(), "billing@example.test", None, None);
+        client.save(&conn).await.unwrap();
+        take_on(&msp, &client, &conn).await;
+        let mut rows = Vec::new();
+        for (month, days) in [("2026-10", 31), ("2026-11", 30), ("2026-12", 31)] {
+            for day in 1..=days {
+                rows.push(ClientSeats {
+                    msp_uuid: msp.uuid.clone(),
+                    org_uuid: client.uuid.clone(),
+                    day: format!("{month}-{day:02}"),
+                    seats: 10,
+                    org_name: "Acme".to_owned(),
+                    own_company: false,
+                    in_effect: true,
+                });
+            }
+        }
+        ClientSeats::record(rows, &conn).await.unwrap();
+        let (whose, plan) = card_on_file(&PlanOwner::Msp(msp.uuid.clone()), PlanName::Msp, None, &conn).await;
+        let rates = Rates {
+            prices: &by_the_day(),
+            own_company: None,
+        };
+        let january = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap().and_hms_opt(0, 35, 0).unwrap();
+        let fake = Fake::default();
+        fake.fail_before.store(usize::MAX, Ordering::SeqCst);
+        for (month, now) in [("2026-10", at(11, 1, 0)), ("2026-11", at(12, 1, 0)), ("2026-12", january)] {
+            let ran = invoice_plan("standin", &fake, rates, &plan, month, now, &conn).await;
+            assert_eq!(ran, Invoiced::Failed, "{month}");
+        }
+        let written = PlanInvoice::of(&whose, &conn).await.unwrap();
+        assert_eq!(
+            written.iter().map(|row| (row.month.as_str(), row.sent())).collect::<Vec<_>>(),
+            vec![("2026-12", false), ("2026-11", false), ("2026-10", false)]
+        );
+        assert_eq!(fake.made(), 0);
+
+        fake.fail_before.store(0, Ordering::SeqCst);
+        let later = january + chrono::TimeDelta::hours(1);
+        assert_eq!(invoice_plan("standin", &fake, rates, &plan, "2026-12", later, &conn).await, Invoiced::Sent);
+        assert_eq!(invoice_plan("standin", &fake, rates, &plan, "2026-12", later, &conn).await, Invoiced::Sent);
+        let made = fake.made.lock().unwrap();
+        assert_eq!(made.len(), 3);
+        let id_of = |month: &str| {
+            let row = written.iter().find(|row| row.month == month).unwrap();
+            made.get(&row.key()).unwrap().0.clone()
+        };
+        assert_eq!(
+            (id_of("2026-10"), id_of("2026-11"), id_of("2026-12")),
+            ("in_1".into(), "in_2".into(), "in_3".into())
+        );
+        drop(made);
+        let sent = PlanInvoice::of(&whose, &conn).await.unwrap();
+        assert!(sent.iter().all(PlanInvoice::sent));
+    }
+
     #[rocket::async_test]
     async fn an_earlier_month_still_to_send_goes_first() {
         let conn = DbPool::for_test().await;
@@ -1109,10 +1205,10 @@ mod tests {
         };
         let october = PlanInvoice::write_once(october, &conn).await.unwrap();
         let fake = Fake::default();
-        // October can't be sent: November waits for it.
+        // October can't be sent: November is written down, and waits for it.
         fake.fail_before.store(1, Ordering::SeqCst);
         assert_eq!(run(&fake, &plan, &conn).await, Invoiced::Failed);
-        assert_eq!(PlanInvoice::find(&whose, "2026-11", &conn).await.unwrap(), None);
+        assert!(!PlanInvoice::find(&whose, "2026-11", &conn).await.unwrap().unwrap().sent());
         assert_eq!(run(&fake, &plan, &conn).await, Invoiced::Sent);
         let sent = PlanInvoice::of(&whose, &conn).await.unwrap();
         assert_eq!(
