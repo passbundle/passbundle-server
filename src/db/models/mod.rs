@@ -134,7 +134,7 @@ pub use self::keykeeper_plans::{
 // Keykeeper: no save puts back an older copy's key, password, or stamp
 // (`src/db/models/keykeeper_stale_saves.rs`).
 #[cfg(test)]
-pub use self::keykeeper_stale_saves::{ACCOUNT_CHANGED, SESSION_ENDED};
+pub use self::keykeeper_stale_saves::{ACCOUNT_CHANGED, ACCOUNT_GONE, SESSION_ENDED};
 pub use self::keykeeper_stale_saves::{
     Credentials, SignedIn, answer, check_signed_in, save_deleted_at, write_signed_in,
 };

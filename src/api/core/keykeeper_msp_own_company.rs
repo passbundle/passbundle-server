@@ -163,7 +163,7 @@ mod tests {
 
     async fn person(name: &str, conn: &DbConn) -> Headers {
         let mut user = User::new(&format!("{name}@example.test"), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         Headers {
             host: "https://127.0.0.1".to_owned(),
             device: Device::new(

@@ -21,7 +21,7 @@
 // See DESIGN.md, "Key changes and imports: everything or nothing".
 
 use chrono::Utc;
-use diesel::{prelude::*, result::Error::NotFound};
+use diesel::prelude::*;
 
 use crate::{
     api::{ApiResult, EmptyResult},
@@ -39,6 +39,10 @@ use super::{Attachment, AuthRequest, CipherId, EmergencyAccess, Folder, KeyId, M
 /// An account changed between a request's read and its save.
 pub const ACCOUNT_CHANGED: &str =
     "Your account changed while this was being saved, so nothing was saved. Sync and try again.";
+
+/// An account that was deleted between a request's read and its save: the
+/// save puts nothing back.
+pub const ACCOUNT_GONE: &str = "This account was deleted, so nothing was saved.";
 
 /// What a write under an account's key answers when the session it comes
 /// from has ended since it signed in (another device changed the account's
@@ -115,14 +119,24 @@ fn lock_account(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
     }
 }
 
+/// What an account's save found under its lock.
+enum Saved {
+    Done,
+    /// What only its own saves change isn't as the request read it.
+    Changed,
+    /// It isn't there any more.
+    Gone,
+}
+
 impl User {
     /// Saves the account whole, if what only its own saves change
     /// (`Credentials`) is still `read`, what the request read: a password
     /// change, a KDF or email change, a first password or key pair, a key's
     /// ID, a legacy contact's takeover, or account recovery. Read again under
     /// the lock, so two of them can't both be saved. Otherwise nothing is
-    /// saved, and the person is asked to sync and try again. A new account is
-    /// added. A new security stamp ends every session in the same
+    /// saved, and the person is asked to sync and try again. It never adds an
+    /// account: one deleted meanwhile stays deleted, and a new one is added
+    /// by `create`. A new security stamp ends every session in the same
     /// transaction, and the web vault tabs' reload keys once it's saved, so a
     /// refused save signs nobody out.
     pub async fn save_from(&mut self, read: &Credentials, conn: &DbConn) -> EmptyResult {
@@ -139,7 +153,8 @@ impl User {
                     conn,
                     |conn| lock_account(&user.uuid, conn),
                     |conn| match users::table.filter(users::uuid.eq(&user.uuid)).first::<User>(conn).optional()? {
-                        None => diesel::insert_into(users::table).values(user).execute(conn).map(drop),
+                        // Deleted since the request read it: nothing comes back.
+                        None => Ok(Saved::Gone),
                         Some(stored) if Credentials::of(&stored) == read => {
                             // Sessions first: an email change then takes the
                             // stronger lock on the account last.
@@ -147,24 +162,40 @@ impl User {
                                 crate::api::core::end_sessions(&user.uuid, conn)?;
                             }
                             diesel::update(users::table.filter(users::uuid.eq(&user.uuid))).set(user).execute(conn)?;
-                            Ok(())
+                            Ok(Saved::Done)
                         }
                         // Not as the request read it: nothing is saved.
-                        Some(_) => Err(NotFound),
+                        Some(_) => Ok(Saved::Changed),
                     },
                 )
             })
             .await;
-        match saved {
-            Ok(()) => {
+        match saved.map_res("Error saving user")? {
+            Saved::Done => {
                 if new_stamp {
                     crate::api::core::forget_reload_keys(&self.uuid);
                 }
                 Ok(())
             }
-            Err(NotFound) => err!(ACCOUNT_CHANGED),
-            Err(e) => Err::<(), _>(e).map_res("Error saving user"),
+            Saved::Changed => err!(ACCOUNT_CHANGED),
+            Saved::Gone => err!(ACCOUNT_GONE),
         }
+    }
+
+    /// Adds a new account: sign-up, and every invitation that makes one (the
+    /// admin page, an organization's, a legacy contact's, an MSP's, SCIM,
+    /// directory import, single sign-on's first sign-in). Only ever a new
+    /// row: an address or id that's already there is refused, and it never
+    /// writes over an account. Saves after it are `save` and `save_from`.
+    pub async fn create(&mut self, conn: &DbConn) -> EmptyResult {
+        if !crate::util::is_valid_email(&self.email) {
+            err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
+        }
+        self.updated_at = Utc::now().naive_utc();
+        let user = &*self;
+        conn.run(move |conn| diesel::insert_into(users::table).values(user).execute(conn).map(drop))
+            .await
+            .map_res("Error adding user")
     }
 
     /// Ends every session of the account now: a new security stamp, saved by

@@ -1252,7 +1252,7 @@ mod race_tests {
         let conn = pool.get().await.unwrap();
         let (_, folder) = folder(&conn).await;
         let mut ana = User::new("ana@example.test", None);
-        ana.save(&conn).await.unwrap();
+        ana.create(&conn).await.unwrap();
 
         let other = pool.another_request().await;
         let (who, which) = (ana.uuid.clone(), folder.clone());

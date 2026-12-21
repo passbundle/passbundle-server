@@ -589,7 +589,7 @@ mod tests {
         let local = name.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
         let mut user = User::new(&format!("{local}-{}@example.test", crate::util::get_uuid()), None);
         user.name = name.to_owned();
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 

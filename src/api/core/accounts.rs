@@ -403,6 +403,9 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     let password_hint = clean_password_hint(data.master_password_hint.as_ref());
     enforce_password_hint_setting(password_hint.as_ref())?;
 
+    // Keykeeper: whether this makes the account, or finishes one an invitation
+    // made (keykeeper_stale_saves: `create` or `save_from`).
+    let mut new_account = false;
     let mut user = match SsoUser::find_by_mail(&email, &conn).await {
         Some((user, sso_user)) => {
             // An account that an identity provider is linked to gets its master password after logging in with SSO
@@ -443,6 +446,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
                 || CONFIG.is_signup_allowed(&email)
                 || pending_emergency_access.is_some()
             {
+                new_account = true;
                 User::new(&email, None)
             } else {
                 err!("Registration not allowed or user already exists")
@@ -492,7 +496,11 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         }
     }
 
-    user.save_from(&read, &conn).await?;
+    if new_account {
+        user.create(&conn).await?;
+    } else {
+        user.save_from(&read, &conn).await?;
+    }
 
     // Keykeeper: a personal account's recovery code, which its sign-up
     // carries (keykeeper_recovery::signed_up).
@@ -2481,10 +2489,10 @@ mod tests {
         let pool = DbPool::for_test_pool();
         let conn = pool.get().await.unwrap();
         let mut invited = User::new("invited-kdf@example.test", None);
-        invited.save(&conn).await.unwrap();
+        invited.create(&conn).await.unwrap();
         let mut sso = User::new("sso-only-kdf@example.test", Some("From the provider".to_owned()));
         sso.verified_at = Some(Utc::now().naive_utc());
-        sso.save(&conn).await.unwrap();
+        sso.create(&conn).await.unwrap();
         // The test's pool has one connection, which each prelogin takes.
         drop(conn);
         for email in [&invited.email, &sso.email] {
@@ -2611,7 +2619,7 @@ mod tests {
         let mut user = User::new(email, None).with_pbkdf2();
         user.password_iterations = 1_000;
         user.set_password(hash, Some("2.key".to_owned()), false, None, conn).await.unwrap();
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 
@@ -2733,7 +2741,7 @@ mod tests {
         let pool = DbPool::for_test_pool();
         let conn = pool.get().await.unwrap();
         let mut sso = User::new("sso@example.test", None);
-        sso.save(&conn).await.unwrap();
+        sso.create(&conn).await.unwrap();
 
         let refused = post_set_password(first_password(599_999), headers(&sso.uuid, &conn).await, conn).await;
         assert_eq!(refusal(refused), TOO_FEW);
@@ -2905,7 +2913,7 @@ mod tests {
         let mut ivy = User::new("ivy@example.test", None);
         ivy.keykeeper_kem_public_key = Some(stand_in::public_key("ivy"));
         ivy.keykeeper_kem_private_key = Some(stand_in::private_form("ivy"));
-        ivy.save(&conn).await.unwrap();
+        ivy.create(&conn).await.unwrap();
         let profile = profile(headers(&ivy.uuid, &conn).await, conn).await.into_inner();
         assert_eq!(profile["keykeeperKemPublicKey"], stand_in::public_key("ivy"));
         assert_eq!(profile["keykeeperKemPrivateKey"], stand_in::private_form("ivy"));
@@ -2919,7 +2927,7 @@ mod tests {
         let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
         let mut sso = User::new("sso-kem@example.test", None);
-        sso.save(&conn).await.unwrap();
+        sso.create(&conn).await.unwrap();
         let (public, private) = (stand_in::public_key("sso"), stand_in::private_form("sso"));
         for (kem, why) in broken_pairs(&public, &private) {
             let mut data = json!({
@@ -3042,7 +3050,7 @@ mod tests {
         let mut ann = User::new("ann-kem@example.test", None);
         ann.public_key = Some("public-key".to_owned());
         ann.keykeeper_kem_public_key = Some(stand_in::public_key("ann"));
-        ann.save(&conn).await.unwrap();
+        ann.create(&conn).await.unwrap();
         let reader = account("reader-kem@example.test", "hash", &conn).await;
         let served = get_public_keys(ann.uuid.clone(), headers(&reader.uuid, &conn).await, conn).await.unwrap();
         assert_eq!(served.into_inner()["keykeeperKemPublicKey"], stand_in::public_key("ann"));

@@ -218,7 +218,7 @@ mod tests {
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
         user.keykeeper_kem_public_key = Some(stand_in::public_key(name));
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 
@@ -320,7 +320,7 @@ mod tests {
         assert_eq!(Organization::get_all(&conn).await.len(), 1);
 
         let mut cy = User::new("cy@example.test", None);
-        cy.save(&conn).await.unwrap();
+        cy.create(&conn).await.unwrap();
         let fresh = json!({"keykeeperId": "1b4e7a0d-3f6c-4b9e-a2d5-8c1f4a7e0d39", "key": stand_in::wrap(&stand_in::public_key("cy"))});
         assert_eq!(make("Cy", &cy, &fresh, &pool).await, Err(keykeeper_hybrid::OTHER_RECIPIENT.to_owned()));
     }

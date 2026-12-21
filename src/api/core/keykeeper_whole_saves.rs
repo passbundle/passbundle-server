@@ -831,7 +831,7 @@ mod tests {
         user.set_password("old-hash", Some("old:user-key".to_owned()), false, None, conn).await.unwrap();
         user.private_key = Some("old:private-key".to_owned());
         user.public_key = Some("public-key".to_owned());
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 

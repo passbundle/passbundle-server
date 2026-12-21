@@ -353,7 +353,7 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
 
             let mut user = User::new(&user_infos.email, user_infos.user_name.clone());
             user.verified_at = Some(now);
-            user.save(conn).await?;
+            user.create(conn).await?;
 
             let device = get_device(&data, conn, &user).await?;
 

@@ -248,7 +248,7 @@ mod tests {
         let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
         org.save(conn).await.unwrap();
         let mut tech = User::new("tech@example.test", None);
-        tech.save(conn).await.unwrap();
+        tech.create(conn).await.unwrap();
         let msp = Msp::new("Acme Dental IT".to_owned());
         msp.insert(conn).await.unwrap();
         (org.uuid, tech.uuid, msp.uuid)
@@ -322,7 +322,7 @@ mod lock_order {
         let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
         org.save(&conn).await.unwrap();
         let mut tech = User::new("tech@example.test", None);
-        tech.save(&conn).await.unwrap();
+        tech.create(&conn).await.unwrap();
         let msp = Msp::new("Acme Dental IT".to_owned());
         msp.insert(&conn).await.unwrap();
 

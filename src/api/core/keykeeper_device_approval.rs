@@ -342,7 +342,7 @@ mod tests {
         conn: &DbConn,
     ) -> User {
         let mut user = User::new(&format!("{name}@contoso.example.test"), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         let mut member = crate::db::models::Membership::new(user.uuid.clone(), org.clone(), None);
         member.atype = atype as i32;
         member.status = status as i32;

@@ -343,7 +343,7 @@ async fn invite_user(data: Json<InviteData>, _token: AdminToken, conn: DbConn) -
     let mut user = User::new(&data.email, None);
 
     generate_invite(&user, &conn).await.map_err(|e| e.with_code(Status::InternalServerError.code))?;
-    user.save(&conn).await.map_err(|e| e.with_code(Status::InternalServerError.code))?;
+    user.create(&conn).await.map_err(|e| e.with_code(Status::InternalServerError.code))?;
 
     Ok(Json(user.to_json(&conn).await))
 }
