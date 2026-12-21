@@ -23,7 +23,10 @@ use crate::{
     api::{ApiResult, EmptyResult},
     db::{
         DbConn, DbConnInner,
-        keykeeper_schema::{push_endpoints, two_step_setup_sessions},
+        keykeeper_schema::{
+            keykeeper_sso_auth, keykeeper_sso_link_sessions, keykeeper_sso_link_tickets, push_endpoints,
+            two_step_setup_sessions,
+        },
         models::{
             Attachment, AttachmentId, Cipher, CipherId, CipherVersion, Collection, CollectionId, Device, DeviceId,
             EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, Folder, FolderId, History, Membership,
@@ -688,8 +691,10 @@ impl KeyChange {
 /// Ends the account's sessions in the transaction that saves its new security
 /// stamp (this key change's, or `User::save_from`'s): another refresh token
 /// for each device, with its remembered two-step login forgotten, its phones'
-/// push addresses gone, and any two-step login setup ended. The web vault
-/// tabs' reload keys, which are only in memory, go once it's saved.
+/// push addresses gone, any two-step login setup ended, and any way to link
+/// single sign-on it had going (a linking session, a ticket, a sign-in started
+/// to link). The web vault tabs' reload keys, which are only in memory, go
+/// once it's saved.
 pub(crate) fn end_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
     diesel::delete(push_endpoints::table.filter(push_endpoints::user_uuid.eq(user))).execute(conn)?;
     let own_devices: Vec<DeviceId> =
@@ -703,6 +708,11 @@ pub(crate) fn end_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult
             .execute(conn)?;
     }
     diesel::delete(two_step_setup_sessions::table.filter(two_step_setup_sessions::user_uuid.eq(user))).execute(conn)?;
+    diesel::delete(keykeeper_sso_link_sessions::table.filter(keykeeper_sso_link_sessions::user_uuid.eq(user)))
+        .execute(conn)?;
+    diesel::delete(keykeeper_sso_link_tickets::table.filter(keykeeper_sso_link_tickets::user_uuid.eq(user)))
+        .execute(conn)?;
+    diesel::delete(keykeeper_sso_auth::table.filter(keykeeper_sso_auth::link_user_uuid.eq(user))).execute(conn)?;
     Ok(())
 }
 

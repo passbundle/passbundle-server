@@ -434,6 +434,10 @@ async fn keykeeper_sso_login(
 
     let mut device = get_device(&data, conn, &user).await?;
     let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
+    // Keykeeper: past two-step login, the code is used up, whether this ends
+    // in a login or in a session to set up two-step login, so it makes one
+    // of either, never more.
+    keykeeper_sso::use_code(&login, conn).await?;
 
     if user.private_key.is_none() {
         // Invited, with no account yet: Entra vouched for them, so their
