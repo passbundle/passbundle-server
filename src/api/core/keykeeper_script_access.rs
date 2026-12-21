@@ -151,6 +151,14 @@ async fn require_token_admin(org_id: &OrganizationId, headers: &Headers, conn: &
     Ok(())
 }
 
+/// A new token, or another item on one, is refused to an organization whose
+/// plan ended, and to a family, whose plan has no company features. Its
+/// tokens go on: narrowing, refreshing, and revoking them, and their reads.
+async fn refuse_new(org_id: &OrganizationId, conn: &DbConn) -> EmptyResult {
+    super::keykeeper_plan_limits::refuse_if_ended(org_id, conn).await?;
+    super::keykeeper_plan_limits::refuse_company_feature(org_id, conn).await
+}
+
 /// Who makes, sees, and revokes the organization's script tokens: a token
 /// admin (`is_token_admin`), or one of its MSP's technicians with script
 /// access who is a confirmed admin there (`technician_with_script_access`).
@@ -373,6 +381,7 @@ fn checked_expiry(text: &str, now: NaiveDateTime) -> Result<NaiveDateTime, Strin
 #[post("/keykeeper/organizations/<org_id>/script-tokens", data = "<data>")]
 async fn create_token(org_id: OrganizationId, data: Json<NewTokenData>, headers: Headers, conn: DbConn) -> JsonResult {
     require_token_admin(&org_id, &headers, &conn).await?;
+    refuse_new(&org_id, &conn).await?;
     let data = data.into_inner();
     data.verification.confirm_change(&headers.user, &conn).await?;
     let now = Utc::now().naive_utc();
@@ -567,8 +576,11 @@ async fn set_grant(
         if !admin {
             err!(GRANT_CHANGED)
         }
-        if existing.is_none() && ScriptGrant::find_for_token(&token.uuid, &conn).await.len() >= MAX_GRANTS {
-            err!(format!("A token has at most {MAX_GRANTS} items"))
+        if existing.is_none() {
+            refuse_new(&org_id, &conn).await?;
+            if ScriptGrant::find_for_token(&token.uuid, &conn).await.len() >= MAX_GRANTS {
+                err!(format!("A token has at most {MAX_GRANTS} items"))
+            }
         }
         data.verification.confirm_change(&headers.user, &conn).await?;
     }
