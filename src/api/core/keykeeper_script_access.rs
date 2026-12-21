@@ -509,7 +509,8 @@ struct CopyData {
 
 /// Whether someone who doesn't manage the organization's tokens may refresh a
 /// grant's copy: they're a confirmed member there, and can edit the item,
-/// which is the organization's.
+/// which is the organization's, and see its passwords, as the apps require
+/// before they remake a copy (`is_in_editable_collection_by_user`).
 async fn may_refresh(
     org_id: &OrganizationId,
     grant: &ScriptGrant,
@@ -520,7 +521,9 @@ async fn may_refresh(
         return false;
     }
     match Cipher::find_by_uuid(&grant.cipher_uuid, conn).await {
-        Some(c) if c.organization_uuid.as_ref() == Some(org_id) => c.is_write_accessible_to_user(user_id, conn).await,
+        Some(c) if c.organization_uuid.as_ref() == Some(org_id) => {
+            c.is_in_editable_collection_by_user(user_id, conn).await
+        }
         _ => false,
     }
 }
@@ -556,11 +559,20 @@ async fn set_grant(
             err_code!("Token not found", Status::NotFound.code)
         }
     }
-    if !token.is_live(Utc::now().naive_utc()) {
-        err!("That token was revoked or expired")
-    }
-    if !maker_manages_tokens(&org_id, &token.created_by, &conn).await {
-        err!("That token stopped working: whoever made it no longer manages this organization")
+    // Why a token stopped is said only to those who manage the tokens: to
+    // anyone else, one that stopped is one that never was.
+    let stopped = if !token.is_live(Utc::now().naive_utc()) {
+        Some("That token was revoked or expired")
+    } else if !maker_manages_tokens(&org_id, &token.created_by, &conn).await {
+        Some("That token stopped working: whoever made it no longer manages this organization")
+    } else {
+        None
+    };
+    if let Some(why) = stopped {
+        if !admin {
+            err_code!("Token not found", Status::NotFound.code)
+        }
+        err!(why)
     }
     let grant = GrantData {
         item_id: item_id.clone(),
@@ -637,7 +649,8 @@ async fn token_reads(org_id: OrganizationId, token_id: &str, headers: Headers, c
     Ok(Json(json!({ "data": reads })))
 }
 
-/// Grants whose copy is behind its item, on items the caller can edit, in
+/// Grants whose copy is behind its item, on items the caller can edit and see
+/// the passwords of (as the apps require before they remake a copy), in
 /// tokens that still work, with what an app needs to refresh them: the
 /// sealed token key, the sealed spec, and the item's current revision.
 #[get("/keykeeper/script-grants/stale")]
@@ -658,7 +671,7 @@ async fn stale_grants(headers: Headers, conn: DbConn) -> JsonResult {
                 let revision = format_date(&cipher.updated_at);
                 if cipher.deleted_at.is_some()
                     || same_revision(&grant.revision, &cipher.updated_at)
-                    || !cipher.is_write_accessible_to_user(&headers.user.uuid, &conn).await
+                    || !cipher.is_in_editable_collection_by_user(&headers.user.uuid, &conn).await
                 {
                     continue;
                 }
