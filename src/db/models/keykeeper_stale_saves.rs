@@ -164,9 +164,31 @@ impl User {
     pub async fn save_canceling(
         &mut self,
         read: &Credentials,
-        cancel: Option<&'static str>,
+        cancel: Option<&str>,
         conn: &DbConn,
     ) -> ApiResult<Vec<RecoveryRequest>> {
+        self.save_with(read, cancel.is_some(), conn, |user, conn| {
+            let Some(by) = cancel else {
+                return Ok(Vec::new());
+            };
+            if by == CANCELED_BY_PASSWORD_CHANGE {
+                AccountRecovery::password_was_changed(&user.uuid, conn)?;
+            }
+            cancel_open(&user.uuid, by, |_| true, user.updated_at, conn)
+        })
+        .await
+    }
+
+    /// `save_from`, with what `also` writes in the same transaction, so both
+    /// are saved or neither: a sign-up's recovery code. With `requests`, it
+    /// holds the locks of the account's open requests to get back in too.
+    pub async fn save_with<T: std::marker::Send + 'static>(
+        &mut self,
+        read: &Credentials,
+        requests: bool,
+        conn: &DbConn,
+        also: impl FnOnce(&Self, &mut DbConnInner) -> QueryResult<T> + std::marker::Send,
+    ) -> ApiResult<T> {
         // As `User::save` checks.
         if !crate::util::is_valid_email(&self.email) {
             err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
@@ -181,33 +203,27 @@ impl User {
                     |conn| {
                         // The requests first, as every transaction that takes
                         // both locks them.
-                        if cancel.is_some() {
+                        if requests {
                             lock_open_requests(&user.uuid, conn)?;
                         }
                         lock_account(&user.uuid, conn)
                     },
                     |conn| {
                         write_account(user, &read, conn)?;
-                        let Some(by) = cancel else {
-                            return Ok(Vec::new());
-                        };
-                        if by == CANCELED_BY_PASSWORD_CHANGE {
-                            AccountRecovery::password_was_changed(&user.uuid, conn)?;
-                        }
-                        cancel_open(&user.uuid, by, |_| true, user.updated_at, conn)
+                        also(user, conn)
                     },
                 )
             })
             .await;
         match saved {
-            Ok(canceled) => {
+            Ok(done) => {
                 if new_stamp {
                     crate::api::core::forget_reload_keys(&self.uuid);
                 }
-                Ok(canceled)
+                Ok(done)
             }
             Err(NotFound) => err!(ACCOUNT_CHANGED),
-            Err(e) => Err::<Vec<RecoveryRequest>, _>(e).map_res("Error saving user"),
+            Err(e) => Err::<T, _>(e).map_res("Error saving user"),
         }
     }
 

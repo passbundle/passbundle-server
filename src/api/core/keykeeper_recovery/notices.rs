@@ -18,19 +18,19 @@ use super::{
 };
 use crate::{
     CONFIG,
-    api::{ApiResult, JsonResult, UpdateType, WS_USERS, core::keykeeper_new_device::describe_device},
+    api::{JsonResult, UpdateType, WS_USERS, core::keykeeper_new_device::describe_device},
     auth::{ClientIp, Headers},
     db::{
         DbConn,
         models::{
-            Device, DeviceId, User, UserId,
+            Device, DeviceId, User,
             keykeeper_recovery::{
                 AccountRecovery, CANCELED_BY_EMAIL_CHANGE, CANCELED_BY_EMAIL_LINK, CANCELED_BY_KEY_CHANGE,
                 CANCELED_BY_NO_EMAIL, CANCELED_BY_NOT_ME, CANCELED_BY_PASSWORD_CHANGE, CANCELED_BY_POLICY,
                 CANCELED_BY_SIGN_OUT, ENDED_ONLY_OWNER, POLICY_CANCEL_REFUSED, RecoveryRequest, RequestKind,
                 RequestState, StateChange, StateChanged, Waits,
             },
-            keykeeper_recovery_sign_ins::{SignInHow, SignInRecord},
+            keykeeper_recovery_steps::DeviceOut,
             sso_hash, sso_random,
         },
     },
@@ -256,25 +256,26 @@ async fn cancel(id: &str, headers: Headers, conn: DbConn) -> JsonResult {
         StateChanged::Refused(_) | StateChanged::Strict(_) | StateChanged::Gone => err_code!(NO_SUCH_REQUEST, 404),
     };
     let device = describe_device(headers.device.atype, &headers.device.name);
-    canceled(&user.email, std::slice::from_ref(&request), CanceledBy::Device(&device), Some(&token)).await;
+    // The link that signs this device out, if the Cancel kept one.
+    let sign_out = request.cancel_token_hash.is_some().then_some(token.as_str());
+    canceled(&user.email, std::slice::from_ref(&request), CanceledBy::Device(&device), sign_out).await;
     tell_devices(user, &conn).await;
     Ok(Json(after_cancel(&request)))
 }
 
 #[derive(Deserialize)]
-struct LinkData {
-    token: String,
+pub(super) struct LinkData {
+    pub(super) token: String,
 }
 
 /// "This wasn't me: cancel it", from an email: the token alone. A link that
 /// never was, and one whose request has ended, get the same answer.
 #[post("/keykeeper/recovery/cancel-by-email", data = "<data>")]
-async fn cancel_by_email(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult {
+pub(super) async fn cancel_by_email(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult {
     ratelimit::check_limit_recovery(&ip.ip)?;
     let Some(found) = RecoveryRequest::find_by_cancel_link(&sso_hash(&data.token), &conn).await? else {
         err_code!(LINK_DOESNT_WORK, 404)
     };
-    ratelimit::check_limit_recovery_named(&found.user_uuid.to_string())?;
     let cancel = StateChange::Cancel {
         by: CANCELED_BY_EMAIL_LINK.to_owned(),
     };
@@ -295,29 +296,19 @@ async fn cancel_by_email(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> Js
 /// the request it canceled started (M2).
 pub const PROVED_ITSELF: &str = "That device has shown your master password since this started, so it can't be signed out from an email. If it isn't yours, change your master password.";
 
-/// Whether `device` signed in with the master password, or finished getting
-/// back in, at or after `since`, by the account's sign-in history.
-pub async fn proved_since(user: &UserId, device: &DeviceId, since: NaiveDateTime, conn: &DbConn) -> ApiResult<bool> {
-    Ok(SignInRecord::find_by_user(user, conn).await?.iter().any(|sign_in| {
-        sign_in.device_uuid == *device
-            && sign_in.created_at >= since
-            && matches!(SignInHow::parse(&sign_in.how), Some(SignInHow::Password | SignInHow::Recovery))
-    }))
-}
-
 /// "That wasn't me: sign that device out", from the cancel email: ends the
 /// session of the device that canceled, forgets it, and cancels every request
 /// it started, with the email's token alone, once. Not a device that has
-/// shown the master password since the request started (M2): whoever holds the
-/// mailbox gets that email too.
+/// shown the master password since the request started (M2), by the sign-in
+/// history, read under the same locks: whoever holds the mailbox gets that
+/// email too.
 #[post("/keykeeper/recovery/sign-out-by-email", data = "<data>")]
-async fn sign_out_by_email(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult {
+pub(super) async fn sign_out_by_email(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult {
     ratelimit::check_limit_recovery(&ip.ip)?;
     let now = Utc::now().naive_utc();
     let Some(found) = RecoveryRequest::find_by_sign_out_link(&sso_hash(&data.token), now, &conn).await? else {
         err_code!(LINK_DOESNT_WORK, 404)
     };
-    ratelimit::check_limit_recovery_named(&found.user_uuid.to_string())?;
     let device = DeviceId::from(found.canceled_by.clone().unwrap_or_default());
     let (Some(user), Some(device)) = (
         User::find_by_uuid(&found.user_uuid, &conn).await,
@@ -325,10 +316,11 @@ async fn sign_out_by_email(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> 
     ) else {
         err_code!(LINK_DOESNT_WORK, 404)
     };
-    if proved_since(&user.uuid, &device.uuid, found.created_at, &conn).await? {
-        err!(PROVED_ITSELF)
-    }
-    let ended = RecoveryRequest::sign_device_out(&user.uuid, &device.uuid, Some(&found.uuid), now, &conn).await?;
+    let ended = match RecoveryRequest::sign_device_out(&user.uuid, &device.uuid, Some(&found.uuid), now, &conn).await? {
+        DeviceOut::SignedOut(ended) => ended,
+        DeviceOut::ProvedItself => err!(PROVED_ITSELF),
+        DeviceOut::LinkUsed => err_code!(LINK_DOESNT_WORK, 404),
+    };
     crate::api::core::forget_reload_keys(&user.uuid);
     canceled(&user.email, &ended, CanceledBy::SignOut, None).await;
     tell_devices(&user, &conn).await;

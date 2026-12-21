@@ -39,17 +39,21 @@ pub use self::{
 };
 pub use crate::db::models::keykeeper_recovery::{CANCELED_BY_EMAIL_CHANGE, CANCELED_BY_PASSWORD_CHANGE};
 use crate::{
-    api::{ApiResult, EmptyResult, core::two_factor::is_twofactor_provider_usable},
+    CONFIG,
+    api::{
+        ApiResult, EmptyResult,
+        core::{keykeeper_new_device::describe_device, two_factor::is_twofactor_provider_usable},
+    },
     auth::Headers,
     db::{
         DbConn,
         models::{
-            DeviceId, TwoFactor, TwoFactorType, User, UserId,
+            Credentials, Device, DeviceId, TwoFactor, TwoFactorType, User, UserId,
             keykeeper_recovery::{
                 AccountRecovery, CANCELED_BY_KEY_CHANGE, RecoveryCode, RecoveryRequest, RequestKind, RequestState,
                 Strict,
             },
-            keykeeper_recovery_steps::{ENDED_DAYS, KeyChangeRecovery, Started},
+            keykeeper_recovery_steps::{DeviceOut, ENDED_DAYS, KeyChangeRecovery, Started},
             sso_hash, sso_random,
         },
     },
@@ -84,8 +88,20 @@ const EMAIL_STOPPED: &str = "This server stopped sending email, so recovering a 
 pub const EMAIL_NOT_SET_UP: &str = "Email isn't set up, so account recovery is limited. Nobody can recover a lost second step, and the recovery code works without its emailed code. Set up email (the SMTP settings) to turn these on.";
 /// What deleting the last passkey says while Strict's tick is on.
 pub const LAST_KEY_STAYS: &str = "Only a passkey or security key is on, so your last one can't be removed. Turn that off first in Settings, Getting back in, which takes 7 days.";
+/// What signing in with a personal API key says then.
+const NO_API_KEY: &str = "This account takes only a passkey or security key, so its API key can't sign in.";
 /// What "Make a new recovery code" under two-step login says then.
 pub const NO_TWO_STEP_CODE: &str = "Only a passkey or security key is on, so there's no two-step recovery code.";
+
+/// Whether this server sends email, which some ways back rest on (R5). A unit
+/// test's sends none, unless the test says it does.
+fn sends_email() -> bool {
+    #[cfg(test)]
+    if let Ok(sends) = tests::SENDS_EMAIL.try_with(|sends| *sends) {
+        return sends;
+    }
+    CONFIG.mail_enabled()
+}
 
 // ---------------------------------------------------------------------------
 // Second steps.
@@ -156,6 +172,15 @@ pub async fn passkey_only(user: &UserId, conn: &DbConn) -> ApiResult<bool> {
                 && method.atype == webauthn
                 && serde_json::from_str::<Vec<Value>>(&method.data).is_ok_and(|keys| !keys.is_empty())
         }))
+}
+
+/// A personal API key signs in without the second step, so with Strict's tick
+/// for only a passkey or security key it doesn't sign in at all.
+pub async fn check_api_key(user: &User, conn: &DbConn) -> EmptyResult {
+    if Strict::of(&user.uuid, conn).await?.passkey_only {
+        err!(NO_API_KEY)
+    }
+    Ok(())
 }
 
 /// A second step was set up: its check-up comes a week later, if nothing has
@@ -245,28 +270,47 @@ impl SignUp {
     }
 }
 
-/// A personal account was made: what its sign-up carried is kept.
-pub async fn signed_up(user: &User, recovery: SignUp, conn: &DbConn) -> EmptyResult {
+/// Makes a personal account (`User::save_from`), with what its sign-up
+/// carried, in one transaction: someone whose sign-up went through has the
+/// recovery code they wrote down, or is set to Strict, and one that didn't
+/// left no account behind.
+pub async fn sign_up(user: &mut User, read: &Credentials, recovery: SignUp, conn: &DbConn) -> EmptyResult {
     let now = Utc::now().naive_utc();
-    match recovery {
-        SignUp::Neither => Ok(()),
-        SignUp::Strict => AccountRecovery::turn_strict_on(&user.uuid, false, "sign-up", now, conn).await.map(drop),
+    let code = match &recovery {
+        SignUp::Neither | SignUp::Strict => None,
         SignUp::Code {
             proof_hash,
             wrap,
         } => {
-            let Some(code) = RecoveryCode::new(&user.uuid, &proof_hash, &wrap, now) else {
+            let code = RecoveryCode::new(&user.uuid, proof_hash, wrap, now);
+            if code.is_none() {
                 err!(NOT_A_CODE)
-            };
-            code.save(conn).await
+            }
+            code
         }
-    }
+    };
+    user.save_with(read, true, conn, move |user, conn| match (recovery, code) {
+        (SignUp::Strict, _) => {
+            AccountRecovery::turn_strict_on_locked(&user.uuid, false, "sign-up", now, conn).map(drop)
+        }
+        (_, Some(code)) => code.write(conn),
+        _ => Ok(()),
+    })
+    .await
 }
 
 /// The account's master password was changed, and the requests it canceled
 /// in the same transaction (L3, `User::save_canceling`) are told.
 pub async fn password_changed(user: &User, canceled: &[RecoveryRequest]) {
     notices::canceled(&user.email, canceled, CanceledBy::PasswordChange, None).await;
+}
+
+/// The account's KDF settings were changed from `device`, with the master
+/// password typed for it, which cancels every request as a new one does
+/// (`User::save_canceling`): whoever did it doesn't need a way back in.
+pub async fn kdf_changed(user: &User, device: &Device, canceled: &[RecoveryRequest]) {
+    let device = describe_device(device.atype, &device.name);
+    notices::canceled(&user.email, canceled, CanceledBy::Device(&device), None).await;
 }
 
 /// The account's email was changed from `old_email`, and both addresses are
@@ -375,7 +419,10 @@ async fn start_turning_off(user: &User, kind: RequestKind, headers: &Headers, co
 #[allow(dead_code, reason = "Called by the sign-in history's route (DESIGN.md, \"Build order\", W2-2)")]
 pub async fn sign_device_out(user: &User, device: &DeviceId, conn: &DbConn) -> EmptyResult {
     let now = Utc::now().naive_utc();
-    let canceled = RecoveryRequest::sign_device_out(&user.uuid, device, None, now, conn).await?;
+    let canceled = match RecoveryRequest::sign_device_out(&user.uuid, device, None, now, conn).await? {
+        DeviceOut::SignedOut(canceled) => canceled,
+        DeviceOut::ProvedItself | DeviceOut::LinkUsed => Vec::new(),
+    };
     crate::api::core::forget_reload_keys(&user.uuid);
     notices::canceled(&user.email, &canceled, CanceledBy::SignOut, None).await;
     if !canceled.is_empty() {

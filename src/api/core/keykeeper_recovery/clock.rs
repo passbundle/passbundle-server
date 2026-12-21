@@ -8,13 +8,16 @@
 // step finish only when their device comes back.
 //
 // Each request changes under its own row's lock, so two servers on one
-// database, or a Cancel at the same moment, never both win.
+// database, or a Cancel at the same moment, never both win. After hours in
+// which it didn't run, every wait that was going ends as much later
+// (`RecoveryRequest::job_runs`): the person could see and cancel nothing then.
 
 use chrono::{NaiveDateTime, Utc};
+use job_scheduler_ng::Schedule;
 
 use super::{
     deleting::finish_delete,
-    notices, second_steps,
+    notices, second_steps, sends_email,
     settings::{apply_strict_policies, cancel_for_policy, policy_org},
 };
 use crate::{
@@ -32,7 +35,7 @@ use crate::{
             sso_hash, sso_random,
         },
     },
-    mail::RecoveryNotice,
+    mail::{self, RecoveryNotice},
 };
 
 pub async fn recovery_job(pool: DbPool) {
@@ -42,9 +45,24 @@ pub async fn recovery_job(pool: DbPool) {
     }
 }
 
-/// One run, at `now`. What fails is logged, and the rest goes on.
+/// When the job is due next after `after`, by RECOVERY_SCHEDULE.
+fn next_run(after: NaiveDateTime) -> Option<NaiveDateTime> {
+    let schedule: Schedule = CONFIG.recovery_schedule().parse().ok()?;
+    schedule.after(&after.and_utc()).next().map(|due| due.naive_utc())
+}
+
+/// One run, at `now`. What fails is logged, and the rest goes on, unless it's
+/// what an outage moved: nothing ends on a wait that wasn't.
 pub async fn run(now: NaiveDateTime, conn: &DbConn) {
-    if !CONFIG.mail_enabled() {
+    match RecoveryRequest::job_runs(now, next_run, conn).await {
+        Ok(0) => {}
+        Ok(moved) => warn!("Requests to get back into an account: {moved} waits moved on by the time this didn't run"),
+        Err(e) => {
+            error!("Requests to get back into an account: nothing done this time: {e:#?}");
+            return;
+        }
+    }
+    if !sends_email() {
         logged("canceling what needs email", without_email(now, conn).await);
     }
     apply_strict_policies(conn).await;
@@ -63,9 +81,10 @@ fn logged(what: &str, done: EmptyResult) {
 }
 
 /// A reminder a day before the end of a wait of 2 days or more, once, with a
-/// link of its own that cancels the request.
+/// link of its own that cancels the request. A delete's that can't be sent is
+/// tried again, and the delete waits for it.
 async fn remind(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
-    if !CONFIG.mail_enabled() {
+    if !sends_email() {
         return Ok(());
     }
     for due in RecoveryRequest::to_remind(now, conn).await? {
@@ -96,7 +115,10 @@ async fn remind(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
             ends: &ends,
             cancel_token: &token,
         };
-        notices::send(&user.email, &notice).await;
+        if let Err(e) = mail::send_recovery_notice(&user.email, &notice).await {
+            error!("Error sending a recovery request's reminder: {e:#?}");
+            RecoveryRequest::reminder_not_sent(&request.uuid, sso_hash(&token), now, conn).await?;
+        }
     }
     Ok(())
 }
@@ -143,12 +165,13 @@ async fn finish_strict_off(request: &RecoveryRequest, now: NaiveDateTime, conn: 
 }
 
 /// The server stopped sending email: requests that need it are canceled (a
-/// lost second step, a code by email nobody can send, and a recovery code's
-/// "I lost my second step too"), and each account's devices say so at their
-/// next unlock. A recovery code's request past its email goes on.
+/// lost second step, a code by email nobody can send, a recovery code's "I
+/// lost my second step too", and a delete by the emailed link, whose reminder
+/// can't go), and each account's devices say so at their next unlock. A
+/// recovery code's request past its email goes on.
 async fn without_email(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
     let needs_email = |r: &RecoveryRequest| match r.kind() {
-        Some(RequestKind::SecondStep) => true,
+        Some(RequestKind::SecondStep | RequestKind::Delete) => true,
         // Its second step isn't settled while it's still asked for.
         Some(RequestKind::Code) if r.state() == Some(RequestState::SecondStep) => false,
         Some(RequestKind::Code) => r.state() == Some(RequestState::Email) || r.ends_two_step(),

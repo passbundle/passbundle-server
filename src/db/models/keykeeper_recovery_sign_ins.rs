@@ -13,7 +13,7 @@ use crate::{
     api::{ApiResult, EmptyResult},
     auth::AuthMethod,
     db::{
-        DbConn,
+        DbConn, DbConnInner,
         keykeeper_schema::{keykeeper_not_me_tokens, keykeeper_sign_in_history},
     },
     error::MapResult,
@@ -117,6 +117,26 @@ impl SignInRecord {
         })
         .await
         .map_res("Error reading the sign-in history")
+    }
+
+    /// Whether `device` has proved itself at or after `since` (M2), by the
+    /// account's history: it signed in with the master password, or finished
+    /// getting back in. In the caller's transaction.
+    pub(super) fn proved_since(
+        user: &UserId,
+        device: &DeviceId,
+        since: NaiveDateTime,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<bool> {
+        let shows_the_password = [SignInHow::Password, SignInHow::Recovery].map(SignInHow::as_str);
+        keykeeper_sign_in_history::table
+            .filter(keykeeper_sign_in_history::user_uuid.eq(user))
+            .filter(keykeeper_sign_in_history::device_uuid.eq(device))
+            .filter(keykeeper_sign_in_history::created_at.ge(since))
+            .filter(keykeeper_sign_in_history::how.eq_any(shows_the_password))
+            .count()
+            .get_result::<i64>(conn)
+            .map(|proved| proved > 0)
     }
 
     /// Deletes everyone's sign-ins from before `before`, for the daily job.

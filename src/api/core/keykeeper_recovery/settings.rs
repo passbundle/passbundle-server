@@ -21,7 +21,11 @@ use crate::{
             keykeeper_device_approval::SignInMethod,
             keykeeper_new_device::describe_device,
             organizations::PolicyData,
-            two_factor::{authenticator, webauthn, yubikey},
+            two_factor::{
+                authenticator,
+                webauthn::{self, ChallengeFor},
+                yubikey,
+            },
         },
     },
     auth::Headers,
@@ -39,7 +43,7 @@ use crate::{
         },
     },
     mail::{CanceledBy, RecoveryNotice, WaitName},
-    ratelimit,
+    ratelimit::{self, RecoveryCall},
     util::format_date,
 };
 
@@ -129,9 +133,11 @@ pub async fn apply_strict_policies(conn: &DbConn) {
     }
 }
 
+/// One person's, or one request's, that goes wrong is logged, and everyone
+/// else's goes on.
 async fn apply_policies(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
     let mut members: Vec<UserId> = Vec::new();
-    for policy in OrgPolicy::find_active_by_type(OrgPolicyType::Strict, conn).await {
+    for policy in OrgPolicy::find_active_by_type(OrgPolicyType::Strict, conn).await? {
         for member in Membership::find_confirmed_by_org(&policy.org_uuid, conn).await {
             if !members.contains(&member.user_uuid) {
                 members.push(member.user_uuid);
@@ -139,28 +145,36 @@ async fn apply_policies(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
         }
     }
     for member in members {
-        let policy = policy_of(&member, conn).await;
-        if policy == StrictPolicy::MembersChoose {
-            continue;
-        }
-        let Some(user) = User::find_by_uuid(&member, conn).await else {
-            continue;
-        };
-        match policy {
-            StrictPolicy::On(org) => force_on(&user, &org, now, conn).await?,
-            StrictPolicy::Off(org) => force_off(&user, &org, now, conn).await?,
-            StrictPolicy::MembersChoose => {}
+        if let Err(e) = apply_to(&member, now, conn).await {
+            error!("Error applying an organization's Strict policy to {member}: {e:#?}");
         }
     }
 
     // A request a policy started stops when the policy no longer covers its
     // person: it was turned off or changed, or they left.
     for request in RecoveryRequest::open_where(|r| r.started_by_policy, conn).await? {
-        if policy_org(&request.user_uuid, conn).await.is_none() {
-            cancel_for_policy(&request, now, conn).await?;
+        if policy_org(&request.user_uuid, conn).await.is_none()
+            && let Err(e) = cancel_for_policy(&request, now, conn).await
+        {
+            error!("Error canceling a Strict policy's request of {}: {e:#?}", request.user_uuid);
         }
     }
     Ok(())
+}
+
+async fn apply_to(member: &UserId, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+    let policy = policy_of(member, conn).await;
+    if policy == StrictPolicy::MembersChoose {
+        return Ok(());
+    }
+    let Some(user) = User::find_by_uuid(member, conn).await else {
+        return Ok(());
+    };
+    match policy {
+        StrictPolicy::On(org) => force_on(&user, &org, now, conn).await,
+        StrictPolicy::Off(org) => force_off(&user, &org, now, conn).await,
+        StrictPolicy::MembersChoose => Ok(()),
+    }
 }
 
 /// Cancels a policy's own request, and tells its person.
@@ -207,17 +221,27 @@ async fn force_on(user: &User, org: &str, now: NaiveDateTime, conn: &DbConn) -> 
 }
 
 /// A policy forces Strict off: after the same 7 days, with a request the
-/// member can't cancel. One of their own already on its way is left to end
-/// first.
+/// member can't cancel. One of their own already on its way becomes the
+/// policy's, with the end it has: left theirs, they could cancel it just
+/// before its end and start another, and stay set to Strict for good.
 async fn force_off(user: &User, org: &str, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
-    if !Strict::of(&user.uuid, conn).await?.on || turning_off(&user.uuid, conn).await?.is_some() {
+    if !Strict::of(&user.uuid, conn).await?.on {
         return Ok(());
     }
-    let mut request = RecoveryRequest::new(&user.uuid, RequestKind::StrictOff, RequestState::Email, None, "", now);
-    request.started_by_policy = true;
-    if let Started::Waiting(request) = request.start_now(sso_hash(&sso_random()), now, conn).await?
-        && let Some(ends) = request.ends_at
-    {
+    let started = match turning_off(&user.uuid, conn).await? {
+        Some(own) if own.started_by_policy => None,
+        Some(own) => RecoveryRequest::take_for_policy(&own.uuid, conn).await?,
+        None => {
+            let mut request =
+                RecoveryRequest::new(&user.uuid, RequestKind::StrictOff, RequestState::Email, None, "", now);
+            request.started_by_policy = true;
+            match request.start_now(sso_hash(&sso_random()), now, conn).await? {
+                Started::Waiting(request) => Some(request),
+                Started::Strict | Started::TooMany | Started::Gone => None,
+            }
+        }
+    };
+    if let Some(ends) = started.and_then(|request| request.ends_at) {
         let notice = RecoveryNotice::ByPolicy {
             kind: RequestKind::StrictOff,
             org,
@@ -340,12 +364,17 @@ async fn post_code(data: Json<CodeData>, headers: Headers, signed_in: SignInMeth
     else {
         err!(NOT_A_CODE)
     };
-    if RecoveryCode::change(&SignedIn::of(user), Some(code), &conn).await?.is_err_and(|e| e == NotMade::Strict) {
-        err!(NO_CODE_UNDER_STRICT)
-    }
-    let notice = RecoveryNotice::CodeMade {
-        device: &describe_device(headers.device.atype, &headers.device.name),
+    let by = headers.device.uuid.to_string();
+    let changed = RecoveryCode::change(&SignedIn::of(user), Some(code), &by, now, &conn).await?;
+    let canceled = match changed {
+        Ok(changed) => changed.canceled,
+        Err(NotMade::Strict | NotMade::Challenge) => err!(NO_CODE_UNDER_STRICT),
     };
+    let device = describe_device(headers.device.atype, &headers.device.name);
+    let notice = RecoveryNotice::CodeMade {
+        device: &device,
+    };
+    notices::canceled(&user.email, &canceled, CanceledBy::NewCode, None).await;
     notices::tell(user, &notice, &conn).await;
     Ok(Json(settings_json(user, &conn).await?))
 }
@@ -361,11 +390,18 @@ struct ConfirmData {
 async fn delete_code(data: Json<ConfirmData>, headers: Headers, signed_in: SignInMethod, conn: DbConn) -> JsonResult {
     let user = &headers.user;
     confirm(user, &signed_in, &data.master_password_hash)?;
-    if RecoveryCode::change(&SignedIn::of(user), None, &conn).await?.unwrap_or(false) {
-        let notice = RecoveryNotice::CodeTurnedOff {
-            device: &describe_device(headers.device.atype, &headers.device.name),
-        };
-        notices::tell(user, &notice, &conn).await;
+    let (by, now) = (headers.device.uuid.to_string(), Utc::now().naive_utc());
+    if let Ok(done) = RecoveryCode::change(&SignedIn::of(user), None, &by, now, &conn).await? {
+        let device = describe_device(headers.device.atype, &headers.device.name);
+        notices::canceled(&user.email, &done.canceled, CanceledBy::NewCode, None).await;
+        if done.changed {
+            let notice = RecoveryNotice::CodeTurnedOff {
+                device: &device,
+            };
+            notices::tell(user, &notice, &conn).await;
+        } else if !done.canceled.is_empty() {
+            notices::tell_devices(user, &conn).await;
+        }
     }
     Ok(Json(settings_json(user, &conn).await?))
 }
@@ -405,7 +441,8 @@ async fn put_strict(data: Json<StrictData>, headers: Headers, signed_in: SignInM
             err!("Add a passkey or security key first, in Settings, Two-step login.")
         }
         let Some(token) = data.two_factor_token.as_deref().filter(|t| !t.trim().is_empty()) else {
-            err_json!(second_step_asked(user, &[webauthn], &conn).await?, "Strict's passkey tick: no key used")
+            let asked = second_step_asked(user, &[webauthn], ChallengeFor::SignIn, &conn).await?;
+            err_json!(asked, "Strict's passkey tick: no key used")
         };
         webauthn::validate_webauthn_login(&user.uuid, token, &conn).await?;
     }
@@ -475,30 +512,36 @@ async fn check_up_due(headers: Headers, conn: DbConn) -> JsonResult {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CheckUpData {
-    two_factor_provider: Option<i32>,
-    two_factor_token: Option<String>,
+pub(super) struct CheckUpData {
+    pub(super) two_factor_provider: Option<i32>,
+    pub(super) two_factor_token: Option<String>,
 }
 
 /// "Check it": a code from the authenticator app, or a touch of the key,
 /// checked as a sign-in would. Without one, the answer asks for it as a
-/// sign-in does, with a security key's challenge.
+/// sign-in does, with a security key's challenge. Any session may ask, so the
+/// challenge is kept apart from the one a sign-in or a recovery waits on.
 #[post("/keykeeper/two-step-checkup", data = "<data>")]
-async fn check_up(data: Json<CheckUpData>, headers: Headers, conn: DbConn) -> JsonResult {
+pub(super) async fn check_up(data: Json<CheckUpData>, headers: Headers, conn: DbConn) -> JsonResult {
     let user = &headers.user;
-    ratelimit::check_limit_recovery_named(&user.uuid.to_string())?;
+    ratelimit::check_limit_recovery_call(RecoveryCall::CheckUp, &user.uuid.to_string())?;
     let steps = second_steps(&user.uuid, &conn).await;
     let providers = steps.checkable();
     let token = data.two_factor_token.as_deref().filter(|t| !t.trim().is_empty());
     let (Some(provider), Some(token)) = (data.two_factor_provider.filter(|p| providers.contains(p)), token) else {
-        err_json!(second_step_asked(user, &providers, &conn).await?, "Two-step check-up: nothing to check")
+        err_json!(
+            second_step_asked(user, &providers, ChallengeFor::CheckUp, &conn).await?,
+            "Two-step check-up: nothing to check"
+        )
     };
     let secret = steps.data_of(provider).unwrap_or_default();
     let checked = match TwoFactorType::from_i32(provider) {
         Some(TwoFactorType::Authenticator) => {
             authenticator::validate_totp_code_str(&user.uuid, token, secret, &headers.ip, &conn).await
         }
-        Some(TwoFactorType::Webauthn) => webauthn::validate_webauthn_login(&user.uuid, token, &conn).await,
+        Some(TwoFactorType::Webauthn) => {
+            webauthn::check_webauthn_answer(&user.uuid, token, ChallengeFor::CheckUp, &conn).await
+        }
         Some(TwoFactorType::YubiKey) => yubikey::validate_yubikey_login(token, secret).await,
         _ => err!("Invalid two factor provider"),
     };

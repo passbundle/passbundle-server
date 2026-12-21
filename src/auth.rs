@@ -34,7 +34,7 @@ use crate::{
         models::{
             AttachmentId, CipherId, Collection, CollectionId, Device, DeviceId, DeviceType, EmergencyAccessId,
             EventType, Membership, MembershipId, MembershipStatus, MembershipType, OrgApiKeyId, OrganizationId,
-            SendFileId, SendId, User, UserId, UserStampException,
+            SendFileId, SendId, User, UserId, UserStampException, keykeeper_recovery_steps::DeleteLink,
         },
     },
     error::Error,
@@ -220,7 +220,7 @@ pub fn decode_emergency_access_invite(token: &str) -> Result<EmergencyAccessInvi
     decode_jwt(token, JWT_EMERGENCY_ACCESS_INVITE_ISSUER.to_string())
 }
 
-pub fn decode_delete(token: &str) -> Result<BasicJwtClaims, Error> {
+pub fn decode_delete(token: &str) -> Result<DeleteJwtClaims, Error> {
     decode_jwt(token, JWT_DELETE_ISSUER.to_string())
 }
 
@@ -617,14 +617,35 @@ impl BasicJwtClaims {
     }
 }
 
-pub fn generate_delete_claims(uuid: String) -> Result<BasicJwtClaims, Error> {
+/// Keykeeper: the emailed link that starts deleting an account. It works only
+/// while the account is as it was when the link was made, and until a delete
+/// is canceled (keykeeper_recovery_steps, `DeleteLink`).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeleteJwtClaims {
+    // Not before
+    pub nbf: i64,
+    // Expiration time
+    pub exp: i64,
+    // Issuer
+    pub iss: String,
+    // Subject
+    pub sub: String,
+    /// When it was made, in milliseconds.
+    pub keykeeper_made_at: i64,
+    /// The account's email and security stamp then, hashed.
+    pub keykeeper_account: String,
+}
+
+pub fn generate_delete_claims(user: &User) -> Result<DeleteJwtClaims, Error> {
     let time_now = Utc::now();
     let exp = calculate_invite_expire_hours(&time_now)?;
-    Ok(BasicJwtClaims {
+    Ok(DeleteJwtClaims {
         nbf: time_now.timestamp(),
         exp: exp.timestamp(),
         iss: JWT_DELETE_ISSUER.to_string(),
-        sub: uuid,
+        sub: user.uuid.to_string(),
+        keykeeper_made_at: time_now.timestamp_millis(),
+        keykeeper_account: DeleteLink::account(&user.email, &user.security_stamp),
     })
 }
 
@@ -1909,7 +1930,9 @@ mod keykeeper_token_tests {
             AttachmentId("a1b2c3d4e5f6a7b8c9d0".to_owned()),
         ));
         assert_eq!(decode_file_download(&download).unwrap().file_id.to_string(), "a1b2c3d4e5f6a7b8c9d0");
-        let delete = encode_jwt(&generate_delete_claims(user.to_string()).unwrap());
+        let mut account = User::new("ana@example.test", None);
+        account.uuid = user.clone();
+        let delete = encode_jwt(&generate_delete_claims(&account).unwrap());
         assert_eq!(decode_delete(&delete).unwrap().sub, user.to_string());
         let remember = encode_jwt(&generate_2fa_remember_claims("device-1".to_owned().into(), user.clone()));
         assert_eq!(decode_2fa_remember(&remember).unwrap().user_uuid, user);

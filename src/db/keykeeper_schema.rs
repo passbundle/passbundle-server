@@ -982,3 +982,10 @@ table! {
         second_step_set_up_at -> Nullable<Timestamp>,
     }
 }
+
+table! {
+    keykeeper_recovery_job (id) {
+        id -> Integer,
+        ran_at -> Timestamp,
+    }
+}

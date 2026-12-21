@@ -172,9 +172,10 @@ pub async fn send_password_hint(address: &str, hint: Option<String>) -> EmptyRes
     send_email(address, &subject, body_html, body_text).await
 }
 
-pub async fn send_delete_account(address: &str, user_id: &UserId) -> EmptyResult {
-    let claims = generate_delete_claims(user_id.to_string())?;
+pub async fn send_delete_account(user: &User) -> EmptyResult {
+    let claims = generate_delete_claims(user)?;
     let delete_token = encode_jwt(&claims);
+    let (address, user_id) = (user.email.as_str(), &user.uuid);
 
     let (subject, body_html, body_text) = get_text(
         "email/delete_account",
@@ -931,6 +932,8 @@ pub enum CanceledBy<'a> {
     Device(&'a str),
     EmailLink,
     KeyChange,
+    /// The recovery code it used was replaced or turned off.
+    NewCode,
     PasswordChange,
     EmailChange,
     NotMe,
@@ -1312,6 +1315,9 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 CanceledBy::Device(device) => format!("It was canceled from {device}."),
                 CanceledBy::EmailLink => "It was canceled with the link in our email.".to_owned(),
                 CanceledBy::KeyChange => "It was canceled because your encryption key was changed.".to_owned(),
+                CanceledBy::NewCode => {
+                    "It was canceled because the recovery code it used was replaced or turned off.".to_owned()
+                }
                 CanceledBy::PasswordChange => "It was canceled because your master password was changed.".to_owned(),
                 CanceledBy::EmailChange => "It was canceled because your account's email was changed.".to_owned(),
                 CanceledBy::NotMe => "It was canceled because \"This wasn't me\" was used.".to_owned(),
@@ -1936,6 +1942,7 @@ mod tests {
                 CanceledBy::Device("Pixel 9"),
                 CanceledBy::EmailLink,
                 CanceledBy::KeyChange,
+                CanceledBy::NewCode,
                 CanceledBy::PasswordChange,
                 CanceledBy::EmailChange,
                 CanceledBy::NotMe,

@@ -438,6 +438,30 @@ pub async fn get_webauthn_registrations(
 }
 
 pub async fn generate_webauthn_login(user_id: &UserId, conn: &DbConn) -> JsonResult {
+    webauthn_challenge(user_id, ChallengeFor::SignIn, conn).await
+}
+
+/// Keykeeper: what a security key is asked for. An account keeps one challenge
+/// for each, and a new one replaces it.
+#[derive(Clone, Copy)]
+pub enum ChallengeFor {
+    /// A sign-in, a recovery, or a setting that takes the master password.
+    SignIn,
+    /// The check-up in Settings, which any session starts.
+    CheckUp,
+}
+
+impl ChallengeFor {
+    fn kept_as(self) -> TwoFactorType {
+        match self {
+            Self::SignIn => TwoFactorType::WebauthnLoginChallenge,
+            Self::CheckUp => TwoFactorType::WebauthnCheckUpChallenge,
+        }
+    }
+}
+
+/// Keykeeper: `generate_webauthn_login`, for what it's asked for.
+pub async fn webauthn_challenge(user_id: &UserId, asked_for: ChallengeFor, conn: &DbConn) -> JsonResult {
     // Load saved credentials
     let creds: Vec<Passkey> =
         get_webauthn_registrations(user_id, conn).await?.1.into_iter().map(|r| r.credential).collect();
@@ -469,18 +493,25 @@ pub async fn generate_webauthn_login(user_id: &UserId, conn: &DbConn) -> JsonRes
         .appid = Some(app_id);
 
     // Save the challenge state for later validation
-    TwoFactor::new(user_id.clone(), TwoFactorType::WebauthnLoginChallenge, serde_json::to_string(&state)?)
-        .save(conn)
-        .await?;
+    TwoFactor::new(user_id.clone(), asked_for.kept_as(), serde_json::to_string(&state)?).save(conn).await?;
 
     // Return challenge to the clients
     Ok(Json(serde_json::to_value(response.public_key)?))
 }
 
 pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &DbConn) -> EmptyResult {
-    let mut state = if let Some(tf) =
-        TwoFactor::find_by_user_and_type(user_id, TwoFactorType::WebauthnLoginChallenge, conn).await
-    {
+    check_webauthn_answer(user_id, response, ChallengeFor::SignIn, conn).await
+}
+
+/// Keykeeper: `validate_webauthn_login`, against the challenge for what it was
+/// asked for.
+pub async fn check_webauthn_answer(
+    user_id: &UserId,
+    response: &str,
+    asked_for: ChallengeFor,
+    conn: &DbConn,
+) -> EmptyResult {
+    let mut state = if let Some(tf) = TwoFactor::find_by_user_and_type(user_id, asked_for.kept_as(), conn).await {
         let state: PasskeyAuthentication = serde_json::from_str(&tf.data)?;
         tf.delete(conn).await?;
         state
@@ -582,4 +613,122 @@ fn check_and_update_backup_eligible(
         }
     }
     Ok(false)
+}
+
+/// Keykeeper: a security key in software, for tests that touch one.
+#[cfg(test)]
+pub struct TestKey {
+    key: ring::signature::EcdsaKeyPair,
+    id: String,
+}
+
+#[cfg(test)]
+impl TestKey {
+    pub fn new() -> Self {
+        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+        let random = ring::rand::SystemRandom::new();
+        let made = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random).unwrap();
+        Self {
+            key: EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, made.as_ref(), &random).unwrap(),
+            id: data_encoding::BASE64URL_NOPAD.encode(&crate::crypto::get_random_bytes::<16>()),
+        }
+    }
+
+    /// The account's keys, as `TwoFactorType::Webauthn` keeps them: this one.
+    pub fn kept(&self) -> String {
+        use ring::signature::KeyPair;
+        let point = self.key.public_key().as_ref();
+        let part = |bytes: &[u8]| data_encoding::BASE64URL_NOPAD.encode(bytes);
+        let none = json!({
+            "cred_protect": "NotRequested", "hmac_create_secret": "NotRequested",
+            "appid": "NotRequested", "cred_props": "NotRequested",
+        });
+        json!([{ "id": 1, "name": "key", "migrated": false, "credential": { "cred": {
+            "cred_id": self.id,
+            "cred": { "type_": "ES256", "key": { "EC_EC2": {
+                "curve": "SECP256R1", "x": part(&point[1..33]), "y": part(&point[33..]),
+            } } },
+            "counter": 0, "transports": null, "user_verified": false, "backup_eligible": false, "backup_state": false,
+            "registration_policy": "preferred", "extensions": none,
+            "attestation": { "data": "None", "metadata": "None" }, "attestation_format": "None",
+        } } }])
+        .to_string()
+    }
+
+    /// A touch of it, for the challenge `asked` carries.
+    pub fn touch(&self, asked: &Value) -> String {
+        use data_encoding::BASE64URL_NOPAD;
+        use ring::digest::{SHA256, digest};
+        let client = json!({
+            "type": "webauthn.get", "challenge": asked["challenge"], "origin": CONFIG.domain_origin(),
+            "crossOrigin": false,
+        })
+        .to_string();
+        let url = Url::parse(&CONFIG.domain()).unwrap();
+        let mut data = digest(&SHA256, url.domain().unwrap().as_bytes()).as_ref().to_vec();
+        // The person was there; its counter stays 0, as a passkey's does.
+        data.extend([1, 0, 0, 0, 0]);
+        let mut signed = data.clone();
+        signed.extend(digest(&SHA256, client.as_bytes()).as_ref());
+        let signature = self.key.sign(&ring::rand::SystemRandom::new(), &signed).unwrap();
+        json!({
+            "id": self.id, "rawId": self.id, "type": "public-key", "extensions": {},
+            "response": {
+                "authenticatorData": BASE64URL_NOPAD.encode(&data),
+                "clientDataJson": BASE64URL_NOPAD.encode(client.as_bytes()),
+                "signature": BASE64URL_NOPAD.encode(signature.as_ref()),
+                "userHandle": null,
+            },
+        })
+        .to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        api::core::keykeeper_recovery::LAST_KEY_STAYS,
+        auth::ClientIp,
+        db::{
+            DbPool,
+            models::{Device, DeviceId, User, keykeeper_recovery::AccountRecovery},
+        },
+    };
+
+    /// Keykeeper: with Strict's tick for only a passkey or security key, the
+    /// last one can't be removed: without it nothing would be asked, days
+    /// before the tick could be turned off. Without the tick it can, once the
+    /// person has shown who they are.
+    async fn the_last_passkey_stays_under_stricts_tick(pool: DbPool) {
+        crate::auth::signing_key_for_tests();
+        let conn = pool.get().await.unwrap();
+        let mut user = User::new("last-key@example.test", None);
+        user.save(&conn).await.unwrap();
+        let key = TestKey::new();
+        TwoFactor::new(user.uuid.clone(), TwoFactorType::Webauthn, key.kept()).save(&conn).await.unwrap();
+        let headers = async || Headers {
+            host: "http://localhost".to_owned(),
+            device: Device::new(DeviceId::from("laptop".to_owned()), user.uuid.clone(), "firefox".to_owned(), 10),
+            user: User::find_by_uuid(&user.uuid, &conn).await.unwrap(),
+            ip: ClientIp {
+                ip: "203.0.113.7".parse().unwrap(),
+            },
+        };
+        let remove = async || {
+            let refused = inner_delete_webauthns("not a proof", |_| false, headers().await, &conn).await;
+            refused.expect_err("nobody has shown who they are").message().to_owned()
+        };
+
+        assert_ne!(remove().await, LAST_KEY_STAYS);
+        let now = chrono::Utc::now().naive_utc();
+        AccountRecovery::turn_strict_on(&user.uuid, true, "laptop", now, &conn).await.unwrap();
+        assert_eq!(remove().await, LAST_KEY_STAYS);
+        // One of two may go.
+        let refused = inner_delete_webauthns("not a proof", |_| true, headers().await, &conn).await;
+        assert_ne!(refused.expect_err("not this either").message(), LAST_KEY_STAYS);
+        assert!(TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Webauthn, &conn).await.is_some());
+    }
+
+    crate::on_each_database!(last_key, 1, the_last_passkey_stays_under_stricts_tick);
 }
