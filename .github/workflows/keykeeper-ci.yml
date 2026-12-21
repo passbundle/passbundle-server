@@ -11,7 +11,40 @@ permissions:
   contents: read
 
 jobs:
+  # A change that spans repos has a branch of the same name in each, and the
+  # meta repo's own run tests all of them together with the full suite. Then
+  # this repo's run leaves out the long tests that run would repeat (the
+  # end-to-end, PostgreSQL, upstream extension, and autofill ones) and keeps
+  # the builds, the lints, and the unit tests, on this branch merged with its
+  # base. Merging such a set checks that the meta repo's run passed with these
+  # very commits. On its own, or when the meta repo's part is only text (its
+  # tests don't run for that), everything runs here.
+  plan:
+    name: Where the long tests run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      elsewhere: ${{ steps.look.outputs.elsewhere }}
+    steps:
+      - id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          elsewhere=false
+          if [ -n "$BRANCH" ]; then
+            pr=$(gh api -X GET repos/passbundle/Passbundle/pulls -f state=open -f head="passbundle:$BRANCH" --jq '.[0].number // empty')
+            if [ -n "$pr" ] && gh api --paginate "repos/passbundle/Passbundle/pulls/$pr/files" --jq '.[].filename' |
+              grep -qvE '(\.md$|^site/)'; then
+              elsewhere=true
+              echo "The long tests run in passbundle/Passbundle#$pr."
+            fi
+          fi
+          echo "elsewhere=$elsewhere" >> "$GITHUB_OUTPUT"
+
   tier1:
+    needs: plan
     uses: passbundle/Passbundle/.github/workflows/tier1.yml@main
     with:
       server-ref: ${{ github.sha }}
+      skip-tests: ${{ needs.plan.outputs.elsewhere == 'true' }}
