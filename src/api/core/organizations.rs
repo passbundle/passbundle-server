@@ -2678,7 +2678,8 @@ async fn list_policies_token(org_id: OrganizationId, token: &str, conn: DbConn) 
     }
 
     // TODO: We receive the invite token as ?token=<>, validate it contains the org id
-    let policies = OrgPolicy::find_by_org(&org_id, &conn).await;
+    // Keykeeper: only those that hold, for the invited person's app to apply.
+    let policies = OrgPolicy::find_in_force_by_org(&org_id, &conn).await;
     let policies_json: Vec<Value> = policies.iter().map(OrgPolicy::to_json).collect();
 
     Ok(Json(json!({

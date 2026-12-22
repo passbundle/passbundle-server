@@ -17,8 +17,8 @@ use crate::{
         DbConn, DbPool,
         models::{
             Cipher, ContactColumn, ContactRead, Credentials, EMERGENCY_ACCESS_TIMEOUT_RANGE, EmergencyAccess,
-            EmergencyAccessId, EmergencyAccessStatus, EmergencyAccessType, Invitation, Membership, MembershipType,
-            OrgPolicy, SignedIn, TwoFactor, User, UserId,
+            EmergencyAccessId, EmergencyAccessStatus, EmergencyAccessType, Invitation, Membership, MembershipStatus,
+            MembershipType, MspStaff, OrgPolicy, SignedIn, TwoFactor, User, UserId,
         },
     },
     mail,
@@ -40,6 +40,28 @@ fn proved_session(signed_in: &SignInMethod) -> EmptyResult {
         )
     }
     Ok(())
+}
+
+/// Keykeeper: an MSP's staff name legacy contacts for View only. Takeover
+/// would hand someone an account that reaches every client it works in
+/// (DESIGN.md, "Legacy contacts"). Checked when a contact is named or
+/// changed, and again before a takeover, for staff who became staff after.
+async fn refuse_takeover_of_msp_staff(grantor: &UserId, atype: i32, conn: &DbConn) -> EmptyResult {
+    if atype == EmergencyAccessType::Takeover as i32 && MspStaff::is_staff_anywhere(grantor, conn).await {
+        err!(
+            "MSP staff can name legacy contacts for View only: Takeover would hand over an account that reaches your MSP's clients."
+        )
+    }
+    Ok(())
+}
+
+/// Keykeeper: whether someone other than this member is a confirmed owner of
+/// its organization.
+async fn has_another_owner(member: &Membership, conn: &DbConn) -> bool {
+    Membership::find_by_org_and_type(&member.org_uuid, MembershipType::Owner, conn)
+        .await
+        .iter()
+        .any(|m| m.user_uuid != member.user_uuid && m.status == MembershipStatus::Confirmed as i32)
 }
 
 pub fn routes() -> Vec<Route> {
@@ -161,6 +183,7 @@ pub(super) async fn post_emergency_access(
     let Some(new_type) = EmergencyAccessType::from_str(&data.r#type.into_string()) else {
         err!("Invalid emergency access type.")
     };
+    refuse_takeover_of_msp_staff(&headers.user.uuid, new_type as i32, &conn).await?;
 
     if !(EMERGENCY_ACCESS_TIMEOUT_RANGE).contains(&data.wait_time_days) {
         err!("Emergency access wait time is out-of-bounds!")
@@ -257,10 +280,22 @@ async fn send_invite(
     };
 
     let grantor_user = headers.user;
+    refuse_takeover_of_msp_staff(&grantor_user.uuid, new_type as i32, &conn).await?;
 
     // avoid setting yourself as emergency contact
     if email == grantor_user.email {
         err!("You can not set yourself as an emergency contact.")
+    }
+
+    // Keykeeper: where the server isn't taking new accounts for the address,
+    // a legacy contact's invitation reaches only someone who has an account
+    // already: it never opens sign-up (DESIGN.md, "Legacy contacts").
+    if !CONFIG.is_signup_allowed(&email)
+        && User::find_by_mail(&email, &conn).await.is_none_or(|user| user.password_hash.is_empty())
+    {
+        err!(
+            "Your legacy contact needs an account here first, and this server isn't taking new accounts. Name someone who has one."
+        )
     }
 
     let (grantee_user, new_user) = match User::find_by_mail(&email, &conn).await {
@@ -529,6 +564,7 @@ pub(super) async fn initiate_emergency_access(
             format!("Emergency access '{emer_id}' timeout range '{}' is invalid", emergency_access.wait_time_days)
         )
     }
+    refuse_takeover_of_msp_staff(&emergency_access.grantor_uuid, emergency_access.atype, &conn).await?;
 
     let Some(grantor_user) = User::find_by_uuid(&emergency_access.grantor_uuid, &conn).await else {
         err!("Grantor user not found.")
@@ -707,6 +743,7 @@ async fn takeover_emergency_access(
     if !is_valid_request(&emergency_access, &requesting_user.uuid, EmergencyAccessType::Takeover) {
         err!("Emergency access not valid.")
     }
+    refuse_takeover_of_msp_staff(&emergency_access.grantor_uuid, emergency_access.atype, &conn).await?;
 
     let Some(grantor_user) = User::find_by_uuid(&emergency_access.grantor_uuid, &conn).await else {
         err!("Grantor user not found.")
@@ -760,6 +797,7 @@ pub(super) async fn password_emergency_access(
     if !is_valid_request(&emergency_access, &requesting_user.uuid, EmergencyAccessType::Takeover) {
         err!("Emergency access not valid.")
     }
+    refuse_takeover_of_msp_staff(&emergency_access.grantor_uuid, emergency_access.atype, &conn).await?;
 
     let Some(mut grantor_user) = User::find_by_uuid(&emergency_access.grantor_uuid, &conn).await else {
         err!("Grantor user not found.")
@@ -783,6 +821,22 @@ pub(super) async fn password_emergency_access(
             err!("Invalid request!")
         };
 
+    // Keykeeper: every one of the grantor's legacy contacts goes back to
+    // confirmed first, this one included, so no approval outlives the
+    // takeover: another needs its wait again (DESIGN.md, "Legacy contacts").
+    for mut contact in EmergencyAccess::find_all_by_grantor_uuid(&grantor_user.uuid, &conn).await {
+        if contact.status <= EmergencyAccessStatus::Confirmed as i32 {
+            continue;
+        }
+        let read = ContactRead::of(&contact);
+        contact.status = EmergencyAccessStatus::Confirmed as i32;
+        contact.updated_at = Utc::now().naive_utc();
+        contact.recovery_initiated_at = None;
+        contact.last_notification_at = None;
+        let columns = [ContactColumn::Status, ContactColumn::AskedAt, ContactColumn::RemindedAt];
+        contact.save_from(&read, &columns, None, &conn).await?;
+    }
+
     // change grantor_user password
     grantor_user.set_password(&new_master_password_hash, Some(new_key), true, None, &conn).await?;
     grantor_user.save_from(&read, &conn).await?;
@@ -794,9 +848,18 @@ pub(super) async fn password_emergency_access(
     TwoFactor::delete_all_by_user(&grantor_user.uuid, &conn).await?;
 
     // Remove grantor from all organisations unless Owner
+    //
+    // Keykeeper: an owner's place goes too where someone else is a confirmed
+    // owner, so the legacy contact gets the grantor's own vault and the
+    // family stays with its other owner. The last owner's place passes, as
+    // upstream's. Each is recorded as leaving is, so a family's link or an
+    // install command the grantor kept only asks to join again.
     for member in Membership::find_any_state_by_user(&grantor_user.uuid, &conn).await {
-        if member.atype != MembershipType::Owner as i32 {
-            member.delete(&conn).await?;
+        if member.atype == MembershipType::Owner as i32 && !has_another_owner(&member, &conn).await {
+            continue;
+        }
+        if member.remove(Some(super::keykeeper_offboarding::LEAVING), &conn).await? {
+            super::keykeeper_offboarding::after_leaving(&member, &conn).await?;
         }
     }
     Ok(())
@@ -1097,5 +1160,239 @@ mod keykeeper_tests {
         .unwrap();
         let conn = pool.get().await.unwrap();
         assert!(User::find_by_uuid(&grantor.uuid, &conn).await.unwrap().check_valid_password("new"));
+    }
+
+    /// A legacy contact of `grantor` in `status`, of `atype`, who has an account.
+    async fn contact(
+        grantor: &User,
+        grantee: &User,
+        status: EmergencyAccessStatus,
+        atype: EmergencyAccessType,
+        conn: &DbConn,
+    ) -> EmergencyAccess {
+        let status = status as i32;
+        let mut access = EmergencyAccess::new(grantor.uuid.clone(), grantee.email.clone(), status, atype as i32, 7);
+        access.grantee_uuid = Some(grantee.uuid.clone());
+        access.key_encrypted = Some("2.wrapped-grantor-key".to_owned());
+        if status > EmergencyAccessStatus::Confirmed as i32 {
+            access.recovery_initiated_at = Some(Utc::now().naive_utc());
+            access.last_notification_at = access.recovery_initiated_at;
+        }
+        access.save(conn).await.unwrap();
+        access
+    }
+
+    /// `user` in `org` as `atype`, confirmed or only invited.
+    async fn member_of(
+        user: &User,
+        org: &crate::db::models::Organization,
+        atype: MembershipType,
+        status: MembershipStatus,
+        conn: &DbConn,
+    ) {
+        let mut member = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
+        member.atype = atype as i32;
+        member.status = status as i32;
+        member.save(conn).await.unwrap();
+    }
+
+    async fn organization(name: &str, conn: &DbConn) -> crate::db::models::Organization {
+        let org = crate::db::models::Organization::new(name.to_owned(), "billing@example.test", None, None);
+        org.save(conn).await.unwrap();
+        org
+    }
+
+    /// A takeover puts every one of the grantor's legacy contacts back to
+    /// confirmed, the one that took over included: the approval is used up,
+    /// so taking over again needs another request and its wait, even after
+    /// the grantor sets a new password. Another contact's open request goes
+    /// back too; contacts not asking stay as they were.
+    #[rocket::async_test]
+    async fn a_takeover_puts_every_legacy_contact_back_to_confirmed() {
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let grantor = account("family-owner@example.test", "hash", &conn).await;
+        let executor = account("executor@example.test", "executor-hash", &conn).await;
+        let sister = account("sister@example.test", "sister-hash", &conn).await;
+        let friend = account("friend@example.test", "friend-hash", &conn).await;
+        let approved =
+            contact(&grantor, &executor, EmergencyAccessStatus::RecoveryApproved, EmergencyAccessType::Takeover, &conn)
+                .await;
+        let asking =
+            contact(&grantor, &sister, EmergencyAccessStatus::RecoveryInitiated, EmergencyAccessType::View, &conn)
+                .await;
+        let quiet =
+            contact(&grantor, &friend, EmergencyAccessStatus::Confirmed, EmergencyAccessType::View, &conn).await;
+
+        password_emergency_access(
+            approved.uuid.clone(),
+            new_password(&grantor.email, 600_000),
+            headers(&executor.uuid, &conn).await,
+            SignInMethod::master_password(),
+            pool.get().await.unwrap(),
+        )
+        .await
+        .unwrap();
+
+        for id in [&approved.uuid, &asking.uuid, &quiet.uuid] {
+            let now = EmergencyAccess::find_by_uuid_and_grantor_uuid(id, &grantor.uuid, &conn).await.unwrap();
+            assert_eq!(now.status, EmergencyAccessStatus::Confirmed as i32, "{id}");
+            assert_eq!((now.recovery_initiated_at, now.last_notification_at), (None, None), "{id}");
+        }
+
+        // The grantor gets back in and sets a new password; the executor's
+        // second takeover, with no new request, is refused.
+        let mut recovered = User::find_by_uuid(&grantor.uuid, &conn).await.unwrap();
+        let read = Credentials::of(&recovered);
+        recovered.set_password("recovered-hash", Some("2.recovered-key".to_owned()), true, None, &conn).await.unwrap();
+        recovered.save_from(&read, &conn).await.unwrap();
+        let again = password_emergency_access(
+            approved.uuid.clone(),
+            new_password(&grantor.email, 600_000),
+            headers(&executor.uuid, &conn).await,
+            SignInMethod::master_password(),
+            pool.get().await.unwrap(),
+        )
+        .await;
+        assert_eq!(again.unwrap_err().message(), "Emergency access not valid.");
+        assert!(User::find_by_uuid(&grantor.uuid, &conn).await.unwrap().check_valid_password("recovered-hash"));
+    }
+
+    /// A takeover gives the legacy contact the grantor's own vault. In a
+    /// family with another confirmed owner, the grantor's place goes, so that
+    /// owner keeps the family; where the grantor was the last confirmed
+    /// owner, it passes, as upstream's. A member's place goes, as upstream's.
+    /// Each place that goes is recorded as leaving is, so a family's link the
+    /// grantor kept only asks to join again.
+    #[rocket::async_test]
+    async fn a_takeover_leaves_a_family_that_has_another_owner() {
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let grantor = account("one-parent@example.test", "hash", &conn).await;
+        let spouse = account("spouse@example.test", "spouse-hash", &conn).await;
+        let executor = account("brother@example.test", "brother-hash", &conn).await;
+
+        let shared = organization("Rivera family", &conn).await;
+        member_of(&grantor, &shared, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        member_of(&spouse, &shared, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        let alone = organization("Grantor's own family", &conn).await;
+        member_of(&grantor, &alone, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        // An owner only invited isn't one who keeps the family.
+        let invited_owner = organization("Okafor family", &conn).await;
+        member_of(&grantor, &invited_owner, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        member_of(&spouse, &invited_owner, MembershipType::Owner, MembershipStatus::Invited, &conn).await;
+        let member = organization("Book club", &conn).await;
+        member_of(&grantor, &member, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
+        member_of(&spouse, &member, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+
+        let access =
+            contact(&grantor, &executor, EmergencyAccessStatus::RecoveryApproved, EmergencyAccessType::Takeover, &conn)
+                .await;
+        password_emergency_access(
+            access.uuid.clone(),
+            new_password(&grantor.email, 600_000),
+            headers(&executor.uuid, &conn).await,
+            SignInMethod::master_password(),
+            pool.get().await.unwrap(),
+        )
+        .await
+        .unwrap();
+
+        for (org, kept) in [(&shared, false), (&alone, true), (&invited_owner, true), (&member, false)] {
+            let place = Membership::find_by_user_and_org(&grantor.uuid, &org.uuid, &conn).await;
+            assert_eq!(place.is_some(), kept, "{}", org.name);
+            assert_eq!(
+                crate::db::models::RemovedMember::exists(&org.uuid, &grantor.uuid, &conn).await,
+                !kept,
+                "{}",
+                org.name
+            );
+        }
+        // The spouse still owns the family.
+        assert!(Membership::find_confirmed_by_user_and_org(&spouse.uuid, &shared.uuid, &conn).await.is_some());
+    }
+
+    /// An MSP's staff name legacy contacts for View only: naming one for
+    /// Takeover, or changing one to it, is refused, and a Takeover contact
+    /// named before they became staff can't take over. View is as it was.
+    #[rocket::async_test]
+    async fn msp_staff_name_legacy_contacts_for_view_only() {
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let technician = account("technician@example.test", "hash", &conn).await;
+        let partner = account("partner@example.test", "partner-hash", &conn).await;
+        let colleague = account("colleague@example.test", "colleague-hash", &conn).await;
+        // Named for Takeover before they were staff, and approved.
+        let earlier = contact(
+            &technician,
+            &colleague,
+            EmergencyAccessStatus::RecoveryApproved,
+            EmergencyAccessType::Takeover,
+            &conn,
+        )
+        .await;
+        let msp = crate::db::models::Msp::new("Northwind IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+        MspStaff::new(msp.uuid.clone(), technician.uuid.clone(), crate::db::models::MspRole::Technician)
+            .insert(&conn)
+            .await
+            .unwrap();
+        const VIEW_ONLY: &str = "MSP staff can name legacy contacts for View only: Takeover would hand over an account that reaches your MSP's clients.";
+
+        let invite = |atype: EmergencyAccessType| {
+            Json(
+                serde_json::from_value::<EmergencyAccessInviteData>(json!({
+                    "email": partner.email,
+                    "type": atype as i32,
+                    "waitTimeDays": 7,
+                }))
+                .unwrap(),
+            )
+        };
+        let refused = send_invite(
+            invite(EmergencyAccessType::Takeover),
+            headers(&technician.uuid, &conn).await,
+            SignInMethod::master_password(),
+            pool.get().await.unwrap(),
+        )
+        .await;
+        assert_eq!(refused.unwrap_err().message(), VIEW_ONLY);
+        send_invite(
+            invite(EmergencyAccessType::View),
+            headers(&technician.uuid, &conn).await,
+            SignInMethod::master_password(),
+            pool.get().await.unwrap(),
+        )
+        .await
+        .unwrap();
+        let named = EmergencyAccess::find_all_by_grantor_uuid(&technician.uuid, &conn)
+            .await
+            .into_iter()
+            .find(|c| c.grantee_uuid.as_ref() == Some(&partner.uuid))
+            .unwrap();
+        assert_eq!(named.atype, EmergencyAccessType::View as i32);
+
+        let change =
+            Json(serde_json::from_value::<EmergencyAccessUpdateData>(json!({"type": 1, "waitTimeDays": 7})).unwrap());
+        let refused = post_emergency_access(
+            named.uuid.clone(),
+            change,
+            headers(&technician.uuid, &conn).await,
+            SignInMethod::master_password(),
+            pool.get().await.unwrap(),
+        )
+        .await;
+        assert_eq!(refused.unwrap_err().message(), VIEW_ONLY);
+
+        let refused = password_emergency_access(
+            earlier.uuid.clone(),
+            new_password(&technician.email, 600_000),
+            headers(&colleague.uuid, &conn).await,
+            SignInMethod::master_password(),
+            pool.get().await.unwrap(),
+        )
+        .await;
+        assert_eq!(refused.unwrap_err().message(), VIEW_ONLY);
+        assert!(User::find_by_uuid(&technician.uuid, &conn).await.unwrap().check_valid_password("hash"));
     }
 }

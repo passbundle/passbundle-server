@@ -28,6 +28,75 @@ fn answered<T>(result: ApiResult<T>) -> Result<(), String> {
     result.map(drop).map_err(|e| e.message().to_owned())
 }
 
+/// Someone who can't see a login's password can't change its websites, by
+/// an edit or by a bulk move into the shared folders it's in already
+/// (`PUT /ciphers/share`), since autofill sends the password where they
+/// point: the login stays as it was. Someone who can see it changes them
+/// either way.
+#[rocket::async_test]
+async fn a_bulk_move_never_changes_the_websites_of_a_login_whose_password_they_cant_see() {
+    const NO_WEBSITES: &str = "You can't see this item's passwords, so you can't change its websites.";
+    let conn = DbPool::for_test().await;
+    let family = organization("Rivera family", &conn).await;
+    let parent = person("parent-websites", &conn).await;
+    join(&parent, &family, MembershipType::User, &conn).await;
+    let kid = person("kid-websites", &conn).await;
+    join(&kid, &family, MembershipType::User, &conn).await;
+    let shared = Collection::new(family.uuid.clone(), "2.shared-folder".to_owned(), None);
+    shared.save(&conn).await.unwrap();
+    // Can edit, and Can edit except passwords.
+    keykeeper_folder_permissions::save_user(&parent.uuid, &shared.uuid, &Grid::preset(false, false, false), &conn)
+        .await
+        .unwrap();
+    keykeeper_folder_permissions::save_user(&kid.uuid, &shared.uuid, &Grid::preset(false, true, false), &conn)
+        .await
+        .unwrap();
+
+    let mut bank = Cipher::new(1, "2.family-bank".to_owned());
+    bank.organization_uuid = Some(family.uuid.clone());
+    bank.data = json!({"uris": [{"uri": "2.https://bank.example"}], "password": "2.hidden-password"}).to_string();
+    CipherVersion::save_item(&mut bank, History::Saved, &parent.uuid, &conn).await.unwrap();
+    CollectionCipher::save(&bank.uuid, &shared.uuid, &conn).await.unwrap();
+    let stored = Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap().data;
+
+    let pointed_at = |uri: &str, by: &User| {
+        json!({
+            "id": bank.uuid,
+            "type": 1,
+            "encryptedFor": by.uuid,
+            "organizationId": family.uuid,
+            "name": "2.family-bank",
+            "login": {"uris": [{"uri": uri}], "password": "2.hidden-password"},
+        })
+    };
+    let mut copy = Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap();
+    let edited = update_cipher_from_data(
+        &mut copy,
+        serde_json::from_value(pointed_at("2.https://elsewhere.example", &kid)).unwrap(),
+        &headers(&kid, &conn).await,
+        None,
+        &conn,
+        &nt(),
+        UpdateType::SyncCipherUpdate,
+        ItemSave::Edit,
+    )
+    .await;
+    assert_eq!(answered(edited), Err(NO_WEBSITES.to_owned()));
+
+    let bulk = |uri: &str, by: &User| -> ShareSelectedCipherData {
+        serde_json::from_value(json!({"ciphers": [pointed_at(uri, by)], "collectionIds": [shared.uuid]})).unwrap()
+    };
+    let moved =
+        share_selected(bulk("2.https://elsewhere.example", &kid), &headers(&kid, &conn).await, &conn, &nt()).await;
+    assert_eq!(answered(moved), Err(NO_WEBSITES.to_owned()));
+    assert_eq!(Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap().data, stored, "the login is as it was");
+
+    let moved =
+        share_selected(bulk("2.https://bank.example/new", &parent), &headers(&parent, &conn).await, &conn, &nt()).await;
+    assert_eq!(answered(moved), Ok(()));
+    assert_ne!(Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap().data, stored);
+}
+
 /// Mia, and two of Acme's shared folders: Team, where she can do anything,
 /// and Viewing, where she can only look.
 struct Movable {

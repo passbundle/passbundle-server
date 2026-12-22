@@ -124,6 +124,12 @@ pub struct RegisterData {
 
     master_password_hint: Option<String>,
 
+    /// Keykeeper: a family's invite link, with which the account is made only
+    /// with its place in that family, and on a server that isn't taking new
+    /// accounts too (keykeeper_family_link::sign_up).
+    #[serde(default)]
+    keykeeper_family_link: Option<SignUpLink>,
+
     organization_user_id: Option<MembershipId>,
 
     email_verification_token: Option<String>,
@@ -315,12 +321,49 @@ async fn is_email_2fa_required(member_id: Option<MembershipId>, conn: &DbConn) -
     false
 }
 
+/// Keykeeper: a family's invite link at sign-up (keykeeper_family_link), for
+/// the first step's form too (identity.rs).
+pub use super::keykeeper_family_link::{SignUpLink, sign_up_family};
+
+/// Keykeeper: what signing up with an invitation its sender canceled answers.
+const INVITATION_CANCELED: &str = "This invitation was canceled. Ask whoever sent it for a new one.";
+
+/// Keykeeper: an organization's invitation, at sign-up, only while it's still
+/// there: the invited membership the token names, in its organization, for
+/// its account. One the organization canceled or revoked makes no account.
+/// The operator's invitation from the admin page has no membership: the
+/// account it keeps the address for is its row, and deleting that cancels it.
+async fn live_invitation(claims: &crate::auth::InviteJwtClaims, conn: &DbConn) -> EmptyResult {
+    if *claims.member_id == crate::api::admin::FAKE_ADMIN_UUID {
+        return Ok(());
+    }
+    match Membership::find_by_uuid_and_org(&claims.member_id, &claims.org_id, conn).await {
+        Some(member)
+            if member.user_uuid == claims.sub
+                && member.status == crate::db::models::MembershipStatus::Invited as i32 => {}
+        _ => err!(INVITATION_CANCELED),
+    }
+    Ok(())
+}
+
+/// Keykeeper: a legacy contact's invitation, at sign-up, only while it's
+/// still there, waiting for this address. One the sender canceled makes no
+/// account. And only where the server takes new accounts for the address
+/// (`register`): where it doesn't, a legacy contact's invitation reaches
+/// only someone with an account already (DESIGN.md, "Legacy contacts").
+async fn live_contact_invitation(id: &EmergencyAccessId, email: &str, conn: &DbConn) -> EmptyResult {
+    let invited = crate::db::models::EmergencyAccessStatus::Invited as i32;
+    if EmergencyAccess::find_by_uuid_and_grantee_email(id, email, conn).await.is_none_or(|c| c.status != invited) {
+        err!(INVITATION_CANCELED)
+    }
+    Ok(())
+}
+
 pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     let data: RegisterData = data.into_inner();
     let email = data.email.to_lowercase();
 
     let mut name = None;
-    let mut pending_emergency_access = None;
 
     if data.unprocessable() {
         err_code!("Unexpected RegisterData format", Status::UnprocessableEntity.code);
@@ -366,8 +409,9 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             if &claims.emer_id != accept_emergency_access_id {
                 err!("Claim emer_id does not match accept_emergency_access_id")
             }
+            // Keykeeper: and never one its sender canceled.
+            live_contact_invitation(accept_emergency_access_id, &email, &conn).await?;
 
-            pending_emergency_access = Some((accept_emergency_access_id, claims));
             true
         }
         // Org invite
@@ -381,6 +425,8 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             if &claims.member_id != organization_user_id {
                 err!("Claim org_user_id does not match organization_user_id")
             }
+            // Keykeeper: and never one its organization canceled.
+            live_invitation(&claims, &conn).await?;
 
             true
         }
@@ -402,6 +448,12 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     // can retry without losing their invitation below.
     let password_hint = clean_password_hint(data.master_password_hint.as_ref());
     enforce_password_hint_setting(password_hint.as_ref())?;
+
+    // Keykeeper: a family's invite link, checked before anything is written.
+    let family = match &data.keykeeper_family_link {
+        Some(link) => Some(sign_up_family(link, &conn).await?),
+        None => None,
+    };
 
     let mut user = match SsoUser::find_by_mail(&email, &conn).await {
         Some((user, sso_user)) => {
@@ -426,10 +478,11 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             } else if Invitation::take(&email, &conn).await {
                 accept_invitations_for_them(&user.uuid, &conn).await?;
                 user
-            } else if CONFIG.is_signup_allowed(&email)
-                || (CONFIG.emergency_access_allowed()
-                    && EmergencyAccess::find_invited_by_grantee_email(&email, &conn).await.is_some())
-            {
+            } else if CONFIG.is_signup_allowed(&email) || family.is_some() {
+                // Keykeeper: where the server is closed to the address, a
+                // legacy contact's invitation doesn't open sign-up: there it
+                // reaches only existing accounts. A family's link does, for
+                // its family only.
                 user
             } else {
                 err!("Registration not allowed or user already exists")
@@ -439,10 +492,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             // Order is important here; the invitation check must come first
             // because the vaultwarden admin can invite anyone, regardless
             // of other signup restrictions.
-            if Invitation::take(&email, &conn).await
-                || CONFIG.is_signup_allowed(&email)
-                || pending_emergency_access.is_some()
-            {
+            if Invitation::take(&email, &conn).await || CONFIG.is_signup_allowed(&email) || family.is_some() {
                 User::new(&email, None)
             } else {
                 err!("Registration not allowed or user already exists")
@@ -492,7 +542,15 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         }
     }
 
-    user.save_from(&read, &conn).await?;
+    // Keykeeper: with a family's invite link, the account and its place in
+    // the family are saved together, or neither is.
+    match family {
+        Some(family) => {
+            user.updated_at = Utc::now().naive_utc();
+            super::keykeeper_family_link::sign_up(&user, &read, family, &conn).await?;
+        }
+        None => user.save_from(&read, &conn).await?,
+    }
 
     // Keykeeper: a personal account's recovery code, which its sign-up
     // carries (keykeeper_recovery::signed_up).
@@ -2664,6 +2722,123 @@ mod tests {
             "keykeeperKemPublicKey": stand_in::public_key(name),
             "keykeeperKemPrivateKey": stand_in::private_form(name),
         })
+    }
+
+    /// A sign-up of `email` in the current format, with `more` (an invitation's token) over it.
+    fn invited_sign_up(email: &str, more: &Value) -> Json<RegisterData> {
+        let mut data = json!({
+            "email": email,
+            "masterPasswordAuthentication": {
+                "kdf": pbkdf2(600_000),
+                "salt": email,
+                "masterPasswordAuthenticationHash": "hash"
+            },
+            "masterPasswordUnlock": {"kdf": pbkdf2(600_000), "salt": email, "masterKeyWrappedUserKey": "2.key"}
+        });
+        data.as_object_mut().unwrap().extend(kem_pair(email).as_object().unwrap().clone());
+        data.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        Json(serde_json::from_value(data).unwrap())
+    }
+
+    /// Whether the address has an account someone signed up for, not only the
+    /// place an invitation keeps for it.
+    async fn signed_up(email: &str, conn: &DbConn) -> bool {
+        User::find_by_mail(email, conn).await.is_some_and(|user| !user.password_hash.is_empty())
+    }
+
+    /// An invitation, an organization's or a legacy contact's, makes an
+    /// account only while it's still there: one its sender canceled makes
+    /// none, and its token is turned down with one plain sentence. One that's
+    /// still there makes the account as before.
+    #[rocket::async_test]
+    async fn a_canceled_invitation_makes_no_account() {
+        crate::auth::signing_key_for_tests();
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+
+        let org = Organization::new("Rivera family".to_owned(), "ana@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        for (email, canceled) in [("canceled-org@example.test", true), ("invited-org@example.test", false)] {
+            let mut invited = User::new(email, None);
+            invited.save(&conn).await.unwrap();
+            let mut member = Membership::new(invited.uuid.clone(), org.uuid.clone(), None);
+            member.status = crate::db::models::MembershipStatus::Invited as i32;
+            member.save(&conn).await.unwrap();
+            let claims = crate::auth::generate_invite_claims(
+                invited.uuid.clone(),
+                invited.email.clone(),
+                org.uuid.clone(),
+                member.uuid.clone(),
+                Some("ana@example.test".to_owned()),
+                120,
+            )
+            .unwrap();
+            let token = json!({ "organizationUserId": member.uuid, "token": crate::auth::encode_jwt(&claims) });
+            if canceled {
+                member.delete(&conn).await.unwrap();
+            }
+            let answer = register(invited_sign_up(email, &token), pool.get().await.unwrap()).await;
+            if canceled {
+                assert_eq!(refusal(answer), INVITATION_CANCELED);
+            } else {
+                answer.unwrap();
+            }
+            assert_eq!(signed_up(email, &conn).await, !canceled, "{email}");
+        }
+
+        // The operator's invitation from the admin page, which has no
+        // membership, as it's sent where the server sends email.
+        let mut invited = User::new("operator-invited@example.test", None);
+        invited.save(&conn).await.unwrap();
+        let fake = crate::api::admin::FAKE_ADMIN_UUID.to_owned();
+        let claims = crate::auth::generate_invite_claims(
+            invited.uuid.clone(),
+            invited.email.clone(),
+            fake.clone().into(),
+            fake.clone().into(),
+            None,
+            120,
+        )
+        .unwrap();
+        let token = json!({ "organizationUserId": fake, "token": crate::auth::encode_jwt(&claims) });
+        register(invited_sign_up("operator-invited@example.test", &token), pool.get().await.unwrap()).await.unwrap();
+        assert!(signed_up("operator-invited@example.test", &conn).await);
+
+        let grantor = account("grantor-canceled@example.test", "hash", &conn).await;
+        for (email, canceled) in [("canceled-contact@example.test", true), ("invited-contact@example.test", false)] {
+            let mut invited = User::new(email, None);
+            invited.save(&conn).await.unwrap();
+            let mut contact = EmergencyAccess::new(
+                grantor.uuid.clone(),
+                email.to_owned(),
+                crate::db::models::EmergencyAccessStatus::Invited as i32,
+                crate::db::models::EmergencyAccessType::View as i32,
+                7,
+            );
+            contact.save(&conn).await.unwrap();
+            let claims = crate::auth::generate_emergency_access_invite_claims(
+                invited.uuid.clone(),
+                email.to_owned(),
+                contact.uuid.clone(),
+                grantor.name.clone(),
+                grantor.email.clone(),
+            )
+            .unwrap();
+            let token = json!({
+                "acceptEmergencyAccessId": contact.uuid,
+                "acceptEmergencyAccessInviteToken": crate::auth::encode_jwt(&claims),
+            });
+            if canceled {
+                contact.delete(&conn).await.unwrap();
+            }
+            let answer = register(invited_sign_up(email, &token), pool.get().await.unwrap()).await;
+            if canceled {
+                assert_eq!(refusal(answer), INVITATION_CANCELED);
+            } else {
+                answer.unwrap();
+            }
+            assert_eq!(signed_up(email, &conn).await, !canceled, "{email}");
+        }
     }
 
     fn registration_with(iterations: i32, current_format: bool, kem: &Value) -> RegisterData {
