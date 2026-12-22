@@ -41,11 +41,6 @@ pub struct ProviderAnswer {
     pub billed: Billed,
     /// The provider's id for what's paid, which means nothing outside it.
     pub subscription: Option<String>,
-    /// Keykeeper: whether something the provider holds can still charge the
-    /// customer (a subscription that isn't over, past due or unpaid
-    /// included), whatever the plan gives now: someone it can still charge
-    /// is sent to manage what they have, never to a second subscription.
-    pub collectible: bool,
     /// Keykeeper: the provider says a renewal's payment failed. Only this
     /// starts a renewal's grace: a renewal past its date that nobody said
     /// failed keeps the plan as it was until a look says what happened.
@@ -56,12 +51,13 @@ pub struct ProviderAnswer {
     pub ended: Option<PaidAndEnded>,
 }
 
-/// A plan paid for and over (`ProviderAnswer::ended`): which, and the moment
-/// it stopped being in effect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A plan paid for and over (`ProviderAnswer::ended`): which, the moment it
+/// stopped being in effect, and the provider's id for what was paid.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaidAndEnded {
     pub plan: PlanName,
     pub at: NaiveDateTime,
+    pub subscription: Option<String>,
 }
 
 impl ProviderAnswer {
@@ -88,17 +84,9 @@ impl ProviderAnswer {
             renews,
             billed,
             subscription,
-            collectible: standing != Standing::None,
             failed: false,
             ended: None,
         })
-    }
-
-    /// Whether the provider can still charge the customer.
-    #[must_use]
-    pub const fn collectible(mut self, collectible: bool) -> Self {
-        self.collectible = collectible;
-        self
     }
 
     /// The provider says the renewal's payment failed.
@@ -110,7 +98,7 @@ impl ProviderAnswer {
 
     /// A plan paid for that has ended since, with nothing paid now.
     #[must_use]
-    pub const fn ended(mut self, ended: Option<PaidAndEnded>) -> Self {
+    pub fn ended(mut self, ended: Option<PaidAndEnded>) -> Self {
         self.ended = ended;
         self
     }
@@ -394,6 +382,32 @@ impl FirstPage {
         .await
     }
 
+    /// The key asked with for `whose` first page for `plan`, if one younger
+    /// than `fresh` is still written down: a first answer lost after its
+    /// customer was made, picked up with the same key.
+    pub async fn fresh(
+        provider: &str,
+        whose: &PlanOwner,
+        plan: &str,
+        now: NaiveDateTime,
+        fresh: chrono::TimeDelta,
+        conn: &DbConn,
+    ) -> ApiResult<Option<String>> {
+        let key = owner_key(whose);
+        conn.run(move |conn| {
+            billing_first_pages::table
+                .filter(billing_first_pages::provider.eq(provider))
+                .filter(billing_first_pages::whose.eq(key))
+                .filter(billing_first_pages::plan.eq(plan))
+                .filter(billing_first_pages::created_at.gt(now - fresh))
+                .select(billing_first_pages::attempt)
+                .first::<String>(conn)
+                .optional()
+                .map_res("Error reading a first page's key")
+        })
+        .await
+    }
+
     /// The first page for `whose` is written down with its customer: its key
     /// is done with.
     pub async fn done(provider: &str, whose: &PlanOwner, conn: &DbConn) -> ApiResult<()> {
@@ -454,6 +468,63 @@ impl BillingDeletion {
                 .get_result::<i64>(conn)
                 .map(|n| n > 0)
                 .map_res("Error reading a deletion")
+        })
+        .await
+    }
+
+    /// Keykeeper: begins `whose` deletion for the provider, all of it or none,
+    /// before anything of it is removed: notes the deletion (so no page opens
+    /// for it), and, for a customer the provider has, the note with no tie to
+    /// them that whatever is paid for that customer from now on is canceled,
+    /// keeping the page that's open (its id, address and date), so it's closed
+    /// and anything paid on it is canceled whatever happens next. Answers that
+    /// note, or None for someone the provider has no customer for.
+    pub async fn begin(
+        provider: &str,
+        whose: &PlanOwner,
+        at: NaiveDateTime,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Checkout>> {
+        let key = owner_key(whose);
+        conn.run(move |conn| {
+            conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                diesel::delete(billing_deletions::table.filter(billing_deletions::whose.eq(&key))).execute(conn)?;
+                diesel::insert_into(billing_deletions::table)
+                    .values((billing_deletions::whose.eq(&key), billing_deletions::started_at.eq(at)))
+                    .execute(conn)?;
+                let Some(customer) = customer_of(conn, provider, whose)? else {
+                    return Ok(None);
+                };
+                let open = billing_checkouts::table
+                    .filter(billing_checkouts::provider.eq(provider))
+                    .filter(billing_checkouts::customer.eq(&customer))
+                    .first::<Checkout>(conn)
+                    .optional()?;
+                if let Some(open) = open.as_ref().filter(|open| open.payer_gone_at.is_some()) {
+                    return Ok(Some(open.clone()));
+                }
+                let gone = Checkout {
+                    provider: provider.to_owned(),
+                    customer: customer.clone(),
+                    plan: open.as_ref().map_or_else(String::new, |open| open.plan.clone()),
+                    attempt: open.as_ref().map_or_else(crate::util::get_uuid, |open| open.attempt.clone()),
+                    session: open.as_ref().and_then(|open| open.session.clone()),
+                    url: open.as_ref().and_then(|open| open.url.clone()),
+                    created_at: open.as_ref().map_or(at, |open| open.created_at),
+                    expires_at: open.as_ref().map_or(at, |open| open.expires_at),
+                    payer_gone_at: Some(at),
+                    looked_at: Some(at),
+                };
+                diesel::delete(
+                    billing_checkouts::table
+                        .filter(billing_checkouts::provider.eq(provider))
+                        .filter(billing_checkouts::customer.eq(&customer)),
+                )
+                .execute(conn)?;
+                diesel::insert_into(billing_checkouts::table).values(&gone).execute(conn)?;
+                Ok(Some(gone))
+            })
+            .map_res("Error noting a deletion for the payment provider")
         })
         .await
     }
@@ -563,6 +634,64 @@ impl BillingCustomer {
         })
         .await
     }
+
+    /// Keykeeper: a first page to pay, written down whole: that `customer`
+    /// pays for `whose` plan, the page (`page`, for that customer), and that
+    /// the owner's first key is done with, in one transaction, so a stop
+    /// between them never leaves a customer whose page is forgotten. False,
+    /// with nothing written, when the customer or the plan is taken already.
+    pub async fn record_with_page(
+        whose: &PlanOwner,
+        created_at: NaiveDateTime,
+        page: Checkout,
+        conn: &DbConn,
+    ) -> ApiResult<bool> {
+        let (user_uuid, org_uuid, msp_uuid) = owner_columns(whose);
+        let key = owner_key(whose);
+        conn.run(move |conn| {
+            conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                let inserted = conn.transaction(|conn| {
+                    diesel::insert_into(billing_customers::table)
+                        .values((
+                            billing_customers::provider.eq(&page.provider),
+                            billing_customers::customer.eq(&page.customer),
+                            billing_customers::user_uuid.eq(&user_uuid),
+                            billing_customers::org_uuid.eq(&org_uuid),
+                            billing_customers::msp_uuid.eq(&msp_uuid),
+                            billing_customers::created_at.eq(created_at),
+                        ))
+                        .execute(conn)
+                });
+                match inserted {
+                    Ok(_) => {}
+                    Err(diesel::result::Error::DatabaseError(
+                        diesel::result::DatabaseErrorKind::UniqueViolation,
+                        _,
+                    )) => {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                }
+                diesel::delete(
+                    billing_checkouts::table
+                        .filter(billing_checkouts::provider.eq(&page.provider))
+                        .filter(billing_checkouts::customer.eq(&page.customer))
+                        .filter(billing_checkouts::payer_gone_at.is_null()),
+                )
+                .execute(conn)?;
+                diesel::insert_into(billing_checkouts::table).values(&page).execute(conn)?;
+                diesel::delete(
+                    billing_first_pages::table
+                        .filter(billing_first_pages::provider.eq(&page.provider))
+                        .filter(billing_first_pages::whose.eq(&key)),
+                )
+                .execute(conn)?;
+                Ok(true)
+            })
+            .map_res("Error writing down a first page to pay")
+        })
+        .await
+    }
 }
 
 /// Writes a provider's answer about `customer` to `whose` plan, as asked at
@@ -596,7 +725,7 @@ fn write_answer(
     writing_plan(conn, whose, |conn| {
         let old = find_row(conn, whose)?;
         let paid = answer.filter(|answer| answer.standing != Standing::None);
-        let ended_paid = answer.filter(|_| paid.is_none()).and_then(|answer| answer.ended);
+        let ended_paid = answer.filter(|_| paid.is_none()).and_then(|answer| answer.ended.clone());
         let provider_set = |row: &Plan| row.set_by == SetBy::Provider.as_str();
         // Keykeeper: a renewal past its date that wasn't renewed and wasn't
         // said to have failed: an answer from before the renewal ran, or one
@@ -611,7 +740,7 @@ fn write_answer(
         // A plan paid for and ended, for a row it may be written over: a trial
         // the server gave, or none. A plan the operator set stands.
         let ended_over_server_row =
-            ended_paid.filter(|_| old.as_ref().is_none_or(|row| row.set_by == SetBy::Server.as_str()));
+            ended_paid.clone().filter(|_| old.as_ref().is_none_or(|row| row.set_by == SetBy::Server.as_str()));
         let (plan, standing, until, renews, billed, subscription) = match (paid, &old, ended_over_server_row) {
             (Some(answer), _, _) => (
                 answer.plan.as_str().to_owned(),
@@ -629,24 +758,33 @@ fn write_answer(
             // stops"). A plan paid for and ended since that the server never
             // heard of ends when it did, if that's later.
             (None, Some(row), _) if provider_set(row) => {
-                let ended = row.last_in_effect(at, CONFIG.plan_grace_days());
-                let ended = match (ended, ended_paid) {
-                    (Some(ended), Some(paid)) => Some(ended.max(paid.at.min(at))),
-                    (None, Some(paid)) => Some(paid.at.min(at)),
-                    (ended, None) => ended,
+                // What the plan's own row establishes: its paid end, with
+                // grace only for a renewal the provider said failed.
+                let established = row.last_in_effect(at, CONFIG.plan_grace_days());
+                // The provider's paid end for what it says is over: for the
+                // subscription the row is, that end itself, however late it's
+                // read (a refund on day three read on day ten ended on day
+                // three; a year whose cancellation was missed ended with the
+                // year); for another one, the later of it and the row's own.
+                let ended = match &ended_paid {
+                    Some(paid) if paid.subscription.is_some() && paid.subscription == row.provider_subscription => {
+                        Some(paid.at.min(at))
+                    }
+                    Some(paid) => Some(established.map_or(paid.at.min(at), |end| end.max(paid.at.min(at)))),
+                    None => established,
                 };
-                // A renewal past its date that the provider gave up on: its
-                // payment never came, which the clock's email at the end
-                // says (keykeeper_plan_clock, `ENDED_UNPAID`).
+                // A renewal past its date that the provider said failed, then
+                // gave up on: its payment never came, which the clock's email
+                // at the end says (keykeeper_plan_clock, `ENDED_UNPAID`). Never
+                // on the renewal's date alone.
                 let renewal_failed = ended_paid.is_none()
-                    && row.renews
                     && row.standing() == Standing::Until
-                    && row.until.is_some_and(|until| until < at);
+                    && row.until.is_some_and(|until| until < at && row.renewal_failed(until));
                 if let Some(ended) = ended.filter(|_| renewal_failed) {
                     note_ended_unpaid(conn, &row.uuid, ended, at)?;
                 }
                 (
-                    ended_paid.map_or_else(
+                    ended_paid.as_ref().map_or_else(
                         || answer.map_or_else(|| row.plan.clone(), |answer| answer.plan.as_str().to_owned()),
                         |paid| paid.plan.as_str().to_owned(),
                     ),
@@ -958,7 +1096,7 @@ mod tests {
         // A renewal that failed, its grace used up, said a month late: the
         // end of its grace.
         let ana = person(&conn).await;
-        assert!(write(&ana, Some(&paid(PlanName::Premium, noon(), true)), noon() + days(1), &conn).await);
+        assert!(write(&ana, Some(&paid(PlanName::Premium, noon(), true).failed(true)), noon() + days(1), &conn).await);
         write(&ana, None, noon() + days(30), &conn).await;
         let row = Plan::find(&ana, &conn).await.unwrap().unwrap();
         assert_eq!(row.until, Some(noon() + days(terms.grace_days)));
@@ -999,6 +1137,7 @@ mod tests {
             over(plan).ended(Some(PaidAndEnded {
                 plan,
                 at,
+                subscription: Some("sub_refunded".to_owned()),
             }))
         };
 
@@ -1062,6 +1201,121 @@ mod tests {
         assert!(!write(&unpaid, Some(&over(PlanName::Families)), noon() + days(1), &conn).await);
         let row = Plan::find(&unpaid, &conn).await.unwrap().unwrap();
         assert_eq!((row.set_by.as_str(), row.free_until), ("server", Some(started + days(30))));
+    }
+
+    /// Beginning a deletion is all the server's own bookkeeping, in one
+    /// transaction, before anything is removed: the deletion noted, and the
+    /// note that what the customer pays for is canceled, keeping the open
+    /// page's id, address and date, so it's closed whatever happens next.
+    #[rocket::async_test]
+    async fn a_deletion_begins_with_every_note_it_needs_at_once() {
+        let conn = DbPool::for_test().await;
+        let family = organization(&conn).await;
+        // Nobody the provider knows: the deletion is noted, and that's all.
+        assert_eq!(BillingDeletion::begin("standin", &family, noon(), &conn).await.unwrap(), None);
+        assert!(BillingDeletion::marked(&family, &conn).await.unwrap());
+
+        let paying = organization(&conn).await;
+        assert!(BillingCustomer::record("standin", "cus_9", &paying, noon(), &conn).await.unwrap());
+        let open = Checkout {
+            provider: "standin".to_owned(),
+            customer: "cus_9".to_owned(),
+            plan: "families".to_owned(),
+            attempt: "try_1".to_owned(),
+            session: Some("cs_1".to_owned()),
+            url: Some("https://pay.example.test/cs_1".to_owned()),
+            created_at: noon(),
+            expires_at: noon() + TimeDelta::days(1),
+            payer_gone_at: None,
+            looked_at: None,
+        };
+        Checkout::write(open.clone(), &conn).await.unwrap();
+        let later = noon() + TimeDelta::hours(1);
+        let gone = BillingDeletion::begin("standin", &paying, later, &conn).await.unwrap().unwrap();
+        assert_eq!(
+            (gone.session.as_deref(), gone.url.as_deref(), gone.attempt.as_str(), gone.expires_at, gone.payer_gone_at),
+            (Some("cs_1"), open.url.as_deref(), "try_1", open.expires_at, Some(later))
+        );
+        assert_eq!(Checkout::of("standin", "cus_9", &conn).await.unwrap(), Some(gone.clone()));
+        assert!(BillingDeletion::marked(&paying, &conn).await.unwrap());
+        // Begun again (a deletion tried again): the same note, kept.
+        assert_eq!(
+            BillingDeletion::begin("standin", &paying, later + TimeDelta::hours(1), &conn).await.unwrap(),
+            Some(gone)
+        );
+    }
+
+    /// A delayed word that a plan is over never moves its end: the provider's
+    /// paid end for that subscription is the end, however late it's read. A
+    /// refund on day three read on day ten ends on day three; a year whose
+    /// cancellation was missed, read on day 390, ends on day 365. Grace and
+    /// the end's email only follow a renewal the provider said failed.
+    #[rocket::async_test]
+    async fn a_late_word_that_a_plan_is_over_never_moves_its_end() {
+        use crate::db::keykeeper_schema::plan_notices;
+        let conn = DbPool::for_test().await;
+        let terms = crate::db::models::Terms::from_config();
+        let day = |n: i64| noon() + TimeDelta::days(n);
+        let over_at = |at: NaiveDateTime| {
+            over(PlanName::Families).ended(Some(PaidAndEnded {
+                plan: PlanName::Families,
+                at,
+                subscription: Some("sub_1".to_owned()),
+            }))
+        };
+        let ended_unpaid = async |whose: &PlanOwner| {
+            let plan = Plan::find(whose, &conn).await.unwrap().unwrap().uuid;
+            conn.run(move |conn| {
+                plan_notices::table
+                    .filter(plan_notices::plan_uuid.eq(plan))
+                    .filter(plan_notices::notice.eq("ended_unpaid"))
+                    .count()
+                    .get_result::<i64>(conn)
+            })
+            .await
+            .unwrap()
+        };
+        let end_of = async |whose: &PlanOwner, at: NaiveDateTime| {
+            let row = Plan::find(whose, &conn).await.unwrap().unwrap();
+            let state = row.state_at(at, terms.grace_days);
+            (row.until, crate::db::models::keykeeper_plans::owners_only_from(&row, state, &terms))
+        };
+
+        // Refunded on day three, read on day ten, and again on day twelve.
+        let refunded = organization(&conn).await;
+        write(&refunded, Some(&paid(PlanName::Families, day(365), true)), day(0), &conn).await;
+        for at in [day(10), day(12)] {
+            write(&refunded, Some(&over_at(day(3))), at, &conn).await;
+            assert_eq!(end_of(&refunded, at).await, (Some(day(3)), Some(day(33))), "{at}");
+        }
+        assert_eq!(ended_unpaid(&refunded).await, 0);
+
+        // Canceled to end with the year, the cancellation never seen, read on
+        // day 390.
+        let missed = organization(&conn).await;
+        write(&missed, Some(&paid(PlanName::Families, day(365), true)), day(0), &conn).await;
+        for at in [day(390), day(391)] {
+            write(&missed, Some(&over_at(day(365))), at, &conn).await;
+            assert_eq!(end_of(&missed, at).await, (Some(day(365)), Some(day(395))), "{at}");
+        }
+        assert_eq!(ended_unpaid(&missed).await, 0);
+
+        // Over, with no paid end said, and no failure ever said: the paid end,
+        // no grace, no email.
+        let unsaid = organization(&conn).await;
+        write(&unsaid, Some(&paid(PlanName::Families, day(365), true)), day(0), &conn).await;
+        write(&unsaid, Some(&over(PlanName::Families)), day(390), &conn).await;
+        assert_eq!(end_of(&unsaid, day(390)).await.0, Some(day(365)));
+        assert_eq!(ended_unpaid(&unsaid).await, 0);
+
+        // The provider said the renewal failed, then gave up: grace, and the
+        // end's email.
+        let failed = organization(&conn).await;
+        write(&failed, Some(&paid(PlanName::Families, day(365), true)), day(0), &conn).await;
+        write(&failed, Some(&paid(PlanName::Families, day(365), true).failed(true)), day(366), &conn).await;
+        write(&failed, Some(&over(PlanName::Families)), day(390), &conn).await;
+        assert_eq!(end_of(&failed, day(390)).await.0, Some(day(365 + terms.grace_days)));
+        assert_eq!(ended_unpaid(&failed).await, 1);
     }
 
     /// An answer read just before a renewal and taken in just after looks

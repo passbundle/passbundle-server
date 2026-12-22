@@ -47,9 +47,11 @@ pub enum Within {
     /// Saved: there was room.
     Saved,
     /// Nothing written: the family is full. `has` is how many people it has
-    /// now, for the sentence.
+    /// now, for the sentence; `pending`, that its limit is a family's only
+    /// because a payment for Families is under way.
     Full {
         has: i64,
+        pending: bool,
     },
     /// Nothing written: the organization's plan has ended (`Limit::plan`).
     Ended,
@@ -89,15 +91,21 @@ impl From<i64> for Limit {
 }
 
 /// What the count is held to, read under the lock.
-fn read_limit(limit: Limit, org: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<Result<Option<i64>, Within>> {
+/// The limit, and whether it's a family's only because a payment for
+/// Families is under way.
+fn read_limit(
+    limit: Limit,
+    org: &OrganizationId,
+    conn: &mut DbConnInner,
+) -> QueryResult<Result<(Option<i64>, bool), Within>> {
     if let Some(people) = limit.people {
-        return Ok(Ok(Some(people)));
+        return Ok(Ok((Some(people), false)));
     }
     let adding = adding_to(conn, org, limit.enforced)?;
     Ok(if adding.ended {
         Err(Within::Ended)
     } else {
-        Ok(adding.limit)
+        Ok((adding.limit, adding.pending))
     })
 }
 
@@ -167,10 +175,10 @@ impl Membership {
                     conn,
                     |conn| lock_organization(&member.org_uuid, conn),
                     |conn| {
-                        let limit = match read_limit(limit, &member.org_uuid, conn)? {
-                            Ok(limit) => limit,
+                        let (limit, pending) = match read_limit(limit, &member.org_uuid, conn)? {
+                            Ok(read) => read,
                             Err(refused) if counts_after => return Ok(refused),
-                            Err(_) => None,
+                            Err(_) => (None, false),
                         };
                         if counts_after && let Some(limit) = limit {
                             let held = held!(conn)?;
@@ -184,6 +192,7 @@ impl Membership {
                             if (everyone - this_one).saturating_add(1) > limit {
                                 return Ok(Within::Full {
                                     has: everyone,
+                                    pending,
                                 });
                             }
                         }
@@ -221,8 +230,8 @@ impl Membership {
                     |conn| lock_organization(&member.org_uuid, conn),
                     |conn| {
                         member.still_as_read(read, conn)?;
-                        let limit = match read_limit(limit, &member.org_uuid, conn)? {
-                            Ok(limit) => limit,
+                        let (limit, pending) = match read_limit(limit, &member.org_uuid, conn)? {
+                            Ok(read) => read,
                             Err(refused) => return Ok(refused),
                         };
                         if let Some(limit) = limit {
@@ -237,6 +246,7 @@ impl Membership {
                             if (everyone - this_one).saturating_add(1) > limit {
                                 return Ok(Within::Full {
                                     has: everyone,
+                                    pending,
                                 });
                             }
                         }
@@ -270,10 +280,10 @@ impl Membership {
                     conn,
                     |conn| lock_organization(&member.org_uuid, conn),
                     |conn| {
-                        let limit = match read_limit(limit, &member.org_uuid, conn)? {
-                            Ok(limit) => limit,
+                        let (limit, pending) = match read_limit(limit, &member.org_uuid, conn)? {
+                            Ok(read) => read,
                             Err(refused) if counts_after => return Ok(refused),
-                            Err(_) => None,
+                            Err(_) => (None, false),
                         };
                         if counts_after && let Some(limit) = limit {
                             let held = held!(conn)?;
@@ -287,6 +297,7 @@ impl Membership {
                             if (everyone - this_one).saturating_add(1) > limit {
                                 return Ok(Within::Full {
                                     has: everyone,
+                                    pending,
                                 });
                             }
                         }
@@ -311,7 +322,7 @@ impl Membership {
     /// counted under the same lock as every way in: refused, with nothing
     /// written, while it has more people than that, holds included. Nobody is
     /// removed for it (decided by the owner, December 21, 2026).
-    pub async fn reserve_families(org: &OrganizationId, limit: i64, conn: &DbConn) -> ApiResult<Within> {
+    pub async fn reserve_families(org: &OrganizationId, limit: i64, attempt: &str, conn: &DbConn) -> ApiResult<Within> {
         let now = chrono::Utc::now().naive_utc();
         let within = conn
             .run(move |conn| {
@@ -324,9 +335,10 @@ impl Membership {
                         if everyone > limit {
                             return Ok(Within::Full {
                                 has: everyone,
+                                pending: false,
                             });
                         }
-                        reserve(org, now, conn)?;
+                        reserve(org, attempt, now, conn)?;
                         Ok(Within::Saved)
                     },
                 )
@@ -336,13 +348,65 @@ impl Membership {
     }
 }
 
-/// Writes the hold on `org`'s places for a page to pay for Families, from `at`.
-fn reserve(org: &OrganizationId, at: chrono::NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<()> {
+/// Writes the hold on `org`'s places for the page to pay for Families asked
+/// for with `attempt`, from `at`.
+fn reserve(org: &OrganizationId, attempt: &str, at: chrono::NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<()> {
     diesel::delete(families_reservations::table.filter(families_reservations::org_uuid.eq(org))).execute(conn)?;
     diesel::insert_into(families_reservations::table)
-        .values((families_reservations::org_uuid.eq(org), families_reservations::reserved_at.eq(at)))
+        .values((
+            families_reservations::org_uuid.eq(org),
+            families_reservations::attempt.eq(attempt),
+            families_reservations::reserved_at.eq(at),
+        ))
         .execute(conn)
         .map(drop)
+}
+
+impl Membership {
+    /// Keykeeper: ends the holds on families' places made before `before`
+    /// whose page to pay was never written down (no page, and no first page's
+    /// key, has their key): their page can't be paid any more.
+    pub async fn release_orphan_families(before: chrono::NaiveDateTime, conn: &DbConn) -> ApiResult<()> {
+        use crate::db::keykeeper_schema::{billing_checkouts, billing_first_pages};
+        conn.run(move |conn| {
+            diesel::delete(
+                families_reservations::table
+                    .filter(families_reservations::reserved_at.lt(before))
+                    .filter(
+                        families_reservations::attempt
+                            .ne_all(billing_checkouts::table.select(billing_checkouts::attempt)),
+                    )
+                    .filter(
+                        families_reservations::attempt
+                            .ne_all(billing_first_pages::table.select(billing_first_pages::attempt)),
+                    ),
+            )
+            .execute(conn)
+            .map(drop)
+            .map_res("Error ending old holds on families' places")
+        })
+        .await
+    }
+
+    /// Keykeeper: the payment for Families asked for with `attempt` (or any,
+    /// with None) is resolved without one: the provider said its page expired
+    /// or was closed unpaid, or it was never made. `org` is held to its own
+    /// plan's limit again at once.
+    pub async fn release_families(org: &OrganizationId, attempt: Option<&str>, conn: &DbConn) -> ApiResult<()> {
+        let (org, attempt) = (org.clone(), attempt.map(str::to_owned));
+        conn.run(move |conn| {
+            let theirs = families_reservations::table.filter(families_reservations::org_uuid.eq(&org));
+            match &attempt {
+                Some(attempt) => {
+                    diesel::delete(theirs.filter(families_reservations::attempt.eq(attempt))).execute(conn)
+                }
+                None => diesel::delete(theirs).execute(conn),
+            }
+            .map(drop)
+            .map_res("Error ending a family's hold for its payment")
+        })
+        .await
+    }
 }
 
 /// Writes the membership, new or over the row it has, on either database.
@@ -486,7 +550,8 @@ mod tests {
         assert_eq!(
             seventh.save_within(6, &conn).await.unwrap(),
             Within::Full {
-                has: 6
+                has: 6,
+                pending: false,
             }
         );
         assert!(Membership::find_by_uuid(&seventh.uuid, &conn).await.is_none(), "nothing was written");
@@ -504,7 +569,8 @@ mod tests {
         assert_eq!(
             accepted.save_within(5, &conn).await.unwrap(),
             Within::Full {
-                has: 6
+                has: 6,
+                pending: false,
             }
         );
         let stored = Membership::find_by_uuid(&accepted.uuid, &conn).await.unwrap();
@@ -529,7 +595,8 @@ mod tests {
         assert_eq!(
             back.save_within(6, &conn).await.unwrap(),
             Within::Full {
-                has: 6
+                has: 6,
+                pending: false,
             }
         );
         assert!(Membership::find_by_uuid(&gone.uuid, &conn).await.unwrap().status < MembershipStatus::Invited as i32);
@@ -585,6 +652,7 @@ mod tests {
                 Ok(Within::Saved) => saved += 1,
                 Ok(Within::Full {
                     has,
+                    ..
                 }) => assert_eq!(has, 6),
                 Ok(Within::Ended) => panic!("no plan ended"),
                 Err(e) => panic!("an invitation failed instead of being refused: {e}"),
@@ -642,7 +710,8 @@ mod tests {
             answers,
             vec![
                 Within::Full {
-                    has: 6
+                    has: 6,
+                    pending: false,
                 },
                 Within::Saved
             ]
@@ -732,7 +801,8 @@ mod tests {
         assert_eq!(
             eighth.save_within(from_plan, &conn).await.unwrap(),
             Within::Full {
-                has: 7
+                has: 7,
+                pending: false,
             }
         );
         let mut waiting = already("waiting", &org, MembershipStatus::Confirmed, &conn).await;
@@ -742,7 +812,8 @@ mod tests {
         assert_eq!(
             waiting.hold_within(from_plan, &read, &conn).await.unwrap(),
             Within::Full {
-                has: 7
+                has: 7,
+                pending: false,
             }
         );
         assert!(!RevokedUntilAccepted::is(&waiting.uuid, &conn).await);
@@ -788,15 +859,23 @@ mod tests {
         let from_plan = Limit::plan(true);
 
         // On Business's trial: no limit, until the page opens.
-        assert_eq!(Membership::reserve_families(&org.uuid, 6, &conn).await.unwrap(), Within::Saved);
+        assert_eq!(Membership::reserve_families(&org.uuid, 6, "cs_1", &conn).await.unwrap(), Within::Saved);
         let seventh = membership(&person("seventh", &conn).await, &org, MembershipStatus::Invited);
         assert_eq!(
             seventh.save_within(from_plan, &conn).await.unwrap(),
             Within::Full {
-                has: 6
+                has: 6,
+                pending: true,
             }
         );
         assert_eq!(count(&org, &conn).await, 6);
+        // Another page's word that it's over leaves this one's hold; the
+        // provider's word that this page expired unpaid ends it at once.
+        Membership::release_families(&org.uuid, Some("cs_other"), &conn).await.unwrap();
+        assert!(matches!(seventh.save_within(from_plan, &conn).await.unwrap(), Within::Full { .. }));
+        Membership::release_families(&org.uuid, Some("cs_1"), &conn).await.unwrap();
+        assert_eq!(seventh.save_within(from_plan, &conn).await.unwrap(), Within::Saved);
+        assert_eq!(count(&org, &conn).await, 7);
 
         // Seven in before the page: refused, and nobody removed.
         let crowded = family(&conn).await;
@@ -804,9 +883,10 @@ mod tests {
             already(&format!("crowded{n}"), &crowded, MembershipStatus::Confirmed, &conn).await;
         }
         assert_eq!(
-            Membership::reserve_families(&crowded.uuid, 6, &conn).await.unwrap(),
+            Membership::reserve_families(&crowded.uuid, 6, "cs_2", &conn).await.unwrap(),
             Within::Full {
-                has: 7
+                has: 7,
+                pending: false,
             }
         );
         assert_eq!(count(&crowded, &conn).await, 7);

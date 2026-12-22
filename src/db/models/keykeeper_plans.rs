@@ -354,19 +354,26 @@ impl Plan {
 
     /// Whether this is a renewal the payment provider set that hasn't been
     /// answered about since `until`: neither confirmed nor refused yet.
+    /// Keykeeper: a renewal the provider said failed: past its date, and
+    /// answered about since.
+    pub fn renewal_failed(&self, until: NaiveDateTime) -> bool {
+        self.renews && !self.renewal_unconfirmed(until)
+    }
+
     fn renewal_unconfirmed(&self, until: NaiveDateTime) -> bool {
         self.renews && self.set_by == SetBy::Provider.as_str() && self.checked_at.is_none_or(|checked| checked < until)
     }
 
     /// The last moment the plan was in effect, when a provider has just said
     /// nothing is paid any more at `at`: the end of what was paid (with the
-    /// grace of a renewal that failed) or `at` itself, whichever came first.
-    /// None for a plan nothing was paid for.
+    /// grace of a renewal the provider said failed, and no grace on a guess)
+    /// or `at` itself, whichever came first. None for a plan nothing was paid
+    /// for.
     pub fn last_in_effect(&self, at: NaiveDateTime, grace_days: i64) -> Option<NaiveDateTime> {
         match (self.standing(), self.until) {
             (Standing::Open, _) => Some(at),
             (Standing::Until, Some(until)) => {
-                let grace = TimeDelta::try_days(grace_days).filter(|_| self.renews);
+                let grace = TimeDelta::try_days(grace_days).filter(|_| self.renewal_failed(until));
                 let through = grace.and_then(|grace| until.checked_add_signed(grace)).unwrap_or(until);
                 Some(through.min(at))
             }
@@ -543,6 +550,9 @@ pub struct PlanNow {
     /// (`owners_only_at`), for someone who isn't one of them. True when
     /// nobody is asking.
     pub shared_items_open: bool,
+    /// Keykeeper: an organization only: a payment for Families is under way,
+    /// so it's held to a family's limit meanwhile, and its Plan page says why.
+    pub families_pending: bool,
 }
 
 impl PlanNow {
@@ -798,6 +808,10 @@ fn plan_now(
         Some(asker) => may_manage(conn, asker, whose)?,
         None => false,
     };
+    let families_pending = match whose {
+        PlanOwner::Organization(org) => families_pending(conn, org)?,
+        _ => false,
+    };
     let shared_items_open = match (whose, asker) {
         (PlanOwner::Organization(org), Some(asker)) if owners_only_at(row.as_ref(), at, terms) => {
             is_own_owner(conn, asker, org)?
@@ -813,6 +827,7 @@ fn plan_now(
         may_manage,
         through_organization: false,
         shared_items_open,
+        families_pending,
     })
 }
 
@@ -960,6 +975,9 @@ pub struct Adding {
     pub limit: Option<i64>,
     /// The plan has ended, so nobody new is added.
     pub ended: bool,
+    /// The limit is a family's only because a payment for Families is under
+    /// way (`families_reservations`), for the sentence that says why.
+    pub pending: bool,
 }
 
 /// `Adding` for `org` now, on a server that enforces plans or not
@@ -970,35 +988,35 @@ pub fn adding_to(conn: &mut DbConnInner, org: &OrganizationId, enforced: bool) -
         return Ok(Adding {
             limit: None,
             ended: false,
+            pending: false,
         });
     }
     let terms = Terms::from_config();
     let now = Utc::now().naive_utc();
     let plan = plan_now(conn, &PlanOwner::Organization(org.clone()), None, now, &terms)?;
-    // Keykeeper: a page to pay for Families open for it holds it to a
-    // family's limit until it's paid or can't be any more
-    // (`FAMILIES_RESERVED_FOR`), so it can't pay for six with seven.
-    let reserved = families_reservations::table
-        .filter(families_reservations::org_uuid.eq(org))
-        .filter(families_reservations::reserved_at.gt(now - FAMILIES_RESERVED_FOR))
-        .count()
-        .get_result::<i64>(conn)?
-        > 0;
+    // Keykeeper: a payment for Families under way holds it to a family's
+    // limit for as long as it's unresolved: until it's paid, or the provider
+    // says its page expired or was closed unpaid. So it can't pay for six
+    // with seven. The plan it has meanwhile gives everything else it gave.
+    let pending = families_pending(conn, org)?;
     let limit = match plan.people_limit() {
         Some(limit) => Some(limit),
-        None if reserved => Some(terms.families_people),
+        None if pending => Some(terms.families_people),
         None => None,
     };
     Ok(Adding {
         limit,
         ended: plan.state == Some(PlanState::Ended),
+        pending: pending && plan.people_limit().is_none(),
     })
 }
 
-/// How long a page to pay for Families holds an organization to a family's
-/// limit (`families_reservations`): the page's day, and the two after it the
-/// billing job looks for a payment made on it late. Paying ends it sooner.
-pub const FAMILIES_RESERVED_FOR: TimeDelta = TimeDelta::days(3);
+/// Keykeeper: whether a payment for Families is under way for `org`
+/// (`families_reservations`).
+pub fn families_pending(conn: &mut DbConnInner, org: &OrganizationId) -> Query<bool> {
+    Ok(families_reservations::table.filter(families_reservations::org_uuid.eq(org)).count().get_result::<i64>(conn)?
+        > 0)
+}
 
 /// Whether `asker` may manage `whose` plan. See `may_manage`.
 pub async fn may_manage_plan(asker: &UserId, whose: &PlanOwner, conn: &DbConn) -> ApiResult<bool> {
@@ -1057,6 +1075,7 @@ impl PlanNow {
             "coveredBy": self.covered_by.as_ref().map(|(id, name)| json!({ "id": id, "name": name })),
             "canManage": self.may_manage,
             "canPay": self.can_pay(terms),
+            "familiesPending": self.families_pending,
             "ownersOnlyFrom": owners_only.map(|date| format_date(&date)),
             "sharedItemsOpen": self.shared_items_open,
         })
@@ -2971,6 +2990,7 @@ mod tests {
             may_manage,
             through_organization: false,
             shared_items_open: true,
+            families_pending: false,
         }
     }
 

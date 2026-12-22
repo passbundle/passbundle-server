@@ -45,11 +45,13 @@ CREATE TABLE billing_deletions (
     started_at TIMESTAMP NOT NULL
 );
 
--- Keykeeper: an organization whose owner opened a page to pay for Families:
--- its people are held to a family's limit from then, as if it were paid, until
--- it's paid or the page can no longer be paid (a day, plus the two the billing
--- job looks for a late payment), so it can't pay for six with seven.
+-- Keykeeper: an organization whose owner opened a page to pay for Families
+-- (`attempt`, the page's idempotency key): its people are held to a family's
+-- limit from then, as if it were paid, for as long as that payment is
+-- unresolved: until it's paid, or the provider says the page expired or was
+-- closed without a payment. So it can't pay for six with seven.
 CREATE TABLE families_reservations (
     org_uuid    TEXT      NOT NULL PRIMARY KEY REFERENCES organizations (uuid) ON DELETE CASCADE,
+    attempt     TEXT      NOT NULL,
     reserved_at TIMESTAMP NOT NULL
 );

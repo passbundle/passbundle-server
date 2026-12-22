@@ -425,11 +425,29 @@ pub(super) fn family_full(limit: i64, has: i64) -> String {
 /// None for no limit. Where plans aren't enforced, None, with nothing looked
 /// up.
 async fn people_limit(org: &OrganizationId, conn: &DbConn) -> ApiResult<Option<i64>> {
+    Ok(people_limit_why(org, conn).await?.0)
+}
+
+/// `people_limit`, and whether it's a family's only because a payment for
+/// Families is under way (`adding_to`).
+async fn people_limit_why(org: &OrganizationId, conn: &DbConn) -> ApiResult<(Option<i64>, bool)> {
     if !CONFIG.plans_enforced() {
-        return Ok(None);
+        return Ok((None, false));
     }
-    let plan = plan_at(&PlanOwner::Organization(org.clone()), None, Utc::now().naive_utc(), conn).await?;
-    Ok(plan.people_limit())
+    let org = org.clone();
+    let adding = conn
+        .run(move |conn| crate::db::models::adding_to(conn, &org, true))
+        .await
+        .map_err(|e| crate::error::Error::new("Error working out a family's limit", e.to_string()))?;
+    Ok((adding.limit, adding.pending))
+}
+
+/// The sentence for an organization held to a family's limit because a
+/// payment for Families is under way: why, and what to do.
+pub(super) fn families_pending(limit: i64, has: i64) -> String {
+    format!(
+        "A payment for Families is under way, and Families covers {limit} people: this organization has {has}. Remove someone first, or wait until the payment is settled."
+    )
 }
 
 /// Refuses `adding` more people to a family that has no room for them, before
@@ -440,11 +458,14 @@ async fn people_limit(org: &OrganizationId, conn: &DbConn) -> ApiResult<Option<i
 /// The write that adds or restores someone counts again under a lock
 /// (`save_counted`). Where plans aren't enforced, nothing is looked up.
 pub async fn refuse_if_family_full(org: &OrganizationId, adding: i64, conn: &DbConn) -> EmptyResult {
-    let Some(limit) = people_limit(org, conn).await? else {
+    let (Some(limit), pending) = people_limit_why(org, conn).await? else {
         return Ok(());
     };
     let has = Membership::people_counted(org, conn).await?;
     if has.saturating_add(adding) > limit {
+        if pending {
+            err!(families_pending(limit, has))
+        }
         err!(family_full(limit, has))
     }
     Ok(())
@@ -501,7 +522,12 @@ pub(super) fn within(within: FamilyWithin) -> EmptyResult {
         FamilyWithin::Saved => Ok(()),
         FamilyWithin::Full {
             has,
+            pending: false,
         } => err!(family_full(CONFIG.plan_families_people(), has)),
+        FamilyWithin::Full {
+            has,
+            pending: true,
+        } => err!(families_pending(CONFIG.plan_families_people(), has)),
         FamilyWithin::Ended => err!(ORGANIZATION_ENDED),
     }
 }

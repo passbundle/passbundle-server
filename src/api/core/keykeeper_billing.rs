@@ -26,7 +26,6 @@ use rocket::{
 
 use super::keykeeper_plans::whose_plan;
 use crate::{
-    CONFIG,
     api::{ApiResult, JsonResult},
     auth::{ClientIp, Headers},
     db::{
@@ -195,10 +194,6 @@ async fn payable(asker: &UserId, whose: &PlanOwner, conn: &DbConn) -> ApiResult<
     err_code!("Plan not found", Status::NotFound.code)
 }
 
-/// What an owner reads who asks to pay for Families with more people than
-/// it covers.
-const TOO_MANY_FOR_FAMILIES: &str = "Families is for up to six people: remove someone first, or stay on Business.";
-
 /// Whose plan, as the payment routes take it: `organization` or `msp`, or
 /// neither for the person's own, as `GET /api/keykeeper/plan` names them.
 #[derive(Deserialize)]
@@ -234,17 +229,9 @@ async fn pay(data: Json<PayData>, headers: Headers, conn: DbConn) -> JsonResult 
     // Keykeeper: Families is for six people. A family with more, from its
     // Business trial, makes room first: nobody is removed for it, and it
     // can't buy six places while it keeps seven (decided by the owner,
-    // December 21, 2026). From here until it's paid, or the page can't be,
-    // it's held to six, counted under the lock every way in takes, so a
-    // seventh can't come in while the page is open.
-    if plan == PlanName::Families
-        && let PlanOwner::Organization(org) = &whose
-        && let crate::db::models::FamilyWithin::Full {
-            ..
-        } = crate::db::models::Membership::reserve_families(org, CONFIG.plan_families_people(), &conn).await?
-    {
-        err!(TOO_MANY_FOR_FAMILIES)
-    }
+    // December 21, 2026). The page to pay holds it to six, counted under the
+    // lock every way in takes, from the moment the page is made until the
+    // payment is resolved (`pay_page`).
     let url = pay_page(billing, &whose, plan, &back_to_plan(&whose), &conn).await?;
     // Keykeeper: the provider can be slow, and who pays can change meanwhile
     // (an owner removed, a pool now covering it). Asked again before the page

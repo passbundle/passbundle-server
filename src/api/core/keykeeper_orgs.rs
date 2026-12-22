@@ -174,16 +174,19 @@ async fn create_organization(headers: Headers, data: Json<CreateOrgData>, conn: 
     owner.status = MembershipStatus::Confirmed as i32;
     let collection = Collection::new(org.uuid.clone(), data.collection_name, None);
 
-    // Keykeeper: only if no organization has its id.
-    org.insert_new(&conn).await?;
+    // Keykeeper: only if no organization has its id. A family is remembered
+    // as one in the same transaction, with no install command and no
+    // collection for people who join (the family invite link names its own),
+    // so whatever finds it with no plan (the plans' clock, a sync), even if
+    // its making stops here, gives it Families' trial, never Business's.
+    if family {
+        let setup = OrgSetup::new(org.uuid.clone(), Some(FAMILY_PRESET.to_owned()), None, false)?;
+        org.insert_new_with(&conn, move |c| setup.insert_in(c)).await?;
+    } else {
+        org.insert_new(&conn).await?;
+    }
     owner.save(&conn).await?;
     collection.save(&conn).await?;
-    if family {
-        // Remembered, with no install command and no collection for people
-        // who join: the family invite link names its own. Before its trial,
-        // which is Families' for a family.
-        OrgSetup::new(org.uuid.clone(), Some(FAMILY_PRESET.to_owned()), None, false)?.insert(&conn).await?;
-    }
     // Keykeeper: its trial starts now, where plans are enforced (DESIGN.md,
     // "The trial clock"): Families' for a family, Business's otherwise.
     crate::db::models::start_trial_now(&crate::db::models::PlanOwner::Organization(org.uuid.clone()), &conn).await?;

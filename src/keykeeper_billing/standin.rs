@@ -15,7 +15,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::{Event, InvoiceLine, PageState, PayPage, Provider, Secret, Unreachable, loopback_url, plain_id, signature};
+use super::{
+    Event, InvoiceLine, PageState, PayPage, Provider, Secret, StandingRead, Unreachable, loopback_url, plain_id,
+    signature,
+};
 use crate::{
     db::models::{Billed, PaidAndEnded, PlanName, PlanOwner, ProviderAnswer, Standing},
     http_client::get_reqwest_client_builder,
@@ -143,9 +146,12 @@ struct StandingBody {
 
 impl StandingBody {
     /// The answer, or Unreachable when it can't be read whole.
-    fn answer(self) -> Result<Option<ProviderAnswer>, Unreachable> {
+    fn answer(self) -> Result<StandingRead, Unreachable> {
         let Some(plan) = self.plan else {
-            return Ok(None);
+            return Ok(StandingRead {
+                answer: None,
+                collectible: self.collectible.unwrap_or(false),
+            });
         };
         let until = match self.until {
             Some(until) => Some(crate::util::parse_date(&until).ok_or(Unreachable)?),
@@ -165,11 +171,15 @@ impl StandingBody {
             Some(at) => Some(PaidAndEnded {
                 plan,
                 at: crate::util::parse_date(&at).ok_or(Unreachable)?,
+                subscription: answer.subscription.clone(),
             }),
             None => None,
         };
-        let collectible = self.collectible.unwrap_or(answer.collectible);
-        Ok(Some(answer.collectible(collectible).failed(self.failed).ended(ended)))
+        let paid = answer.standing != Standing::None;
+        Ok(StandingRead {
+            answer: Some(answer.failed(self.failed).ended(ended)),
+            collectible: self.collectible.unwrap_or(paid),
+        })
     }
 }
 
@@ -280,9 +290,9 @@ impl Provider for Standin {
     }
 
     /// Whatever the stand-in says, which a test sets, for anyone's plan.
-    async fn standing(&self, customer: &str, _whose: &PlanOwner) -> Result<Option<ProviderAnswer>, Unreachable> {
+    async fn standing(&self, customer: &str, _whose: &PlanOwner) -> Result<StandingRead, Unreachable> {
         let Some(answer) = self.call(Method::GET, &["customers", customer], None).await? else {
-            return Ok(None);
+            return Ok(StandingRead::of(None));
         };
         let read =
             serde_json::from_value::<StandingBody>(answer).map_err(|_| Unreachable).and_then(StandingBody::answer);
@@ -310,7 +320,10 @@ mod tests {
     }
 
     fn standing(value: Value) -> Result<Option<ProviderAnswer>, Unreachable> {
-        serde_json::from_value::<StandingBody>(value).map_err(|_| Unreachable).and_then(StandingBody::answer)
+        serde_json::from_value::<StandingBody>(value)
+            .map_err(|_| Unreachable)
+            .and_then(StandingBody::answer)
+            .map(|read| read.answer)
     }
 
     #[test]

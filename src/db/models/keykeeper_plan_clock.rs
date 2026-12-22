@@ -1248,6 +1248,33 @@ mod database_tests {
         assert_eq!(other.limit, None);
     }
 
+    /// A family is written with its organization, so a making that stops
+    /// right after (before its trial is started) still leaves a family: the
+    /// clock, finding it with no plan, gives it Families' trial, and every
+    /// read after says so.
+    #[rocket::async_test]
+    async fn a_family_whose_making_stopped_is_still_a_family() {
+        let conn = DbPool::for_test().await;
+        let rivera = Organization::new("Rivera family".to_owned(), "billing@example.test", None, None);
+        let setup = crate::db::models::OrgSetup::new(
+            rivera.uuid.clone(),
+            Some(crate::db::models::FAMILY_PRESET.to_owned()),
+            None,
+            false,
+        )
+        .unwrap();
+        rivera.insert_new_with(&conn, move |c| setup.insert_in(c)).await.unwrap();
+        // The making stopped here. The clock runs.
+        clock(noon(), &conn).await;
+        for _ in 0..2 {
+            let row = row_of(&of_org(&rivera), &conn).await.unwrap();
+            assert_eq!(
+                (row.plan.as_str(), row.billed.as_str(), row.free_why.as_deref(), row.free_until),
+                ("families", "prepaid", Some("trial"), Some(noon() + days(30)))
+            );
+        }
+    }
+
     /// A family whose trial was written as Business's in the moment between
     /// its making and its being remembered as a family (the clock, or a sync
     /// that found it with no plan) gets Families' all the same, with the same

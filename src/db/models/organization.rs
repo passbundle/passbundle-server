@@ -388,12 +388,25 @@ impl Organization {
     /// database's primary key decides between two at once. `save` would
     /// write over the other.
     pub async fn insert_new(&self, conn: &DbConn) -> EmptyResult {
+        self.insert_new_with(conn, |_| Ok(())).await
+    }
+
+    /// Keykeeper: `insert_new`, with `also` written in the same transaction
+    /// (how it was made, for a family), so nothing reads it half made.
+    pub async fn insert_new_with(
+        &self,
+        conn: &DbConn,
+        also: impl FnOnce(&mut crate::db::DbConnInner) -> QueryResult<()> + Send,
+    ) -> EmptyResult {
         if !crate::util::is_valid_email(&self.billing_email) {
             err!(format!("BillingEmail {} is not a valid email address", self.billing_email.escape_debug()))
         }
         let inserted = conn
             .run(move |conn| {
-                conn.transaction(|conn| diesel::insert_into(organizations::table).values(self).execute(conn))
+                conn.transaction(|conn| {
+                    diesel::insert_into(organizations::table).values(self).execute(conn)?;
+                    also(conn)
+                })
             })
             .await;
         match inserted {
@@ -409,8 +422,9 @@ impl Organization {
         // Keykeeper: what a payment provider bills this organization for is
         // canceled there first, so nobody is charged for an organization that's
         // gone. A provider that can't be reached is logged for the operator and
-        // never stops the deletion (keykeeper_billing::cancel_at_provider).
-        crate::keykeeper_billing::cancel_at_provider(&super::PlanOwner::Organization(self.uuid.clone()), conn).await;
+        // never stops the deletion; the server's own notes not being written
+        // does, before anything is removed (keykeeper_billing::cancel_at_provider).
+        crate::keykeeper_billing::cancel_at_provider(&super::PlanOwner::Organization(self.uuid.clone()), conn).await?;
 
         Cipher::delete_all_by_organization(&self.uuid, conn).await?;
         Collection::delete_all_by_organization(&self.uuid, conn).await?;

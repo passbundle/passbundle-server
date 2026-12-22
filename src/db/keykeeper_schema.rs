@@ -784,6 +784,7 @@ table! {
 table! {
     families_reservations (org_uuid) {
         org_uuid -> Text,
+        attempt -> Text,
         reserved_at -> Timestamp,
     }
 }
@@ -894,6 +895,8 @@ table! {
 // forget_gone).
 allow_tables_to_appear_in_same_query!(plans, plan_notices);
 allow_tables_to_appear_in_same_query!(plans, plan_reminder_sends);
+allow_tables_to_appear_in_same_query!(families_reservations, billing_checkouts);
+allow_tables_to_appear_in_same_query!(families_reservations, billing_first_pages);
 allow_tables_to_appear_in_same_query!(msp_own_company, msp_clients);
 
 table! {

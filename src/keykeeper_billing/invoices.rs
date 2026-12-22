@@ -811,7 +811,11 @@ mod tests {
             Err("no")
         }
 
-        async fn standing(&self, _customer: &str, _whose: &PlanOwner) -> Result<Option<ProviderAnswer>, Unreachable> {
+        async fn standing(
+            &self,
+            _customer: &str,
+            _whose: &PlanOwner,
+        ) -> Result<crate::keykeeper_billing::StandingRead, Unreachable> {
             Err(Unreachable)
         }
 
