@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::{
-    Event, InvoiceLine, NotMade, PageState, PayPage, Provider, Secret, StandingRead, Unreachable, loopback_url,
+    Bought, Event, InvoiceLine, NotMade, PageState, PayPage, Provider, Secret, StandingRead, Unreachable, loopback_url,
     plain_id, signature,
 };
 use crate::{
@@ -172,15 +172,21 @@ struct StandingBody {
     /// stopped being in effect (`plan` names it).
     #[serde(default)]
     ended: Option<String>,
+    /// Keykeeper: what it holds that's over for good without ever having been
+    /// paid, by its ids.
+    #[serde(default, rename = "neverPaid")]
+    never_paid: Vec<String>,
 }
 
 impl StandingBody {
     /// The answer, or Unreachable when it can't be read whole.
     fn answer(self) -> Result<StandingRead, Unreachable> {
+        let never_paid: Vec<String> = self.never_paid.into_iter().filter(|id| plain_id(id)).collect();
         let Some(plan) = self.plan else {
             return Ok(StandingRead {
                 answer: None,
                 collectible: self.collectible.unwrap_or(false),
+                never_paid,
             });
         };
         let until = match self.until {
@@ -209,6 +215,7 @@ impl StandingBody {
         Ok(StandingRead {
             answer: Some(answer.failed(self.failed).ended(ended)),
             collectible: self.collectible.unwrap_or(paid),
+            never_paid,
         })
     }
 }
@@ -270,9 +277,14 @@ impl Provider for Standin {
         let answer = self.call(Method::POST, &["page"], Some(body)).await?.ok_or(Unreachable)?;
         match answer["state"].as_str() {
             Some("open") => Ok(PageState::Open),
-            Some("complete") => {
-                Ok(PageState::Complete(answer["subscription"].as_str().filter(|id| plain_id(id)).map(str::to_owned)))
-            }
+            // A pool's page puts a card on file; any other starts what it names.
+            Some("complete") if answer["mode"].as_str() == Some("setup") => Ok(PageState::Complete(Bought::Card)),
+            Some("complete") => Ok(PageState::Complete(
+                answer["subscription"]
+                    .as_str()
+                    .filter(|id| plain_id(id))
+                    .map_or(Bought::Unnamed, |id| Bought::Subscription(id.to_owned())),
+            )),
             Some("expired") => Ok(PageState::Expired),
             _ => Err(Unreachable),
         }

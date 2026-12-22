@@ -232,15 +232,18 @@ async fn pay(data: Json<PayData>, headers: Headers, conn: DbConn) -> JsonResult 
     // December 21, 2026). The page to pay holds it to six, counted under the
     // lock every way in takes, from the moment the page is made until the
     // payment is resolved (`pay_page`).
-    let url = pay_page(billing, &whose, plan, &back_to_plan(&whose), &conn).await?;
+    let page = pay_page(billing, &whose, plan, &back_to_plan(&whose), &conn).await?;
     // Keykeeper: the provider can be slow, and who pays can change meanwhile
     // (an owner removed, a pool now covering it). Asked again before the page
-    // is handed over; a page for someone who no longer may pay is closed.
+    // is handed over; a page made for someone who no longer may pay is
+    // closed, by its own key, so one another owner asked for since stays.
     if payable(&headers.user.uuid, &whose, &conn).await.is_err() {
-        retire_page(billing, &whose, &conn).await;
+        if let Some(attempt) = &page.attempt {
+            retire_page(billing, &whose, attempt, &conn).await;
+        }
         err_code!("Plan not found", Status::NotFound.code)
     }
-    Ok(Json(json!({ "url": url })))
+    Ok(Json(json!({ "url": page.url })))
 }
 
 /// A page on the provider's site to manage the plan: its card, past

@@ -62,7 +62,7 @@ use serde_json::Value;
 use url::Url;
 
 use super::{
-    Event, InvoiceLine, NotMade, PageState, PayPage, Provider, Secret, StandingRead, Unreachable,
+    Bought, Event, InvoiceLine, NotMade, PageState, PayPage, Provider, Secret, StandingRead, Unreachable,
     invoices::{CURRENCY, month_period},
     loopback_url, plain_id, signature,
 };
@@ -810,9 +810,12 @@ struct Session {
     /// `open`, `complete`, or `expired`.
     #[serde(default)]
     status: Option<String>,
-    /// Keykeeper: the subscription a Checkout Session made, once complete.
+    /// Keykeeper: the subscription a Checkout Session made, once complete, and
+    /// its mode: `setup` puts a card on file and buys nothing.
     #[serde(default)]
     subscription: Value,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 /// Keykeeper: the part of Stripe's error the adapter reads: its type.
@@ -873,6 +876,22 @@ impl Subscription {
     /// over for good.
     fn collectible(&self) -> bool {
         !matches!(self.status.as_str(), "canceled" | "incomplete_expired")
+    }
+
+    /// Keykeeper: over for good without ever having been paid: its first
+    /// payment never came (`incomplete_expired`), or it was canceled while its
+    /// first invoice was still unpaid, with nothing taken.
+    fn never_paid(&self) -> bool {
+        let first_unpaid = || {
+            self.latest_invoice.get("billing_reason").and_then(Value::as_str) == Some("subscription_create")
+                && self.latest_invoice.get("status").and_then(Value::as_str) != Some("paid")
+                && self.latest_invoice.get("amount_paid").and_then(Value::as_i64) == Some(0)
+        };
+        match self.status.as_str() {
+            "incomplete_expired" => true,
+            "canceled" => first_unpaid(),
+            _ => false,
+        }
     }
 }
 
@@ -1072,19 +1091,17 @@ fn read_standing(subscriptions: &[Subscription], prices: &Prices) -> Result<Read
 /// whichever answer is given, and on its own when there's none (a first
 /// payment still under way).
 fn with_pool(read: Read, pool: Option<ProviderAnswer>) -> StandingRead {
-    match pool {
-        Some(pool) if pool.standing != Standing::None => StandingRead {
-            answer: Some(pool),
-            collectible: true,
-        },
-        Some(pool) if read.answer.as_ref().is_none_or(|answer| answer.ended.is_none()) => StandingRead {
-            answer: Some(pool),
-            collectible: read.collectible,
-        },
-        _ => StandingRead {
-            answer: read.answer,
-            collectible: read.collectible,
-        },
+    let (answer, collectible) = match pool {
+        Some(pool) if pool.standing != Standing::None => (Some(pool), true),
+        Some(pool) if read.answer.as_ref().is_none_or(|answer| answer.ended.is_none()) => {
+            (Some(pool), read.collectible)
+        }
+        _ => (read.answer, read.collectible),
+    };
+    StandingRead {
+        answer,
+        collectible,
+        never_paid: Vec::new(),
     }
 }
 
@@ -1192,7 +1209,10 @@ impl Provider for Stripe {
         let read: Session = self.send(&call).await?;
         match read.status.as_deref() {
             Some("open") => Ok(PageState::Open),
-            Some("complete") => Ok(PageState::Complete(id_of(&read.subscription))),
+            Some("complete") if read.mode.as_deref() == Some("setup") => Ok(PageState::Complete(Bought::Card)),
+            Some("complete") => {
+                Ok(PageState::Complete(id_of(&read.subscription).map_or(Bought::Unnamed, Bought::Subscription)))
+            }
             Some("expired") => Ok(PageState::Expired),
             _ => Err(Unreachable),
         }
@@ -1277,7 +1297,13 @@ impl Provider for Stripe {
             Some(plan) if read.in_effect == 0 => self.pool_standing(customer, plan).await?,
             _ => None,
         };
-        Ok(with_pool(read, pool))
+        let mut standing = with_pool(read, pool);
+        standing.never_paid = subscriptions
+            .iter()
+            .filter(|subscription| subscription.never_paid() && plain_id(&subscription.id))
+            .map(|subscription| subscription.id.clone())
+            .collect();
+        Ok(standing)
     }
 
     async fn cancel(&self, customer: &str) -> Result<usize, Unreachable> {
@@ -2025,8 +2051,45 @@ mod tests {
             with_pool(read(vec![]).unwrap(), None),
             StandingRead {
                 answer: None,
-                collectible: false
+                collectible: false,
+                never_paid: Vec::new()
             }
+        );
+    }
+
+    /// Over for good without ever being paid, which proves a page's purchase
+    /// came to nothing: a first payment that never came, or one canceled with
+    /// its first invoice unpaid. A renewal canceled unpaid after a paid year,
+    /// one canceled with nothing said of its invoice, and a first payment
+    /// still under way prove nothing.
+    #[test]
+    fn a_purchase_that_came_to_nothing_is_told_apart() {
+        let start = NOW - 10 * DAY;
+        let with = |id: &str, status: &str, invoice: Value| {
+            let mut sub = subscription(id, status, FAMILIES, start, start + 365 * DAY);
+            sub["latest_invoice"] = invoice;
+            serde_json::from_value::<Subscription>(sub).unwrap()
+        };
+        let first_unpaid = json!({ "status": "void", "amount_paid": 0, "billing_reason": "subscription_create" });
+        assert!(with("sub_1", "incomplete_expired", Value::Null).never_paid());
+        assert!(with("sub_2", "canceled", first_unpaid.clone()).never_paid());
+        assert!(
+            !with(
+                "sub_3",
+                "canceled",
+                json!({ "status": "void", "amount_paid": 0, "billing_reason": "subscription_cycle" })
+            )
+            .never_paid()
+        );
+        assert!(!with("sub_4", "canceled", Value::Null).never_paid());
+        assert!(!with("sub_5", "incomplete", first_unpaid).never_paid());
+        assert!(
+            !with(
+                "sub_6",
+                "canceled",
+                json!({ "status": "paid", "amount_paid": 9900, "billing_reason": "subscription_create" })
+            )
+            .never_paid()
         );
     }
 

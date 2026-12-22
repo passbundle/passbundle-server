@@ -1033,4 +1033,125 @@ mod tests {
     }
 
     crate::on_each_database!(directory_after_families, 1, the_directory_adds_nobody_once_paid_for_as_families);
+
+    /// A first page's answer was lost, and the page is asked for again with
+    /// its key a minute before the key is a day old (23 hours, as the
+    /// provider honors it): the request holds six, and waits on the provider
+    /// with the billing lock held. The billing job, past the cutoff on another
+    /// connection, waits for it before forgetting old keys, so the page is
+    /// written with its key and its hold: one page, six held, a seventh
+    /// refused, and six still once the payment commits. A key forgotten
+    /// first (with its hold) is never written with a page after.
+    async fn a_live_retry_keeps_its_key_and_hold_past_the_cutoff(pool: DbPool) {
+        use crate::db::models::{
+            Billed, BillingCheckout, BillingCustomer, FirstPage, FreeWhy, Plan, PlanName, PlanOwner, PlanWrite,
+            ProviderAnswer, SetBy, Standing, write_provider_answer,
+        };
+        use chrono::TimeDelta;
+        let conn = pool.get().await.unwrap();
+        let job = pool.another_request().await;
+        let now = chrono::Utc::now().naive_utc();
+        let key_for = TimeDelta::hours(23);
+        let business = |org: &Organization| {
+            let whose = PlanOwner::Organization(org.uuid.clone());
+            let trial = PlanWrite {
+                plan: PlanName::Business,
+                free_until: Some(now + TimeDelta::days(20)),
+                free_why: Some(FreeWhy::Trial),
+                standing: Standing::None,
+                until: None,
+                renews: false,
+                billed: Billed::ByTheDay,
+            };
+            (whose, trial)
+        };
+        let page = |customer: &str, attempt: &str| BillingCheckout {
+            provider: "standin".to_owned(),
+            customer: customer.to_owned(),
+            plan: "families".to_owned(),
+            attempt: attempt.to_owned(),
+            session: Some(format!("cs_{customer}")),
+            url: Some(format!("https://pay.example.test/{customer}")),
+            created_at: now,
+            expires_at: now + TimeDelta::days(1),
+            payer_gone_at: None,
+            looked_at: None,
+        };
+
+        let org = family(&conn).await;
+        let (whose, trial) = business(&org);
+        Plan::set(&whose, trial, SetBy::Server, &conn).await.unwrap();
+        for n in 1..=6 {
+            already(&format!("retry{n}"), &org, MembershipStatus::Confirmed, &conn).await;
+        }
+        let asked = now - key_for + TimeDelta::minutes(1);
+        let (attempt, _) = FirstPage::attempt("standin", &whose, "families", asked, key_for, &conn).await.unwrap();
+        let again = FirstPage::attempt("standin", &whose, "families", now, key_for, &conn).await.unwrap();
+        assert_eq!(again, (attempt.clone(), true));
+        assert_eq!(Membership::reserve_families(&org.uuid, 6, &attempt, &conn).await.unwrap(), Within::Saved);
+        // Waiting on the provider, the lock held; the job runs past the cutoff.
+        let waiting = crate::keykeeper_billing::hold_one_at_a_time().await;
+        let past = now + TimeDelta::minutes(2);
+        let cleanup = tokio::spawn(async move { crate::keykeeper_billing::forget_first_pages(past, &job).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!cleanup.is_finished(), "the job waits for the request");
+        assert!(
+            BillingCustomer::record_with_page(&whose, now, page("cus_retry", &attempt), Some(org.uuid.clone()), &conn)
+                .await
+                .unwrap()
+        );
+        drop(waiting);
+        cleanup.await.unwrap();
+        assert!(BillingCheckout::of("standin", "cus_retry", &conn).await.unwrap().is_some());
+        let seventh = membership(&person("retry-seventh", &conn).await, &org, MembershipStatus::Invited);
+        assert_eq!(
+            seventh.save_within(Limit::plan(true), &conn).await.unwrap(),
+            Within::Full {
+                has: 6,
+                pending: true
+            }
+        );
+        // The payment commits: Families, six.
+        let year = ProviderAnswer::new(
+            PlanName::Families,
+            Standing::Until,
+            Some(now + TimeDelta::days(365)),
+            true,
+            Billed::Prepaid,
+            Some("sub_retry".to_owned()),
+        )
+        .unwrap();
+        assert!(write_provider_answer(&whose, "standin", "cus_retry", Some(&year), now, &conn).await.unwrap());
+        let eighth = membership(&person("retry-eighth", &conn).await, &org, MembershipStatus::Invited);
+        assert!(matches!(
+            eighth.save_within(Limit::plan(true), &conn).await.unwrap(),
+            Within::Full {
+                has: 6,
+                ..
+            }
+        ));
+        assert_eq!(count(&org, &conn).await, 6);
+
+        // Forgotten first, with its hold: the page that comes back isn't written.
+        let late = family(&conn).await;
+        let (late_whose, trial) = business(&late);
+        Plan::set(&late_whose, trial, SetBy::Server, &conn).await.unwrap();
+        let (old, _) = FirstPage::attempt("standin", &late_whose, "families", asked, key_for, &conn).await.unwrap();
+        assert_eq!(Membership::reserve_families(&late.uuid, 6, &old, &conn).await.unwrap(), Within::Saved);
+        crate::keykeeper_billing::forget_first_pages(past, &conn).await;
+        assert!(
+            !BillingCustomer::record_with_page(
+                &late_whose,
+                now,
+                page("cus_late", &old),
+                Some(late.uuid.clone()),
+                &conn
+            )
+            .await
+            .unwrap()
+        );
+        assert!(BillingCheckout::of("standin", "cus_late", &conn).await.unwrap().is_none());
+    }
+
+    crate::on_each_database!(retry_past_the_cutoff, 2, a_live_retry_keeps_its_key_and_hold_past_the_cutoff);
 }

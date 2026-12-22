@@ -1584,6 +1584,69 @@ mod tests {
         a_day_with_no_reading_is_still_filled_when_recorded_late
     );
 
+    /// Across a month's end, a reading recorded late adds nothing in the
+    /// other month: a client under Northwind's pool on October 31 and, on
+    /// November 1, paying directly or under Contoso's pool, recorded in
+    /// either order. Northwind has only its own day's readings each month (a
+    /// 0 on November 1 only where the client paid directly, as that day's
+    /// reading says), and both months' invoices are the same either way.
+    async fn a_late_reading_adds_nothing_across_a_months_end(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let (northwind, contoso, acme) = two_msps_and_a_client(&conn).await;
+        let msps = [&northwind, &contoso];
+        let mut invoices = Vec::new();
+        // A year of its own for each case, so none sees another's readings.
+        for (year, direct, november_first) in
+            [(2025, true, false), (2024, true, true), (2023, false, false), (2022, false, true)]
+        {
+            move_client(&acme, &northwind, &conn).await;
+            crate::db::models::MspClient::set_client_pays(&acme, false, &conn).await.unwrap();
+            let october = read_day(&format!("{year}-10-31"), msps, &conn).await;
+            if direct {
+                crate::db::models::MspClient::set_client_pays(&acme, true, &conn).await.unwrap();
+            } else {
+                move_client(&acme, &contoso, &conn).await;
+            }
+            let november = read_day(&format!("{year}-11-01"), msps, &conn).await;
+            if november_first {
+                record_read(november, &conn).await;
+                record_read(october, &conn).await;
+            } else {
+                record_read(october, &conn).await;
+                record_read(november, &conn).await;
+            }
+            let northwinds = async |from: String, until: String| -> Vec<(String, i32)> {
+                ClientSeats::find_between(&northwind, &from, &until, &conn)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| row.org_uuid == acme)
+                    .map(|row| (row.day, row.seats))
+                    .collect()
+            };
+            let case = format!("paying directly: {direct}, November recorded first: {november_first}");
+            assert_eq!(
+                northwinds(format!("{year}-10-01"), format!("{year}-11-01")).await,
+                vec![(format!("{year}-10-31"), 3)],
+                "{case}"
+            );
+            let november_zero = if direct {
+                vec![(format!("{year}-11-01"), 0)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(northwinds(format!("{year}-11-01"), format!("{year}-12-01")).await, november_zero, "{case}");
+            invoices.push((
+                invoiced(&format!("{year}-10"), msps, &conn).await,
+                invoiced(&format!("{year}-11"), msps, &conn).await,
+            ));
+        }
+        assert_eq!(invoices[0], invoices[1], "paying directly, either order");
+        assert_eq!(invoices[2], invoices[3], "under Contoso, either order");
+    }
+
+    crate::on_each_database!(a_late_reading_across_a_months_end, 1, a_late_reading_adds_nothing_across_a_months_end);
+
     /// The days a client paid directly count none of its seats in the pool's
     /// month, in the report and the invoice alike, even when it was the MSP's
     /// only client then: those days have a reading of 0, never one taken from
