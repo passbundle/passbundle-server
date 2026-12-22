@@ -43,8 +43,8 @@ use crate::{
             },
             keykeeper_recovery_sign_ins::{NotMeToken, SignInHow, SignInRecord},
             keykeeper_recovery_steps::{
-                CodeEntered, CodeReleased, EmailAsked, Finish, Finished, NotMade, RELEASED_DAYS, UNCLAIMED_DAYS,
-                at_key_change,
+                CodeEntered, CodeReleased, EmailAsked, Finish, Finished, NotMade, RELEASED_DAYS, REMINDER_HOURS,
+                UNCLAIMED_DAYS, at_key_change,
             },
         },
         schema::{twofactor, users},
@@ -55,6 +55,36 @@ use crate::{
 tokio::task_local! {
     /// Whether the server of the test that runs sends email (`sends_email`).
     pub static SENDS_EMAIL: bool;
+    /// Whether its mail service takes what's handed to it
+    /// (`notices::deliver`); left out, it's this test's server's, which has
+    /// none to send with.
+    pub static MAIL_WORKS: bool;
+    /// A request the test cancels from the email while its finish is being
+    /// told (`notices::finishing`).
+    static CANCEL_WHILE_FINISHING: String;
+}
+
+/// What a test's server handed to the mail service, by address.
+static SENT: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn keep_sent(address: &str, notice: &RecoveryNotice<'_>) {
+    SENT.lock().unwrap().push((address.to_owned(), format!("{notice:?}")));
+}
+
+/// The notices sent to `address`, each as its kind and fields.
+fn sent(address: &str) -> Vec<String> {
+    SENT.lock().unwrap().iter().filter(|(to, _)| to == address).map(|(_, notice)| notice.clone()).collect()
+}
+
+/// Cancels the request the test named, as if from the email, while its
+/// finish is being told.
+pub async fn while_finishing(request: &str, conn: &DbConn) {
+    if CANCEL_WHILE_FINISHING.try_with(|id| id == request).unwrap_or(false) {
+        let cancel = StateChange::Cancel {
+            by: CANCELED_BY_EMAIL_LINK.to_owned(),
+        };
+        RecoveryRequest::change_state(request, cancel, Utc::now().naive_utc(), conn).await.unwrap();
+    }
 }
 
 pub(in crate::api::core) const VECTORS: &str =
@@ -747,12 +777,12 @@ async fn a_code_by_email(pool: DbPool) {
     assert_eq!((asked.state(), asked.started_at), (Some(RequestState::Email), None), "nothing is told or counted yet");
     assert!(matches!(enter(&id, "87654321", now).await, CodeEntered::Wrong));
     assert!(matches!(enter(&id, "12345678", now + TimeDelta::minutes(10)).await, CodeEntered::Spent));
-    RecoveryRequest::email_code_not_sent(&id, &conn).await.unwrap();
+    RecoveryRequest::email_code_not_sent(&id, sso_hash("12345678"), &conn).await.unwrap();
     let kept = RecoveryRequest::find(&id, &conn).await.unwrap().unwrap();
     assert_eq!((kept.email_code_sends, kept.email_code_tries), (0, 1));
     assert!(matches!(enter(&id, "12345678", now).await, CodeEntered::Spent), "no code is good until another is sent");
     let sent = RecoveryRequest::another_email_code(&id, sso_hash("11112222"), now, &conn).await.unwrap().unwrap();
-    assert_eq!((sent.email_code_sends, sent.email_code_tries), (1, 0));
+    assert_eq!((sent.email_code_sends, sent.email_code_tries), (1, 1), "its tries go on counting");
 
     // Under Strict, the right code starts nothing and isn't spent.
     let mut row = AccountRecovery::new(&ana.uuid);
@@ -764,7 +794,8 @@ async fn a_code_by_email(pool: DbPool) {
 
     // The waits as they are when it's entered.
     let hours = |hours: i64| Some(WaitHours::try_from(hours).unwrap());
-    let (code, second_step) = Waits::change(&ana.uuid, None, hours(336), now, &conn).await.unwrap();
+    let signed = SignedIn::of(&fresh(&ana, &conn).await);
+    let (code, second_step) = Waits::change(&signed, None, hours(336), now, &conn).await.unwrap();
     assert_eq!(code, WaitChange::Unchanged);
     assert_eq!(
         second_step,
@@ -778,7 +809,7 @@ async fn a_code_by_email(pool: DbPool) {
     };
     assert_eq!(started.ends_at.unwrap() - started.started_at.unwrap(), TimeDelta::days(14));
     assert_eq!(started.email_code_hash, None);
-    Waits::change(&ana.uuid, None, hours(0), now, &conn).await.unwrap();
+    Waits::change(&signed, None, hours(0), now, &conn).await.unwrap();
     let kept = RecoveryRequest::find(&id, &conn).await.unwrap().unwrap();
     assert_eq!(kept.ends_at.unwrap() - kept.started_at.unwrap(), TimeDelta::days(14), "it keeps its wait");
     // Lowered from 14 days to none, the wait is still 14 days.
@@ -1101,9 +1132,9 @@ async fn an_organizations_strict_policy(pool: DbPool) {
         apply_strict_policies(&conn).await;
     };
 
-    assert_eq!(policy_of(&ben.uuid, &conn).await, StrictPolicy::MembersChoose);
+    assert_eq!(policy_of(&ben.uuid, &conn).await.unwrap(), StrictPolicy::MembersChoose);
     policy(r#"{"strict":"on"}"#, true).await;
-    assert_eq!(policy_of(&ben.uuid, &conn).await, StrictPolicy::On("Acme Dental".to_owned()));
+    assert_eq!(policy_of(&ben.uuid, &conn).await.unwrap(), StrictPolicy::On("Acme Dental".to_owned()));
     assert!(Strict::of(&ben.uuid, &conn).await.unwrap().on);
     assert!(RecoveryCode::find(&ben.uuid, &conn).await.unwrap().is_none());
     assert!(!Strict::of(&owner.uuid, &conn).await.unwrap().on);
@@ -1418,8 +1449,16 @@ async fn followed(user: &User, conn: &DbConn) -> EmptyResult {
 }
 
 /// As if the request's reminder had gone out.
+/// As if the request's reminder had gone out at `at`.
+async fn reminded_at(request: &RecoveryRequest, token: &str, at: NaiveDateTime, conn: &DbConn) {
+    let reserved = RecoveryRequest::reserve_reminder(&request.uuid, sso_hash(token), at, conn).await.unwrap();
+    assert!(reserved.is_some(), "reserved");
+    RecoveryRequest::reminder_accepted(&request.uuid, sso_hash(token), at, conn).await.unwrap();
+}
+
+/// As if it had gone out more than a day ago.
 async fn reminded(request: &RecoveryRequest, conn: &DbConn) {
-    RecoveryRequest::mark_reminded(&request.uuid, sso_hash("reminder"), conn).await.unwrap().expect("marked");
+    reminded_at(request, "reminder", Utc::now().naive_utc() - TimeDelta::hours(25), conn).await;
 }
 
 async fn deleting_with_email(conn: &DbConn) {
@@ -1580,7 +1619,7 @@ async fn an_outage(conn: &DbConn) {
     // Its day comes, and the reminder can't be sent: the account stays, and
     // it's tried again an hour later, a day before the end.
     let run_at = async |at: NaiveDateTime| {
-        RecoveryRequest::job_runs(at - TimeDelta::minutes(1), |_| None, conn).await.unwrap();
+        RecoveryRequest::catch_up(at - TimeDelta::minutes(1), |_| None, conn).await.unwrap();
         clock::run(at, conn).await;
     };
     let day_before = once - TimeDelta::hours(20);
@@ -1590,23 +1629,23 @@ async fn an_outage(conn: &DbConn) {
     // Past its end without one, however that came about.
     end_at(&delete, day_before, conn).await;
     let late = day_before + TimeDelta::hours(3);
-    RecoveryRequest::job_runs(late, |_| None, conn).await.unwrap();
+    RecoveryRequest::catch_up(late, |_| None, conn).await.unwrap();
     assert!(!RecoveryRequest::take_delete(&delete.uuid, late, conn).await.unwrap());
     assert_eq!(ends(&delete).await, late + TimeDelta::hours(24));
     assert!(there().await);
 
     // It went out. Down again just before the end: another one goes, with
     // another day, and the first one's link still cancels.
-    reminded(&delete, conn).await;
+    reminded_at(&delete, "reminder", late, conn).await;
     end_at(&delete, late + TimeDelta::minutes(5), conn).await;
     let back = late + TimeDelta::hours(30);
-    RecoveryRequest::job_runs(back, |after| Some(after + TimeDelta::minutes(1)), conn).await.unwrap();
+    RecoveryRequest::catch_up(back, |after| Some(after + TimeDelta::minutes(1)), conn).await.unwrap();
     assert_eq!((ends(&delete).await, row(&delete).await.reminder_token_hash), (back + TimeDelta::hours(24), None));
     let found = RecoveryRequest::find_by_cancel_link(&sso_hash("reminder"), conn).await.unwrap();
     assert_eq!(found.map(|r| r.uuid), Some(delete.uuid.clone()));
 
     // With its reminder out and its day over, the account goes.
-    RecoveryRequest::mark_reminded(&delete.uuid, sso_hash("another"), conn).await.unwrap().unwrap();
+    reminded_at(&delete, "another", back, conn).await;
     run_at(back + TimeDelta::hours(23)).await;
     assert!(there().await);
     run_at(back + TimeDelta::hours(24)).await;
@@ -1633,13 +1672,13 @@ async fn an_outage_counts_once(pool: DbPool) {
     let ana = account("ana@example.test", None, &conn).await;
     let start = Utc::now().naive_utc();
     let next = |after: NaiveDateTime| Some(after + TimeDelta::minutes(1));
-    RecoveryRequest::job_runs(start, next, &conn).await.unwrap();
+    RecoveryRequest::catch_up(start, next, &conn).await.unwrap();
     let request = waiting(&ana, RequestKind::Code, None, &conn).await;
     let back = start + TimeDelta::days(1);
     let other = pool.another_request().await;
-    assert_eq!(RecoveryRequest::job_runs(back, next, &other).await.unwrap(), 1);
+    assert_eq!(RecoveryRequest::catch_up(back, next, &other).await.unwrap(), 1);
     let committed = other.commit_after(std::time::Duration::from_millis(300));
-    assert_eq!(RecoveryRequest::job_runs(back, next, &conn).await.unwrap(), 0);
+    assert_eq!(RecoveryRequest::catch_up(back, next, &conn).await.unwrap(), 0);
     committed.await.unwrap();
     let now = RecoveryRequest::find(&request.uuid, &conn).await.unwrap().unwrap();
     assert!(now.ends_at.unwrap() - request.ends_at.unwrap() <= TimeDelta::days(1));
@@ -1730,7 +1769,7 @@ async fn what_the_clock_ends(pool: DbPool) {
 
     // The job has run all along.
     let run_at = async |at: NaiveDateTime| {
-        RecoveryRequest::job_runs(at - TimeDelta::minutes(1), |_| None, &conn).await.unwrap();
+        RecoveryRequest::catch_up(at - TimeDelta::minutes(1), |_| None, &conn).await.unwrap();
         clock::run(at, &conn).await;
     };
     run_at(now + TimeDelta::hours(1)).await;
@@ -1889,7 +1928,7 @@ async fn a_rule_that_comes_later(pool: DbPool) {
     let (request, session, challenge) = released(&ana, RequestSecondStep::NotCounted, &conn).await;
     let member = member_of(&ana, &org, MembershipType::Admin, &conn).await;
     let data = finish_data(&signer, &ana.uuid, &request.uuid, &challenge, 1);
-    let before = conn.every_row().await;
+    let before = rows_but_the_clock(&conn).await;
     assert_eq!(message(finish_with(&session, &data, &ip(), &conn).await), cant);
     let (proof, ..) = code(0);
     let back = |id| GrantFields {
@@ -1898,7 +1937,7 @@ async fn a_rule_that_comes_later(pool: DbPool) {
         ..fields(&device, "ana@example.test", &proof)
     };
     assert_eq!(message(code_grant(&back(&request.uuid), &ip(), &conn).await), cant, "a fresh session");
-    assert_eq!(conn.every_row().await, before);
+    assert_eq!(rows_but_the_clock(&conn).await, before);
     // Not released yet, it isn't.
     let mut unreleased = waiting(&ana, RequestKind::Code, None, &conn).await;
     unreleased.set_second_step(RequestSecondStep::NotCounted);
@@ -1936,19 +1975,37 @@ async fn a_rule_that_comes_later(pool: DbPool) {
 
     // The second step passed; and only Duo, which doesn't count here.
     for (email, method, second_step) in [
-        ("cleo@example.test", TwoFactorType::Authenticator, RequestSecondStep::Authenticator),
-        ("dev@example.test", TwoFactorType::Duo, RequestSecondStep::NotCounted),
+        ("cleo@example.test", TwoFactorType::Authenticator as i32, RequestSecondStep::Authenticator),
+        ("dev@example.test", TwoFactorType::Duo as i32, RequestSecondStep::NotCounted),
     ] {
         let user = account(email, Some(&signer), &conn).await;
-        TwoFactor::new(user.uuid.clone(), method, SECRET.to_owned()).save(&conn).await.unwrap();
+        let kind = TwoFactorType::from_i32(method).unwrap();
+        TwoFactor::new(user.uuid.clone(), kind, SECRET.to_owned()).save(&conn).await.unwrap();
         member_of(&user, &org, MembershipType::Admin, &conn).await;
         let (request, session, challenge) = released(&user, second_step, &conn).await;
         let data = finish_data(&signer, &user.uuid, &request.uuid, &challenge, 1);
-        // The sign-in it ends in may ask an admin for a method that counts.
-        drop(finish_with(&session, &data, &ip(), &conn).await);
+        let answer = finish_with(&session, &data, &ip(), &conn).await;
         assert_eq!(state(&request, &conn).await, Some(RequestState::Done), "{email}");
         assert!(fresh(&user, &conn).await.check_valid_password(NEW_PASSWORD), "{email}");
+        if method == TwoFactorType::Duo as i32 {
+            // Its two-step login is off now, and the rule still covers her:
+            // a setup session only, and no session that opens the vault.
+            let (_, body) = refused(answer);
+            assert!(body["KeykeeperTwoStepSetup"].is_string(), "{body}");
+            assert!(body.get("access_token").is_none() && body.get("refresh_token").is_none());
+            assert!(TwoFactor::find_by_user(&user.uuid, &conn).await.is_empty());
+        } else {
+            assert!(answer.unwrap().into_inner()["access_token"].is_string(), "{email}");
+        }
     }
+}
+
+/// Every row, but when the server last checked its clock, which a release
+/// keeps (`clock::catch_up`).
+async fn rows_but_the_clock(conn: &DbConn) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut rows = conn.every_row().await;
+    rows.remove("keykeeper_recovery_job");
+    rows
 }
 
 async fn save_whole(request: &RecoveryRequest, conn: &DbConn) {
@@ -2233,7 +2290,7 @@ async fn one_member_doesnt_stop_the_others(pool: DbPool) {
         let user = account(&format!("member-{n}@example.test"), None, &conn).await;
         member_of(&user, &org, MembershipType::User, &conn).await;
     }
-    let members = Membership::find_confirmed_by_org(&org.uuid, &conn).await;
+    let members = Membership::find_confirmed_by_org(&org.uuid, &conn).await.unwrap();
     let first = members[0].user_uuid.clone();
     // Nothing can be saved for the first one the policy comes to.
     let refuses = if conn.is_sqlite().await {
@@ -2255,3 +2312,431 @@ async fn one_member_doesnt_stop_the_others(pool: DbPool) {
 }
 
 crate::on_each_database!(others_go_on, 1, one_member_doesnt_stop_the_others);
+
+// ---------------------------------------------------------------------------
+// Reminders the mail service took, time the server wasn't checking, sessions
+// that ended, and what's told before and after a save.
+
+/// Runs the job at `at`, as if it had run a minute before too.
+async fn job_at(at: NaiveDateTime, conn: &DbConn) {
+    RecoveryRequest::catch_up(at - TimeDelta::minutes(1), |_| None, conn).await.unwrap();
+    clock::run(at, conn).await;
+}
+
+async fn request_now(request: &RecoveryRequest, conn: &DbConn) -> RecoveryRequest {
+    RecoveryRequest::find(&request.uuid, conn).await.unwrap().expect("the request")
+}
+
+/// A delete is taken only a full day after a reminder the mail service
+/// took: not after one the server kept as on its way and then stopped (it
+/// goes again an hour later), and not on its old end when the first reminder
+/// only went with 23 hours left.
+async fn a_day_after_the_reminder_went(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    SENDS_EMAIL.scope(true, reminders(&conn)).await;
+}
+
+async fn reminders(conn: &DbConn) {
+    let gone = async |user: &User| User::find_by_uuid(&user.uuid, conn).await.is_none();
+
+    // The server stopped right after keeping the reminder as on its way.
+    let ana = account("ana@example.test", None, conn).await;
+    let delete = waiting(&ana, RequestKind::Delete, None, conn).await;
+    let end = delete.ends_at.unwrap();
+    let kept = end - TimeDelta::hours(20);
+    RecoveryRequest::reserve_reminder(&delete.uuid, sso_hash("lost"), kept, conn).await.unwrap().unwrap();
+    MAIL_WORKS.scope(true, job_at(end, conn)).await;
+    assert!(!gone(&ana).await, "its old end, with no reminder taken");
+    let retry = request_now(&delete, conn).await;
+    assert_eq!(retry.reminder_sent_at, None);
+    assert!(retry.ends_at.unwrap() >= end + TimeDelta::hours(REMINDER_HOURS) - TimeDelta::minutes(1));
+    // It's tried again, and taken: a full day from then.
+    let again = end + TimeDelta::minutes(30);
+    MAIL_WORKS.scope(true, job_at(again, conn)).await;
+    let reminded = request_now(&delete, conn).await;
+    let took = reminded.reminder_sent_at.expect("the mail service took it");
+    assert!(took >= again && took - again < TimeDelta::minutes(1));
+    assert!(reminded.ends_at.unwrap() >= took + TimeDelta::hours(REMINDER_HOURS));
+    let found = RecoveryRequest::find_by_cancel_link(&sso_hash("lost"), conn).await.unwrap();
+    assert_eq!(found.map(|r| r.uuid), Some(delete.uuid.clone()), "the first one's link, if it went, still cancels");
+    MAIL_WORKS.scope(true, job_at(took + TimeDelta::hours(23), conn)).await;
+    assert!(!gone(&ana).await);
+    MAIL_WORKS.scope(true, job_at(took + TimeDelta::hours(24) + TimeDelta::minutes(1), conn)).await;
+    assert!(gone(&ana).await);
+
+    // The first reminder goes with 23 hours left.
+    let ben = account("ben@example.test", None, conn).await;
+    let delete = waiting(&ben, RequestKind::Delete, None, conn).await;
+    let end = delete.ends_at.unwrap();
+    MAIL_WORKS.scope(true, job_at(end - TimeDelta::hours(23), conn)).await;
+    let took = request_now(&delete, conn).await.reminder_sent_at.expect("taken");
+    MAIL_WORKS.scope(true, job_at(end + TimeDelta::minutes(1), conn)).await;
+    assert!(!gone(&ben).await, "only 23 hours after its reminder");
+    MAIL_WORKS.scope(true, job_at(took + TimeDelta::hours(24) + TimeDelta::minutes(1), conn)).await;
+    assert!(gone(&ben).await);
+
+    // The mail service refuses it: it's tried again an hour later.
+    let cleo = account("cleo@example.test", None, conn).await;
+    let delete = waiting(&cleo, RequestKind::Delete, None, conn).await;
+    let end = delete.ends_at.unwrap();
+    let day_before = end - TimeDelta::hours(20);
+    MAIL_WORKS.scope(false, job_at(day_before, conn)).await;
+    let refused = request_now(&delete, conn).await;
+    assert_eq!((refused.reminder_token_hash.as_deref(), refused.reminder_sent_at), (None, None));
+    MAIL_WORKS.scope(true, job_at(day_before + TimeDelta::minutes(30), conn)).await;
+    assert_eq!(request_now(&delete, conn).await.reminder_sent_at, None, "not before the hour");
+    MAIL_WORKS.scope(true, job_at(day_before + TimeDelta::minutes(61), conn)).await;
+    assert!(request_now(&delete, conn).await.reminder_sent_at.is_some());
+}
+
+crate::on_each_database!(reminder_taken, 1, a_day_after_the_reminder_went);
+
+/// As if `hours` had passed since the request was made.
+async fn aged(request: &RecoveryRequest, hours: i64, conn: &DbConn) -> RecoveryRequest {
+    let mut row = request_now(request, conn).await;
+    let back = TimeDelta::hours(hours);
+    row.created_at -= back;
+    row.started_at = row.started_at.map(|at| at - back);
+    row.ends_at = row.ends_at.map(|at| at - back);
+    save_whole(&row, conn).await;
+    row
+}
+
+/// After a backup from days ago is restored, or the server was down, a wait
+/// that ended meanwhile hasn't: its device is told it's waiting, before the
+/// job has run, on the code's path and a lost second step's. A delete that
+/// was due at the first tick the server missed gets a reminder of its own and
+/// a day after it.
+async fn after_a_restore(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let now = Utc::now().naive_utc();
+    let backup = now - TimeDelta::days(5);
+
+    // The code's: started 4 days ago, with a 3-day wait.
+    let ana = account("ana@example.test", Some(&signer), &conn).await;
+    let device = DeviceId::from("new".to_owned());
+    let asked = as_far_as(&ana, RequestState::SecondStep, &conn).await;
+    let started = RecoveryRequest::start_without_email(
+        &asked.uuid,
+        RequestSecondStep::NoTwoStep,
+        sso_hash("token"),
+        sso_hash("cancel"),
+        now,
+        &conn,
+    );
+    assert!(matches!(started.await.unwrap(), Started::Waiting(_)));
+    let with_code = aged(&asked, 4 * 24, &conn).await;
+    assert!(with_code.ends_at.unwrap() < now, "its wait ended, by the clock");
+    RecoveryRequest::catch_up(backup, |_| None, &conn).await.unwrap();
+    let (proof, ..) = code(0);
+    let back = GrantFields {
+        request_id: Some(&with_code.uuid),
+        request_token: Some("token"),
+        ..fields(&device, "ana@example.test", &proof)
+    };
+    assert_eq!(stage_of(code_grant(&back, &ip(), &conn).await)["stage"], "waiting");
+    assert_eq!(state(&with_code, &conn).await, Some(RequestState::Waiting));
+
+    // A lost second step's: started 8 days ago, with a 7-day wait; and a
+    // delete due at the first tick the server missed, whose reminder went.
+    let mut ben = account("ben@example.test", None, &conn).await;
+    authenticator(&ben, &conn).await;
+    let mut laptop = signed_in(&ben, "laptop", &conn).await.device;
+    let mut lost = waiting(&ben, RequestKind::SecondStep, Some(&laptop), &conn).await;
+    let token = lost.new_token();
+    set_token(&lost, &conn).await;
+    aged(&lost, 8 * 24, &conn).await;
+    let cleo = account("cleo@example.test", None, &conn).await;
+    let delete = waiting(&cleo, RequestKind::Delete, None, &conn).await;
+    reminded(&delete, &conn).await;
+    RecoveryRequest::catch_up(backup, |_| None, &conn).await.unwrap();
+    end_at(&delete, clock_next(backup), &conn).await;
+
+    let id = laptop.uuid.clone();
+    let lost_back = GrantFields {
+        request_id: Some(&lost.uuid),
+        request_token: Some(&token),
+        ..fields(&id, "ben@example.test", "")
+    };
+    let early = SENDS_EMAIL.scope(true, lost_second_step(&lost_back, &mut ben, &mut laptop, &ip(), &conn)).await;
+    let early: Value = serde_json::from_str(&early.unwrap_err().to_string()).unwrap();
+    assert_eq!(early["KeykeeperRecovery"]["stage"], "waiting");
+    assert!(!TwoFactor::find_by_user(&ben.uuid, &conn).await.is_empty());
+
+    let restored = request_now(&delete, &conn).await;
+    assert_eq!((restored.reminder_sent_at, restored.reminder_token_hash.as_deref()), (None, None));
+    assert!(restored.ends_at.unwrap() >= now + TimeDelta::hours(REMINDER_HOURS));
+    SENDS_EMAIL.scope(true, clock::run(Utc::now().naive_utc(), &conn)).await;
+    assert!(User::find_by_uuid(&cleo.uuid, &conn).await.is_some());
+}
+
+/// When the job is due after `after`, by this server's schedule.
+fn clock_next(after: NaiveDateTime) -> NaiveDateTime {
+    let schedule: job_scheduler_ng::Schedule = CONFIG.recovery_schedule().parse().unwrap();
+    schedule.after(&after.and_utc()).next().unwrap().naive_utc()
+}
+
+crate::on_each_database!(restore, 1, after_a_restore);
+
+/// A change confirmed before a new master password landed is refused as an
+/// ended session, with nothing changed: Strict, the waits, starting to turn
+/// Strict off, and deleting the account at once.
+async fn a_change_from_a_session_that_ended(pool: DbPool) {
+    use super::settings::{put_strict, put_waits, strict_off};
+    use crate::api::core::{accounts::delete_account, keykeeper_device_approval::SignInMethod};
+
+    for what in ["Strict", "waits", "Strict off", "delete"] {
+        let conn = pool.get().await.unwrap();
+        let email = format!("{}@example.test", what.replace(' ', "-").to_lowercase());
+        let ana = account(&email, None, &conn).await;
+        if what == "Strict off" {
+            AccountRecovery::turn_strict_on(&ana.uuid, false, "laptop", Utc::now().naive_utc(), &conn).await.unwrap();
+        }
+        let session = signed_in(&ana, "laptop", &conn).await;
+        drop(conn);
+
+        // A new master password, saved meanwhile.
+        let other = pool.another_request().await;
+        let mut changed = fresh(&ana, &other).await;
+        let read = Credentials::of(&changed);
+        changed.set_password(NEW_PASSWORD, None, true, None, &other).await.unwrap();
+        changed.save_canceling(&read, Some(CANCELED_BY_PASSWORD_CHANGE), &other).await.unwrap();
+        let committed = other.commit_after(std::time::Duration::from_millis(300));
+        let conn = pool.get().await.unwrap();
+        let confirm = json!({ "masterPasswordHash": PASSWORD });
+        let status = match what {
+            "Strict" => {
+                let data = Json(serde_json::from_value(confirm).unwrap());
+                refused(put_strict(data, session, SignInMethod::master_password(), conn).await).0
+            }
+            "waits" => {
+                let data = json!({ "masterPasswordHash": PASSWORD, "code": 0 });
+                let data = Json(serde_json::from_value(data).unwrap());
+                refused(put_waits(data, session, SignInMethod::master_password(), conn).await).0
+            }
+            "Strict off" => {
+                let data = Json(serde_json::from_value(confirm).unwrap());
+                refused(strict_off(data, session, SignInMethod::master_password(), conn).await).0
+            }
+            _ => {
+                let data = Json(serde_json::from_value(confirm).unwrap());
+                let deleted = delete_account(data, session, conn, (&*crate::api::WS_USERS).into());
+                deleted.await.expect_err("refused").status_code()
+            }
+        };
+        committed.await.unwrap();
+        assert_eq!(status, 401, "{what}");
+        let conn = pool.get().await.unwrap();
+        assert!(fresh(&ana, &conn).await.check_valid_password(NEW_PASSWORD), "{what}");
+        let strict = Strict::of(&ana.uuid, &conn).await.unwrap();
+        assert_eq!(strict.on, what == "Strict off", "{what}");
+        assert!(open_of(&ana, RequestKind::StrictOff, &conn).await.is_empty(), "{what}");
+        let waits = Waits::of(&ana.uuid, &conn).await.unwrap();
+        assert_eq!(waits.code.in_effect(Utc::now().naive_utc()), 72, "{what}");
+        assert_eq!(waits.code.lowered, None, "{what}");
+    }
+}
+
+crate::on_each_database!(ended_session, 2, a_change_from_a_session_that_ended);
+
+/// Another code by email doesn't give a request more tries, and an email
+/// that failed late doesn't take away a code sent since.
+async fn resends_keep_their_tries(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let request = as_far_as(&ana, RequestState::Email, &conn).await;
+    let now = Utc::now().naive_utc();
+    let enter = async |code: &str| {
+        RecoveryRequest::enter_email_code(&request.uuid, sso_hash(code), sso_hash("c"), now, &conn).await.unwrap()
+    };
+    for _ in 0..4 {
+        assert!(matches!(enter("00000000").await, CodeEntered::Wrong));
+    }
+    for code in ["11111111", "22222222"] {
+        RecoveryRequest::another_email_code(&request.uuid, sso_hash(code), now, &conn).await.unwrap().unwrap();
+    }
+    // The first of the two failed, after the second was sent.
+    RecoveryRequest::email_code_not_sent(&request.uuid, sso_hash("11111111"), &conn).await.unwrap();
+    let kept = request_now(&request, &conn).await;
+    assert_eq!(
+        (kept.email_code_hash, kept.email_code_sends, kept.email_code_tries),
+        (Some(sso_hash("22222222")), 3, 4)
+    );
+    assert!(matches!(enter("33333333").await, CodeEntered::Wrong), "its fifth and last try");
+    assert!(matches!(enter("22222222").await, CodeEntered::Spent));
+
+    // With tries left, the newest code works.
+    let ben = account("ben@example.test", None, &conn).await;
+    let request = as_far_as(&ben, RequestState::Email, &conn).await;
+    for code in ["11111111", "22222222"] {
+        RecoveryRequest::another_email_code(&request.uuid, sso_hash(code), now, &conn).await.unwrap().unwrap();
+    }
+    RecoveryRequest::email_code_not_sent(&request.uuid, sso_hash("11111111"), &conn).await.unwrap();
+    let entered = RecoveryRequest::enter_email_code(&request.uuid, sso_hash("22222222"), sso_hash("c"), now, &conn);
+    assert!(matches!(entered.await.unwrap(), CodeEntered::Right(Started::Waiting(_))));
+}
+
+crate::on_each_database!(resend_tries, 1, resends_keep_their_tries);
+
+/// The emailed delete link answers alike, and changes nothing, for another
+/// account's id, an id with no account, a link that isn't one, and the link
+/// of an account that's gone.
+async fn one_answer_for_a_delete_link_that_doesnt_work(pool: DbPool) {
+    use crate::api::core::accounts::post_delete_recover_token;
+
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let ben = account("ben@example.test", None, &conn).await;
+    let token = crate::auth::encode_jwt(&crate::auth::generate_delete_claims(&ana).unwrap());
+    // And a link of an account that's gone.
+    let cleo = account("cleo@example.test", None, &conn).await;
+    let gone = crate::auth::encode_jwt(&crate::auth::generate_delete_claims(&cleo).unwrap());
+    cleo.delete(&conn).await.unwrap();
+    let before = conn.every_row().await;
+    drop(conn);
+    let mut answers = Vec::new();
+    for (id, token) in [
+        (ben.uuid.to_string(), token.clone()),
+        (crate::util::get_uuid(), token.clone()),
+        (ana.uuid.to_string(), "not-a-link".to_owned()),
+        (cleo.uuid.to_string(), gone),
+    ] {
+        let data = Json(serde_json::from_value(json!({ "userId": id, "token": token })).unwrap());
+        let refused = post_delete_recover_token(data, ip(), pool.get().await.unwrap()).await.unwrap_err();
+        answers.push((refused.status_code(), refused.to_string()));
+    }
+    assert!(answers.iter().all(|answer| *answer == answers[0]), "{answers:?}");
+    assert!(answers[0].1.contains(LINK_ENDED));
+    assert_eq!(pool.get().await.unwrap().every_row().await, before);
+}
+
+crate::on_each_database!(delete_link_answer, 1, one_answer_for_a_delete_link_that_doesnt_work);
+
+/// An organization's policy that can't be read is logged, not a stop: the
+/// rest of the job still runs, and nobody's Strict changes for it.
+async fn a_policy_that_cant_be_read(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    org.save(&conn).await.unwrap();
+    let ben = account("ben@example.test", None, &conn).await;
+    member_of(&ben, &org, MembershipType::User, &conn).await;
+    let mut policy = OrgPolicy::new(org.uuid.clone(), OrgPolicyType::Strict, true, r#"{"strict":"on"}"#.to_owned());
+    policy.save(&conn).await.unwrap();
+    let delete = waiting(&ben, RequestKind::Delete, None, &conn).await;
+    let end = delete.ends_at.unwrap();
+    conn.run(|conn| diesel::sql_query("ALTER TABLE org_policies RENAME TO org_policies_gone").execute(conn))
+        .await
+        .unwrap();
+    assert!(policy_of(&ben.uuid, &conn).await.is_err(), "an error, not members choose");
+    SENDS_EMAIL.scope(true, MAIL_WORKS.scope(true, job_at(end - TimeDelta::hours(20), &conn))).await;
+    assert!(request_now(&delete, &conn).await.reminder_sent_at.is_some(), "its reminder still went");
+    assert!(!Strict::of(&ben.uuid, &conn).await.unwrap().on);
+
+    conn.run(|conn| diesel::sql_query("ALTER TABLE users_organizations RENAME TO members_gone").execute(conn))
+        .await
+        .unwrap();
+    assert!(Membership::find_confirmed_by_org(&org.uuid, &conn).await.is_err(), "an error, not nobody");
+}
+
+crate::on_each_database!(unreadable_policy, 1, a_policy_that_cant_be_read);
+
+/// What's told before a recovery is saved says it's finishing; its receipt,
+/// with the "This wasn't me" link, goes only once it's saved. A Cancel that
+/// wins while the first goes out leaves no receipt, and nothing saved.
+async fn the_receipt_comes_after_the_save(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let kinds = |address: &str| -> Vec<String> {
+        sent(address).iter().map(|notice| notice.split([' ', '{']).next().unwrap().to_owned()).collect()
+    };
+
+    let ana = account("receipt-ana@example.test", Some(&signer), &conn).await;
+    let (request, session, challenge) = released(&ana, RequestSecondStep::NoTwoStep, &conn).await;
+    let data = finish_data(&signer, &ana.uuid, &request.uuid, &challenge, 1);
+    let from = ip();
+    let finished = CANCEL_WHILE_FINISHING.scope(request.uuid.clone(), finish_with(&session, &data, &from, &conn));
+    assert_eq!(message(finished.await), CANCELED);
+    let told = kinds(&ana.email);
+    assert!(told.contains(&"Finishing".to_owned()) && !told.contains(&"Finished".to_owned()), "{told:?}");
+    assert!(fresh(&ana, &conn).await.check_valid_password(PASSWORD), "nothing saved");
+    assert_eq!(state(&request, &conn).await, Some(RequestState::Canceled));
+
+    let ben = account("receipt-ben@example.test", Some(&signer), &conn).await;
+    let (request, session, challenge) = released(&ben, RequestSecondStep::NoTwoStep, &conn).await;
+    let data = finish_data(&signer, &ben.uuid, &request.uuid, &challenge, 1);
+    finish_with(&session, &data, &ip(), &conn).await.unwrap();
+    let told = kinds(&ben.email);
+    let at = |kind: &str| told.iter().position(|k| k == kind).unwrap_or_else(|| panic!("no {kind}: {told:?}"));
+    assert!(at("Finishing") < at("Finished"), "{told:?}");
+    assert!(sent(&ben.email)[at("Finished")].contains("not_me_token: Some("), "the receipt has its link");
+}
+
+crate::on_each_database!(receipt_after, 1, the_receipt_comes_after_the_save);
+
+/// Turning Strict on newly still sends a released request's cancel email,
+/// which says to change the encryption key; and a request that ends with
+/// two-step login off says so when it starts.
+async fn what_the_emails_say(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let ana = account("emails-ana@example.test", Some(&signer), &conn).await;
+    let (request, ..) = released(&ana, RequestSecondStep::NoTwoStep, &conn).await;
+    let laptop = signed_in(&ana, "laptop", &conn).await;
+    drop(conn);
+    let confirm = Json(serde_json::from_value(json!({ "masterPasswordHash": PASSWORD })).unwrap());
+    let method = crate::api::core::keykeeper_device_approval::SignInMethod::master_password();
+    settings::put_strict(confirm, laptop, method, pool.get().await.unwrap()).await.unwrap();
+    let told = sent(&ana.email);
+    assert!(told.iter().any(|notice| notice.starts_with("StrictOn")), "{told:?}");
+    assert!(told.iter().any(|notice| notice.starts_with("Canceled") && notice.contains("after_release: true")));
+    let conn = pool.get().await.unwrap();
+    assert_eq!(state(&request, &conn).await, Some(RequestState::Canceled));
+
+    for (email, second_step, off) in [
+        ("emails-ben@example.test", RequestSecondStep::NotCounted, true),
+        ("emails-cleo@example.test", RequestSecondStep::Authenticator, false),
+    ] {
+        let user = account(email, Some(&signer), &conn).await;
+        let asked = as_far_as(&user, RequestState::SecondStep, &conn).await;
+        let started = RecoveryRequest::start_without_email(
+            &asked.uuid,
+            second_step,
+            sso_hash("t"),
+            sso_hash("c"),
+            Utc::now().naive_utc(),
+            &conn,
+        );
+        let Started::Waiting(started) = started.await.unwrap() else {
+            panic!("not started")
+        };
+        notices::started(&user, &started, "cancel", &conn).await;
+        let told = sent(email);
+        assert!(told[0].contains(&format!("ends_two_step: {off}")), "{told:?}");
+    }
+}
+
+crate::on_each_database!(emails_say, 1, what_the_emails_say);
+
+/// A server that stopped sending email tells an account with a request still
+/// waiting too, and the request goes on.
+async fn email_stopped_with_a_wait_going(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let request = waiting(&ana, RequestKind::Code, None, &conn).await;
+    AccountRecovery::server_sent_email(&ana.uuid, true, &conn).await.unwrap();
+    clock::run(Utc::now().naive_utc(), &conn).await;
+    let mut profile = json!({});
+    crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &ana.uuid, &conn).await;
+    assert_eq!(profile["keykeeperEmailStopped"], true);
+    assert_eq!(state(&request, &conn).await, Some(RequestState::Waiting));
+    let ben = account("ben@example.test", None, &conn).await;
+    AccountRecovery::server_sent_email(&ben.uuid, true, &conn).await.unwrap();
+    let mut profile = json!({});
+    crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &ben.uuid, &conn).await;
+    assert_eq!(profile["keykeeperEmailStopped"], false, "nothing going, nothing to say");
+}
+
+crate::on_each_database!(stopped_with_wait, 1, email_stopped_with_a_wait_going);

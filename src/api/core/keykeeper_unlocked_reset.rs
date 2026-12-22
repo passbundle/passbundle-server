@@ -531,30 +531,24 @@ pub async fn save_ended(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
     Ok(())
 }
 
-/// A reset's wait has ended: the "changed" notices go out while the person's
-/// sessions still exist, and then it's saved, with every check made again
-/// under the account's locks; or, if the device that started it has no session
-/// any more, it's canceled, and told. True if it was saved.
+/// A reset's wait has ended: that it's being saved goes out while the person's
+/// sessions still exist, then it's saved, with every check made again under
+/// the account's locks, and only then its receipt, with the "This wasn't me"
+/// link. If the device that started it has no session any more, it's
+/// canceled instead, and told. True if it was saved.
 async fn save(request: &RecoveryRequest, now: NaiveDateTime, conn: &DbConn) -> ApiResult<bool> {
     let Some(user) = User::find_by_uuid(&request.user_uuid, conn).await else {
         return Ok(false);
     };
     let not_me_token = sso_random();
     if request.may_save_reset(now, conn).await? {
-        let device = notices::device_of(request);
-        let notice = RecoveryNotice::Finished {
-            kind: RequestKind::PinReset,
-            device: device.as_deref().unwrap_or("a device"),
-            ip: &request.ip,
-            at: &now,
-            not_me_token: Some(&not_me_token),
-        };
-        notices::tell(&user, &notice, conn).await;
+        notices::finishing(&user, request, &request.ip, now, conn).await;
     }
     match request.save_reset(sso_hash(&not_me_token), now, conn).await? {
         ResetSaved::Saved {
             canceled,
         } => {
+            notices::finished(&user, request, &request.ip, now, Some(&not_me_token), conn).await;
             crate::api::core::forget_reload_keys(&user.uuid);
             let ip = request.ip.parse::<IpAddr>().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
             let device_type = request.device_type.unwrap_or_default();

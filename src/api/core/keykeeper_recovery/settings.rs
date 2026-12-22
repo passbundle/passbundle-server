@@ -81,9 +81,9 @@ pub enum StrictPolicy {
 /// The Strict policy that covers someone: of an organization that confirmed
 /// them, and not its owners, admins, or an MSP's people, as its other member
 /// policies. On wins over off, since it only takes ways back away.
-pub async fn policy_of(user: &UserId, conn: &DbConn) -> StrictPolicy {
+pub async fn policy_of(user: &UserId, conn: &DbConn) -> ApiResult<StrictPolicy> {
     let mut covered_by = StrictPolicy::MembersChoose;
-    for policy in OrgPolicy::find_confirmed_by_user_and_active_policy(user, OrgPolicyType::Strict, conn).await {
+    for policy in OrgPolicy::find_confirmed_by_user_and_active_policy(user, OrgPolicyType::Strict, conn).await? {
         let Some(member) = Membership::find_confirmed_by_user_and_org(user, &policy.org_uuid, conn).await else {
             continue;
         };
@@ -98,20 +98,20 @@ pub async fn policy_of(user: &UserId, conn: &DbConn) -> StrictPolicy {
         };
         let name = Organization::find_by_uuid(&policy.org_uuid, conn).await.map(|o| o.name).unwrap_or_default();
         match data.strict {
-            StrictRule::On => return StrictPolicy::On(name),
+            StrictRule::On => return Ok(StrictPolicy::On(name)),
             StrictRule::Off => covered_by = StrictPolicy::Off(name),
         }
     }
-    covered_by
+    Ok(covered_by)
 }
 
 /// The organization whose policy turns someone's Strict off, for a request it
 /// started.
-pub async fn policy_org(user: &UserId, conn: &DbConn) -> Option<String> {
-    match policy_of(user, conn).await {
+pub async fn policy_org(user: &UserId, conn: &DbConn) -> ApiResult<Option<String>> {
+    Ok(match policy_of(user, conn).await? {
         StrictPolicy::Off(org) => Some(org),
         _ => None,
-    }
+    })
 }
 
 /// Whether a Strict policy's data can be kept: on or off. Off itself (members
@@ -138,7 +138,7 @@ pub async fn apply_strict_policies(conn: &DbConn) {
 async fn apply_policies(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
     let mut members: Vec<UserId> = Vec::new();
     for policy in OrgPolicy::find_active_by_type(OrgPolicyType::Strict, conn).await? {
-        for member in Membership::find_confirmed_by_org(&policy.org_uuid, conn).await {
+        for member in Membership::find_confirmed_by_org(&policy.org_uuid, conn).await? {
             if !members.contains(&member.user_uuid) {
                 members.push(member.user_uuid);
             }
@@ -153,9 +153,12 @@ async fn apply_policies(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
     // A request a policy started stops when the policy no longer covers its
     // person: it was turned off or changed, or they left.
     for request in RecoveryRequest::open_where(|r| r.started_by_policy, conn).await? {
-        if policy_org(&request.user_uuid, conn).await.is_none()
-            && let Err(e) = cancel_for_policy(&request, now, conn).await
-        {
+        let covered = policy_org(&request.user_uuid, conn).await.map(|org| org.is_some());
+        if let Err(e) = match covered {
+            Ok(true) => Ok(()),
+            Ok(false) => cancel_for_policy(&request, now, conn).await,
+            Err(e) => Err(e),
+        } {
             error!("Error canceling a Strict policy's request of {}: {e:#?}", request.user_uuid);
         }
     }
@@ -163,7 +166,7 @@ async fn apply_policies(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
 }
 
 async fn apply_to(member: &UserId, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
-    let policy = policy_of(member, conn).await;
+    let policy = policy_of(member, conn).await?;
     if policy == StrictPolicy::MembersChoose {
         return Ok(());
     }
@@ -213,6 +216,7 @@ async fn force_on(user: &User, org: &str, now: NaiveDateTime, conn: &DbConn) -> 
             device: &format!("{org}'s policy"),
         };
         notices::tell(user, &notice, conn).await;
+        notices::canceled(&user.email, &turned.after_release(), CanceledBy::Policy, None).await;
     } else {
         notices::canceled(&user.email, &turned.canceled, CanceledBy::Policy, None).await;
         notices::tell_devices(user, conn).await;
@@ -268,7 +272,7 @@ async fn settings_json(user: &User, conn: &DbConn) -> ApiResult<Value> {
             .find(|r| r.kind() == Some(kind) && r.state() == Some(RequestState::Waiting))
             .map(|r| json!({ "id": r.uuid, "endsAt": r.ends_at.as_ref().map(format_date), "mayCancel": !r.started_by_policy }))
     };
-    let (policy, organization) = match policy_of(&user.uuid, conn).await {
+    let (policy, organization) = match policy_of(&user.uuid, conn).await? {
         StrictPolicy::MembersChoose => ("members", None),
         StrictPolicy::On(org) => ("on", Some(org)),
         StrictPolicy::Off(org) => ("off", Some(org)),
@@ -314,7 +318,7 @@ async fn get_settings(headers: Headers, signed_in: SignInMethod, conn: DbConn) -
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WaitsData {
+pub(super) struct WaitsData {
     master_password_hash: String,
     /// Whole hours, from none (0) to 90 days; left out, it stays as it is.
     code: Option<WaitHours>,
@@ -324,11 +328,16 @@ struct WaitsData {
 /// Sets the waits. Raising one takes effect at once; lowering one, only once
 /// the old one has passed (`Wait::set`). Each change is told.
 #[put("/keykeeper/recovery/waits", data = "<data>")]
-async fn put_waits(data: Json<WaitsData>, headers: Headers, signed_in: SignInMethod, conn: DbConn) -> JsonResult {
+pub(super) async fn put_waits(
+    data: Json<WaitsData>,
+    headers: Headers,
+    signed_in: SignInMethod,
+    conn: DbConn,
+) -> JsonResult {
     let user = &headers.user;
     confirm(user, &signed_in, &data.master_password_hash)?;
     let now = Utc::now().naive_utc();
-    let (code, second_step) = Waits::change(&user.uuid, data.code, data.second_step, now, &conn).await?;
+    let (code, second_step) = Waits::change(&SignedIn::of(user), data.code, data.second_step, now, &conn).await?;
     let mut changed = false;
     for (wait, change) in [(WaitName::Code, code), (WaitName::SecondStep, second_step)] {
         if change != WaitChange::Unchanged {
@@ -408,7 +417,7 @@ async fn delete_code(data: Json<ConfirmData>, headers: Headers, signed_in: SignI
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StrictData {
+pub(super) struct StrictData {
     master_password_hash: String,
     /// "Only a passkey or security key".
     #[serde(default)]
@@ -428,10 +437,15 @@ pub(super) fn confirm_strict(user: &User, signed_in: &SignInMethod, master_passw
 /// Turns Strict on, at once (D54), and with `passkeyOnly` its tick for only a
 /// passkey or security key, which takes one that's registered, used now.
 #[put("/keykeeper/recovery/strict", data = "<data>")]
-async fn put_strict(data: Json<StrictData>, headers: Headers, signed_in: SignInMethod, conn: DbConn) -> JsonResult {
+pub(super) async fn put_strict(
+    data: Json<StrictData>,
+    headers: Headers,
+    signed_in: SignInMethod,
+    conn: DbConn,
+) -> JsonResult {
     let user = &headers.user;
     confirm_strict(user, &signed_in, &data.master_password_hash)?;
-    if let StrictPolicy::Off(org) = policy_of(&user.uuid, &conn).await {
+    if let StrictPolicy::Off(org) = policy_of(&user.uuid, &conn).await? {
         err!(format!("{org}'s policy keeps Strict off."))
     }
     let before = Strict::of(&user.uuid, &conn).await?;
@@ -449,12 +463,17 @@ async fn put_strict(data: Json<StrictData>, headers: Headers, signed_in: SignInM
     let device = describe_device(headers.device.atype, &headers.device.name);
     let now = Utc::now().naive_utc();
     let by = headers.device.uuid.to_string();
-    let turned = AccountRecovery::turn_strict_on(&user.uuid, data.passkey_only, &by, now, &conn).await?;
+    let signed_in = SignedIn::of(user);
+    let turned =
+        AccountRecovery::turn_strict_on_as(&user.uuid, Some(&signed_in), data.passkey_only, &by, now, &conn).await?;
     if turned.newly || turned.ticked {
         let notice = RecoveryNotice::StrictOn {
             device: &device,
         };
         notices::tell(user, &notice, &conn).await;
+        // Its notice says nothing of a vault key already handed over: what
+        // was canceled after its release says so.
+        notices::canceled(&user.email, &turned.after_release(), CanceledBy::Device(&device), None).await;
     } else if !turned.canceled.is_empty() {
         notices::canceled(&user.email, &turned.canceled, CanceledBy::Device(&device), None).await;
         notices::tell_devices(user, &conn).await;
@@ -464,7 +483,7 @@ async fn put_strict(data: Json<StrictData>, headers: Headers, signed_in: SignInM
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StrictOffData {
+pub(super) struct StrictOffData {
     master_password_hash: String,
     /// Only the tick for only a passkey or security key, not Strict itself.
     #[serde(default)]
@@ -474,7 +493,12 @@ struct StrictOffData {
 /// Starts turning Strict, or only its passkey tick, off: a request that waits
 /// 7 days, with the notices and Cancel every wait has.
 #[post("/keykeeper/recovery/strict/off", data = "<data>")]
-async fn strict_off(data: Json<StrictOffData>, headers: Headers, signed_in: SignInMethod, conn: DbConn) -> JsonResult {
+pub(super) async fn strict_off(
+    data: Json<StrictOffData>,
+    headers: Headers,
+    signed_in: SignInMethod,
+    conn: DbConn,
+) -> JsonResult {
     let user = &headers.user;
     confirm_strict(user, &signed_in, &data.master_password_hash)?;
     let kind = if data.passkey_only {
@@ -483,7 +507,7 @@ async fn strict_off(data: Json<StrictOffData>, headers: Headers, signed_in: Sign
         RequestKind::StrictOff
     };
     if kind == RequestKind::StrictOff
-        && let StrictPolicy::On(org) = policy_of(&user.uuid, &conn).await
+        && let StrictPolicy::On(org) = policy_of(&user.uuid, &conn).await?
     {
         err!(format!("{org}'s policy keeps Strict on."))
     }

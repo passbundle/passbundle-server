@@ -6,3 +6,9 @@ CREATE TABLE keykeeper_recovery_job (
     id     INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
     ran_at TIMESTAMP NOT NULL
 );
+
+-- A reminder that's about to go, and when the mail service took it: a delete
+-- by the emailed link is taken only a day after that, and one whose sending
+-- may have failed goes again.
+ALTER TABLE keykeeper_recovery_requests ADD COLUMN reminder_reserved_at TIMESTAMP;
+ALTER TABLE keykeeper_recovery_requests ADD COLUMN reminder_sent_at TIMESTAMP;

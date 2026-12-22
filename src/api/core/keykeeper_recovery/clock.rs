@@ -12,9 +12,10 @@
 // Each request changes under its own row's lock, so two servers on one
 // database, or a Cancel at the same moment, never both win. After hours in
 // which it didn't run, every wait that was going ends as much later
-// (`RecoveryRequest::job_runs`): the person could see and cancel nothing then.
+// (`RecoveryRequest::catch_up`), checked before anything that ends a wait
+// (`catch_up`): the person could see and cancel nothing then.
 
-use chrono::{NaiveDateTime, Utc};
+use chrono::{NaiveDateTime, TimeDelta, Utc};
 use job_scheduler_ng::Schedule;
 
 use super::{
@@ -40,7 +41,7 @@ use crate::{
             sso_hash, sso_random,
         },
     },
-    mail::{self, RecoveryNotice},
+    mail::RecoveryNotice,
 };
 
 pub async fn recovery_job(pool: DbPool) {
@@ -56,16 +57,23 @@ fn next_run(after: NaiveDateTime) -> Option<NaiveDateTime> {
     schedule.after(&after.and_utc()).next().map(|due| due.naive_utc())
 }
 
+/// Moves every wait on by the time the server wasn't checking its clock, if
+/// it's hours late (`RecoveryRequest::catch_up`): before anything decides
+/// that a wait has ended, so none ends on time nobody could see.
+pub async fn catch_up(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+    let moved = RecoveryRequest::catch_up(now, next_run, conn).await?;
+    if moved > 0 {
+        warn!("Requests to get back into an account: {moved} moved on by the time the server wasn't checking");
+    }
+    Ok(())
+}
+
 /// One run, at `now`. What fails is logged, and the rest goes on, unless it's
 /// what an outage moved: nothing ends on a wait that wasn't.
 pub async fn run(now: NaiveDateTime, conn: &DbConn) {
-    match RecoveryRequest::job_runs(now, next_run, conn).await {
-        Ok(0) => {}
-        Ok(moved) => warn!("Requests to get back into an account: {moved} waits moved on by the time this didn't run"),
-        Err(e) => {
-            error!("Requests to get back into an account: nothing done this time: {e:#?}");
-            return;
-        }
+    if let Err(e) = catch_up(now, conn).await {
+        error!("Requests to get back into an account: nothing done this time: {e:#?}");
+        return;
     }
     if !sends_email() {
         logged("canceling what needs email", without_email(now, conn).await);
@@ -87,16 +95,18 @@ fn logged(what: &str, done: EmptyResult) {
     }
 }
 
-/// A reminder a day before the end of a wait of 2 days or more, once, with a
-/// link of its own that cancels the request. A delete's that can't be sent is
-/// tried again, and the delete waits for it.
+/// A reminder a day before the end of a wait of 2 days or more, with a link
+/// of its own that cancels the request. Kept as on its way before it's sent,
+/// and as sent only once the mail service took it, so one that may not have
+/// gone (sending failed, or the server stopped meanwhile) goes again an hour
+/// later, even if that means twice. A delete waits a day after it.
 async fn remind(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
     if !sends_email() {
         return Ok(());
     }
     for due in RecoveryRequest::to_remind(now, conn).await? {
         let token = sso_random();
-        let Some(request) = RecoveryRequest::mark_reminded(&due.uuid, sso_hash(&token), conn).await? else {
+        let Some(request) = RecoveryRequest::reserve_reminder(&due.uuid, sso_hash(&token), now, conn).await? else {
             continue;
         };
         let (Some(user), Some(kind), Some(ends)) =
@@ -104,27 +114,41 @@ async fn remind(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
         else {
             continue;
         };
-        if request.started_by_policy {
-            if let Some(org) = policy_org(&user.uuid, conn).await {
-                let notice = RecoveryNotice::ByPolicy {
-                    kind,
-                    org: &org,
-                    ends: &ends,
-                };
-                notices::send(&user.email, &notice).await;
-            }
-            continue;
-        }
-        let device = notices::device_of(&request);
-        let notice = RecoveryNotice::Reminder {
-            kind,
-            device: device.as_deref(),
-            ends: &ends,
-            cancel_token: &token,
+        let org = if request.started_by_policy {
+            // One whose policy no longer covers its person is canceled.
+            let Some(org) = policy_org(&user.uuid, conn).await? else {
+                continue;
+            };
+            Some(org)
+        } else {
+            None
         };
-        if let Err(e) = mail::send_recovery_notice(&user.email, &notice).await {
-            error!("Error sending a recovery request's reminder: {e:#?}");
-            RecoveryRequest::reminder_not_sent(&request.uuid, sso_hash(&token), now, conn).await?;
+        let device = notices::device_of(&request);
+        let notice = match &org {
+            Some(org) => RecoveryNotice::ByPolicy {
+                kind,
+                org,
+                ends: &ends,
+            },
+            None => RecoveryNotice::Reminder {
+                kind,
+                device: device.as_deref(),
+                ends: &ends,
+                cancel_token: &token,
+                ends_two_step: request.ends_two_step(),
+            },
+        };
+        let sending = Utc::now();
+        match notices::deliver(&user.email, &notice).await {
+            Ok(()) => {
+                // When the mail service took it, on the clock this run keeps.
+                let at = now + (Utc::now() - sending).max(TimeDelta::zero());
+                RecoveryRequest::reminder_accepted(&request.uuid, sso_hash(&token), at, conn).await?;
+            }
+            Err(e) => {
+                error!("Error sending a recovery request's reminder: {e:#?}");
+                RecoveryRequest::reminder_not_sent(&request.uuid, sso_hash(&token), now, conn).await?;
+            }
         }
     }
     Ok(())
@@ -148,7 +172,7 @@ async fn finish_ended(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
 /// Strict, or its passkey tick, turns off. A policy's request only while the
 /// policy still covers its person.
 async fn finish_strict_off(request: &RecoveryRequest, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
-    let policy = policy_org(&request.user_uuid, conn).await;
+    let policy = policy_org(&request.user_uuid, conn).await?;
     if request.started_by_policy && policy.is_none() {
         return cancel_for_policy(request, now, conn).await;
     }

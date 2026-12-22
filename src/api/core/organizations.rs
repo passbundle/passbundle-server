@@ -2654,7 +2654,7 @@ async fn list_policies(org_id: OrganizationId, headers: AdminHeaders, conn: DbCo
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
     }
-    let policies = OrgPolicy::find_by_org(&org_id, &conn).await;
+    let policies = OrgPolicy::find_by_org(&org_id, &conn).await?;
     let policies_json: Vec<Value> = policies.iter().map(OrgPolicy::to_json).collect();
 
     Ok(Json(json!({
@@ -2678,7 +2678,7 @@ async fn list_policies_token(org_id: OrganizationId, token: &str, conn: DbConn) 
     }
 
     // TODO: We receive the invite token as ?token=<>, validate it contains the org id
-    let policies = OrgPolicy::find_by_org(&org_id, &conn).await;
+    let policies = OrgPolicy::find_by_org(&org_id, &conn).await?;
     let policies_json: Vec<Value> = policies.iter().map(OrgPolicy::to_json).collect();
 
     Ok(Json(json!({

@@ -123,6 +123,10 @@ async fn master_password_policy(user: &User, conn: &DbConn) -> Value {
             conn,
         )
         .await
+        // Keykeeper: logged, not a panic; the server checks a new master
+        // password against the policy where it's set.
+        .inspect_err(|e| error!("{e:#?}"))
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|p| serde_json::from_str(&p.data).ok())
         .collect();

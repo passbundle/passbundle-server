@@ -29,7 +29,7 @@ use crate::{
 };
 
 const NO_LINK_UNDER_STRICT: &str = "Your account is set to Strict, so it can't be deleted from an email link. Delete it in PassBundle's Settings, with your master password.";
-const LINK_ENDED: &str = "This link doesn't work any more. Ask for a new one from the sign-in page.";
+pub const LINK_ENDED: &str = "This link doesn't work any more. Ask for a new one from the sign-in page.";
 const TYPE_IT: &str = "Type your master password to delete your account. A code by email isn't enough.";
 
 /// Deleting from a signed-in session takes the master password typed for it

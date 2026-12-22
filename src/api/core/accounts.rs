@@ -1581,28 +1581,32 @@ async fn post_delete_recover(data: Json<DeleteRecoverData>, ip: ClientIp, conn: 
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DeleteRecoverTokenData {
+pub(super) struct DeleteRecoverTokenData {
     user_id: UserId,
     token: String,
 }
 
 #[post("/accounts/delete-recover-token", data = "<data>")]
-async fn post_delete_recover_token(data: Json<DeleteRecoverTokenData>, ip: ClientIp, conn: DbConn) -> EmptyResult {
+pub(super) async fn post_delete_recover_token(
+    data: Json<DeleteRecoverTokenData>,
+    ip: ClientIp,
+    conn: DbConn,
+) -> EmptyResult {
     crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
 
     let data: DeleteRecoverTokenData = data.into_inner();
 
-    let Ok(claims) = decode_delete(&data.token) else {
-        err!("Invalid claim")
+    // Keykeeper: the link's own account first, and one answer for a link that
+    // doesn't work, for whatever account it names or doesn't, so it says
+    // nothing of which ids have one (keykeeper_recovery::LINK_ENDED).
+    let claims = decode_delete(&data.token).ok().filter(|claims| claims.sub == *data.user_id);
+    let user = match claims.as_ref() {
+        Some(claims) => User::find_by_uuid(&UserId::from(claims.sub.clone()), &conn).await,
+        None => None,
     };
-
-    let Some(user) = User::find_by_uuid(&data.user_id, &conn).await else {
-        err!("User doesn't exist")
+    let (Some(claims), Some(user)) = (claims, user) else {
+        err!(super::keykeeper_recovery::LINK_ENDED)
     };
-
-    if claims.sub != *user.uuid {
-        err!("Invalid claim");
-    }
 
     // Keykeeper: the emailed link starts a request that waits 7 days, with
     // its notices and Cancel, instead of deleting the account at once
@@ -1621,7 +1625,12 @@ async fn post_delete_account(
 }
 
 #[delete("/accounts", data = "<data>")]
-async fn delete_account(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+pub(super) async fn delete_account(
+    data: Json<PasswordOrOtpData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
     let data: PasswordOrOtpData = data.into_inner();
     let user = headers.user;
 
@@ -1630,6 +1639,10 @@ async fn delete_account(data: Json<PasswordOrOtpData>, headers: Headers, conn: D
     // (keykeeper_recovery::deleting).
     super::keykeeper_recovery::deleting(data.master_password_hash.as_deref())?;
     data.validate(&user, true, &conn).await?;
+    // Keykeeper: only while this session is still the account's, decided under
+    // its lock: one confirmed before a new master password or a recovery is
+    // refused as ended (keykeeper_stale_saves).
+    User::check_session(&SignedIn::of(&user), &conn).await?;
 
     // The devices are deleted together with the user, so check for push devices beforehand
     let has_push_device = CONFIG.push_enabled() && Device::check_user_has_push_device(&user.uuid, &conn).await;
