@@ -87,7 +87,7 @@ impl Drop for WSEntryMapGuard {
     fn drop(&mut self) {
         info!("Closing WS connection from {}", self.addr);
         if let Some(mut entry) = self.users.map.get_mut(self.user_uuid.as_ref()) {
-            entry.retain(|(uuid, _)| uuid != &self.entry_uuid);
+            entry.retain(|(uuid, _, _)| uuid != &self.entry_uuid);
         }
     }
 }
@@ -128,11 +128,12 @@ impl Drop for WSAnonymousEntryMapGuard {
 
 #[expect(tail_expr_drop_order)]
 #[get("/hub?<data..>")]
-fn websockets_hub<'r>(
+async fn websockets_hub<'r>(
     ws: WebSocket,
     data: WsAccessToken,
     ip: ClientIp,
     header_token: WsAccessTokenHeader,
+    conn: DbConn,
 ) -> Result<rocket_ws::Stream!['r], Error> {
     info!("Accepting Rocket WS connection from {}", ip.ip);
 
@@ -147,6 +148,12 @@ fn websockets_hub<'r>(
     let Ok(claims) = crate::auth::decode_login(&token) else {
         err_code!("Invalid token", 401)
     };
+    // Keykeeper: only a session that still is one, as every other route
+    // takes it (auth.rs, `Headers`): its device not signed out since, and the
+    // account's sessions not ended.
+    if !crate::auth::session_goes_on(&claims, &conn).await {
+        err_code!("Invalid token", 401)
+    }
 
     let (mut rx, guard) = {
         let users = Arc::clone(&WS_USERS);
@@ -154,7 +161,7 @@ fn websockets_hub<'r>(
         // Add a channel to send messages to this client to the map
         let entry_uuid = uuid::Uuid::new_v4();
         let (tx, rx) = tokio::sync::mpsc::channel::<Message>(100);
-        users.map.entry(claims.sub.to_string()).or_default().push((entry_uuid, tx));
+        users.map.entry(claims.sub.to_string()).or_default().push((entry_uuid, claims.device.clone(), tx));
 
         // Once the guard goes out of scope, the connection will have been closed and the entry will be deleted from the map
         (rx, WSEntryMapGuard::new(users, claims.sub, entry_uuid, ip.ip))
@@ -374,15 +381,26 @@ static INITIAL_MESSAGE: InitialMessage<'static> = InitialMessage {
 
 // We attach the UUID to the sender so we can differentiate them when we need to remove them from the Vec
 type UserSenders = (uuid::Uuid, Sender<Message>);
+/// Keykeeper: each of an account's connections, with the device it's for.
+type DeviceSenders = (uuid::Uuid, DeviceId, Sender<Message>);
 #[derive(Clone)]
 pub struct WebSocketUsers {
-    map: Arc<dashmap::DashMap<String, Vec<UserSenders>>>,
+    map: Arc<dashmap::DashMap<String, Vec<DeviceSenders>>>,
 }
 
 impl WebSocketUsers {
+    /// Keykeeper: closes the open connections of `devices`, signed out from
+    /// another device or an email's link, so nothing more reaches them.
+    /// Their senders go, which ends each one's stream.
+    pub fn close_devices(&self, user_id: &UserId, devices: &[DeviceId]) {
+        if let Some(mut entry) = self.map.get_mut(user_id.as_ref()) {
+            entry.retain(|(_, device, _)| !devices.contains(device));
+        }
+    }
+
     async fn send_update(&self, user_id: &UserId, data: &[u8]) {
         if let Some(user) = self.map.get(user_id.as_ref()).map(|v| v.clone()) {
-            for (_, sender) in &user {
+            for (_, _, sender) in &user {
                 if let Err(e) = sender.send(Message::binary(data)).await {
                     error!("Error sending WS update {e}");
                 }
@@ -730,3 +748,28 @@ pub enum UpdateType {
 
 pub type Notify<'a> = &'a rocket::State<Arc<WebSocketUsers>>;
 pub type AnonymousNotify<'a> = &'a rocket::State<Arc<AnonymousWebSocketSubscriptions>>;
+
+#[cfg(test)]
+mod keykeeper_tests {
+    use super::*;
+
+    /// Signing a device out closes its open connections, and only its own:
+    /// nothing more reaches it.
+    #[rocket::async_test]
+    async fn signing_a_device_out_closes_its_connections() {
+        let users = WebSocketUsers {
+            map: Arc::new(dashmap::DashMap::new()),
+        };
+        let ana = UserId::from("ana".to_owned());
+        let (laptop, mut to_laptop) = tokio::sync::mpsc::channel::<Message>(4);
+        let (phone, mut to_phone) = tokio::sync::mpsc::channel::<Message>(4);
+        for (device, sender) in [("laptop", laptop), ("phone", phone)] {
+            let device = DeviceId::from(device.to_owned());
+            users.map.entry(ana.to_string()).or_default().push((uuid::Uuid::new_v4(), device, sender));
+        }
+        users.close_devices(&ana, &[DeviceId::from("phone".to_owned())]);
+        assert!(to_phone.recv().await.is_none(), "its stream ends");
+        users.send_update(&ana, b"an update").await;
+        assert!(to_laptop.recv().await.is_some());
+    }
+}

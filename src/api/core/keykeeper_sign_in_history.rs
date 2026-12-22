@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     CONFIG,
-    api::{ApiResult, EmptyResult, JsonResult},
+    api::{ApiResult, EmptyResult, JsonResult, WS_USERS},
     auth::{AuthMethod, ClientIp, Headers},
     db::{
         DbConn,
@@ -30,7 +30,7 @@ use crate::{
             Device, DeviceId, User,
             keykeeper_recovery::RequestSecondStep,
             keykeeper_recovery_sign_ins::{
-                KeptSignIn, NotMeLink, NotMeToken, SIGN_IN_HISTORY_DAYS, SignInHow, SignInRecord,
+                DeviceSession, KeptSignIn, NotMeLink, NotMeToken, SIGN_IN_HISTORY_DAYS, SignInHow, SignInRecord,
             },
         },
     },
@@ -49,6 +49,24 @@ pub fn routes() -> Vec<Route> {
 const LINK_DOESNT_WORK: &str = "This link doesn't work any more. It works once, for 7 days.";
 const NOT_SIGNED_IN: &str = "That device isn't signed in to your account.";
 
+/// What a sign-in showed besides how it got in: the second step it passed,
+/// where it's one that counts, and for one with another device's approval,
+/// the device that approved it.
+#[derive(Default)]
+pub struct Shown {
+    pub second_step: Option<RequestSecondStep>,
+    pub approved_by: Option<DeviceId>,
+}
+
+impl Shown {
+    pub const fn second_step(second_step: Option<RequestSecondStep>) -> Self {
+        Self {
+            second_step,
+            approved_by: None,
+        }
+    }
+}
+
 /// What a sign-in on `device`, by `method`, from `ip`, leaves behind.
 pub struct Told {
     /// What the history keeps of it, to be saved with its session
@@ -57,32 +75,39 @@ pub struct Told {
     pub kept: Option<KeptSignIn>,
     /// Whether the new-sign-in email went, so upstream's isn't sent as well.
     pub by_email: bool,
+    /// Whether it's a new sign-in on that device, which the person hears of:
+    /// the device has no session now. It never signed in, was signed out, or
+    /// its account's sessions ended since (`DeviceSession`).
+    pub fresh: bool,
 }
 
 /// A sign-in is about to get its session: what the history keeps of it, with
 /// the second step it passed where that's one that counts; and for a device
-/// the account hasn't used, the new-sign-in email (upstream's new-device
-/// email, ours now), with its "This wasn't me" link. The email goes first, as
+/// without a session, the new-sign-in email (upstream's new-device email,
+/// ours now), with its "This wasn't me" link. The email goes first, as
 /// upstream's does: a server set to require it refuses the sign-in when
 /// neither can be sent, and then nothing is kept and there's no session.
 pub async fn signing_in(
     user: &User,
     device: &Device,
     method: &AuthMethod,
-    second_step: Option<RequestSecondStep>,
+    shown: Shown,
     ip: &IpAddr,
+    conn: &DbConn,
 ) -> Told {
+    let now = Utc::now().naive_utc();
+    let fresh = !DeviceSession::established(device, now, conn).await;
     let Some(how) = SignInHow::of(method) else {
         return Told {
             kept: None,
             by_email: false,
+            fresh,
         };
     };
-    let now = Utc::now().naive_utc();
     let ip = ip.to_string();
-    let sign_in = SignInRecord::new(&user.uuid, device, how, &ip, now).with_second_step(second_step);
+    let sign_in = SignInRecord::new(&user.uuid, device, how, &ip, now).with_second_step(shown.second_step);
     let (mut not_me, mut by_email) = (None, false);
-    if device.is_new() && CONFIG.mail_enabled() {
+    if fresh && CONFIG.mail_enabled() {
         let (link, token) = NotMeToken::new(&sign_in, now);
         let notice = RecoveryNotice::NewSignIn {
             device: &describe_device(device.atype, &device.name),
@@ -100,8 +125,10 @@ pub async fn signing_in(
         kept: Some(KeptSignIn {
             sign_in,
             not_me,
+            approved_by: shown.approved_by,
         }),
         by_email,
+        fresh,
     }
 }
 
@@ -113,13 +140,31 @@ pub async fn clean_up(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
 }
 
 /// Settings, "Sign-in history": the session's own account's, newest first,
-/// the last 90 days whether or not the job has run. The place is worked out
-/// here from the server's own location database, so no address leaves it.
+/// the last 90 days whether or not the job has run, at most 500; and above
+/// it, every device signed in now, however long ago it signed in and however
+/// many sign-ins came since, each with "Sign out this device". The place is
+/// worked out here from the server's own location database, so no address
+/// leaves it.
 #[get("/keykeeper/sign-ins")]
 async fn sign_ins(headers: Headers, conn: DbConn) -> JsonResult {
-    let kept_from = Utc::now().naive_utc() - TimeDelta::days(SIGN_IN_HISTORY_DAYS);
-    let devices: Vec<DeviceId> =
-        Device::find_by_user(&headers.user.uuid, &conn).await.into_iter().map(|device| device.uuid).collect();
+    let now = Utc::now().naive_utc();
+    let kept_from = now - TimeDelta::days(SIGN_IN_HISTORY_DAYS);
+    let live = DeviceSession::live(&headers.user.uuid, now, &conn).await?;
+    let signed_in: Vec<Value> = live
+        .iter()
+        .map(|(device, started)| {
+            json!({
+                "deviceIdentifier": device.uuid,
+                "device": describe_device(device.atype, &device.name),
+                "deviceType": device.atype,
+                "signedIn": format_date(started),
+                "lastUsed": format_date(&device.updated_at),
+                "thisDevice": device.uuid == headers.device.uuid,
+                "canSignOut": true,
+                "object": "keykeeperSignedInDevice",
+            })
+        })
+        .collect();
     let data: Vec<Value> = SignInRecord::find_by_user(&headers.user.uuid, &conn)
         .await?
         .iter()
@@ -133,7 +178,7 @@ async fn sign_ins(headers: Headers, conn: DbConn) -> JsonResult {
                 "deviceIdentifier": sign_in.device_uuid,
                 "thisDevice": sign_in.device_uuid == headers.device.uuid,
                 // Whether "Sign out this device" has anything to sign out.
-                "canSignOut": devices.contains(&sign_in.device_uuid),
+                "canSignOut": live.iter().any(|(device, _)| device.uuid == sign_in.device_uuid),
                 "how": sign_in.how,
                 "ipAddress": sign_in.ip,
                 "location": keykeeper_location::describe(&sign_in.ip),
@@ -142,6 +187,7 @@ async fn sign_ins(headers: Headers, conn: DbConn) -> JsonResult {
         })
         .collect();
     Ok(Json(json!({
+        "signedIn": signed_in,
         "data": data,
         "keptDays": SIGN_IN_HISTORY_DAYS,
         "locationSource": keykeeper_location::attribution(),
@@ -209,7 +255,7 @@ async fn not_me_about(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonR
 async fn not_me(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult {
     let now = Utc::now().naive_utc();
     let link = link_of(&data, &ip, now, &conn).await?;
-    let Some(canceled) = link.sign_out(now, &conn).await? else {
+    let Some(ended) = link.sign_out(now, &conn).await? else {
         err_code!(LINK_DOESNT_WORK, 404)
     };
     crate::api::core::forget_reload_keys(&link.user);
@@ -217,12 +263,15 @@ async fn not_me(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult 
     let mut must_change = false;
     if let Some(user) = User::find_by_uuid(&link.user, &conn).await {
         must_change = !user.password_hash.is_empty();
-        notices::canceled(&user.email, &canceled, CanceledBy::NotMe, None).await;
+        notices::canceled(&user.email, &ended.canceled, CanceledBy::NotMe, None).await;
         let notice = RecoveryNotice::NotMe {
             device: &device,
         };
         notices::tell(&user, &notice, &conn).await;
     }
+    // Then the open connections of the devices signed out close, once they've
+    // heard it: nothing more reaches them.
+    WS_USERS.close_devices(&link.user, &ended.devices);
     Ok(Json(json!({
         "signedOut": device,
         "mustChangePassword": must_change,

@@ -32,7 +32,7 @@ use crate::{
                 CANCELED_BY_SIGN_OUT, RecoveryCode, RequestState, StateChange, StateChanged, WaitHours,
             },
             keykeeper_recovery_sign_ins::NotMeLink,
-            keykeeper_recovery_steps::MAX_EMAIL_CODE_SENDS,
+            keykeeper_recovery_steps::{MAX_EMAIL_CODE_SENDS, MAX_EMAIL_CODE_TRIES},
         },
         schema::devices,
     },
@@ -494,7 +494,7 @@ async fn only_while_its_session_lasts(pool: DbPool) {
                 RecoveryRequest::cancel_from(&user.uuid, &request.uuid, &phone, sso_hash("out"), now, &conn)
                     .await
                     .unwrap();
-                "phone"
+                "device:phone"
             }
             _ => {
                 let record = crate::db::models::keykeeper_recovery_sign_ins::SignInRecord::new(
@@ -629,13 +629,9 @@ async fn the_code_by_email(pool: DbPool) {
     let ResetCode::New(again) = code("55556666", true).await else {
         panic!("asked for another")
     };
-    assert_eq!((again.email_code_sends, again.email_code_tries), (2, 0));
+    assert_eq!((again.email_code_sends, again.email_code_tries), (2, 1), "its tries go on counting");
     assert_eq!(check("11112222", now).await, Err(ResetRefused::WrongCode), "one at a time");
-    for _ in 1..5 {
-        assert_eq!(check("00000000", now).await, Err(ResetRefused::WrongCode));
-    }
-    assert_eq!(check("55556666", now).await, Err(ResetRefused::CodeSpent), "out of tries");
-    assert!(matches!(code("77778888", false).await, ResetCode::New(_)), "one is needed again");
+    assert!(matches!(code("77778888", true).await, ResetCode::New(_)));
     assert!(matches!(code("99990000", true).await, ResetCode::TooMany), "{MAX_EMAIL_CODE_SENDS} at most");
 
     let values = data(&signer, &ana.uuid, &given).values(&ana);
@@ -676,3 +672,120 @@ async fn the_code_by_email(pool: DbPool) {
 }
 
 crate::on_each_database!(email_code, 2, the_code_by_email);
+
+/// Another code by email doesn't bring more tries, as for recovery: five
+/// wrong codes in all, whichever was sent, and then no code is sent again. Each one that would be sent counts against the codes by
+/// email (`reset_code_sends`), the first or not.
+async fn five_tries_in_all(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let ana = account("ana@example.test", Some(&signer), &conn).await;
+    let laptop = session(&ana, "laptop", &conn).await;
+    let given = challenged(&ana, "laptop", &pool, &conn).await;
+    let now = Utc::now().naive_utc();
+    let id = RecoveryRequest::reset_asked(&ana.uuid, &laptop.device.uuid, now, &conn).await.unwrap().unwrap().uuid;
+    let code = async |text: &str, another: bool| {
+        RecoveryRequest::reset_code(&id, sso_hash(text), another, now, &conn).await.unwrap()
+    };
+    let wrong = ResetAsk {
+        signed_in: SignedIn::of(&ana),
+        device: laptop.device.uuid.clone(),
+        session_hash: sso_hash(&laptop.device.refresh_token),
+        request: id.clone(),
+        challenge: given.clone(),
+        code_hash: Some(sso_hash("00000000")),
+    };
+    let ResetCode::New(sent) = code("11111111", false).await else {
+        panic!("the first code")
+    };
+    assert!(!sent.reset_code_sends(false, now), "it still works");
+    assert!(sent.reset_code_sends(true, now) && sent.reset_code_sends(false, now + TimeDelta::hours(1)));
+    for _ in 0..4 {
+        assert_eq!(
+            RecoveryRequest::check_reset(&wrong, now, &conn).await.unwrap().unwrap_err(),
+            ResetRefused::WrongCode
+        );
+    }
+    let ResetCode::New(resent) = code("22222222", true).await else {
+        panic!("another code")
+    };
+    assert_eq!(resent.email_code_tries, 4, "another code isn't five more tries");
+    assert_eq!(RecoveryRequest::check_reset(&wrong, now, &conn).await.unwrap().unwrap_err(), ResetRefused::WrongCode);
+    let right = ResetAsk {
+        code_hash: Some(sso_hash("22222222")),
+        ..wrong
+    };
+    assert_eq!(RecoveryRequest::check_reset(&right, now, &conn).await.unwrap().unwrap_err(), ResetRefused::CodeSpent);
+    let spent = RecoveryRequest::find(&id, &conn).await.unwrap().unwrap();
+    assert_eq!(spent.email_code_tries, MAX_EMAIL_CODE_TRIES);
+    assert!(!spent.reset_code_sends(true, now), "nothing more is sent");
+    for another in [true, false] {
+        assert!(matches!(code("33333333", another).await, ResetCode::TriesUsed));
+    }
+}
+
+crate::on_each_database!(five_tries, 2, five_tries_in_all);
+
+/// A reset that's saved ends every other way in from before, as a recovery
+/// does: the personal API key, the tokens of the devices the account
+/// knew, and the sign-ins another device approved or was asked to.
+async fn a_saved_reset_ends_other_ways_in(pool: DbPool) {
+    use crate::db::models::{AuthRequest, Credentials, KnownDeviceToken};
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let mut ana = account("ana@example.test", Some(&signer), &conn).await;
+    let read = Credentials::of(&ana);
+    ana.api_key = Some("a personal API key".to_owned());
+    ana.save_from(&read, &conn).await.unwrap();
+    let phone = session(&ana, "phone", &conn).await.device;
+    let known = KnownDeviceToken::issue(&ana.uuid, &phone.uuid, Utc::now().naive_utc(), &conn).await;
+    let mut approved = AuthRequest::new(
+        ana.uuid.clone(),
+        DeviceId::from("thief".to_owned()),
+        10,
+        "203.0.113.7".to_owned(),
+        "an access code".to_owned(),
+        "a public key".to_owned(),
+    );
+    approved.approved = Some(true);
+    approved.response_device_id = Some(phone.uuid.clone());
+    approved.save(&conn).await.unwrap();
+
+    let request = started(&ana, &signer, "laptop", &pool, &conn).await;
+    end_wait(&request.uuid, &conn).await;
+    run_clock(&conn).await;
+    let after = fresh(&ana, &conn).await;
+    assert!(after.check_valid_password(NEW_PASSWORD));
+    assert_eq!(after.api_key, None);
+    assert!(!KnownDeviceToken::matches(&ana.uuid, &phone.uuid, &known, &conn).await);
+    assert!(AuthRequest::find_by_uuid_and_user(&approved.uuid, &ana.uuid, &conn).await.is_none());
+}
+
+crate::on_each_database!(other_ways_in, 2, a_saved_reset_ends_other_ways_in);
+
+/// The reset's security key challenge is its own: asking for one never
+/// replaces the challenge a sign-in, or Strict's tick, is waiting on, and the
+/// reset takes only the touch of its own.
+async fn its_own_security_key_challenge(pool: DbPool) {
+    use crate::api::core::two_factor::webauthn::{TestKey, generate_webauthn_login, validate_webauthn_login};
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let ana = account("ana@example.test", Some(&signer), &conn).await;
+    let key = TestKey::new();
+    TwoFactor::new(ana.uuid.clone(), TwoFactorType::Webauthn, key.kept()).save(&conn).await.unwrap();
+    let signing_in = generate_webauthn_login(&ana.uuid, &conn).await.unwrap().into_inner();
+    let asked = ask(&ana, "laptop", &pool, &conn).await.unwrap().into_inner();
+    let resets = &asked["TwoFactorProviders2"]["7"];
+    assert!(resets.is_object(), "{asked}");
+    assert_ne!(resets, &signing_in, "a challenge of its own");
+    // The sign-in still takes the touch of its own challenge.
+    validate_webauthn_login(&ana.uuid, &key.touch(&signing_in), &conn).await.expect("the sign-in's challenge stays");
+
+    let given = asked["challenge"].as_str().unwrap();
+    let mut with = data(&signer, &ana.uuid, given);
+    (with.two_factor_provider, with.two_factor_token) = (Some(7), Some(key.touch(resets)));
+    let answer = send(&ana, "laptop", with, &pool, &conn).await.unwrap().into_inner();
+    assert_eq!(answer["stage"], "waiting", "{answer}");
+}
+
+crate::on_each_database!(own_challenge, 2, its_own_security_key_challenge);

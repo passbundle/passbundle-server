@@ -217,11 +217,10 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
     log_user_event(EventType::UserChangedPassword, &user.uuid, device.atype, &ip.ip, conn).await;
     WS_USERS.send_logout(&user, None, conn).await;
     // Its sessions ended, and the refresh token of a device the account knew
-    // was replaced with the others'.
+    // was replaced with the others'. A device it didn't know gets its row as
+    // its sign-in is saved.
     if let Some(saved) = Device::find_by_uuid_and_user(&device.uuid, &user.uuid, conn).await {
         device = saved;
-    } else {
-        device.save(false, conn).await?;
     }
     if ends_two_step {
         log_user_event(EventType::UserRecovered2fa, &user.uuid, device.atype, &ip.ip, conn).await;

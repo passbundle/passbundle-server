@@ -22,7 +22,9 @@ use crate::{
             AuthRequest, KnownDeviceToken, UserId,
             keykeeper_recovery::{
                 AccountRecovery, CANCELED_BY_NOT_ME, RecoveryRequest, RecoverySession, RequestKind, RequestState,
+                StateChanged,
             },
+            keykeeper_recovery_sign_ins::DeviceProof,
             keykeeper_recovery_steps::DeviceOut,
             sso_hash,
         },
@@ -69,7 +71,7 @@ async fn every_sign_in_is_kept(pool: DbPool) {
         (AuthMethod::UserApiKey, None),
         (AuthMethod::OrgApiKey, None),
     ] {
-        let told = signing_in(&ana, &laptop, &method, second_step, &from).await;
+        let told = signing_in(&ana, &laptop, &method, Shown::second_step(second_step), &from, &conn).await;
         assert!(!told.by_email, "this server sends no email, so it told nobody: {method:?}");
         assert_eq!(told.kept.is_some(), method != AuthMethod::OrgApiKey);
         laptop.save_signed_in(&ana, told.kept, &conn).await.unwrap();
@@ -110,6 +112,7 @@ async fn a_session_and_its_row_are_one(pool: DbPool) {
         Some(KeptSignIn {
             sign_in,
             not_me: Some(link),
+            approved_by: None,
         })
     };
 
@@ -154,6 +157,7 @@ async fn a_sign_in_and_the_link_at_once(pool: DbPool) {
     let kept = KeptSignIn {
         sign_in,
         not_me: None,
+        approved_by: None,
     };
     laptop.save_signed_in(&ana, Some(kept), &other).await.unwrap();
     let committed = other.commit_after(std::time::Duration::from_millis(300));
@@ -541,3 +545,359 @@ async fn a_new_device_the_next_time(pool: DbPool) {
 }
 
 crate::on_each_database!(new_again, 2, a_new_device_the_next_time);
+
+/// An approval `approver` gave `asking`'s sign-in, not used yet.
+fn approval_by(user: &User, approver: &Device, asking: &str) -> AuthRequest {
+    let mut approval = AuthRequest::new(
+        user.uuid.clone(),
+        DeviceId::from(asking.to_owned()),
+        10,
+        ADDRESS.to_owned(),
+        "an access code".to_owned(),
+        "a public key".to_owned(),
+    );
+    approval.approved = Some(true);
+    approval.enc_key = Some("2.the user key".to_owned());
+    approval.response_device_id = Some(approver.uuid.clone());
+    approval.response_date = Some(Utc::now().naive_utc());
+    approval
+}
+
+/// `id` signs in, with `approver`'s approval or none.
+async fn signs_in_on(user: &User, id: &str, approver: Option<&Device>, conn: &DbConn) -> Device {
+    let mut device = Device::new(DeviceId::from(id.to_owned()), user.uuid.clone(), "firefox".to_owned(), 10);
+    let how = if approver.is_some() {
+        SignInHow::DeviceApproval
+    } else {
+        SignInHow::Password
+    };
+    let kept = KeptSignIn {
+        sign_in: SignInRecord::new(&user.uuid, &device, how, ADDRESS, Utc::now().naive_utc()),
+        not_me: None,
+        approved_by: approver.map(|device| device.uuid.clone()),
+    };
+    device.save_signed_in(user, Some(kept), conn).await.unwrap();
+    device
+}
+
+async fn signed_in_still(user: &User, id: &str, conn: &DbConn) -> bool {
+    Device::find_by_uuid_and_user(&DeviceId::from(id.to_owned()), &user.uuid, conn).await.is_some()
+}
+
+/// Whoever holds a device could have let someone else in with it.
+/// Signing it out ends an approval it gave that wasn't used yet, and signs
+/// out each device whose session came from its approval, and from theirs in
+/// turn; not one that has signed in another way since. "This wasn't me" ends
+/// every approval of the account, given or asked for.
+async fn what_a_device_let_in_goes_with_it(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let phone = session(&ana, "phone", &conn).await.device;
+    let unused = approval_by(&ana, &phone, "thief");
+    unused.save(&conn).await.unwrap();
+    let tablet = signs_in_on(&ana, "tablet", Some(&phone), &conn).await;
+    signs_in_on(&ana, "desk", Some(&tablet), &conn).await;
+    // The TV got in with the phone's approval once, then with its password.
+    signs_in_on(&ana, "tv", Some(&phone), &conn).await;
+    signs_in_on(&ana, "tv", None, &conn).await;
+
+    let laptop = session(&ana, "laptop", &conn).await;
+    sign_out(phone.uuid.clone(), laptop, pool.get().await.unwrap()).await.unwrap();
+    assert!(AuthRequest::find_by_uuid_and_user(&unused.uuid, &ana.uuid, &conn).await.is_none(), "not redeemable");
+    for (id, still) in [("phone", false), ("tablet", false), ("desk", false), ("tv", true), ("laptop", true)] {
+        assert_eq!(signed_in_still(&ana, id, &conn).await, still, "{id}");
+    }
+
+    // "This wasn't me": every approval, the laptop's and a stranger's request.
+    let token = signed_in_at(&ana, &tablet, SignInHow::DeviceApproval, Utc::now().naive_utc(), &conn).await;
+    let laptop = session(&ana, "laptop", &conn).await.device;
+    approval_by(&ana, &laptop, "another").save(&conn).await.unwrap();
+    let asking = AuthRequest::new(
+        ana.uuid.clone(),
+        DeviceId::from("stranger".to_owned()),
+        10,
+        ADDRESS.to_owned(),
+        "a code".to_owned(),
+        "a key".to_owned(),
+    );
+    asking.save(&conn).await.unwrap();
+    not_me(link(&token), ip(), pool.get().await.unwrap()).await.unwrap();
+    let left: i64 = conn.run(|conn| auth_requests::table.count().get_result(conn).unwrap()).await;
+    assert_eq!(left, 0);
+}
+
+crate::on_each_database!(let_in, 2, what_a_device_let_in_goes_with_it);
+
+/// A sign-in takes only a device identifier "Sign out this device" can name
+///: what the apps send, never anything its URL would refuse.
+#[test]
+fn device_identifiers_a_sign_in_takes() {
+    use rocket::request::FromParam;
+    for id in ["5f0e1d2c-3b4a-4958-8675-647382910abc", "laptop", "policy", "A-1", &"a".repeat(40)] {
+        let device = DeviceId::from(id.to_owned());
+        assert!(device.is_well_formed(), "{id}");
+        assert!(DeviceId::from_param(id).is_ok(), "{id}");
+    }
+    for id in ["", "stealth_1", "device.1", "device:1", "a/b", "a b", "café", &"a".repeat(41)] {
+        assert!(!DeviceId::from(id.to_owned()).is_well_formed(), "{id}");
+    }
+}
+
+/// A device's identifier is kept apart from what else cancels a request
+///: a session whose device calls itself "policy" can't cancel what an
+/// organization's policy started, and one that calls itself "email" is told
+/// as the device it is.
+async fn a_device_named_like_a_cause(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let by_policy = waiting(&ana, RequestKind::StrictOff, None, &conn).await;
+    let id = by_policy.uuid.clone();
+    conn.run(move |conn| {
+        use crate::db::keykeeper_schema::keykeeper_recovery_requests as requests;
+        diesel::update(requests::table.filter(requests::uuid.eq(id)))
+            .set(requests::started_by_policy.eq(true))
+            .execute(conn)
+            .unwrap()
+    })
+    .await;
+    let now = Utc::now().naive_utc();
+    let policy = DeviceId::from("policy".to_owned());
+    let tried = RecoveryRequest::cancel_from(&ana.uuid, &by_policy.uuid, &policy, sso_hash("out"), now, &conn).await;
+    assert!(matches!(tried.unwrap(), StateChanged::ByPolicy(_)));
+    assert_eq!(state(&by_policy, &conn).await, Some(RequestState::Waiting));
+
+    let own = waiting(&ana, RequestKind::Code, None, &conn).await;
+    let email = DeviceId::from("email".to_owned());
+    let StateChanged::Changed(canceled) =
+        RecoveryRequest::cancel_from(&ana.uuid, &own.uuid, &email, sso_hash("out-2"), now, &conn).await.unwrap()
+    else {
+        panic!("her own request")
+    };
+    assert_eq!(canceled.canceled_by.as_deref(), Some("device:email"));
+    assert_eq!(canceled.canceling_device(), Some(email));
+}
+
+crate::on_each_database!(named_like_a_cause, 1, a_device_named_like_a_cause);
+
+/// On an account with a second step that counts, the cancel email's link
+/// takes a device as proved only by that second step or a recovery: a
+/// sign-in that showed the master password alone, with a remembered device in
+/// place of the second step, or the master password typed in Settings, proves
+/// nothing there. Without one, the master password proves it.
+async fn what_proves_a_device_with_two_step_login(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    for (n, two_step, how, second_step, in_settings, proved) in [
+        (0, true, Some(SignInHow::Password), None, None, false),
+        (1, true, Some(SignInHow::Password), Some(RequestSecondStep::Authenticator), None, true),
+        (2, true, Some(SignInHow::Recovery), None, None, true),
+        (3, true, None, None, Some(DeviceProof::PASSWORD), false),
+        (4, true, None, None, Some(DeviceProof::SECOND_STEP), true),
+        (5, false, None, None, Some(DeviceProof::PASSWORD), true),
+        (6, false, Some(SignInHow::Password), None, None, true),
+    ] {
+        let user = account(&format!("proof-{n}@example.test"), None, &conn).await;
+        if two_step {
+            authenticator(&user, &conn).await;
+        }
+        let laptop = session(&user, "laptop", &conn).await.device;
+        let request = waiting(&user, RequestKind::Code, None, &conn).await;
+        let now = Utc::now().naive_utc();
+        RecoveryRequest::cancel_from(&user.uuid, &request.uuid, &laptop.uuid, sso_hash("out"), now, &conn)
+            .await
+            .unwrap();
+        let at = request.created_at + TimeDelta::minutes(1);
+        if let Some(how) = how {
+            let sign_in = SignInRecord::new(&user.uuid, &laptop, how, ADDRESS, at).with_second_step(second_step);
+            sign_in.insert(&conn).await.unwrap();
+        }
+        if let Some(kind) = in_settings {
+            DeviceProof::record(&user.uuid, &laptop.uuid, kind, at, &conn).await;
+        }
+        let out = RecoveryRequest::sign_device_out(&user.uuid, &laptop.uuid, Some(&request.uuid), now, &conn).await;
+        if proved {
+            assert!(matches!(out.unwrap(), DeviceOut::ProvedItself), "{n}");
+        } else {
+            assert!(matches!(out.unwrap(), DeviceOut::SignedOut(_)), "{n}");
+        }
+    }
+}
+
+crate::on_each_database!(proof_with_two_step, 1, what_proves_a_device_with_two_step_login);
+
+/// While the account is set to Strict, the cancel email's link signs no
+/// device out, proved or not: a mailbox alone doesn't get past
+/// Strict. Nothing changes, and the history's "Sign out this device" still
+/// works.
+async fn strict_keeps_the_device(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let laptop = session(&ana, "laptop", &conn).await.device;
+    let request = waiting(&ana, RequestKind::SecondStep, None, &conn).await;
+    let now = Utc::now().naive_utc();
+    RecoveryRequest::cancel_from(&ana.uuid, &request.uuid, &laptop.uuid, sso_hash("out"), now, &conn).await.unwrap();
+    AccountRecovery::turn_strict_on(&ana.uuid, false, "device:laptop", now, &conn).await.unwrap();
+    let before = conn.every_row().await;
+    let out = RecoveryRequest::sign_device_out(&ana.uuid, &laptop.uuid, Some(&request.uuid), now, &conn).await;
+    assert!(matches!(out.unwrap(), DeviceOut::Strict));
+    assert_eq!(conn.every_row().await, before);
+    let phone = session(&ana, "phone", &conn).await;
+    sign_out(laptop.uuid.clone(), phone, pool.get().await.unwrap()).await.unwrap();
+    assert!(!signed_in_still(&ana, "laptop", &conn).await);
+}
+
+crate::on_each_database!(under_strict, 2, strict_keeps_the_device);
+
+/// Every device signed in now is listed with "Sign out this device", however
+/// long ago it signed in and however many sign-ins came since: a
+/// phone kept signed in past 90 days, and a device whose sign-in 500 others
+/// pushed out of the history. One whose session ended isn't.
+async fn every_device_signed_in_now(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let now = Utc::now().naive_utc();
+    let phone = session(&ana, "lost-phone", &conn).await.device;
+    signed_in_at(&ana, &phone, SignInHow::Password, now - TimeDelta::days(95), &conn).await;
+    clock::run(now, &conn).await;
+    let intruder = session(&ana, "intruder-laptop", &conn).await.device;
+    signed_in_at(&ana, &intruder, SignInHow::Password, now - TimeDelta::minutes(10), &conn).await;
+    let script = Device::new(DeviceId::from("cli-script".to_owned()), ana.uuid.clone(), "cli".to_owned(), 25);
+    for i in 0..500 {
+        SignInRecord::new(&ana.uuid, &script, SignInHow::ApiKey, ADDRESS, now - TimeDelta::seconds(i))
+            .insert(&conn)
+            .await
+            .unwrap();
+    }
+    let ended = session(&ana, "old-tablet", &conn).await.device;
+    let (id, user) = (ended.uuid.clone(), ana.uuid.clone());
+    conn.run(move |conn| {
+        diesel::update(devices::table.filter(devices::uuid.eq(id)).filter(devices::user_uuid.eq(user)))
+            .set(devices::refresh_token.eq("another refresh token"))
+            .execute(conn)
+            .unwrap()
+    })
+    .await;
+
+    let shown =
+        sign_ins(session(&ana, "my-laptop", &conn).await, pool.get().await.unwrap()).await.unwrap().into_inner();
+    let mut listed: Vec<(&str, bool, bool)> = shown["signedIn"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["deviceIdentifier"].as_str().unwrap(),
+                d["thisDevice"].as_bool().unwrap(),
+                d["canSignOut"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    listed.sort_unstable();
+    assert_eq!(
+        listed,
+        [("intruder-laptop", false, true), ("lost-phone", false, true), ("my-laptop", true, true)],
+        "not the one whose session ended"
+    );
+    let rows = shown["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 500, "only the history is capped");
+    assert!(rows.iter().all(|row| row["deviceIdentifier"] == "cli-script" && row["canSignOut"] == false));
+}
+
+crate::on_each_database!(signed_in_now, 2, every_device_signed_in_now);
+
+/// Once the account's sessions end (a new master password, "Deauthorize
+/// sessions"), none of its devices is signed in: the history says so,
+/// and the next sign-in on any of them is a new one, which the person hears
+/// of, with its "This wasn't me" link. One still signed in isn't.
+async fn after_every_session_ends(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let laptop = session(&ana, "laptop", &conn).await.device;
+    signed_in_at(&ana, &laptop, SignInHow::Password, Utc::now().naive_utc(), &conn).await;
+    let from: IpAddr = ADDRESS.parse().unwrap();
+    let told = signing_in(&ana, &laptop, &AuthMethod::Password, Shown::default(), &from, &conn).await;
+    assert!(!told.fresh, "signed in now");
+
+    let mut ended = User::find_by_uuid(&ana.uuid, &conn).await.unwrap();
+    ended.end_sessions_now(&conn).await.unwrap();
+    let headers = session(&ended, "laptop", &conn).await;
+    let shown = sign_ins(headers, pool.get().await.unwrap()).await.unwrap().into_inner();
+    assert_eq!(shown["signedIn"], json!([]));
+    assert_eq!(shown["data"][0]["canSignOut"], false);
+    let laptop = Device::find_by_uuid_and_user(&laptop.uuid, &ana.uuid, &conn).await.unwrap();
+    let told = signing_in(&ended, &laptop, &AuthMethod::Password, Shown::default(), &from, &conn).await;
+    assert!(told.fresh, "a new sign-in on that device");
+}
+
+crate::on_each_database!(sessions_ended, 2, after_every_session_ends);
+
+/// A new master password, or Strict turned on, ends the account's earlier
+/// "This wasn't me" links, a reset's included: what they'd sign out
+/// is a session they didn't see. A link from a sign-in after works.
+async fn earlier_links_end(pool: DbPool) {
+    use super::super::keykeeper_recovery::tests::{NEW_PASSWORD, fresh};
+    use crate::db::models::{Credentials, keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE};
+    for what in ["a new master password", "Strict"] {
+        let conn = pool.get().await.unwrap();
+        let ana = account(&format!("{}@example.test", what.replace(' ', "-")), None, &conn).await;
+        let laptop = session(&ana, "laptop", &conn).await.device;
+        let now = Utc::now().naive_utc();
+        let token = signed_in_at(&ana, &laptop, SignInHow::Password, now, &conn).await;
+        let reset = waiting(&ana, RequestKind::PinReset, Some(&laptop), &conn).await;
+        let id = reset.uuid.clone();
+        conn.run(move |conn| {
+            use crate::db::keykeeper_schema::keykeeper_recovery_requests as requests;
+            diesel::update(requests::table.filter(requests::uuid.eq(id)))
+                .set((
+                    requests::state.eq(RequestState::Done.as_str()),
+                    requests::finished_at.eq(Some(now)),
+                    requests::cancel_token_hash.eq(Some(sso_hash("the reset's link"))),
+                ))
+                .execute(conn)
+                .unwrap()
+        })
+        .await;
+        assert!(NotMeLink::find("the reset's link", now, &conn).await.unwrap().is_some());
+
+        if what == "Strict" {
+            AccountRecovery::turn_strict_on(&ana.uuid, false, "device:laptop", now, &conn).await.unwrap();
+        } else {
+            let mut changed = fresh(&ana, &conn).await;
+            let read = Credentials::of(&changed);
+            changed.set_password(NEW_PASSWORD, None, true, None, &conn).await.unwrap();
+            changed.save_canceling(&read, Some(CANCELED_BY_PASSWORD_CHANGE), &conn).await.unwrap();
+        }
+        for old in [token.as_str(), "the reset's link"] {
+            assert!(NotMeLink::find(old, now, &conn).await.unwrap().is_none(), "{what}: {old}");
+        }
+        let before = conn.every_row().await;
+        assert_eq!(message(not_me(link(&token), ip(), pool.get().await.unwrap()).await), LINK_DOESNT_WORK);
+        assert_eq!(conn.every_row().await, before, "{what}");
+        let after = signed_in_at(&ana, &laptop, SignInHow::Password, Utc::now().naive_utc(), &conn).await;
+        assert!(NotMeLink::find(&after, now, &conn).await.unwrap().is_some(), "{what}");
+    }
+}
+
+crate::on_each_database!(earlier_links, 2, earlier_links_end);
+
+/// The notifications hub takes only a session that goes on: not a
+/// token of a device signed out since, or from before the account's sessions
+/// ended.
+async fn the_hub_takes_only_a_session_that_goes_on(pool: DbPool) {
+    use crate::auth::{LoginJwtClaims, session_goes_on};
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let laptop = session(&ana, "laptop", &conn).await.device;
+    let phone = session(&ana, "phone", &conn).await.device;
+    let token = |device: &Device| LoginJwtClaims::default(device, &ana, &AuthMethod::Password, None);
+    assert!(session_goes_on(&token(&laptop), &conn).await);
+    assert!(session_goes_on(&token(&phone), &conn).await);
+
+    sign_out(phone.uuid.clone(), session(&ana, "laptop", &conn).await, pool.get().await.unwrap()).await.unwrap();
+    assert!(!session_goes_on(&token(&phone), &conn).await, "signed out");
+    let mut ended = User::find_by_uuid(&ana.uuid, &conn).await.unwrap();
+    ended.end_sessions_now(&conn).await.unwrap();
+    assert!(!session_goes_on(&token(&laptop), &conn).await, "every session ended");
+}
+
+crate::on_each_database!(hub_sessions, 2, the_hub_takes_only_a_session_that_goes_on);

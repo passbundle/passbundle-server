@@ -36,9 +36,10 @@ use super::{
         AccountRecovery, CANCELED_BY_KEY_CHANGE, CANCELED_BY_PASSWORD_CHANGE, CANCELED_BY_SIGN_OUT, ChallengePurpose,
         MAX_SECOND_STEP_MISSES_PER_DAY, MAX_SECOND_STEP_MISSES_PER_REQUEST, OPEN_STATES, RecoveryAttempts,
         RecoveryChallenge, RecoveryCode, RecoveryRequest, RecoverySession, RequestKind, RequestSecondStep,
-        RequestState, StateChange, StateChanged, Strict, WaitChange, WaitHours, Waits, lock_request,
+        RequestState, StateChange, StateChanged, Strict, WaitChange, WaitHours, Waits, canceled_by_device,
+        lock_request,
     },
-    keykeeper_recovery_sign_ins::{NotMeToken, SignInRecord, end_device},
+    keykeeper_recovery_sign_ins::{NotMeToken, SignInRecord, end_device, end_not_me_links},
     keykeeper_stale_saves::{ACCOUNT_CHANGED, lock_account, still_signed_in, write_account},
     sso_hash,
 };
@@ -237,14 +238,27 @@ pub enum Finished {
 /// What came of signing a device out.
 #[derive(Debug)]
 pub enum DeviceOut {
-    /// It's out, with the requests it started, canceled.
-    SignedOut(Vec<RecoveryRequest>),
-    /// From the cancel email's link only: the device has shown the master
-    /// password, or a second step that counts, since the request that was
-    /// canceled started (M2).
+    /// It's out, with what went with it.
+    SignedOut(Ended),
+    /// From the cancel email's link only: the device has proved itself since
+    /// the request that was canceled started (M2,
+    /// `SignInRecord::proved_since`).
     ProvedItself,
+    /// From the cancel email's link only: the account is set to Strict, which
+    /// a mailbox alone doesn't get past.
+    Strict,
     /// The link was used meanwhile.
     LinkUsed,
+}
+
+/// What signing a device out ended.
+#[derive(Debug, Default)]
+pub struct Ended {
+    /// The requests the devices started, canceled.
+    pub canceled: Vec<RecoveryRequest>,
+    /// The devices signed out: that one, and each that got in with its
+    /// approval (`end_device`).
+    pub devices: Vec<DeviceId>,
 }
 
 /// The emailed link that starts deleting an account, as it was made
@@ -325,7 +339,7 @@ fn turn_two_step_off(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
 /// sign-ins other devices asked for, approved ones among them; the personal
 /// API key; every device it's known by, so each passes the new-device check
 /// or the second step again; and what a stamp exception still let through.
-fn end_other_ways_in(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+pub(super) fn end_other_ways_in(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
     diesel::delete(auth_requests::table.filter(auth_requests::user_uuid.eq(user))).execute(conn)?;
     diesel::delete(known_device_tokens::table.filter(known_device_tokens::user_uuid.eq(user))).execute(conn)?;
     diesel::update(users::table.filter(users::uuid.eq(user)))
@@ -1029,7 +1043,7 @@ impl RecoveryRequest {
         now: NaiveDateTime,
         conn: &DbConn,
     ) -> ApiResult<StateChanged> {
-        let (user, by) = (user.clone(), device.to_string());
+        let (user, by) = (user.clone(), canceled_by_device(device));
         let canceled = Self::locked(id, conn, move |row, conn| {
             if row.user_uuid != user {
                 return Ok(StateChanged::Gone);
@@ -1087,11 +1101,12 @@ impl RecoveryRequest {
     }
 
     /// Signs `device` out of the account, in one transaction (`end_device`),
-    /// and cancels every request it started (M1). With the request whose
-    /// cancel email's link asked for it, the link has to work still, the
-    /// device must not have proved itself since that request started (M2),
-    /// and the link is used up: all read under the same locks that sign it
-    /// out.
+    /// with every device that got in on its approval, and cancels every
+    /// request they started (M1). With the request whose cancel email's link
+    /// asked for it, the link has to work still, the account must not be set
+    /// to Strict, the device must not have proved itself since that request
+    /// started (M2), and the link is used up: all read under the same locks
+    /// that sign it out.
     pub async fn sign_device_out(
         user: &UserId,
         device: &DeviceId,
@@ -1105,21 +1120,28 @@ impl RecoveryRequest {
                 let works = |r: &Self| {
                     r.user_uuid == owner
                         && r.state() == Some(RequestState::Canceled)
-                        && r.canceled_by.as_deref() == Some(device.to_string().as_str())
+                        && r.canceling_device().as_ref() == Some(&device)
                         && r.cancel_token_hash.is_some()
                 };
                 let Some(mut request) = Self::read(&id, conn)?.filter(works) else {
                     return Ok(DeviceOut::LinkUsed);
                 };
+                if Strict::read(&owner, conn)?.on {
+                    return Ok(DeviceOut::Strict);
+                }
                 if SignInRecord::proved_since(&owner, &device, request.created_at, conn)? {
                     return Ok(DeviceOut::ProvedItself);
                 }
                 request.cancel_token_hash = None;
                 request.write(conn)?;
             }
-            end_device(&owner, &device, conn)?;
-            cancel_open(&owner, CANCELED_BY_SIGN_OUT, |r| r.device_uuid.as_ref() == Some(&device), now, conn)
-                .map(DeviceOut::SignedOut)
+            let devices = end_device(&owner, &device, conn)?;
+            let started = |r: &Self| r.device_uuid.as_ref().is_some_and(|d| devices.contains(d));
+            let canceled = cancel_open(&owner, CANCELED_BY_SIGN_OUT, started, now, conn)?;
+            Ok(DeviceOut::SignedOut(Ended {
+                canceled,
+                devices,
+            }))
         })
         .await
     }
@@ -1478,6 +1500,8 @@ impl AccountRecovery {
                 .execute(conn)?;
         }
         let canceled = cancel_open(owner, by, |_| true, now, conn)?;
+        // A link from before would sign out a session Strict now keeps.
+        end_not_me_links(owner, conn)?;
         Ok(StrictTurnedOn {
             newly: !before.on,
             ticked,

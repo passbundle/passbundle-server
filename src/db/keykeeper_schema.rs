@@ -965,6 +965,25 @@ table! {
 }
 
 table! {
+    keykeeper_device_sessions (user_uuid, device_uuid) {
+        user_uuid -> Text,
+        device_uuid -> Text,
+        session_hash -> Text,
+        approved_by -> Nullable<Text>,
+        started_at -> Timestamp,
+    }
+}
+
+table! {
+    keykeeper_device_proofs (user_uuid, device_uuid, proved_at) {
+        user_uuid -> Text,
+        device_uuid -> Text,
+        proved_at -> Timestamp,
+        kind -> Text,
+    }
+}
+
+table! {
     keykeeper_not_me_tokens (token_hash) {
         token_hash -> Text,
         user_uuid -> Text,

@@ -43,7 +43,7 @@ pub use crate::db::models::keykeeper_recovery::{CANCELED_BY_EMAIL_CHANGE, CANCEL
 use crate::{
     CONFIG,
     api::{
-        ApiResult, EmptyResult,
+        ApiResult, EmptyResult, WS_USERS,
         core::{keykeeper_new_device::describe_device, two_factor::is_twofactor_provider_usable},
     },
     auth::Headers,
@@ -55,7 +55,7 @@ use crate::{
                 AccountRecovery, CANCELED_BY_KEY_CHANGE, RecoveryCode, RecoveryRequest, RequestKind, RequestState,
                 Strict,
             },
-            keykeeper_recovery_steps::{DeviceOut, ENDED_DAYS, KeyChangeRecovery, Started},
+            keykeeper_recovery_steps::{DeviceOut, ENDED_DAYS, Ended, KeyChangeRecovery, Started},
             sso_hash, sso_random,
         },
     },
@@ -420,15 +420,18 @@ async fn start_turning_off(user: &User, kind: RequestKind, headers: &Headers, co
 /// at its end only while its device's session is alive.
 pub async fn sign_device_out(user: &User, device: &DeviceId, conn: &DbConn) -> EmptyResult {
     let now = Utc::now().naive_utc();
-    let canceled = match RecoveryRequest::sign_device_out(&user.uuid, device, None, now, conn).await? {
-        DeviceOut::SignedOut(canceled) => canceled,
-        DeviceOut::ProvedItself | DeviceOut::LinkUsed => Vec::new(),
+    let ended = match RecoveryRequest::sign_device_out(&user.uuid, device, None, now, conn).await? {
+        DeviceOut::SignedOut(ended) => ended,
+        DeviceOut::ProvedItself | DeviceOut::Strict | DeviceOut::LinkUsed => Ended::default(),
     };
     crate::api::core::forget_reload_keys(&user.uuid);
-    notices::canceled(&user.email, &canceled, CanceledBy::SignOut, None).await;
+    notices::canceled(&user.email, &ended.canceled, CanceledBy::SignOut, None).await;
     // Every open app of the account syncs, the one signed out among them, which
     // is refused and signs itself out, so a lost phone that's still unlocked
     // stops showing the vault.
     notices::tell_devices(user, conn).await;
+    // Then the open connections of the devices signed out close, once they've
+    // heard it: nothing more reaches them.
+    WS_USERS.close_devices(&user.uuid, &ended.devices);
     Ok(())
 }

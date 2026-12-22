@@ -44,6 +44,8 @@ pub enum TwoFactorType {
     WebauthnLoginChallenge = 1004,
     // Keykeeper: the check-up's in Settings, which any session starts, so it never takes a sign-in's place
     WebauthnCheckUpChallenge = 1005,
+    // Keykeeper: a reset's without the old master password, which a session with no password starts
+    WebauthnWithoutCurrentChallenge = 1006,
 
     // Special type for Protected Actions verification via email
     ProtectedActions = 2000,

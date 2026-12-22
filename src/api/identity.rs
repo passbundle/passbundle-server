@@ -18,7 +18,7 @@ use crate::{
     // Keykeeper: getting back into a personal account.
     api::core::keykeeper_recovery,
     // Keykeeper: the sign-in history.
-    api::core::keykeeper_sign_in_history,
+    api::core::keykeeper_sign_in_history::{self, Shown},
     // Keykeeper: each organization's own single sign-on.
     api::core::keykeeper_sso,
     // Keykeeper: two-step login for admins.
@@ -75,6 +75,10 @@ pub fn routes() -> Vec<Route> {
 #[post("/connect/token", data = "<data>")]
 async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbConn) -> JsonResult {
     let data: ConnectData = data.into_inner();
+    // Keykeeper: a device identifier a session can be signed out by.
+    if data.device_identifier.as_ref().is_some_and(|id| !id.is_well_formed()) {
+        err!(NOT_A_DEVICE_ID)
+    }
 
     let mut user_id: Option<UserId> = None;
 
@@ -411,7 +415,8 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
     // We passed 2FA get auth tokens
     let auth_tokens = sso::redeem(&device, &user, data.client_id, sso_user, sso_auth, user_infos, conn).await?;
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, second_step, conn, ip).await
+    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, Shown::second_step(second_step), conn, ip)
+        .await
 }
 
 /// Keykeeper: a sign-in with an organization's own single sign-on, once the
@@ -464,7 +469,8 @@ async fn keykeeper_sso_login(
     keykeeper_sso::finish_login(&login, &user, device.atype, &ip.ip, conn).await?;
     let second_step = counted_second_step(&user, &data, conn).await;
     let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Sso, data.client_id).with_sso_org(sso_org);
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, second_step, conn, ip).await
+    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, Shown::second_step(second_step), conn, ip)
+        .await
 }
 
 async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbConn, ip: &ClientIp) -> JsonResult {
@@ -501,6 +507,9 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
 
     let password = data.password.as_ref().unwrap();
 
+    // Keykeeper: the device whose approval this sign-in comes with, if any:
+    // signing that one out signs this one out too.
+    let mut approved_by = None;
     // If we get an auth request, we don't check the user's password, but the access code of the auth request
     if let Some(ref auth_request_id) = data.auth_request {
         let Some(auth_request) = AuthRequest::find_by_uuid_and_user(auth_request_id, &user.uuid, conn).await else {
@@ -539,6 +548,7 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
                 }
             )
         }
+        approved_by = auth_request.response_device_id;
     } else if !user.check_valid_password(password) {
         err!(
             "Username or password is incorrect. Try again",
@@ -741,11 +751,13 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     } else {
         AuthMethod::Password
     };
-    let second_step = counted_second_step(&user, &data, conn).await;
+    let shown = Shown {
+        second_step: counted_second_step(&user, &data, conn).await,
+        approved_by,
+    };
     let auth_tokens = auth::AuthTokens::new(&device, &user, method, data.client_id);
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token.or(device_token), second_step, conn, ip)
-        .await
+    authenticated_response(&user, &mut device, auth_tokens, twofactor_token.or(device_token), shown, conn, ip).await
 }
 
 /// Keykeeper: the second step a sign-in passed, once two-step login let it
@@ -769,7 +781,7 @@ async fn authenticated_response(
     device: &mut Device,
     auth_tokens: auth::AuthTokens,
     twofactor_token: Option<String>,
-    second_step: Option<RequestSecondStep>,
+    shown: Shown,
     conn: &DbConn,
     ip: &ClientIp,
 ) -> JsonResult {
@@ -779,8 +791,8 @@ async fn authenticated_response(
     // (keykeeper_sign_in_history::signing_in). Upstream's email goes only when
     // that one couldn't.
     let method = &auth_tokens.refresh_claims.sub;
-    let told = keykeeper_sign_in_history::signing_in(user, device, method, second_step, &ip.ip).await;
-    if !told.by_email && CONFIG.mail_enabled() && device.is_new() {
+    let told = keykeeper_sign_in_history::signing_in(user, device, method, shown, &ip.ip, conn).await;
+    if !told.by_email && CONFIG.mail_enabled() && told.fresh {
         let now = Utc::now().naive_utc();
         if let Err(e) = mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, device).await {
             error!("Error sending new device email: {e:#?}");
@@ -1003,8 +1015,10 @@ async fn user_api_key_login(
 
     // Keykeeper: the sign-in history, as for every other sign-in
     // (authenticated_response).
-    let told = keykeeper_sign_in_history::signing_in(&user, &device, &AuthMethod::UserApiKey, None, &ip.ip).await;
-    if !told.by_email && CONFIG.mail_enabled() && device.is_new() {
+    let told =
+        keykeeper_sign_in_history::signing_in(&user, &device, &AuthMethod::UserApiKey, Shown::default(), &ip.ip, conn)
+            .await;
+    if !told.by_email && CONFIG.mail_enabled() && told.fresh {
         let now = Utc::now().naive_utc();
         if let Err(e) = mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, &device).await {
             error!("Error sending new device email: {e:#?}");
@@ -1123,22 +1137,29 @@ async fn organization_api_key_login(data: ConnectData, conn: &DbConn, ip: &Clien
     })))
 }
 
+/// Keykeeper: what a sign-in with a device identifier that isn't one is told.
+const NOT_A_DEVICE_ID: &str = "device_identifier isn't one";
+
 /// Retrieves an existing device or creates a new device from ConnectData and the User
+/// Keykeeper: a new one only in memory. Its row is made once the sign-in
+/// finishes, in the transaction that saves its session
+/// (`Device::save_signed_in`), so a sign-in that two-step login or the
+/// new-device check holds or refuses leaves none.
 async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult<Device> {
     // On iOS, device_type sends "iOS", on others it sends a number
     // When unknown or unable to parse, return 14, which is 'Unknown Browser'
     let device_type = util::try_parse_string(data.device_type.as_ref()).unwrap_or(14);
     let device_id = data.device_identifier.clone().expect("No device id provided");
     let device_name = data.device_name.clone().expect("No device name provided");
+    if !device_id.is_well_formed() {
+        err!(NOT_A_DEVICE_ID)
+    }
 
     // Find device or create new
     if let Some(device) = Device::find_by_uuid_and_user(&device_id, &user.uuid, conn).await {
         Ok(device)
     } else {
-        let mut device = Device::new(device_id, user.uuid.clone(), device_name, device_type);
-        // save device without updating `device.updated_at`
-        device.save(false, conn).await?;
-        Ok(device)
+        Ok(Device::new(device_id, user.uuid.clone(), device_name, device_type))
     }
 }
 
@@ -1230,12 +1251,9 @@ async fn twofactor_auth(
                             && auth::decode_2fa_remember(twofactor_code)
                                 .is_ok_and(|t| t.sub == device.uuid && t.user_uuid == user.uuid)) => {}
                 _ => {
-                    // Always delete the current twofactor remember token here if it exists
-                    if device.twofactor_remember.is_some() {
-                        device.delete_twofactor_remember();
-                        // We need to save here, since we send a err_json!() which prevents saving `device` at a later stage
-                        device.save(true, conn).await?;
-                    }
+                    // Keykeeper: a wrong token leaves the device's own as it
+                    // is: whoever sent it hasn't shown they hold the device.
+                    // Its next sign-in with the second step replaces it.
                     err_json!(
                         json_err_twofactor(&twofactor_ids, user, data, conn).await?,
                         "2FA Remember token not provided or expired"
@@ -1387,6 +1405,7 @@ async fn json_err_twofactor(providers: &[i32], user: &User, data: &ConnectData, 
                 | TwoFactorType::Webauthn
                 | TwoFactorType::WebauthnLoginChallenge
                 | TwoFactorType::WebauthnCheckUpChallenge
+                | TwoFactorType::WebauthnWithoutCurrentChallenge
                 | TwoFactorType::WebauthnRegisterChallenge,
             ) => { /* Nothing special to do for these providers */ }
         }
@@ -2005,7 +2024,7 @@ mod keykeeper_tests {
 
     const SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 
-    /// The authenticator app's code `ago` seconds ago.
+    /// The authenticator app's code `ago` seconds ago, or from that far ahead.
     fn totp(ago: i64) -> String {
         let at = u64::try_from(Utc::now().timestamp() - ago).unwrap();
         totp_lite::totp_custom::<totp_lite::Sha1>(30, 6, &BASE32.decode(SECRET.as_bytes()).unwrap(), at)
@@ -2064,9 +2083,11 @@ mod keykeeper_tests {
                 RecoveryRequest::sign_device_out(&user.uuid, &device, Some(&request.uuid), now, &conn).await.unwrap()
             };
 
-            signs_in("laptop", 30).await;
-            let request = canceled_from("laptop").await;
+            // The second code is the next one, which two-step login takes
+            // too: one from before could run out while the first is checked.
             signs_in("laptop", 0).await;
+            let request = canceled_from("laptop").await;
+            signs_in("laptop", -30).await;
             let history = SignInRecord::find_by_user(&user.uuid, &conn).await.unwrap();
             let second_step = with_second_step.then_some("authenticator");
             let kept: Vec<_> = history.iter().map(|s| (s.how.as_str(), s.second_step.as_deref())).collect();
@@ -2088,7 +2109,8 @@ mod keykeeper_tests {
     /// without a second step proves nothing.
     async fn a_second_step_without_the_password_is_proof(pool: DbPool) {
         use crate::{
-            api::core::keykeeper_sign_in_history::signing_in, auth::AuthMethod,
+            api::core::keykeeper_sign_in_history::{Shown, signing_in},
+            auth::AuthMethod,
             db::models::keykeeper_recovery::RequestSecondStep,
         };
         let conn = pool.get().await.unwrap();
@@ -2160,7 +2182,15 @@ mod keykeeper_tests {
         let request = canceled_from(&user, LAPTOP).await;
         let mut device = Device::new(DeviceId::from(LAPTOP.to_owned()), user.uuid.clone(), "firefox".to_owned(), 10);
         device.save(false, &conn).await.unwrap();
-        let told = signing_in(&user, &device, &AuthMethod::Sso, Some(RequestSecondStep::SecurityKey), &ip().ip).await;
+        let told = signing_in(
+            &user,
+            &device,
+            &AuthMethod::Sso,
+            Shown::second_step(Some(RequestSecondStep::SecurityKey)),
+            &ip().ip,
+            &conn,
+        )
+        .await;
         device.save_signed_in(&user, told.kept, &conn).await.unwrap();
         let before = session(&user, LAPTOP).await;
         assert!(matches!(link(&user, &request, LAPTOP).await, DeviceOut::ProvedItself));
@@ -2244,4 +2274,109 @@ mod keykeeper_tests {
         twofactor_auth(&mut user, &with(5, remembered), &mut device, &ip, &conn).await.unwrap();
         twofactor_auth(&mut user, &with(0, totp()), &mut device, &ip, &conn).await.unwrap();
     }
+
+    /// A sign-in takes only a device identifier "Sign out this device" can
+    /// name, and makes no device with one it refuses.
+    async fn a_device_identifier_that_isnt_one(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let (user, data) = signs_in("stealth@example.test", &conn).await;
+        for id in ["stealth_1", "device.1", "a/b", ""] {
+            let data = ConnectData {
+                device_identifier: Some(DeviceId::from(id.to_owned())),
+                ..data.clone()
+            };
+            let refused = password_login(data, &mut None, &conn, &ip()).await.unwrap_err();
+            assert_eq!(refused.message(), super::NOT_A_DEVICE_ID, "{id}");
+            assert!(Device::find_by_uuid_and_user(&DeviceId::from(id.to_owned()), &user.uuid, &conn).await.is_none());
+        }
+    }
+
+    crate::on_each_database!(not_a_device_id, 1, a_device_identifier_that_isnt_one);
+
+    /// A sign-in that two-step login or the new-device check holds or refuses
+    /// leaves no device behind, and a wrong remembered-device token
+    /// leaves the device's own as it was. The one that gets through makes its
+    /// device, with its session.
+    async fn a_sign_in_that_doesnt_finish_makes_no_device(pool: DbPool) {
+        use crate::db::models::keykeeper_recovery_sign_ins::DeviceSession;
+        let conn = pool.get().await.unwrap();
+        let (user, data) = signs_in("held@example.test", &conn).await;
+        TwoFactor::new(user.uuid.clone(), TwoFactorType::Authenticator, SECRET.to_owned()).save(&conn).await.unwrap();
+        let phone = DeviceId::from("stolen-phone".to_owned());
+        let on_phone = |provider: Option<i32>, token: Option<String>| ConnectData {
+            device_identifier: Some(phone.clone()),
+            two_factor_provider: provider,
+            two_factor_token: token,
+            ..data.clone()
+        };
+        for (provider, token) in [(None, None), (Some(0), Some("000000".to_owned())), (Some(5), Some("x".to_owned()))] {
+            assert!(password_login(on_phone(provider, token), &mut None, &conn, &ip()).await.is_err());
+            assert!(Device::find_by_uuid_and_user(&phone, &user.uuid, &conn).await.is_none(), "{provider:?}");
+        }
+
+        let mut laptop = Device::new(DeviceId::from(LAPTOP.to_owned()), user.uuid.clone(), "firefox".to_owned(), 10);
+        let remembered = laptop.refresh_twofactor_remember();
+        laptop.save(true, &conn).await.unwrap();
+        let wrong = ConnectData {
+            two_factor_provider: Some(5),
+            two_factor_token: Some("a wrong token".to_owned()),
+            ..data.clone()
+        };
+        assert!(password_login(wrong, &mut None, &conn, &ip()).await.is_err());
+        let kept = Device::find_by_uuid_and_user(&laptop.uuid, &user.uuid, &conn).await.unwrap();
+        assert_eq!(kept.twofactor_remember, Some(remembered));
+
+        password_login(on_phone(Some(0), Some(totp(0))), &mut None, &conn, &ip()).await.unwrap();
+        let made = Device::find_by_uuid_and_user(&phone, &user.uuid, &conn).await.expect("signed in");
+        assert!(!made.is_new() && DeviceSession::established(&made, Utc::now().naive_utc(), &conn).await);
+
+        // The new-device check holds a sign-in on a new device: no device yet.
+        let (user, data) = signs_in("checked@example.test", &conn).await;
+        password_login(data.clone(), &mut None, &conn, &ip()).await.expect("the account's first sign-in");
+        let tablet = DeviceId::from("tablet".to_owned());
+        let held = ConnectData {
+            device_identifier: Some(tablet.clone()),
+            ..data
+        };
+        let refused = password_login(held, &mut None, &conn, &ip()).await.unwrap_err();
+        assert!(refused.to_string().contains("KeykeeperNewDeviceCheck"), "{refused}");
+        assert!(Device::find_by_uuid_and_user(&tablet, &user.uuid, &conn).await.is_none());
+    }
+
+    crate::on_each_database!(no_device_until_in, 1, a_sign_in_that_doesnt_finish_makes_no_device);
+
+    /// On an account with an authenticator app, a sign-in with the master
+    /// password and a remembered device, after the request started, proves
+    /// nothing: the cancel email's link signs that device out.
+    async fn a_remembered_device_proves_nothing(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let (user, data) = signs_in("remembered@example.test", &conn).await;
+        TwoFactor::new(user.uuid.clone(), TwoFactorType::Authenticator, SECRET.to_owned()).save(&conn).await.unwrap();
+        let with_code = ConnectData {
+            two_factor_provider: Some(0),
+            two_factor_token: Some(totp(0)),
+            two_factor_remember: Some(1),
+            ..data.clone()
+        };
+        let answer = password_login(with_code, &mut None, &conn, &ip()).await.unwrap().into_inner();
+        let remembered = answer["TwoFactorToken"].as_str().expect("remembered").to_owned();
+        let now = Utc::now().naive_utc();
+        let request =
+            RecoveryRequest::new(&user.uuid, RequestKind::Code, RequestState::Waiting, None, "203.0.113.9", now);
+        request.insert(&conn).await.unwrap();
+        let laptop = DeviceId::from(LAPTOP.to_owned());
+        RecoveryRequest::cancel_from(&user.uuid, &request.uuid, &laptop, sso_hash("out"), now, &conn).await.unwrap();
+
+        let with_remembered = ConnectData {
+            two_factor_provider: Some(5),
+            two_factor_token: Some(remembered),
+            ..data
+        };
+        password_login(with_remembered, &mut None, &conn, &ip()).await.unwrap();
+        let out = RecoveryRequest::sign_device_out(&user.uuid, &laptop, Some(&request.uuid), now, &conn).await;
+        assert!(matches!(out.unwrap(), DeviceOut::SignedOut(_)));
+        assert!(Device::find_by_uuid_and_user(&laptop, &user.uuid, &conn).await.is_none());
+    }
+
+    crate::on_each_database!(remembered_alone, 1, a_remembered_device_proves_nothing);
 }

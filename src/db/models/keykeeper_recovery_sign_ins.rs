@@ -15,7 +15,13 @@
 // (`Device::save_signed_in`), so neither is ever there without the other, and
 // under the account's lock, so what signs a device out, which holds it too
 // (in the order keykeeper_recovery_steps.rs takes them), sees either the
-// whole sign-in or none of it.
+// whole sign-in or none of it. The device's row itself is made only then:
+// a sign-in that two-step login or the new-device check holds leaves none.
+//
+// Each device's session is kept beside it (`DeviceSession`): the SHA-256 of
+// the refresh token its sign-in gave it. A device whose token is no longer
+// that one, because its account's sessions ended, has no session, and its
+// next sign-in is a new one, with its email and "This wasn't me" link.
 
 use chrono::{NaiveDateTime, TimeDelta};
 use diesel::{
@@ -29,10 +35,10 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         keykeeper_schema::{
-            keykeeper_not_me_tokens, keykeeper_recovery_requests, keykeeper_sign_in_history, known_device_tokens,
-            new_device_checks, push_endpoints,
+            keykeeper_device_proofs, keykeeper_device_sessions, keykeeper_not_me_tokens, keykeeper_recovery_requests,
+            keykeeper_sign_in_history, known_device_tokens, new_device_checks, push_endpoints,
         },
-        schema::{auth_requests, devices, users},
+        schema::{auth_requests, devices, twofactor, users},
         write_locked,
     },
     error::MapResult,
@@ -40,13 +46,14 @@ use crate::{
 };
 
 use super::{
-    Device, DeviceId, SignedIn, User, UserId, check_signed_in,
+    Device, DeviceId, SignedIn, TwoFactorType, User, UserId, check_signed_in,
     keykeeper_recovery::{
         AccountRecovery, CANCELED_BY_NOT_ME, RecoveryRequest, RequestKind, RequestSecondStep, RequestState,
     },
-    keykeeper_recovery_steps::cancel_open,
+    keykeeper_recovery_steps::{Ended, cancel_open},
     sso_hash, sso_random,
 };
+use crate::auth::{DEFAULT_REFRESH_VALIDITY, MOBILE_REFRESH_VALIDITY};
 
 /// How long a sign-in is kept in the history.
 pub const SIGN_IN_HISTORY_DAYS: i64 = 90;
@@ -175,34 +182,64 @@ impl SignInRecord {
         .map_res("Error reading the sign-in history")
     }
 
-    /// Whether `device` has proved itself at or after `since` (M2), by the
-    /// account's history: it signed in with the master password, finished
-    /// getting back in, or signed in another way and passed a second step
-    /// that counts. In the caller's transaction.
+    /// Whether `device` has proved itself at or after `since` (M2): it
+    /// finished getting back in, or passed a second step that counts, at a
+    /// sign-in or in Settings; or, on an account with no second step that
+    /// counts, showed the master password, at a sign-in or in Settings. On an
+    /// account with one, a sign-in that showed the password alone, with a
+    /// remembered device in place of the second step, proves nothing. In the
+    /// caller's transaction.
     pub(super) fn proved_since(
         user: &UserId,
         device: &DeviceId,
         since: NaiveDateTime,
         conn: &mut DbConnInner,
     ) -> QueryResult<bool> {
-        let shows_the_password = [SignInHow::Password, SignInHow::Recovery].map(SignInHow::as_str);
-        keykeeper_sign_in_history::table
+        let counting = twofactor::table
+            .filter(twofactor::user_uuid.eq(user))
+            .filter(twofactor::enabled.eq(true))
+            .filter(
+                twofactor::atype
+                    .eq(TwoFactorType::Authenticator as i32)
+                    .or(twofactor::atype.eq(TwoFactorType::Webauthn as i32).and(twofactor::data.ne("[]"))),
+            )
+            .count()
+            .get_result::<i64>(conn)?
+            > 0;
+        let mut proofs = vec![SignInHow::Recovery.as_str()];
+        if !counting {
+            proofs.push(SignInHow::Password.as_str());
+        }
+        let signed_in = keykeeper_sign_in_history::table
             .filter(keykeeper_sign_in_history::user_uuid.eq(user))
             .filter(keykeeper_sign_in_history::device_uuid.eq(device))
             .filter(keykeeper_sign_in_history::created_at.ge(since))
             .filter(
-                keykeeper_sign_in_history::how
-                    .eq_any(shows_the_password)
-                    .or(keykeeper_sign_in_history::second_step.is_not_null()),
+                keykeeper_sign_in_history::how.eq_any(proofs).or(keykeeper_sign_in_history::second_step.is_not_null()),
             )
             .count()
-            .get_result::<i64>(conn)
-            .map(|proved| proved > 0)
+            .get_result::<i64>(conn)?;
+        let mut shown = vec![DeviceProof::SECOND_STEP];
+        if !counting {
+            shown.push(DeviceProof::PASSWORD);
+        }
+        let in_settings = keykeeper_device_proofs::table
+            .filter(keykeeper_device_proofs::user_uuid.eq(user))
+            .filter(keykeeper_device_proofs::device_uuid.eq(device))
+            .filter(keykeeper_device_proofs::proved_at.ge(since))
+            .filter(keykeeper_device_proofs::kind.eq_any(shown))
+            .count()
+            .get_result::<i64>(conn)?;
+        Ok(signed_in + in_settings > 0)
     }
 
-    /// Deletes everyone's sign-ins from before `before`, for the daily job.
+    /// Deletes everyone's sign-ins from before `before`, and what devices
+    /// showed in Settings before then, for the daily job. A device's session
+    /// stays as long as the device does.
     pub async fn delete_older_than(before: NaiveDateTime, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
+            diesel::delete(keykeeper_device_proofs::table.filter(keykeeper_device_proofs::proved_at.lt(before)))
+                .execute(conn)?;
             diesel::delete(keykeeper_sign_in_history::table.filter(keykeeper_sign_in_history::created_at.lt(before)))
                 .execute(conn)
         })
@@ -343,10 +380,11 @@ impl NotMeLink {
     /// "This wasn't me", under the account's locks, in one transaction: the
     /// link is used up, the device is signed out, every request to get back
     /// in is canceled, and the account's next unlock asks for a new master
-    /// password, where it has one. None if the link was used, or ran out,
-    /// meanwhile, and then nothing happens. Gives back the requests it
-    /// canceled.
-    pub async fn sign_out(&self, now: NaiveDateTime, conn: &DbConn) -> ApiResult<Option<Vec<RecoveryRequest>>> {
+    /// password, where it has one. Every device that got in on its approval
+    /// goes too, and no sign-in another device asked for goes on. None if the
+    /// link was used, or ran out, meanwhile, and then nothing happens. Gives
+    /// back the requests it canceled and the devices it signed out.
+    pub async fn sign_out(&self, now: NaiveDateTime, conn: &DbConn) -> ApiResult<Option<Ended>> {
         let hash = self.token_hash.clone();
         RecoveryRequest::account_locked(&self.user, conn, move |conn| {
             let Some(link) = Self::read(&hash, now, conn)? else {
@@ -359,23 +397,31 @@ impl NotMeLink {
             )
             .set(keykeeper_recovery_requests::cancel_token_hash.eq(None::<String>))
             .execute(conn)?;
-            end_device(&link.user, &link.device, conn)?;
+            let devices = end_device(&link.user, &link.device, conn)?;
+            // Someone else is in: no sign-in another device asked for goes on.
+            diesel::delete(auth_requests::table.filter(auth_requests::user_uuid.eq(&link.user))).execute(conn)?;
             let password =
                 users::table.filter(users::uuid.eq(&link.user)).select(users::password_hash).first::<Vec<u8>>(conn)?;
             if !password.is_empty() {
                 AccountRecovery::must_change_password(&link.user, conn)?;
             }
-            cancel_open(&link.user, CANCELED_BY_NOT_ME, |_| true, now, conn).map(Some)
+            let canceled = cancel_open(&link.user, CANCELED_BY_NOT_ME, |_| true, now, conn)?;
+            Ok(Some(Ended {
+                canceled,
+                devices,
+            }))
         })
         .await
     }
 }
 
 /// What the history keeps of a sign-in about to get its session: its row, and
-/// for a device the account hasn't used, its email's "This wasn't me" link.
+/// for a device the account hasn't used, its email's "This wasn't me" link;
+/// and for a sign-in with another device's approval, that device.
 pub struct KeptSignIn {
     pub sign_in: SignInRecord,
     pub not_me: Option<NotMeToken>,
+    pub approved_by: Option<DeviceId>,
 }
 
 const CHANGED_MEANWHILE: &str = "Your account changed while you were signing in. Try again.";
@@ -386,10 +432,12 @@ impl Device {
     /// account's lock comes first, and its security stamp must still be the
     /// one the sign-in was checked against, so a sign-in checked with a master
     /// password that was changed meanwhile gets none; nor does one on a device
-    /// that was signed out meanwhile, whose old refresh token stays dead. None
-    /// is kept for the sign-in a finished recovery ends in, which the finish
-    /// kept itself.
+    /// that was signed out meanwhile, whose old refresh token stays dead. A
+    /// device that never finished a sign-in has no row until now. None is kept
+    /// in the history for the sign-in a finished recovery ends in, which the
+    /// finish kept itself; its session is kept here as any other.
     pub async fn save_signed_in(&mut self, user: &User, kept: Option<KeptSignIn>, conn: &DbConn) -> EmptyResult {
+        let first = self.is_new();
         self.updated_at = chrono::Utc::now().naive_utc();
         let (device, signed_in) = (&*self, SignedIn::of(user));
         let saved = conn
@@ -407,9 +455,13 @@ impl Device {
                         let row = devices::table
                             .filter(devices::uuid.eq(&device.uuid))
                             .filter(devices::user_uuid.eq(&device.user_uuid));
-                        if diesel::update(row).set(device).execute(conn)? != 1 {
+                        let updated = diesel::update(row).set(device).execute(conn)?;
+                        if updated == 0 && first {
+                            diesel::insert_into(devices::table).values(device).execute(conn)?;
+                        } else if updated != 1 {
                             return Ok(false);
                         }
+                        DeviceSession::start(device, kept.as_ref().and_then(|kept| kept.approved_by.as_ref()), conn)?;
                         if let Some(kept) = kept {
                             diesel::insert_into(keykeeper_sign_in_history::table)
                                 .values(&kept.sign_in)
@@ -431,38 +483,240 @@ impl Device {
     }
 }
 
+/// A device's session, from the sign-in that started it: the SHA-256 of the
+/// refresh token it was given.
+pub struct DeviceSession;
+
+impl DeviceSession {
+    /// The session `device`'s sign-in starts, in the caller's transaction.
+    fn start(device: &Device, approved_by: Option<&DeviceId>, conn: &mut DbConnInner) -> QueryResult<()> {
+        let hash = sso_hash(&device.refresh_token);
+        Self::keep_in(&device.user_uuid, &device.uuid, &hash, approved_by, device.updated_at, conn)
+    }
+
+    fn keep_in(
+        user: &UserId,
+        id: &DeviceId,
+        hash: &str,
+        approved_by: Option<&DeviceId>,
+        at: NaiveDateTime,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<()> {
+        diesel::delete(
+            keykeeper_device_sessions::table
+                .filter(keykeeper_device_sessions::user_uuid.eq(user))
+                .filter(keykeeper_device_sessions::device_uuid.eq(id)),
+        )
+        .execute(conn)?;
+        diesel::insert_into(keykeeper_device_sessions::table)
+            .values((
+                keykeeper_device_sessions::user_uuid.eq(user),
+                keykeeper_device_sessions::device_uuid.eq(id),
+                keykeeper_device_sessions::session_hash.eq(hash),
+                keykeeper_device_sessions::approved_by.eq(approved_by),
+                keykeeper_device_sessions::started_at.eq(at),
+            ))
+            .execute(conn)
+            .map(drop)
+    }
+
+    /// The session of a device a test signed in without a sign-in.
+    #[cfg(test)]
+    pub async fn keep(device: &Device, conn: &DbConn) {
+        let (user, id, at) = (device.user_uuid.clone(), device.uuid.clone(), device.updated_at);
+        let hash = sso_hash(&device.refresh_token);
+        conn.run(move |conn| Self::keep_in(&user, &id, &hash, None, at, conn)).await.unwrap();
+    }
+
+    /// Whether `device`, as it's kept, still has the session its last sign-in
+    /// started: the same refresh token, used recently enough that it hasn't
+    /// run out. One whose account's sessions ended since has another token.
+    pub fn is_live(device: &Device, kept: Option<&str>, now: NaiveDateTime) -> bool {
+        let lasts = if device.is_mobile() {
+            *MOBILE_REFRESH_VALIDITY
+        } else {
+            *DEFAULT_REFRESH_VALIDITY
+        };
+        !device.is_new()
+            && kept.is_some_and(|hash| crate::crypto::ct_eq(hash, sso_hash(&device.refresh_token)))
+            && device.updated_at + lasts > now
+    }
+
+    /// The account's devices that still have a session, however long ago they
+    /// signed in, with when that session started.
+    pub async fn live(user: &UserId, now: NaiveDateTime, conn: &DbConn) -> ApiResult<Vec<(Device, NaiveDateTime)>> {
+        let user = user.clone();
+        let kept: Vec<(Device, Option<(String, NaiveDateTime)>)> = conn
+            .run(move |conn| {
+                let devices = devices::table.filter(devices::user_uuid.eq(&user)).load::<Device>(conn)?;
+                let sessions = keykeeper_device_sessions::table
+                    .filter(keykeeper_device_sessions::user_uuid.eq(&user))
+                    .select((
+                        keykeeper_device_sessions::device_uuid,
+                        keykeeper_device_sessions::session_hash,
+                        keykeeper_device_sessions::started_at,
+                    ))
+                    .load::<(DeviceId, String, NaiveDateTime)>(conn)?;
+                Ok::<_, diesel::result::Error>(
+                    devices
+                        .into_iter()
+                        .map(|device| {
+                            let session = sessions
+                                .iter()
+                                .find(|(id, _, _)| *id == device.uuid)
+                                .map(|(_, hash, at)| (hash.clone(), *at));
+                            (device, session)
+                        })
+                        .collect(),
+                )
+            })
+            .await
+            .map_res("Error reading the account's devices")?;
+        Ok(kept
+            .into_iter()
+            .filter_map(|(device, session)| {
+                let (hash, started) = session?;
+                Self::is_live(&device, Some(&hash), now).then_some((device, started))
+            })
+            .collect())
+    }
+
+    /// Whether `device`, as a sign-in read it, still has a session, so the
+    /// sign-in is on a device in use, not a new one.
+    pub async fn established(device: &Device, now: NaiveDateTime, conn: &DbConn) -> bool {
+        if device.is_new() {
+            return false;
+        }
+        let (user, id) = (device.user_uuid.clone(), device.uuid.clone());
+        let kept: Option<String> = conn
+            .run(move |conn| {
+                keykeeper_device_sessions::table
+                    .filter(keykeeper_device_sessions::user_uuid.eq(user))
+                    .filter(keykeeper_device_sessions::device_uuid.eq(id))
+                    .select(keykeeper_device_sessions::session_hash)
+                    .first::<String>(conn)
+                    .optional()
+            })
+            .await
+            .unwrap_or(None);
+        Self::is_live(device, kept.as_deref(), now)
+    }
+}
+
+/// What a signed-in device showed in Settings, to change how its account gets
+/// back in: the master password, or a second step that counts.
+pub struct DeviceProof;
+
+impl DeviceProof {
+    pub const PASSWORD: &'static str = "password";
+    pub const SECOND_STEP: &'static str = "second-step";
+
+    /// `device` showed `kind` at `now`. One that can't be kept is logged: it
+    /// only makes the cancel email's link refuse that device.
+    pub async fn record(user: &UserId, device: &DeviceId, kind: &'static str, now: NaiveDateTime, conn: &DbConn) {
+        let (user, device) = (user.clone(), device.clone());
+        let kept = conn
+            .run(move |conn| {
+                diesel::insert_into(keykeeper_device_proofs::table)
+                    .values((
+                        keykeeper_device_proofs::user_uuid.eq(user),
+                        keykeeper_device_proofs::device_uuid.eq(device),
+                        keykeeper_device_proofs::proved_at.eq(now),
+                        keykeeper_device_proofs::kind.eq(kind),
+                    ))
+                    .execute(conn)
+            })
+            .await;
+        if let Err(e) = kept {
+            error!("Error keeping what a device showed in Settings: {e:#?}");
+        }
+    }
+}
+
+/// The account's "This wasn't me" links end, in the caller's transaction: its
+/// sessions ended (a new master password, a key change, a recovery, a reset),
+/// or Strict was turned on, so what a link from before would sign out is a
+/// session it didn't see. A link that names a sign-in or a reset
+/// saved after this, in the same transaction, works.
+pub fn end_not_me_links(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+    diesel::delete(keykeeper_not_me_tokens::table.filter(keykeeper_not_me_tokens::user_uuid.eq(user))).execute(conn)?;
+    diesel::update(
+        keykeeper_recovery_requests::table
+            .filter(keykeeper_recovery_requests::user_uuid.eq(user))
+            .filter(keykeeper_recovery_requests::kind.eq(RequestKind::PinReset.as_str()))
+            .filter(keykeeper_recovery_requests::state.eq(RequestState::Done.as_str())),
+    )
+    .set(keykeeper_recovery_requests::cancel_token_hash.eq(None::<String>))
+    .execute(conn)
+    .map(drop)
+}
+
 /// Signs `device` out of the account, in the caller's transaction, which holds
 /// the account's locks: the device itself goes, so its sessions end at once,
 /// with its remembered two-step login, the token it's known by, its push
-/// address, and anything that would still let it finish a sign-in without
-/// starting over (another device's approval it hasn't used). It's a new device
-/// the next time, so two-step login or the new-device check holds it.
-pub(super) fn end_device(user: &UserId, device: &DeviceId, conn: &mut DbConnInner) -> QueryResult<()> {
-    diesel::delete(
-        push_endpoints::table.filter(push_endpoints::user_uuid.eq(user)).filter(push_endpoints::device_uuid.eq(device)),
-    )
-    .execute(conn)?;
-    diesel::delete(
-        known_device_tokens::table
-            .filter(known_device_tokens::user_uuid.eq(user))
-            .filter(known_device_tokens::device_uuid.eq(device)),
-    )
-    .execute(conn)?;
-    diesel::delete(
-        new_device_checks::table
-            .filter(new_device_checks::user_uuid.eq(user))
-            .filter(new_device_checks::device_uuid.eq(device)),
-    )
-    .execute(conn)?;
-    diesel::delete(
-        auth_requests::table
-            .filter(auth_requests::user_uuid.eq(user))
-            .filter(auth_requests::request_device_identifier.eq(device)),
-    )
-    .execute(conn)?;
-    diesel::delete(devices::table.filter(devices::user_uuid.eq(user)).filter(devices::uuid.eq(device)))
-        .execute(conn)
-        .map(drop)
+/// address, what it showed in Settings, and anything that would still let it
+/// finish a sign-in without starting over (another device's approval it asked
+/// for or gave and that hasn't been used). It's a new device the next time,
+/// so two-step login or the new-device check holds it. Every device whose
+/// session came from an approval it gave goes with it, as does every one
+/// that one approved: whoever holds a device could have let another in.
+/// Gives back the devices that went.
+pub(super) fn end_device(user: &UserId, device: &DeviceId, conn: &mut DbConnInner) -> QueryResult<Vec<DeviceId>> {
+    // The device each session came from the approval of.
+    let sessions = keykeeper_device_sessions::table
+        .filter(keykeeper_device_sessions::user_uuid.eq(user))
+        .filter(keykeeper_device_sessions::approved_by.is_not_null())
+        .select((keykeeper_device_sessions::device_uuid, keykeeper_device_sessions::approved_by))
+        .load::<(DeviceId, Option<DeviceId>)>(conn)?;
+    let mut ending = vec![device.clone()];
+    let mut next = 0;
+    while let Some(approver) = ending.get(next).cloned() {
+        for (id, approved_by) in &sessions {
+            if approved_by.as_ref() == Some(&approver) && !ending.contains(id) {
+                ending.push(id.clone());
+            }
+        }
+        next += 1;
+    }
+    for device in &ending {
+        diesel::delete(
+            push_endpoints::table
+                .filter(push_endpoints::user_uuid.eq(user))
+                .filter(push_endpoints::device_uuid.eq(device)),
+        )
+        .execute(conn)?;
+        diesel::delete(
+            known_device_tokens::table
+                .filter(known_device_tokens::user_uuid.eq(user))
+                .filter(known_device_tokens::device_uuid.eq(device)),
+        )
+        .execute(conn)?;
+        diesel::delete(
+            new_device_checks::table
+                .filter(new_device_checks::user_uuid.eq(user))
+                .filter(new_device_checks::device_uuid.eq(device)),
+        )
+        .execute(conn)?;
+        diesel::delete(auth_requests::table.filter(auth_requests::user_uuid.eq(user)).filter(
+            auth_requests::request_device_identifier.eq(device).or(auth_requests::response_device_id.eq(Some(device))),
+        ))
+        .execute(conn)?;
+        diesel::delete(
+            keykeeper_device_proofs::table
+                .filter(keykeeper_device_proofs::user_uuid.eq(user))
+                .filter(keykeeper_device_proofs::device_uuid.eq(device)),
+        )
+        .execute(conn)?;
+        diesel::delete(
+            keykeeper_device_sessions::table
+                .filter(keykeeper_device_sessions::user_uuid.eq(user))
+                .filter(keykeeper_device_sessions::device_uuid.eq(device)),
+        )
+        .execute(conn)?;
+        diesel::delete(devices::table.filter(devices::user_uuid.eq(user)).filter(devices::uuid.eq(device)))
+            .execute(conn)?;
+    }
+    Ok(ending)
 }
 
 #[cfg(test)]

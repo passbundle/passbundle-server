@@ -40,7 +40,8 @@ use super::{
         Strict,
     },
     keykeeper_recovery_steps::{
-        EMAIL_CODE_MINUTES, MAX_EMAIL_CODE_SENDS, MAX_EMAIL_CODE_TRIES, Started, cancel_open, open_requests,
+        EMAIL_CODE_MINUTES, MAX_EMAIL_CODE_SENDS, MAX_EMAIL_CODE_TRIES, Started, cancel_open, end_other_ways_in,
+        open_requests,
     },
     keykeeper_stale_saves::write_account,
     sso_hash,
@@ -97,6 +98,9 @@ pub enum ResetCode {
     StillGood(RecoveryRequest),
     /// Three were sent.
     TooMany,
+    /// Codes were typed wrong five times: another code doesn't bring more
+    /// tries.
+    TriesUsed,
     /// The request ended.
     Gone,
 }
@@ -235,9 +239,23 @@ impl RecoveryRequest {
         }))
     }
 
+    /// Whether asking for a reset's code by email, or `another`, would send
+    /// one: none was sent, the last one ran out, or another was asked for;
+    /// and three weren't sent already, nor five wrong codes typed. What the
+    /// limit on codes by email counts (`reset_code` decides again, under the
+    /// lock).
+    pub fn reset_code_sends(&self, another: bool, now: NaiveDateTime) -> bool {
+        let good = self.email_code_hash.is_some() && self.email_code_expires_at.is_some_and(|until| until > now);
+        (another || !good)
+            && self.email_code_sends < MAX_EMAIL_CODE_SENDS
+            && self.email_code_tries < MAX_EMAIL_CODE_TRIES
+    }
+
     /// A code by email for a reset, kept as `code_hash`, where one is needed:
     /// none was sent, the last one can't be used any more, or the person asked
-    /// for `another`. At most three for one request.
+    /// for `another`. At most three for one request, and five wrong codes in
+    /// all: another code goes on counting the tries the last one had, as for
+    /// recovery.
     pub async fn reset_code(
         id: &str,
         code_hash: String,
@@ -252,9 +270,10 @@ impl RecoveryRequest {
             {
                 return Ok(ResetCode::Gone);
             }
-            let good = row.email_code_hash.is_some()
-                && row.email_code_expires_at.is_some_and(|until| until > now)
-                && row.email_code_tries < MAX_EMAIL_CODE_TRIES;
+            if row.email_code_tries >= MAX_EMAIL_CODE_TRIES {
+                return Ok(ResetCode::TriesUsed);
+            }
+            let good = row.email_code_hash.is_some() && row.email_code_expires_at.is_some_and(|until| until > now);
             if good && !another {
                 return Ok(ResetCode::StillGood(row));
             }
@@ -264,7 +283,6 @@ impl RecoveryRequest {
             row.email_code_hash = Some(code_hash);
             row.email_code_expires_at = Some(now + TimeDelta::minutes(EMAIL_CODE_MINUTES));
             row.email_code_sends += 1;
-            row.email_code_tries = 0;
             row.write(conn)?;
             Ok(ResetCode::New(row))
         });
@@ -414,10 +432,16 @@ impl RecoveryRequest {
                     _ => return Err(diesel::result::Error::NotFound),
                 };
             }
+            // Every session ends with the new security stamp, and every other
+            // way in from before with it, as for a recovery: the
+            // sign-ins other devices asked for, the personal API key, and the
+            // tokens of the devices the account knew. The links of sign-ins
+            // and resets from before end too, then this one's is kept.
+            write_account(&user, &read, conn)?;
+            end_other_ways_in(&owner, conn)?;
+            AccountRecovery::password_was_changed(&owner, conn)?;
             row.cancel_token_hash = Some(not_me_hash);
             row.write(conn)?;
-            write_account(&user, &read, conn)?;
-            AccountRecovery::password_was_changed(&owner, conn)?;
             let canceled = cancel_open(&owner, CANCELED_BY_PASSWORD_CHANGE, |_| true, now, conn)?;
             Ok(ResetSaved::Saved {
                 canceled,

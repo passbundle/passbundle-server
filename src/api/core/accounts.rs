@@ -968,7 +968,7 @@ pub(super) async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: 
     // Keykeeper: a refused change signs nobody out (keykeeper_stale_saves). It
     // took the master password, so it cancels every request to get back in, as
     // a new one does (keykeeper_recovery::kdf_changed).
-    let by = headers.device.uuid.to_string();
+    let by = crate::db::models::keykeeper_recovery::canceled_by_device(&headers.device.uuid);
     let canceled = user.save_canceling(&read, Some(&by), &conn).await?;
     super::keykeeper_recovery::kdf_changed(&user, &headers.device, &canceled).await;
 

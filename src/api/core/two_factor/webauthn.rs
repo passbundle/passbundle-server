@@ -449,6 +449,9 @@ pub enum ChallengeFor {
     SignIn,
     /// The check-up in Settings, which any session starts.
     CheckUp,
+    /// A reset without the old master password, which a session that's only
+    /// unlocked starts (keykeeper_unlocked_reset).
+    WithoutCurrent,
 }
 
 impl ChallengeFor {
@@ -456,6 +459,7 @@ impl ChallengeFor {
         match self {
             Self::SignIn => TwoFactorType::WebauthnLoginChallenge,
             Self::CheckUp => TwoFactorType::WebauthnCheckUpChallenge,
+            Self::WithoutCurrent => TwoFactorType::WebauthnWithoutCurrentChallenge,
         }
     }
 }

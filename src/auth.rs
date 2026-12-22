@@ -765,6 +765,21 @@ pub struct Headers {
     pub ip: ClientIp,
 }
 
+/// Keykeeper: whether an access token's session goes on, as `Headers` checks
+/// it for a route with no stamp exception: its device is still the account's
+/// and wasn't signed out since the token was made, and the account's sessions
+/// haven't ended since (its security stamp). For the notifications hub, which
+/// takes the token outside `Headers`.
+pub async fn session_goes_on(claims: &LoginJwtClaims, conn: &DbConn) -> bool {
+    let Some(device) = Device::find_by_uuid_and_user(&claims.device, &claims.sub, conn).await else {
+        return false;
+    };
+    if claims.nbf < device.created_at.and_utc().timestamp() {
+        return false;
+    }
+    User::find_by_uuid(&claims.sub, conn).await.is_some_and(|user| user.security_stamp == claims.sstamp)
+}
+
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for Headers {
     type Error = &'static str;

@@ -84,8 +84,6 @@ impl GrantFields<'_> {
 }
 
 const EMAIL_CODE_DIGITS: u8 = 8;
-/// The longest device identifier the database keeps.
-const MAX_DEVICE_ID: usize = 40;
 
 /// The device that asks, as its sign-in would name it.
 struct AskingDevice {
@@ -99,7 +97,7 @@ impl AskingDevice {
         let (Some(id), Some(name)) = (fields.device_identifier, fields.device_name) else {
             err!("device_identifier and device_name cannot be blank")
         };
-        if !(1..=MAX_DEVICE_ID).contains(&id.to_string().len()) {
+        if !id.is_well_formed() {
             err!("device_identifier isn't one")
         }
         Ok(Self {
@@ -663,13 +661,16 @@ async fn finish_second_step(
 
     crate::api::core::forget_reload_keys(&user.uuid);
     log_user_event(EventType::UserRecovered2fa, &user.uuid, device.atype, &ip.ip, conn).await;
-    let (Some(saved), Some(known)) = (
-        User::find_by_uuid(&user.uuid, conn).await,
-        Device::find_by_uuid_and_user(&device.uuid, &user.uuid, conn).await,
-    ) else {
+    let Some(saved) = User::find_by_uuid(&user.uuid, conn).await else {
         err!(ENDED)
     };
-    (*user, *device) = (saved, known);
+    *user = saved;
+    // Its sessions ended, and the refresh token of a device the account knew
+    // was replaced with the others'. A device it didn't know gets its row as
+    // its sign-in is saved.
+    if let Some(known) = Device::find_by_uuid_and_user(&device.uuid, &user.uuid, conn).await {
+        *device = known;
+    }
     WS_USERS.send_logout(user, Some(device), conn).await;
     // Upstream's "Require two-step login", as when the two-step recovery code
     // turns it off.

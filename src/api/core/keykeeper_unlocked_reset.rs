@@ -34,7 +34,8 @@ use super::{
     two_factor::{
         authenticator, duo_oidc,
         email::{self, EmailTokenData, obscure_email},
-        webauthn, yubikey,
+        webauthn::{self, ChallengeFor},
+        yubikey,
     },
 };
 use crate::{
@@ -74,6 +75,7 @@ const NOT_SIGNED: &str = "This device couldn't show that it holds your account's
 const TOOK_TOO_LONG: &str = "That took too long, so nothing was saved. Start again.";
 const ENTER_CODE: &str = "Enter the code we sent to your email.";
 const CODES_SENT: &str = "A code was sent three times already. Check your email, or start again in an hour.";
+const CODE_TRIES_USED: &str = "Too many wrong codes. Start again in an hour.";
 const SECOND_STEP_TOO_OFTEN: &str = "Too many wrong second steps. Try again tomorrow.";
 
 // ---------------------------------------------------------------------------
@@ -144,7 +146,9 @@ impl SecondStep {
         let mut methods = json!({});
         for (provider, data) in offered {
             methods[provider.to_string()] = if *provider == TwoFactorType::Webauthn as i32 {
-                webauthn::generate_webauthn_login(&user.uuid, conn).await?.0
+                // Its own challenge, so asking for one never replaces a
+                // sign-in's that's under way.
+                webauthn::webauthn_challenge(&user.uuid, ChallengeFor::WithoutCurrent, conn).await?.0
             } else if *provider == TwoFactorType::Duo as i32 {
                 let page = duo_oidc::get_duo_auth_url(&user.email, client_id, &headers.device.uuid, conn).await?;
                 json!({ "AuthUrl": page })
@@ -211,7 +215,7 @@ impl SecondStep {
                 authenticator::validate_totp_code_str(&user.uuid, token, kept, &headers.ip, conn).await
             }
             p if p == TwoFactorType::Webauthn as i32 => {
-                webauthn::validate_webauthn_login(&user.uuid, token, conn).await
+                webauthn::check_webauthn_answer(&user.uuid, token, ChallengeFor::WithoutCurrent, conn).await
             }
             p if p == TwoFactorType::YubiKey as i32 => yubikey::validate_yubikey_login(token, kept).await,
             p if p == TwoFactorType::Duo as i32 => {
@@ -332,8 +336,9 @@ pub async fn challenge(
     Ok(Json(answer))
 }
 
-/// Sends the reset's code by email where one is needed. One that can't be
-/// sent isn't counted.
+/// Sends the reset's code by email where one is needed. Each one sent counts
+/// against the account's codes by email from its network, the first or not;
+/// one that can't be sent isn't counted by the request.
 async fn email_code(
     user: &User,
     request: RecoveryRequest,
@@ -342,7 +347,7 @@ async fn email_code(
     now: NaiveDateTime,
     conn: &DbConn,
 ) -> ApiResult<(RecoveryRequest, bool)> {
-    if request.email_code_sends == 0 {
+    if request.reset_code_sends(another, now) {
         ratelimit::check_limit_recovery_email(&user.uuid, &headers.ip.ip)?;
     }
     let code = crypto::generate_email_token(EMAIL_CODE_DIGITS);
@@ -350,6 +355,7 @@ async fn email_code(
         ResetCode::New(request) => request,
         ResetCode::StillGood(request) => return Ok((request, false)),
         ResetCode::TooMany => err_code!(CODES_SENT, 429),
+        ResetCode::TriesUsed => err_code!(CODE_TRIES_USED, 429),
         ResetCode::Gone => err!(TOOK_TOO_LONG),
     };
     let device = notices::device_of(&request);

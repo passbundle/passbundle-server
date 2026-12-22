@@ -36,8 +36,9 @@ use crate::{
             User, UserId, exempt_from_member_policies,
             keykeeper_recovery::{
                 AccountRecovery, CANCELED_BY_POLICY, RecoveryCode, RecoveryRequest, RequestKind, RequestState,
-                StateChange, StateChanged, Strict, Wait, WaitChange, WaitHours, Waits,
+                StateChange, StateChanged, Strict, Wait, WaitChange, WaitHours, Waits, canceled_by_device,
             },
+            keykeeper_recovery_sign_ins::DeviceProof,
             keykeeper_recovery_steps::{NotMade, Started},
             sso_hash, sso_random,
         },
@@ -308,6 +309,13 @@ pub(super) fn confirm(user: &User, signed_in: &SignInMethod, master_password_has
     Ok(())
 }
 
+/// Keeps that this session's device showed `kind` (`DeviceProof`): the
+/// cancel email's "sign that device out" takes it as it takes a sign-in's
+/// (M2).
+async fn shown(headers: &Headers, kind: &'static str, conn: &DbConn) {
+    DeviceProof::record(&headers.user.uuid, &headers.device.uuid, kind, Utc::now().naive_utc(), conn).await;
+}
+
 #[get("/keykeeper/recovery")]
 async fn get_settings(headers: Headers, signed_in: SignInMethod, conn: DbConn) -> JsonResult {
     if !signed_in.proved_who_they_are() {
@@ -336,6 +344,7 @@ pub(super) async fn put_waits(
 ) -> JsonResult {
     let user = &headers.user;
     confirm(user, &signed_in, &data.master_password_hash)?;
+    shown(&headers, DeviceProof::PASSWORD, &conn).await;
     let now = Utc::now().naive_utc();
     let (code, second_step) = Waits::change(&SignedIn::of(user), data.code, data.second_step, now, &conn).await?;
     let mut changed = false;
@@ -368,12 +377,13 @@ struct CodeData {
 async fn post_code(data: Json<CodeData>, headers: Headers, signed_in: SignInMethod, conn: DbConn) -> JsonResult {
     let user = &headers.user;
     confirm(user, &signed_in, &data.master_password_hash)?;
+    shown(&headers, DeviceProof::PASSWORD, &conn).await;
     let now = Utc::now().naive_utc();
     let Some(code) = RecoveryCode::new(&user.uuid, &data.recovery_code_proof_hash, &data.recovery_code_wrap, now)
     else {
         err!(NOT_A_CODE)
     };
-    let by = headers.device.uuid.to_string();
+    let by = canceled_by_device(&headers.device.uuid);
     let changed = RecoveryCode::change(&SignedIn::of(user), Some(code), &by, now, &conn).await?;
     let canceled = match changed {
         Ok(changed) => changed.canceled,
@@ -399,7 +409,8 @@ struct ConfirmData {
 async fn delete_code(data: Json<ConfirmData>, headers: Headers, signed_in: SignInMethod, conn: DbConn) -> JsonResult {
     let user = &headers.user;
     confirm(user, &signed_in, &data.master_password_hash)?;
-    let (by, now) = (headers.device.uuid.to_string(), Utc::now().naive_utc());
+    shown(&headers, DeviceProof::PASSWORD, &conn).await;
+    let (by, now) = (canceled_by_device(&headers.device.uuid), Utc::now().naive_utc());
     if let Ok(done) = RecoveryCode::change(&SignedIn::of(user), None, &by, now, &conn).await? {
         let device = describe_device(headers.device.atype, &headers.device.name);
         notices::canceled(&user.email, &done.canceled, CanceledBy::NewCode, None).await;
@@ -445,6 +456,7 @@ pub(super) async fn put_strict(
 ) -> JsonResult {
     let user = &headers.user;
     confirm_strict(user, &signed_in, &data.master_password_hash)?;
+    shown(&headers, DeviceProof::PASSWORD, &conn).await;
     if let StrictPolicy::Off(org) = policy_of(&user.uuid, &conn).await? {
         err!(format!("{org}'s policy keeps Strict off."))
     }
@@ -459,10 +471,11 @@ pub(super) async fn put_strict(
             err_json!(asked, "Strict's passkey tick: no key used")
         };
         webauthn::validate_webauthn_login(&user.uuid, token, &conn).await?;
+        shown(&headers, DeviceProof::SECOND_STEP, &conn).await;
     }
     let device = describe_device(headers.device.atype, &headers.device.name);
     let now = Utc::now().naive_utc();
-    let by = headers.device.uuid.to_string();
+    let by = canceled_by_device(&headers.device.uuid);
     let signed_in = SignedIn::of(user);
     let turned =
         AccountRecovery::turn_strict_on_as(&user.uuid, Some(&signed_in), data.passkey_only, &by, now, &conn).await?;
@@ -572,6 +585,10 @@ pub(super) async fn check_up(data: Json<CheckUpData>, headers: Headers, conn: Db
     let works = checked.is_ok();
     if works {
         super::second_step_worked(&user.uuid, provider, &conn).await;
+        // An authenticator app's code or a security key: one that counts.
+        if [TwoFactorType::Authenticator as i32, TwoFactorType::Webauthn as i32].contains(&provider) {
+            shown(&headers, DeviceProof::SECOND_STEP, &conn).await;
+        }
     }
     Ok(Json(json!({ "works": works, "object": "keykeeperTwoStepCheckup" })))
 }

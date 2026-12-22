@@ -41,7 +41,7 @@ use crate::{
                 CANCELED_BY_EMAIL_LINK, CANCELED_BY_NO_EMAIL, RecoverySession, RequestSecondStep, StateChange,
                 StateChanged, WaitChange, WaitHours, Waits,
             },
-            keykeeper_recovery_sign_ins::{NotMeToken, SignInHow, SignInRecord},
+            keykeeper_recovery_sign_ins::{DeviceSession, NotMeToken, SignInHow, SignInRecord},
             keykeeper_recovery_steps::{
                 CodeEntered, CodeReleased, EmailAsked, Finish, Finished, NotMade, RELEASED_DAYS, REMINDER_HOURS,
                 UNCLAIMED_DAYS, at_key_change,
@@ -176,6 +176,7 @@ pub(in crate::api::core) async fn signed_in(user: &User, device: &str, conn: &Db
     } else {
         let mut device = Device::new(id, user.uuid.clone(), "firefox".to_owned(), 10);
         device.save(true, conn).await.unwrap();
+        DeviceSession::keep(&device, conn).await;
         device
     };
     Headers {
@@ -1208,7 +1209,7 @@ async fn canceling_and_signing_the_canceler_out(pool: DbPool) {
     assert!(RecoveryRequest::find_by_cancel_link(&sso_hash("out"), &conn).await.unwrap().is_none());
 
     let found = RecoveryRequest::find_by_sign_out_link(&sso_hash("out"), now, &conn).await.unwrap().expect("its link");
-    assert_eq!(found.canceled_by.as_deref(), Some("laptop"));
+    assert_eq!(found.canceled_by.as_deref(), Some("device:laptop"));
     let later = now + TimeDelta::days(8);
     assert!(RecoveryRequest::find_by_sign_out_link(&sso_hash("out"), later, &conn).await.unwrap().is_none());
     // The history says how a device signed in: by another's approval, or
@@ -2198,7 +2199,7 @@ async fn new_kdf_settings_cancel(pool: DbPool) {
         });
         let conn = pool.get().await.unwrap();
         let session = signed_in(&ana, "laptop", &conn).await;
-        post_kdf(Json(serde_json::from_value(data).unwrap()), session, conn, (&*crate::api::WS_USERS).into()).await
+        post_kdf(Json(serde_json::from_value(data).unwrap()), session, conn, (&*WS_USERS).into()).await
     };
     let states = async || {
         let conn = pool.get().await.unwrap();
@@ -2210,7 +2211,7 @@ async fn new_kdf_settings_cancel(pool: DbPool) {
     assert_eq!(states().await, (RequestState::Canceled, RequestState::Canceled));
     let conn = pool.get().await.unwrap();
     let canceled = RecoveryRequest::find(&released.uuid, &conn).await.unwrap().unwrap();
-    assert_eq!(canceled.canceled_by.as_deref(), Some("laptop"));
+    assert_eq!(canceled.canceled_by.as_deref(), Some("device:laptop"));
 }
 
 crate::on_each_database!(new_kdf, 1, new_kdf_settings_cancel);
@@ -2521,7 +2522,7 @@ async fn a_change_from_a_session_that_ended(pool: DbPool) {
             }
             _ => {
                 let data = Json(serde_json::from_value(confirm).unwrap());
-                let deleted = delete_account(data, session, conn, (&*crate::api::WS_USERS).into());
+                let deleted = delete_account(data, session, conn, (&*WS_USERS).into());
                 deleted.await.expect_err("refused").status_code()
             }
         };
@@ -2740,3 +2741,41 @@ async fn email_stopped_with_a_wait_going(pool: DbPool) {
 }
 
 crate::on_each_database!(stopped_with_wait, 1, email_stopped_with_a_wait_going);
+
+/// A device that confirms a change in Settings has proved itself as a sign-in
+/// would: the master password typed for the waits, on an account
+/// without a second step that counts, or an authenticator app's code in the
+/// check-up, after a request started, and the cancel email's link refuses it.
+async fn a_confirmation_in_settings_is_proof(pool: DbPool) {
+    use super::settings::{WaitsData, put_waits};
+    use crate::{api::core::keykeeper_device_approval::SignInMethod, db::models::keykeeper_recovery_steps::DeviceOut};
+    for what in ["waits", "check-up"] {
+        let conn = pool.get().await.unwrap();
+        let ana = account(&format!("{what}@example.test"), None, &conn).await;
+        if what == "check-up" {
+            authenticator(&ana, &conn).await;
+        }
+        let laptop = signed_in(&ana, "laptop", &conn).await;
+        let request = waiting(&ana, RequestKind::Code, None, &conn).await;
+        let now = Utc::now().naive_utc();
+        RecoveryRequest::cancel_from(&ana.uuid, &request.uuid, &laptop.device.uuid, sso_hash("out"), now, &conn)
+            .await
+            .unwrap();
+        if what == "waits" {
+            let data: WaitsData = serde_json::from_value(json!({ "masterPasswordHash": PASSWORD })).unwrap();
+            put_waits(Json(data), laptop, SignInMethod::master_password(), pool.get().await.unwrap()).await.unwrap();
+        } else {
+            let data = Json(CheckUpData {
+                two_factor_provider: Some(TwoFactorType::Authenticator as i32),
+                two_factor_token: Some(totp()),
+            });
+            let checked = check_up(data, laptop, pool.get().await.unwrap()).await.unwrap().into_inner();
+            assert_eq!(checked["works"], true);
+        }
+        let laptop = DeviceId::from("laptop".to_owned());
+        let out = RecoveryRequest::sign_device_out(&ana.uuid, &laptop, Some(&request.uuid), now, &conn).await;
+        assert!(matches!(out.unwrap(), DeviceOut::ProvedItself), "{what}");
+    }
+}
+
+crate::on_each_database!(settings_proof, 2, a_confirmation_in_settings_is_proof);

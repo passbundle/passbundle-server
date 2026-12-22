@@ -202,6 +202,10 @@ fn request_json(request: &RecoveryRequest, this_device: &DeviceId, policy: Optio
 
 /// Who or what canceled a request, for the account's devices.
 async fn canceled_by_json(request: &RecoveryRequest, conn: &DbConn) -> Value {
+    if let Some(device) = request.canceling_device() {
+        let device = Device::find_by_uuid_and_user(&device, &request.user_uuid, conn).await;
+        return json!({ "by": "device", "device": device.map(|d| describe_device(d.atype, &d.name)) });
+    }
     let Some(by) = request.canceled_by.as_deref() else {
         return Value::Null;
     };
@@ -219,8 +223,7 @@ async fn canceled_by_json(request: &RecoveryRequest, conn: &DbConn) -> Value {
     if cause {
         return json!({ "by": by, "device": null });
     }
-    let device = Device::find_by_uuid_and_user(&DeviceId::from(by.to_owned()), &request.user_uuid, conn).await;
-    json!({ "by": "device", "device": device.map(|d| describe_device(d.atype, &d.name)) })
+    json!({ "by": "device", "device": null })
 }
 
 /// What ended since `since`, or went wrong, as the devices are shown it. None
@@ -356,7 +359,10 @@ pub(super) async fn cancel_by_email(data: Json<LinkData>, ip: ClientIp, conn: Db
 
 /// What the cancel email's link says of a device that has proved itself since
 /// the request it canceled started (M2).
-pub const PROVED_ITSELF: &str = "That device has shown your master password since this started, so it can't be signed out from an email. If it isn't yours, change your master password.";
+pub const PROVED_ITSELF: &str = "That device has shown your master password or your second step since this started, so it can't be signed out from an email. If it isn't yours, change your master password.";
+/// What it says while the account is set to Strict, which a mailbox alone
+/// doesn't get past.
+pub const STRICT_KEEPS_IT: &str = "Your account is set to Strict, so a device can't be signed out from an email. Sign it out from Settings, Sign-in history, on a device you're signed in to.";
 
 /// "That wasn't me: sign that device out", from the cancel email: ends the
 /// session of the device that canceled, forgets it, and cancels every request
@@ -371,7 +377,9 @@ pub(super) async fn sign_out_by_email(data: Json<LinkData>, ip: ClientIp, conn: 
     let Some(found) = RecoveryRequest::find_by_sign_out_link(&sso_hash(&data.token), now, &conn).await? else {
         err_code!(LINK_DOESNT_WORK, 404)
     };
-    let device = DeviceId::from(found.canceled_by.clone().unwrap_or_default());
+    let Some(device) = found.canceling_device() else {
+        err_code!(LINK_DOESNT_WORK, 404)
+    };
     let (Some(user), Some(device)) = (
         User::find_by_uuid(&found.user_uuid, &conn).await,
         Device::find_by_uuid_and_user(&device, &found.user_uuid, &conn).await,
@@ -381,11 +389,15 @@ pub(super) async fn sign_out_by_email(data: Json<LinkData>, ip: ClientIp, conn: 
     let ended = match RecoveryRequest::sign_device_out(&user.uuid, &device.uuid, Some(&found.uuid), now, &conn).await? {
         DeviceOut::SignedOut(ended) => ended,
         DeviceOut::ProvedItself => err!(PROVED_ITSELF),
+        DeviceOut::Strict => err!(STRICT_KEEPS_IT),
         DeviceOut::LinkUsed => err_code!(LINK_DOESNT_WORK, 404),
     };
     crate::api::core::forget_reload_keys(&user.uuid);
-    canceled(&user.email, &ended, CanceledBy::SignOut, None).await;
+    canceled(&user.email, &ended.canceled, CanceledBy::SignOut, None).await;
     tell_devices(&user, &conn).await;
+    // Then the open connections of the devices signed out close, once
+    // they've heard it: nothing more reaches them.
+    WS_USERS.close_devices(&user.uuid, &ended.devices);
     Ok(Json(json!({
         "signedOut": describe_device(device.atype, &device.name),
         "object": "keykeeperDeviceSignedOut",

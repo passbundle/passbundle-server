@@ -68,8 +68,18 @@ pub const MAX_SECOND_STEP_MISSES_PER_DAY: i32 = 10;
 /// has used it since.
 pub const CHECK_UP_DAYS: i64 = 7;
 
-/// Who or what canceled a request, besides a session's device identifier
-/// (`RecoveryRequest::canceled_by`).
+/// What a request canceled from a session keeps before the device's
+/// identifier (`canceled_by_device`), so no device identifier is ever taken
+/// for one of the causes below, the policy's included.
+const CANCELED_BY_DEVICE: &str = "device:";
+
+/// What a request canceled from `device`'s session keeps as who canceled it.
+pub fn canceled_by_device(device: &DeviceId) -> String {
+    format!("{CANCELED_BY_DEVICE}{device}")
+}
+
+/// Who or what canceled a request, besides a session's device
+/// (`RecoveryRequest::canceled_by`, `canceled_by_device`).
 pub const CANCELED_BY_EMAIL_LINK: &str = "email";
 pub const CANCELED_BY_SIGN_OUT: &str = "sign-out";
 pub const CANCELED_BY_KEY_CHANGE: &str = "key-change";
@@ -876,6 +886,11 @@ impl RecoveryRequest {
     /// started the request: only the policy cancels it.
     pub fn cancel_refused(&self, by: &str) -> bool {
         self.started_by_policy && by != CANCELED_BY_POLICY
+    }
+
+    /// The device whose session canceled it, if one did.
+    pub fn canceling_device(&self) -> Option<DeviceId> {
+        self.canceled_by.as_deref()?.strip_prefix(CANCELED_BY_DEVICE).map(|device| DeviceId::from(device.to_owned()))
     }
 
     /// The change on this copy, if its state allows it.

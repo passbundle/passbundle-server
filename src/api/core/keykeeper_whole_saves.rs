@@ -712,7 +712,9 @@ pub(crate) fn end_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult
             .execute(conn)?;
     }
     diesel::delete(two_step_setup_sessions::table.filter(two_step_setup_sessions::user_uuid.eq(user))).execute(conn)?;
-    Ok(())
+    // The "This wasn't me" links of sign-ins and resets from before end too:
+    // the sessions they name are over.
+    crate::db::models::keykeeper_recovery_sign_ins::end_not_me_links(user, conn)
 }
 
 /// A key change's locks on PostgreSQL: the account's row, so a second key

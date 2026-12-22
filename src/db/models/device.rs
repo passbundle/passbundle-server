@@ -440,5 +440,17 @@ impl DeviceType {
 )]
 pub struct DeviceId(String);
 
+impl DeviceId {
+    /// Keykeeper: the most a device identifier is. The apps send a UUID.
+    pub const MAX_LEN: usize = 40;
+
+    /// Keykeeper: whether a sign-in may use it: 1 to 40 letters, digits and
+    /// hyphens, what the apps send and the URLs that name a device take, so
+    /// "Sign out this device" can always reach a device that signed in.
+    pub fn is_well_formed(&self) -> bool {
+        (1..=Self::MAX_LEN).contains(&self.0.len()) && self.0.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }
+}
+
 #[derive(Clone, Debug, DieselNewType, Display, From, FromForm, Serialize, Deserialize, UuidFromParam)]
 pub struct PushId(pub String);
