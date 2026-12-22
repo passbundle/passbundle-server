@@ -55,6 +55,7 @@ use serde_json::Value;
 
 use super::{
     keykeeper_msp::{Audit, require_admin, staff_member},
+    keykeeper_plan_limits::Needs,
     keykeeper_script_access::is_token_admin,
     keykeeper_sso, log_event,
     two_factor::{has_global_duo_credentials, new_recovery_code},
@@ -1197,22 +1198,28 @@ async fn hold_unaccepted_roles(
 /// If so, they're held (RevokedUntilAccepted), and accepting restores them.
 /// For an owner's or admin's restore and the directory's. The hold takes a
 /// family's place, so it's counted with its write under the family's lock,
-/// and refused when there's no room or the plan has ended
-/// (keykeeper_plan_limits, `hold_counted`). It's written only while the
-/// membership is as the restore read it (`read`), so an owner's revoke
-/// meanwhile, which ends the hold, isn't undone by an older restore.
-pub async fn restore_waits_for_them(member: &Membership, read: &MemberRead, conn: &DbConn) -> ApiResult<bool> {
+/// and refused when there's no room, the plan has ended, or it lacks what
+/// the restore `needs` of it (keykeeper_plan_limits, `hold_counted`). It's
+/// written only while the membership is as the restore read it (`read`), so
+/// an owner's revoke meanwhile, which ends the hold, isn't undone by an
+/// older restore.
+pub async fn restore_waits_for_them(
+    member: &Membership,
+    read: &MemberRead,
+    needs: Needs,
+    conn: &DbConn,
+) -> ApiResult<bool> {
     if member.get_unrevoked_status() != MembershipStatus::Confirmed as i32 || !must_accept_first(member, conn).await {
         return Ok(false);
     }
-    super::keykeeper_plan_limits::hold_counted(member, read, conn).await?;
+    super::keykeeper_plan_limits::hold_counted(member, read, needs, conn).await?;
     Ok(true)
 }
 
 /// Refuses an owner's or admin's restore of someone whose role waits for them
 /// to accept it (restore_waits_for_them), saying they come back when they do.
 pub async fn require_accepted_to_restore(member: &Membership, read: &MemberRead, conn: &DbConn) -> EmptyResult {
-    if restore_waits_for_them(member, read, conn).await? {
+    if restore_waits_for_them(member, read, Needs::Place, conn).await? {
         let email = User::find_by_uuid(&member.user_uuid, conn).await.map(|u| u.email);
         err!(format!(
             "{} hasn't accepted their role yet (this server sends no email), and it requires two-step login here. They come back as soon as they accept it on their vault page.",

@@ -805,7 +805,8 @@ mod checks {
             // organizations.rs, restore_member_impl
             "restore" => {
                 copy.restore();
-                let saved = super::super::keykeeper_plan_limits::save_counted_from(&copy, read, conn, |c| {
+                let place = super::super::keykeeper_plan_limits::Needs::Place;
+                let saved = super::super::keykeeper_plan_limits::save_counted_from(&copy, read, place, conn, |c| {
                     RevokedUntilAccepted::end_in(&id, c)
                 });
                 answer(saved.await)

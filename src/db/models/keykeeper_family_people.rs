@@ -17,7 +17,9 @@
 // So is a hold on a place (a restore that waits for its person to accept
 // their role, `hold_within`), which counts as soon as it's written, and is
 // written only while the membership is as the restore read it, so an owner's
-// revoke meanwhile stands.
+// revoke meanwhile stands. The directory's ways in, holds included, are a
+// company feature, so that same read refuses them too once the plan doesn't
+// give those (`Limit::company_feature`).
 
 use diesel::prelude::*;
 
@@ -55,6 +57,10 @@ pub enum Within {
     },
     /// Nothing written: the organization's plan has ended (`Limit::plan`).
     Ended,
+    /// Nothing written: the way in is itself a company feature (the
+    /// directory's, `Limit::company_feature`), and the organization's plan
+    /// doesn't give them: a family's.
+    NoCompanyFeatures,
 }
 
 /// The limit a way in is counted against: so many people (`Limit::of`), or
@@ -66,6 +72,9 @@ pub enum Within {
 pub struct Limit {
     people: Option<i64>,
     enforced: bool,
+    /// The way in is a company feature, refused by a plan that doesn't give
+    /// them (`Limit::company_feature`).
+    company_feature: bool,
 }
 
 impl Limit {
@@ -73,6 +82,7 @@ impl Limit {
         Self {
             people: Some(people),
             enforced: true,
+            company_feature: false,
         }
     }
 
@@ -80,6 +90,19 @@ impl Limit {
         Self {
             people: None,
             enforced,
+            company_feature: false,
+        }
+    }
+
+    /// `Limit::plan`, for a way in that is itself a company feature (the
+    /// directory's): refused too when the plan, read with the count, doesn't
+    /// give them, so a payment for Families that commits while the request
+    /// waits adds or restores nobody through it.
+    pub const fn company_feature(enforced: bool) -> Self {
+        Self {
+            people: None,
+            enforced,
+            company_feature: true,
         }
     }
 }
@@ -92,7 +115,9 @@ impl From<i64> for Limit {
 
 /// What the count is held to, read under the lock.
 /// The limit, and whether it's a family's only because a payment for
-/// Families is under way.
+/// Families is under way. Refused when the plan has ended, then, for a
+/// company feature's way in, when it doesn't give them, in the order the
+/// directory's own check asks before it writes.
 fn read_limit(
     limit: Limit,
     org: &OrganizationId,
@@ -104,6 +129,8 @@ fn read_limit(
     let adding = adding_to(conn, org, limit.enforced)?;
     Ok(if adding.ended {
         Err(Within::Ended)
+    } else if limit.company_feature && !adding.company_features {
+        Err(Within::NoCompanyFeatures)
     } else {
         Ok((adding.limit, adding.pending))
     })
@@ -655,6 +682,7 @@ mod tests {
                     ..
                 }) => assert_eq!(has, 6),
                 Ok(Within::Ended) => panic!("no plan ended"),
+                Ok(Within::NoCompanyFeatures) => panic!("no company feature was asked for"),
                 Err(e) => panic!("an invitation failed instead of being refused: {e}"),
             }
         }
@@ -891,4 +919,116 @@ mod tests {
         );
         assert_eq!(count(&crowded, &conn).await, 7);
     }
+
+    /// Someone in the family who was turned off.
+    async fn revoked(name: &str, org: &Organization, conn: &DbConn) -> Membership {
+        let mut member = already(name, org, MembershipStatus::Confirmed, conn).await;
+        assert!(member.revoke());
+        member.save(conn).await.unwrap();
+        member
+    }
+
+    /// The directory's ways in are a company feature, which a family's plan
+    /// doesn't give. An organization on Business's trial with five people
+    /// pays for Families after the directory checked its plan and before it
+    /// writes: six fits a family, but the plan read with the count refuses
+    /// the directory, so it adds nobody, turns nobody back on, and holds no
+    /// place, and every row is as it was. Anyone else's way in (an
+    /// invitation, an owner's or admin's restore) is held to the family's
+    /// people, as before.
+    async fn the_directory_adds_nobody_once_paid_for_as_families(pool: DbPool) {
+        use crate::db::models::{Billed, FreeWhy, Plan, PlanName, PlanOwner, PlanWrite, SetBy, Standing};
+        let conn = pool.get().await.unwrap();
+        let org = family(&conn).await;
+        let whose = PlanOwner::Organization(org.uuid.clone());
+        let now = chrono::Utc::now().naive_utc();
+        let trial = PlanWrite {
+            plan: PlanName::Business,
+            free_until: Some(now + chrono::TimeDelta::days(20)),
+            free_why: Some(FreeWhy::Trial),
+            standing: Standing::None,
+            until: None,
+            renews: false,
+            billed: Billed::ByTheDay,
+        };
+        Plan::set(&whose, trial, SetBy::Server, &conn).await.unwrap();
+        for n in 1..=4 {
+            already(&format!("member{n}"), &org, MembershipStatus::Confirmed, &conn).await;
+        }
+        let gone = revoked("gone", &org, &conn).await;
+        let waiting = revoked("waiting", &org, &conn).await;
+        let directory = Limit::company_feature(true);
+        // On Business's trial, the directory adds the fifth.
+        let fifth = membership(&person("fifth", &conn).await, &org, MembershipStatus::Invited);
+        assert_eq!(fifth.save_within(directory, &conn).await.unwrap(), Within::Saved);
+        assert_eq!(count(&org, &conn).await, 5);
+
+        // The page to pay for Families opens, and the payment commits.
+        assert_eq!(Membership::reserve_families(&org.uuid, 6, "cs_families", &conn).await.unwrap(), Within::Saved);
+        let families = PlanWrite {
+            plan: PlanName::Families,
+            free_until: None,
+            free_why: None,
+            standing: Standing::Until,
+            until: Some(now + chrono::TimeDelta::days(365)),
+            renews: true,
+            billed: Billed::Prepaid,
+        };
+        Plan::set(&whose, families, SetBy::Provider, &conn).await.unwrap();
+        Membership::release_families(&org.uuid, Some("cs_families"), &conn).await.unwrap();
+
+        // The directory's sixth: refused, and nothing written.
+        let sixth = membership(&person("sixth", &conn).await, &org, MembershipStatus::Invited);
+        assert_eq!(sixth.save_within(directory, &conn).await.unwrap(), Within::NoCompanyFeatures);
+        assert!(Membership::find_by_uuid(&sixth.uuid, &conn).await.is_none(), "nobody added");
+        // Turned back on by the directory: refused, and still revoked.
+        let mut back = Membership::find_by_uuid(&gone.uuid, &conn).await.unwrap();
+        let read = MemberRead::of(&back, &conn).await.unwrap();
+        assert!(back.restore());
+        let id = back.uuid.clone();
+        assert_eq!(
+            back.save_within_from(directory, &read, &conn, |c| RevokedUntilAccepted::end_in(&id, c)).await.unwrap(),
+            Within::NoCompanyFeatures
+        );
+        assert_eq!(Membership::find_by_uuid(&gone.uuid, &conn).await.unwrap().status, gone.status, "still revoked");
+        // A restore by the directory that waits for its person: no place held.
+        let waiting_read = MemberRead::of(&waiting, &conn).await.unwrap();
+        assert_eq!(waiting.hold_within(directory, &waiting_read, &conn).await.unwrap(), Within::NoCompanyFeatures);
+        assert!(!RevokedUntilAccepted::is(&waiting.uuid, &conn).await, "no place held");
+        assert_eq!(Membership::find_by_uuid(&waiting.uuid, &conn).await.unwrap().status, waiting.status);
+        assert_eq!(count(&org, &conn).await, 5);
+
+        // An owner's or admin's restore takes the sixth place, as before, and
+        // an invitation after it is refused for want of room.
+        let from_plan = Limit::plan(true);
+        assert_eq!(
+            back.save_within_from(from_plan, &read, &conn, |c| RevokedUntilAccepted::end_in(&id, c)).await.unwrap(),
+            Within::Saved
+        );
+        assert_eq!(count(&org, &conn).await, 6);
+        assert_eq!(
+            sixth.save_within(from_plan, &conn).await.unwrap(),
+            Within::Full {
+                has: 6,
+                pending: false,
+            }
+        );
+
+        // Once the plan has ended, the directory hears that first, as its own
+        // check says it.
+        let ended = PlanWrite {
+            plan: PlanName::Families,
+            free_until: None,
+            free_why: None,
+            standing: Standing::Until,
+            until: Some(now - chrono::TimeDelta::days(1)),
+            renews: false,
+            billed: Billed::Prepaid,
+        };
+        Plan::set(&whose, ended, SetBy::Provider, &conn).await.unwrap();
+        assert_eq!(sixth.save_within(directory, &conn).await.unwrap(), Within::Ended);
+        assert_eq!(count(&org, &conn).await, 6);
+    }
+
+    crate::on_each_database!(directory_after_families, 1, the_directory_adds_nobody_once_paid_for_as_families);
 }
