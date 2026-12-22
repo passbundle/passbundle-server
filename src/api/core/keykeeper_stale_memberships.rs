@@ -1031,6 +1031,66 @@ mod checks {
 
     crate::on_each_database!(a_join_adds_a_membership_only_once, 2, a_join_adds_a_membership_only_once);
 
+    /// An invitation's own cleanup, after its email failed (or a family
+    /// link join's acceptance did): Bo accepts it from a resent email in a
+    /// request that hasn't committed when the cleanup comes. The cleanup
+    /// waits, finds it accepted, and removes nothing. An invitation nobody
+    /// changed goes, with its shared folders. Before, the cleanup removed
+    /// whatever membership was there.
+    async fn an_invitations_cleanup_never_removes_it_once_accepted(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let accepted = kit("cleanup-accepted", MembershipStatus::Invited, &conn).await;
+        let made = MemberRead::of(&accepted.member, &conn).await.unwrap();
+        let id = accepted.member.uuid.clone();
+        let committed = super::reproductions::meanwhile(&pool, move |conn| {
+            diesel::update(users_organizations::table.filter(users_organizations::uuid.eq(id)))
+                .set(users_organizations::status.eq(MembershipStatus::Accepted as i32))
+                .execute(conn)
+        })
+        .await;
+        let removed = accepted.member.remove_unchanged(&made, &conn).await;
+        committed.await.unwrap();
+        assert_eq!(removed.map_err(|e| e.message().to_owned()), Ok(false));
+        let stored = Membership::find_by_uuid(&accepted.member.uuid, &conn).await.expect("still there");
+        assert_eq!(stored.status, MembershipStatus::Accepted as i32);
+
+        // Nor one revoked, or removed, meanwhile; one unchanged goes whole.
+        let unchanged = kit("cleanup-unchanged", MembershipStatus::Invited, &conn).await;
+        crate::db::models::keykeeper_folder_permissions::save_user(
+            &unchanged.bo.uuid,
+            &unchanged.team.uuid,
+            &Grid::preset(false, false, false),
+            &conn,
+        )
+        .await
+        .unwrap();
+        let made = MemberRead::of(&unchanged.member, &conn).await.unwrap();
+        let mut revoked = Membership::find_by_uuid(&unchanged.member.uuid, &conn).await.unwrap();
+        assert!(revoked.revoke());
+        revoked.save(&conn).await.unwrap();
+        assert!(!unchanged.member.remove_unchanged(&made, &conn).await.unwrap(), "revoked meanwhile");
+        assert!(revoked.restore());
+        revoked.save(&conn).await.unwrap();
+        assert!(unchanged.member.remove_unchanged(&made, &conn).await.unwrap(), "unchanged");
+        assert!(Membership::find_by_uuid(&unchanged.member.uuid, &conn).await.is_none());
+        assert!(
+            crate::db::models::CollectionUser::find_by_collection_and_user(
+                &unchanged.team.uuid,
+                &unchanged.bo.uuid,
+                &conn
+            )
+            .await
+            .is_none()
+        );
+        assert!(!unchanged.member.remove_unchanged(&made, &conn).await.unwrap(), "removed already");
+    }
+
+    crate::on_each_database!(
+        an_invitations_cleanup_never_removes_it_once_accepted,
+        3,
+        an_invitations_cleanup_never_removes_it_once_accepted
+    );
+
     // ---- Legacy contacts
 
     /// Each save of a legacy contact, with the columns the code saves it

@@ -15,7 +15,9 @@
 // transaction (`Limit::plan`), so a plan paid for as Families, or ended,
 // while a request waited is the one it's held to; this counts and writes.
 // So is a hold on a place (a restore that waits for its person to accept
-// their role, `hold_within`), which counts as soon as it's written.
+// their role, `hold_within`), which counts as soon as it's written, and is
+// written only while the membership is as the restore read it, so an owner's
+// revoke meanwhile stands.
 
 use diesel::prelude::*;
 
@@ -195,11 +197,16 @@ impl Membership {
     }
 
     /// Holds a revoked member's place until they accept their role
-    /// (RevokedUntilAccepted), for a restore that waits for them: the hold
-    /// counts as soon as it's written, so it's counted and written under the
-    /// same lock as every other way in, and refused when the family has no
-    /// room or the plan has ended. One held already keeps its place.
-    pub async fn hold_within(&self, limit: impl Into<Limit>, conn: &DbConn) -> ApiResult<Within> {
+    /// (RevokedUntilAccepted), for a restore that waits for them and read
+    /// their membership as `read`: the hold counts as soon as it's written,
+    /// so it's counted and written under the same lock as every other way
+    /// in, and refused when the family has no room or the plan has ended.
+    /// Only while what decides the member's access is still `read`, compared
+    /// under the membership's lock (after the organization's, as the count
+    /// always takes it), so an owner's revoke meanwhile, which ends the hold,
+    /// isn't undone: the restore is asked to reload and try again. One held
+    /// already keeps its place.
+    pub async fn hold_within(&self, limit: impl Into<Limit>, read: &MemberRead, conn: &DbConn) -> ApiResult<Within> {
         let limit = limit.into();
         let member = self;
         let within = conn
@@ -208,6 +215,7 @@ impl Membership {
                     conn,
                     |conn| lock_organization(&member.org_uuid, conn),
                     |conn| {
+                        member.still_as_read(read, conn)?;
                         let limit = match read_limit(limit, &member.org_uuid, conn)? {
                             Ok(limit) => limit,
                             Err(refused) => return Ok(refused),
@@ -233,7 +241,7 @@ impl Membership {
                 )
             })
             .await;
-        within.map_res("Error holding a place in a family")
+        keykeeper_stale_memberships::answer_saved(within, "Error holding a place in a family")
     }
 
     /// `save_within`, for a restore of a membership its request read as
@@ -575,8 +583,9 @@ mod tests {
             let (pool, start) = (std::sync::Arc::clone(&pool), std::sync::Arc::clone(&start));
             tasks.push(tokio::spawn(async move {
                 let conn = pool.get().await.unwrap();
+                let read = MemberRead::of(&member, &conn).await.unwrap();
                 start.wait().await;
-                member.hold_within(6, &conn).await.map_err(|e| e.message().to_owned())
+                member.hold_within(6, &read, &conn).await.map_err(|e| e.message().to_owned())
             }));
         }
         let mut answers = Vec::new();
@@ -598,6 +607,50 @@ mod tests {
     }
 
     crate::on_each_database!(holds_at_once, 2, holds_at_once_for_the_last_place_hold_one);
+
+    /// A repeat restore of someone held until they accept their role reads
+    /// them, held; an owner revokes them, which ends the hold, and hasn't
+    /// committed when the restore comes to write its hold. The restore waits,
+    /// finds them changed, and holds nothing: they stay revoked, so accepting
+    /// their role can't bring them back, and their place stays free. Before,
+    /// the restore's hold was written over the revoke.
+    async fn a_revoke_during_a_restore_stands(pool: DbPool) {
+        const REVOKE_COMMITS: std::time::Duration = std::time::Duration::from_millis(300);
+        let conn = pool.get().await.unwrap();
+        let org = family(&conn).await;
+        for n in 1..=4 {
+            already(&format!("member{n}"), &org, MembershipStatus::Confirmed, &conn).await;
+        }
+        let mut held = already("held", &org, MembershipStatus::Confirmed, &conn).await;
+        assert!(held.revoke());
+        held.save(&conn).await.unwrap();
+        RevokedUntilAccepted::hold(&held.uuid, &conn).await.unwrap();
+        assert_eq!(count(&org, &conn).await, 5);
+
+        let restore_read = MemberRead::of(&held, &conn).await.unwrap();
+        // The owner's revoke: the hold ends, compared with what it read.
+        let revoke = pool.another_request().await;
+        let id = held.uuid.clone();
+        held.save_from_with(&restore_read, &[], None, &revoke, move |c| RevokedUntilAccepted::end_in(&id, c))
+            .await
+            .unwrap();
+        let committed = revoke.commit_after(REVOKE_COMMITS);
+        let restored = held.hold_within(6, &restore_read, &conn).await;
+        committed.await.unwrap();
+
+        assert_eq!(
+            restored.map_err(|e| e.message().to_owned()),
+            Err(keykeeper_stale_memberships::MEMBERSHIP_CHANGED.to_owned())
+        );
+        assert!(!RevokedUntilAccepted::is(&held.uuid, &conn).await, "still revoked, not held");
+        assert_eq!(count(&org, &conn).await, 4, "the place is free");
+        // A restore that reads them now holds it.
+        let read = MemberRead::of(&held, &conn).await.unwrap();
+        assert_eq!(held.hold_within(6, &read, &conn).await.unwrap(), Within::Saved);
+        assert_eq!(count(&org, &conn).await, 5);
+    }
+
+    crate::on_each_database!(revoke_during_restore, 2, a_revoke_during_a_restore_stands);
 
     /// The limit a way in is held to is the plan's when the count is taken:
     /// a family that had six on a Business trial, paid for as Families while
@@ -640,8 +693,9 @@ mod tests {
         let mut waiting = already("waiting", &org, MembershipStatus::Confirmed, &conn).await;
         assert!(waiting.revoke());
         waiting.save(&conn).await.unwrap();
+        let read = MemberRead::of(&waiting, &conn).await.unwrap();
         assert_eq!(
-            waiting.hold_within(from_plan, &conn).await.unwrap(),
+            waiting.hold_within(from_plan, &read, &conn).await.unwrap(),
             Within::Full {
                 has: 7
             }
@@ -655,7 +709,7 @@ mod tests {
             .unwrap();
         let ninth = membership(&person("ninth", &conn).await, &org, MembershipStatus::Invited);
         assert_eq!(ninth.save_within(from_plan, &conn).await.unwrap(), Within::Ended);
-        assert_eq!(waiting.hold_within(from_plan, &conn).await.unwrap(), Within::Ended);
+        assert_eq!(waiting.hold_within(from_plan, &read, &conn).await.unwrap(), Within::Ended);
         assert_eq!(count(&org, &conn).await, 8);
     }
 }

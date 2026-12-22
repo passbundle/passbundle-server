@@ -142,9 +142,10 @@ pub use self::keykeeper_stale_saves::{
 // Keykeeper: no save of a membership or a legacy contact puts back an older
 // copy's status, type, or row (`src/db/models/keykeeper_stale_memberships.rs`).
 #[cfg(test)]
-pub use self::keykeeper_stale_memberships::{CONTACT_CHANGED, MEMBERSHIP_CHANGED};
+pub use self::keykeeper_stale_memberships::CONTACT_CHANGED;
 pub use self::keykeeper_stale_memberships::{
-    ContactColumn, ContactRead, GrantsRemoved, MemberColumn, MemberEdit, MemberRead, RemovalRecord, RoleChange,
+    ContactColumn, ContactRead, GrantsRemoved, MEMBERSHIP_CHANGED, MemberColumn, MemberEdit, MemberRead, RemovalRecord,
+    RoleChange,
 };
 // Keykeeper: the trial clock and the reminders (`src/api/core/keykeeper_plan_clock.rs`).
 pub use self::keykeeper_plan_clock::{

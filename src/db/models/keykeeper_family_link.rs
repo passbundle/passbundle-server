@@ -7,23 +7,31 @@
 // by that browser, so owners and admins can show the link again and the
 // server can't read it.
 //
-// Also each join with a link (its proof and whether approval was automatic
-// then), and who said "No thanks" to the suggestion to add a legacy contact.
+// Also each join with a link (its proof, whether approval was automatic
+// then, the shared folder it gave, whether it's done, and each owner's email
+// about it), and who said "No thanks" to the suggestion to add a legacy
+// contact.
 
 use chrono::{NaiveDateTime, TimeDelta};
 use data_encoding::BASE64URL_NOPAD;
 use diesel::prelude::*;
 
 use crate::{
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     db::{
-        DbConn,
-        keykeeper_schema::{family_link_joins, family_links, legacy_contact_suggestions},
+        DbConn, DbConnInner,
+        keykeeper_schema::{family_link_join_notices, family_link_joins, family_links, legacy_contact_suggestions},
+        schema::collections,
+        write_locked,
     },
     error::MapResult,
 };
 
-use super::{CollectionId, MembershipId, OrganizationId, UserId};
+use super::{
+    CollectionId, MembershipId, OrganizationId, UserId,
+    keykeeper_folder_permissions::{Grid, write_user_grant},
+    keykeeper_stale_saves::lock_row,
+};
 
 /// How long a link works, in days, as the owner picks it.
 pub const FAMILY_LINK_DAYS: [i64; 3] = [1, 7, 30];
@@ -172,6 +180,11 @@ fn no_link_matches(token: &str) -> bool {
     false
 }
 
+/// How long a try of a join that took an owner's email about it has to send
+/// it before another try takes it again: one that stopped between taking it
+/// and sending it (the server stopped) leaves it taken, and nothing sent.
+const NOTICE_CLAIM_FOR: TimeDelta = TimeDelta::minutes(10);
+
 /// Someone who joined a family with its link.
 #[derive(Identifiable, Queryable, Insertable, Clone, Debug)]
 #[diesel(table_name = family_link_joins)]
@@ -186,26 +199,162 @@ pub struct FamilyLinkJoin {
     /// Whether the link let people in automatically when they joined.
     pub automatic: bool,
     pub joined_at: NaiveDateTime,
-    /// When the family's owners were told. None until then: a join that
-    /// stopped before tells them when its person tries again.
-    pub owners_told_at: Option<NaiveDateTime>,
+    /// The shared folder the join gave Can edit in, with its place: the
+    /// link's when they joined. None when it named none.
+    pub collection_uuid: Option<CollectionId>,
+    /// When the join was done: accepted, and each of the family's owners
+    /// told. Trying again after that changes nothing, even once the family
+    /// has a new link or other folders. None until then: a join that stopped
+    /// before is picked up when its person tries again.
+    pub completed_at: Option<NaiveDateTime>,
 }
 
 impl FamilyLinkJoin {
     /// `insert`, in a transaction the caller holds: the membership's own, so
-    /// the place and the record of how it was taken are written together.
-    pub fn insert_in(&self, conn: &mut crate::db::DbConnInner) -> QueryResult<()> {
-        diesel::insert_into(family_link_joins::table).values(self).execute(conn).map(drop)
+    /// the place, the record of how it was taken, and Can edit for `user` in
+    /// the shared folder it names (as the install command gives Everyone,
+    /// keykeeper_folder_permissions.rs) are written together, and the folder
+    /// is never given again. Only while the folder is still the family's.
+    pub fn insert_in(&self, user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+        let mut record = self.clone();
+        if let Some(folder) = &self.collection_uuid {
+            let the_familys = collections::table
+                .filter(collections::uuid.eq(folder))
+                .filter(collections::org_uuid.eq(&self.org_uuid))
+                .count()
+                .get_result::<i64>(conn)?
+                > 0;
+            if the_familys {
+                write_user_grant(conn, user, folder, &Grid::preset(false, false, false))?;
+            } else {
+                record.collection_uuid = None;
+            }
+        }
+        diesel::insert_into(family_link_joins::table).values(&record).execute(conn).map(drop)
     }
 
-    /// The family's owners were told about this join at `at`.
-    pub async fn owners_told(membership_uuid: &MembershipId, at: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+    /// The join is done, at `at`: trying again changes nothing.
+    pub async fn complete(membership_uuid: &MembershipId, at: NaiveDateTime, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
-            diesel::update(family_link_joins::table.filter(family_link_joins::membership_uuid.eq(membership_uuid)))
-                .set(family_link_joins::owners_told_at.eq(Some(at)))
-                .execute(conn)
-                .map(drop)
-                .map_res("Error noting that a family's owners were told about a join")
+            diesel::update(
+                family_link_joins::table
+                    .filter(family_link_joins::membership_uuid.eq(membership_uuid))
+                    .filter(family_link_joins::completed_at.is_null()),
+            )
+            .set(family_link_joins::completed_at.eq(Some(at)))
+            .execute(conn)
+            .map(drop)
+            .map_res("Error noting that a join with a family's link is done")
+        })
+        .await
+    }
+
+    /// Takes the email to `owner` about this join for this try to send, at
+    /// `now`, and answers whether it's this try's: the first time, or when a
+    /// try that took it never said it went and has had NOTICE_CLAIM_FOR.
+    /// Never once it went, and never while another try is sending it. Tries
+    /// of one join take its emails one at a time, holding its record's row.
+    pub async fn claim_notice(
+        membership_uuid: &MembershipId,
+        owner: &UserId,
+        now: NaiveDateTime,
+        conn: &DbConn,
+    ) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            write_locked(
+                conn,
+                |_| Ok(()),
+                |conn| {
+                    let join = lock_row!(
+                        conn,
+                        family_link_joins,
+                        family_link_joins::membership_uuid,
+                        membership_uuid,
+                        family_link_joins::membership_uuid,
+                        MembershipId
+                    )?;
+                    if join.is_none() {
+                        return Ok(false);
+                    }
+                    let notice = family_link_join_notices::table
+                        .filter(family_link_join_notices::membership_uuid.eq(membership_uuid))
+                        .filter(family_link_join_notices::owner_uuid.eq(owner));
+                    let taken = notice
+                        .select((family_link_join_notices::claimed_at, family_link_join_notices::sent_at))
+                        .first::<(NaiveDateTime, Option<NaiveDateTime>)>(conn)
+                        .optional()?;
+                    match taken {
+                        None => diesel::insert_into(family_link_join_notices::table)
+                            .values((
+                                family_link_join_notices::membership_uuid.eq(membership_uuid),
+                                family_link_join_notices::owner_uuid.eq(owner),
+                                family_link_join_notices::claimed_at.eq(now),
+                            ))
+                            .execute(conn)
+                            .map(|_| true),
+                        // Taken by a try that stopped before it was sent.
+                        Some((claimed, None)) if claimed <= now - NOTICE_CLAIM_FOR => diesel::update(notice)
+                            .set(family_link_join_notices::claimed_at.eq(now))
+                            .execute(conn)
+                            .map(|_| true),
+                        // Sent, or being sent by another try.
+                        Some(_) => Ok(false),
+                    }
+                },
+            )
+        })
+        .await
+        .map_res("Error taking an owner's email about a join")
+    }
+
+    /// The email to `owner` about this join went, at `at`: it never goes to
+    /// them again.
+    pub async fn notice_sent(
+        membership_uuid: &MembershipId,
+        owner: &UserId,
+        at: NaiveDateTime,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::update(
+                family_link_join_notices::table
+                    .filter(family_link_join_notices::membership_uuid.eq(membership_uuid))
+                    .filter(family_link_join_notices::owner_uuid.eq(owner)),
+            )
+            .set(family_link_join_notices::sent_at.eq(Some(at)))
+            .execute(conn)
+            .map(drop)
+            .map_res("Error noting an owner's email about a join as sent")
+        })
+        .await
+    }
+
+    /// The email to `owner` about this join didn't go: the person's next try
+    /// takes it again.
+    pub async fn notice_failed(membership_uuid: &MembershipId, owner: &UserId, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::delete(
+                family_link_join_notices::table
+                    .filter(family_link_join_notices::membership_uuid.eq(membership_uuid))
+                    .filter(family_link_join_notices::owner_uuid.eq(owner))
+                    .filter(family_link_join_notices::sent_at.is_null()),
+            )
+            .execute(conn)
+            .map(drop)
+            .map_res("Error letting an owner's email about a join go")
+        })
+        .await
+    }
+
+    /// The owners whose email about this join went.
+    pub async fn owners_told(membership_uuid: &MembershipId, conn: &DbConn) -> Vec<UserId> {
+        conn.run(move |conn| {
+            family_link_join_notices::table
+                .filter(family_link_join_notices::membership_uuid.eq(membership_uuid))
+                .filter(family_link_join_notices::sent_at.is_not_null())
+                .select(family_link_join_notices::owner_uuid)
+                .load::<UserId>(conn)
+                .unwrap_or_default()
         })
         .await
     }

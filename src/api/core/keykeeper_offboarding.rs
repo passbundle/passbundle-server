@@ -630,7 +630,7 @@ mod tests {
     use crate::db::{
         DbPool,
         models::{
-            EventKind, Msp, MspRole, MspStaff, OrgAdminTwoStep, RevokedUntilAccepted, TwoStepScope,
+            EventKind, MemberRead, Msp, MspRole, MspStaff, OrgAdminTwoStep, RevokedUntilAccepted, TwoStepScope,
             UnacceptedMembership, confirms_automatically,
         },
     };
@@ -952,14 +952,15 @@ mod tests {
 
         // An owner's restore waits for them, and says so; once they accept,
         // nothing holds it.
-        assert!(require_accepted_to_restore(&admin, &conn).await.is_err());
+        let read = MemberRead::of(&admin, &conn).await.unwrap();
+        assert!(require_accepted_to_restore(&admin, &read, &conn).await.is_err());
         assert!(RevokedUntilAccepted::is(&admin.uuid, &conn).await);
         UnacceptedMembership::accept(&admin.uuid, &conn).await.unwrap();
-        assert!(!restore_waits_for_them(&admin, &conn).await.unwrap());
+        assert!(!restore_waits_for_them(&admin, &read, &conn).await.unwrap());
         // Nor where the organization doesn't require it.
         OrgAdminTwoStep::set(&org.uuid, TwoStepScope::Off, &conn).await.unwrap();
         UnacceptedMembership::mark(vec![admin.uuid.clone()], &conn).await.unwrap();
-        assert!(!restore_waits_for_them(&admin, &conn).await.unwrap());
+        assert!(!restore_waits_for_them(&admin, &read, &conn).await.unwrap());
     }
 
     #[rocket::async_test]
