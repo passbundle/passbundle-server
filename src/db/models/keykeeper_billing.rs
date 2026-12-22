@@ -1525,14 +1525,14 @@ mod tests {
         // Written over by a page for something else: the old one's hold ends;
         // written again with the same key (its answer came): it stays.
         let replaced = organization(&conn).await;
-        hold(&replaced, "b1").await;
-        Checkout::write(page("cus_replaced", "b1"), &conn).await.unwrap();
-        Checkout::write(page("cus_replaced", "b1"), &conn).await.unwrap();
+        hold(&replaced, "r1").await;
+        Checkout::write(page("cus_replaced", "r1"), &conn).await.unwrap();
+        Checkout::write(page("cus_replaced", "r1"), &conn).await.unwrap();
         assert!(held(&replaced).await);
         Checkout::write(
             Checkout {
                 plan: "business".to_owned(),
-                ..page("cus_replaced", "b2")
+                ..page("cus_replaced", "r2")
             },
             &conn,
         )
