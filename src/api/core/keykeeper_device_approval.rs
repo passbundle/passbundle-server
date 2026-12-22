@@ -58,6 +58,12 @@ impl SignInMethod {
         matches!(self.0, Some(AuthMethod::Password | AuthMethod::Sso))
     }
 
+    /// Whether the session signed in with the master password itself: the
+    /// only kind that changes Strict (DESIGN.md, "Strict: no way back").
+    pub fn used_master_password(&self) -> bool {
+        matches!(self.0, Some(AuthMethod::Password))
+    }
+
     /// Whether the session may answer a new device's sign-in (DESIGN.md,
     /// "New-device check"): one that began with the master password, single
     /// sign-on, or a device's approval. Not an API key's, or one that doesn't
@@ -71,6 +77,12 @@ impl SignInMethod {
     #[cfg(test)]
     pub fn master_password() -> Self {
         Self(Some(AuthMethod::Password))
+    }
+
+    /// A session that signed in this way, for the same tests.
+    #[cfg(test)]
+    pub fn by(method: AuthMethod) -> Self {
+        Self(Some(method))
     }
 }
 

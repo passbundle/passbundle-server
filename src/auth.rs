@@ -34,7 +34,8 @@ use crate::{
         models::{
             AttachmentId, CipherId, Collection, CollectionId, Device, DeviceId, DeviceType, EmergencyAccessId,
             EventType, Membership, MembershipId, MembershipStatus, MembershipType, OrgApiKeyId, OrganizationId,
-            SendFileId, SendId, User, UserId, UserStampException,
+            SendFileId, SendId, User, UserId, UserStampException, keykeeper_recovery_sign_ins::DeviceSession,
+            keykeeper_recovery_steps::DeleteLink,
         },
     },
     error::Error,
@@ -220,7 +221,7 @@ pub fn decode_emergency_access_invite(token: &str) -> Result<EmergencyAccessInvi
     decode_jwt(token, JWT_EMERGENCY_ACCESS_INVITE_ISSUER.to_string())
 }
 
-pub fn decode_delete(token: &str) -> Result<BasicJwtClaims, Error> {
+pub fn decode_delete(token: &str) -> Result<DeleteJwtClaims, Error> {
     decode_jwt(token, JWT_DELETE_ISSUER.to_string())
 }
 
@@ -305,6 +306,16 @@ pub struct LoginJwtClaims {
     // when it counts for two-step login for admins (keykeeper_two_step).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kk_sso_org: Option<OrganizationId>,
+
+    // Keykeeper: the device session this token belongs to, by its hash
+    // (keykeeper_device_sessions): a sign-in's, the SHA-256 of the refresh
+    // token it gave the device, or an API key's random id. A token is taken
+    // only while that session is the device's and live, so one from a session
+    // that ended (the device signed out, or the account's sessions ended)
+    // never works again, whatever comes after it on that device. See
+    // DESIGN.md, "Sign-in history and 'This wasn't me'".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keykeeper_session: Option<String>,
 }
 
 impl LoginJwtClaims {
@@ -362,6 +373,7 @@ impl LoginJwtClaims {
             amr: vec!["Application".into()],
             keykeeper_signin: None,
             kk_sso_org: None,
+            keykeeper_session: Some(crate::db::models::sso_hash(&device.refresh_token)),
         }
     }
 
@@ -617,14 +629,35 @@ impl BasicJwtClaims {
     }
 }
 
-pub fn generate_delete_claims(uuid: String) -> Result<BasicJwtClaims, Error> {
+/// Keykeeper: the emailed link that starts deleting an account. It works only
+/// while the account is as it was when the link was made, and until a delete
+/// is canceled (keykeeper_recovery_steps, `DeleteLink`).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeleteJwtClaims {
+    // Not before
+    pub nbf: i64,
+    // Expiration time
+    pub exp: i64,
+    // Issuer
+    pub iss: String,
+    // Subject
+    pub sub: String,
+    /// When it was made, in milliseconds.
+    pub keykeeper_made_at: i64,
+    /// The account's email and security stamp then, hashed.
+    pub keykeeper_account: String,
+}
+
+pub fn generate_delete_claims(user: &User) -> Result<DeleteJwtClaims, Error> {
     let time_now = Utc::now();
     let exp = calculate_invite_expire_hours(&time_now)?;
-    Ok(BasicJwtClaims {
+    Ok(DeleteJwtClaims {
         nbf: time_now.timestamp(),
         exp: exp.timestamp(),
         iss: JWT_DELETE_ISSUER.to_string(),
-        sub: uuid,
+        sub: user.uuid.to_string(),
+        keykeeper_made_at: time_now.timestamp_millis(),
+        keykeeper_account: DeleteLink::account(&user.email, &user.security_stamp),
     })
 }
 
@@ -744,6 +777,23 @@ pub struct Headers {
     pub ip: ClientIp,
 }
 
+/// Keykeeper: whether an access token's session goes on, as `Headers` checks
+/// it for a route with no stamp exception: its device is still the account's
+/// and wasn't signed out since the token was made, and the account's sessions
+/// haven't ended since (its security stamp). For the notifications hub, which
+/// takes the token outside `Headers`.
+pub async fn session_goes_on(claims: &LoginJwtClaims, conn: &DbConn) -> bool {
+    let Some(device) = Device::find_by_uuid_and_user(&claims.device, &claims.sub, conn).await else {
+        return false;
+    };
+    if claims.nbf < device.created_at.and_utc().timestamp() {
+        return false;
+    }
+    let now = Utc::now().naive_utc();
+    User::find_by_uuid(&claims.sub, conn).await.is_some_and(|user| user.security_stamp == claims.sstamp)
+        && DeviceSession::admits(&device, claims.keykeeper_session.as_deref(), now, conn).await
+}
+
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for Headers {
     type Error = &'static str;
@@ -782,10 +832,28 @@ impl<'r> FromRequest<'r> for Headers {
         let Some(device) = Device::find_by_uuid_and_user(&device_id, &user_id, &conn).await else {
             err_handler!("Invalid device id")
         };
+        // Keykeeper: a device signed out from another one goes, and comes back
+        // as a new one when it signs in again (keykeeper_recovery::
+        // sign_device_out). A token from before that was for a session that
+        // ended.
+        if claims.nbf < device.created_at.and_utc().timestamp() {
+            err_handler!("This device was signed out since")
+        }
 
         let Some(user) = User::find_by_uuid(&user_id, &conn).await else {
             err_handler!("Device has no user associated")
         };
+
+        // Keykeeper: and only while the device session it names is the
+        // device's and live (keykeeper_device_sessions): a token from a session
+        // that ended never works again. A stamp exception's few routes, right
+        // after the account's own change ended every session, go on as
+        // upstream's do (below).
+        if user.security_stamp == claims.sstamp
+            && !DeviceSession::admits(&device, claims.keykeeper_session.as_deref(), Utc::now().naive_utc(), &conn).await
+        {
+            err_handler!("This device's session has ended")
+        }
 
         if user.security_stamp != claims.sstamp {
             if let Some(stamp_exception) =
@@ -1679,7 +1747,12 @@ pub async fn refresh_tokens(
     };
 
     // Save to update `updated_at`.
-    device.save(true, conn).await?;
+    // Keykeeper: only while the session is still the device's, so a refresh
+    // that read the device just before it was signed out doesn't bring it
+    // back (Device::session_used).
+    if !device.session_used(conn).await? {
+        err!("Invalid refresh token")
+    }
 
     let Some(user) = User::find_by_uuid(&device.user_uuid, conn).await else {
         err!("Impossible to find user")
@@ -1909,7 +1982,9 @@ mod keykeeper_token_tests {
             AttachmentId("a1b2c3d4e5f6a7b8c9d0".to_owned()),
         ));
         assert_eq!(decode_file_download(&download).unwrap().file_id.to_string(), "a1b2c3d4e5f6a7b8c9d0");
-        let delete = encode_jwt(&generate_delete_claims(user.to_string()).unwrap());
+        let mut account = User::new("ana@example.test", None);
+        account.uuid = user.clone();
+        let delete = encode_jwt(&generate_delete_claims(&account).unwrap());
         assert_eq!(decode_delete(&delete).unwrap().sub, user.to_string());
         let remember = encode_jwt(&generate_2fa_remember_claims("device-1".to_owned().into(), user.clone()));
         assert_eq!(decode_2fa_remember(&remember).unwrap().user_uuid, user);

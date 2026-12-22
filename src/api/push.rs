@@ -128,7 +128,8 @@ pub async fn register_push_device(device: &mut Device, conn: &DbConn) -> EmptyRe
         err!(format!("An error occurred while proceeding registration of a device: {e}"));
     }
 
-    if let Err(e) = device.save(true, conn).await {
+    // Keykeeper: only while the device's session lasts (Device::session_used).
+    if let Err(e) = device.save_push(conn).await {
         err!(format!("An error occurred while trying to save the (registered) device push uuid: {e}"));
     }
 
