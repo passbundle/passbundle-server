@@ -34,8 +34,7 @@ use crate::{
         models::{
             Collection, CollectionId, EventType, Membership, MembershipId, MembershipStatus, MembershipType,
             OrgMemberHealth, OrganizationId, User, UserId, exempt_from_member_policies,
-            keykeeper_folder_permissions::{self, Grid},
-            msp_name_of, removes_individual_vault,
+            keykeeper_folder_permissions::Grid, msp_name_of, removes_individual_vault,
         },
     },
 };
@@ -96,17 +95,15 @@ async fn make(member: &Membership, name: &str, maker: Maker<'_>, conn: &DbConn) 
     let mut folder = Collection::new(member.org_uuid.clone(), name.to_owned(), None);
     folder.keykeeper_own_member = Some(member.uuid.clone());
     folder.keykeeper_own_email = Some(user.email);
-    if let Err(e) = folder.save(conn).await {
+    // Can edit, as a preset grant (keykeeper_folder_permissions.rs): see,
+    // create, edit, delete, share, print, and view item history. Not manage,
+    // so they can't add anyone to it. Saved with the folder, both or neither.
+    if let Err(e) = folder.save_own_folder(&member.user_uuid, &Grid::preset(false, false, false), conn).await {
         if let Some(existing) = Collection::find_own_by_member(&member.uuid, conn).await {
             return Ok((existing.uuid, false));
         }
         return Err(e);
     }
-    // Can edit, as a preset grant (keykeeper_folder_permissions.rs): see,
-    // create, edit, delete, share, print, and view item history. Not manage,
-    // so they can't add anyone to it.
-    keykeeper_folder_permissions::save_user(&member.user_uuid, &folder.uuid, &Grid::preset(false, false, false), conn)
-        .await?;
     log_event(
         EventType::CollectionCreated,
         &folder.uuid,
@@ -453,6 +450,25 @@ mod tests {
         second.keykeeper_own_member = Some(ana.uuid.clone());
         second.keykeeper_own_email = Some("ana@example.test".to_owned());
         assert!(second.save(&conn).await.is_err());
+    }
+
+    #[rocket::async_test]
+    async fn a_folder_whose_grant_cant_be_saved_isnt_made_at_all() {
+        let conn = DbPool::for_test().await;
+        let org = business(true, &conn).await;
+        let ana = join(&person("ana", &conn).await, &org, MembershipType::User, &conn).await;
+        let mut folder = Collection::new(org.uuid.clone(), NAME.to_owned(), None);
+        folder.keykeeper_own_member = Some(ana.uuid.clone());
+        folder.keykeeper_own_email = Some("ana@example.test".to_owned());
+        // A grant to someone who isn't there, which the database refuses.
+        let nobody = UserId::from("nobody".to_owned());
+        let grid = Grid::preset(false, false, false);
+        assert!(folder.save_own_folder(&nobody, &grid, &conn).await.is_err());
+        // Nothing is left to count as her folder: the next app makes it.
+        assert!(Collection::find_own_by_member(&ana.uuid, &conn).await.is_none());
+        assert!(
+            make(&ana, NAME, maker(&User::find_by_uuid(&ana.user_uuid, &conn).await.unwrap()), &conn).await.unwrap().1
+        );
     }
 
     #[rocket::async_test]

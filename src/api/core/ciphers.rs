@@ -20,10 +20,10 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            Archive, Attachment, AttachmentId, Cipher, CipherId, Collection, CollectionCipher, CollectionId, EventType,
-            Favorite, Folder, FolderCipher, FolderId, History, ItemSave, KeyId, MAX_ITEM_BYTES, MAX_PASSWORD_HISTORY,
-            Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId, RepromptType, Send, SignedIn, User,
-            UserId, encrypted_size,
+            Archive, Attachment, AttachmentId, Cipher, CipherCreator, CipherId, Collection, CollectionCipher,
+            CollectionId, EventType, Favorite, Folder, FolderCipher, FolderId, History, ItemSave, KeyId,
+            MAX_ITEM_BYTES, MAX_PASSWORD_HISTORY, Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId,
+            RepromptType, Send, SignedIn, User, UserId, encrypted_size,
             keykeeper_folder_permissions::{Access, Grid, collections_of},
             save_deleted_at,
         },
@@ -1832,6 +1832,15 @@ pub(super) async fn check_upload(
     Ok((cipher, size))
 }
 
+/// Keykeeper: notes that someone changed an organization's item other than by
+/// saving it (CipherCreator::note_change_by). The change itself is done, so an
+/// error is logged, never answered.
+pub(super) async fn note_change_by(cipher: &CipherId, by: &UserId, conn: &DbConn) {
+    if let Err(e) = CipherCreator::note_change_by(cipher, by, conn).await {
+        error!("{e:?}");
+    }
+}
+
 /// Sends the cipher update to the clients and logs the attachment event
 async fn notify_attachment_created(cipher: &Cipher, headers: &Headers, conn: &DbConn, nt: &Notify<'_>) {
     nt.send_cipher_update(
@@ -1845,6 +1854,7 @@ async fn notify_attachment_created(cipher: &Cipher, headers: &Headers, conn: &Db
     .await;
 
     if let Some(org_id) = &cipher.organization_uuid {
+        note_change_by(&cipher.uuid, &headers.user.uuid, conn).await;
         log_event(
             EventType::CipherAttachmentCreated,
             &cipher.uuid,
@@ -2446,6 +2456,7 @@ async fn restore_cipher_by_uuid(
     }
 
     if let Some(org_id) = &cipher.organization_uuid {
+        note_change_by(&cipher.uuid, &headers.user.uuid, conn).await;
         log_event(
             EventType::CipherRestored,
             &cipher.uuid.clone(),
@@ -2531,6 +2542,7 @@ async fn delete_cipher_attachment_by_id(
     .await;
 
     if let Some(ref org_id) = cipher.organization_uuid {
+        note_change_by(&cipher.uuid, &headers.user.uuid, conn).await;
         log_event(
             EventType::CipherAttachmentDeleted,
             &cipher.uuid,

@@ -427,11 +427,18 @@ async fn put_organization(
 // GET /api/collections?writeOnly=false
 #[get("/collections")]
 async fn get_user_collections(headers: Headers, conn: DbConn) -> Json<Value> {
+    // Keykeeper: a member's own folder by its member's email, except to them.
+    let memberships = Membership::find_confirmed_by_user(&headers.user.uuid, &conn).await;
     Json(json!({
         "data":
             Collection::find_by_user_uuid(headers.user.uuid, &conn).await
             .iter()
-            .map(Collection::to_json)
+            .map(|col| {
+                let mut json_object = col.to_json();
+                let viewer = memberships.iter().find(|m| m.org_uuid == col.org_uuid);
+                col.hide_own_email(&mut json_object, viewer.map(|m| &m.uuid));
+                json_object
+            })
             .collect::<Value>(),
         "object": "list",
         "continuationToken": null,
@@ -484,7 +491,7 @@ async fn get_org_collections(org_id: OrganizationId, headers: ManagerHeadersLoos
     }
 
     Ok(Json(json!({
-        "data": get_org_collections_impl(&org_id, &conn).await,
+        "data": get_org_collections_impl(&org_id, Some(&headers.membership.uuid), &conn).await,
         "object": "list",
         "continuationToken": null,
     })))
@@ -585,8 +592,40 @@ async fn get_org_collections_details(org_id: OrganizationId, headers: ManagerHea
     })))
 }
 
-async fn get_org_collections_impl(org_id: &OrganizationId, conn: &DbConn) -> Value {
-    Collection::find_by_organization(org_id, conn).await.iter().map(Collection::to_json).collect::<Value>()
+/// Keykeeper: `viewer` is the membership the answer is for, whose own folder
+/// isn't named by their email to them.
+async fn get_org_collections_impl(org_id: &OrganizationId, viewer: Option<&MembershipId>, conn: &DbConn) -> Value {
+    Collection::find_by_organization(org_id, conn)
+        .await
+        .iter()
+        .map(|col| {
+            let mut json_object = col.to_json();
+            col.hide_own_email(&mut json_object, viewer);
+            json_object
+        })
+        .collect::<Value>()
+}
+
+/// Keykeeper: a member's own folder stays theirs (DESIGN.md, "Each member's
+/// own folder"): a change to who reaches it that says nothing of its member
+/// keeps the grant they had. `listed` is whether the change says what they
+/// get.
+async fn keep_own_grant(
+    collection: &Collection,
+    stored: &folder_permissions::Stored,
+    listed: bool,
+    conn: &DbConn,
+) -> EmptyResult {
+    let Some(own) = collection.keykeeper_own_member.as_ref().filter(|_| !listed) else {
+        return Ok(());
+    };
+    let Some(member) = Membership::find_by_uuid_and_org(own, &collection.org_uuid, conn).await else {
+        return Ok(());
+    };
+    match stored.user(&member.user_uuid, &collection.uuid) {
+        Some(grid) => folder_permissions::save_user(&member.user_uuid, &collection.uuid, &grid, conn).await,
+        None => Ok(()),
+    }
 }
 
 #[post("/organizations/<org_id>/collections", data = "<data>")]
@@ -766,6 +805,8 @@ async fn post_bulk_access_collections(
         }
 
         CollectionUser::delete_all_by_collection(&col_id, &conn).await?;
+        let listed = data.users.iter().any(|u| Some(&u.id) == collection.keykeeper_own_member.as_ref());
+        keep_own_grant(&collection, &stored, listed, &conn).await?;
         for user in &data.users {
             let Some(member) = Membership::find_by_uuid_and_org(&user.id, &org_id, &conn).await else {
                 err!("User is not part of organization")
@@ -846,6 +887,8 @@ async fn put_organization_collection_update(
     }
 
     CollectionUser::delete_all_by_collection(&col_id, &conn).await?;
+    let listed = data.users.iter().any(|u| Some(&u.id) == collection.keykeeper_own_member.as_ref());
+    keep_own_grant(&collection, &stored, listed, &conn).await?;
 
     for user in data.users {
         let Some(member) = Membership::find_by_uuid_and_org(&user.id, &org_id, &conn).await else {
@@ -2249,6 +2292,15 @@ pub(super) async fn edit_member(
                 }
             }
         }
+    }
+    // Keykeeper: their own folder stays theirs (DESIGN.md, "Each member's own
+    // folder"): an edit that says nothing of it, or makes them an admin for
+    // a while, keeps the grant they had.
+    if let Some(own) = Collection::find_own_by_member(&member_to_edit.uuid, &conn).await
+        && !grants.iter().any(|(id, _)| *id == own.uuid)
+        && let Some(grid) = stored.user(&member_to_edit.user_uuid, &own.uuid)
+    {
+        grants.push((own.uuid, grid));
     }
     edit.grants = Some((removed, grants));
 
@@ -4266,7 +4318,7 @@ async fn get_org_export(org_id: OrganizationId, headers: AdminHeaders, conn: DbC
     super::keykeeper_plan_limits::refuse_if_items_closed(&headers.user.uuid, &org_id, &conn).await?;
 
     Ok(Json(json!({
-        "collections": convert_json_key_lcase_first(get_org_collections_impl(&org_id, &conn).await),
+        "collections": convert_json_key_lcase_first(get_org_collections_impl(&org_id, None, &conn).await),
         "ciphers": convert_json_key_lcase_first(get_org_details_impl(&org_id, &headers.host, &headers.user.uuid, &conn).await?),
     })))
 }
@@ -4457,6 +4509,81 @@ mod keykeeper_tests {
         let (authentication, unlock) = request(600_000);
         assert!(authentication.check(&member, &unlock).is_ok());
         assert!(authentication.kdf.matches_user(&member));
+    }
+
+    /// DESIGN.md, "Each member's own folder": a member keeps their own folder
+    /// through an admin's edit of them, a turn as an admin, and a change to
+    /// who reaches the folder, none of which lists it; one that does list it
+    /// is taken as it says. Its email goes to everyone but them.
+    #[rocket::async_test]
+    async fn a_member_keeps_their_own_folder_through_edits_that_leave_it_out() {
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let olivia = person("olivia", &conn).await;
+        let owner = join(&olivia, &org, MembershipType::Owner, &conn).await;
+        let ana = person("ana", &conn).await;
+        let member = join(&ana, &org, MembershipType::User, &conn).await;
+        let team = folder(&org, &conn).await;
+        let mut own = Collection::new(org.uuid.clone(), "2.aXY=|Y3Q=|bWFj".to_owned(), None);
+        own.keykeeper_own_member = Some(member.uuid.clone());
+        own.keykeeper_own_email = Some("ana@example.test".to_owned());
+        let can_edit = Grid::preset(false, false, false);
+        own.save_own_folder(&ana.uuid, &can_edit, &conn).await.unwrap();
+        let grant = async || {
+            let stored = folder_permissions::Stored::of_collection(&own.uuid, &conn).await.unwrap();
+            stored.user(&ana.uuid, &own.uuid)
+        };
+        assert_eq!(grant().await, Some(can_edit));
+
+        let edit = async |body: Value| {
+            edit_member(
+                org.uuid.clone(),
+                member.uuid.clone(),
+                Json(serde_json::from_value(body).unwrap()),
+                headers(&olivia, &org, MembershipType::Owner, &conn).await,
+                pool.get().await.unwrap(),
+            )
+            .await
+            .unwrap();
+        };
+        let access = |id: &CollectionId, hide: bool| json!({ "id": id, "readOnly": false, "hidePasswords": hide, "manage": false });
+        edit(json!({ "type": 2, "collections": [access(&team, false)], "groups": [], "permissions": {} })).await;
+        assert_eq!(grant().await, Some(can_edit), "an edit that lists another folder");
+        edit(json!({ "type": 1, "collections": [], "groups": [], "permissions": {} })).await;
+        edit(json!({ "type": 2, "collections": [], "groups": [], "permissions": {} })).await;
+        assert_eq!(grant().await, Some(can_edit), "a turn as an admin");
+        // What the owner says about it is what they get.
+        edit(json!({ "type": 2, "collections": [access(&own.uuid, true)], "groups": [], "permissions": {} })).await;
+        assert_eq!(grant().await, Some(Grid::preset(false, true, false)));
+
+        // A change to who reaches the folder.
+        let stored = folder_permissions::Stored::of_collection(&own.uuid, &conn).await.unwrap();
+        CollectionUser::delete_all_by_collection(&own.uuid, &conn).await.unwrap();
+        keep_own_grant(&own, &stored, true, &conn).await.unwrap();
+        assert_eq!(grant().await, None, "one that says what they get");
+        keep_own_grant(&own, &stored, false, &conn).await.unwrap();
+        assert_eq!(grant().await, Some(Grid::preset(false, true, false)), "one that leaves them out");
+
+        // Their own folder's email, in both lists.
+        let email_in = |list: &Value| {
+            list.as_array().unwrap().iter().find(|c| c["id"] == json!(own.uuid)).unwrap()["defaultUserCollectionEmail"]
+                .clone()
+        };
+        let hers = get_org_collections_impl(&org.uuid, Some(&member.uuid), &conn).await;
+        assert_eq!(email_in(&hers), Value::Null);
+        let owners = get_org_collections_impl(&org.uuid, Some(&owner.uuid), &conn).await;
+        assert_eq!(email_in(&owners), "ana@example.test");
+        let as_ana = headers(&ana, &org, MembershipType::User, &conn).await;
+        let session = Headers {
+            host: as_ana.host,
+            device: as_ana.device,
+            user: as_ana.user,
+            ip: as_ana.ip,
+        };
+        let list = get_user_collections(session, pool.get().await.unwrap()).await.into_inner();
+        assert_eq!(email_in(&list["data"]), Value::Null);
     }
 
     async fn folder(org: &Organization, conn: &DbConn) -> CollectionId {

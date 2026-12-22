@@ -208,6 +208,7 @@ pub(super) async fn share(
     let told = cipher.update_users_revision(conn).await;
     nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &told, &headers.device, None, conn).await;
     if let Some(org_id) = &cipher.organization_uuid {
+        super::ciphers::note_change_by(&cipher.uuid, &headers.user.uuid, conn).await;
         for event in [EventType::CipherAttachmentDeleted, EventType::CipherAttachmentCreated] {
             log_event(event, &cipher.uuid, org_id, &headers.user.uuid, headers.device.atype, &headers.ip.ip, conn)
                 .await;

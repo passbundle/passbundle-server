@@ -25,11 +25,15 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         keykeeper_schema::{keykeeper_cipher_creators, keykeeper_sorted_items, keykeeper_work_sites},
+        schema::collections,
     },
     error::MapResult,
 };
 
-use super::{CipherId, Msp, MspClient, OrgPolicy, OrgPolicyType, OrganizationId, UserId};
+use super::{
+    CipherId, Collection, Msp, MspClient, OrgPolicy, OrgPolicyType, OrganizationId, User, UserId,
+    keykeeper_folder_permissions::{Grid, write_user_grant},
+};
 
 /// Whether the organization keeps items out of Personal: upstream's "Remove
 /// individual vault" (personal ownership, type 5) is on. Its accounts are
@@ -44,6 +48,24 @@ pub async fn removes_individual_vault(org_uuid: &OrganizationId, conn: &DbConn) 
 pub async fn msp_name_of(org_uuid: &OrganizationId, conn: &DbConn) -> Option<String> {
     let client = MspClient::find_by_org(org_uuid, conn).await?;
     Msp::find_by_uuid(&client.msp_uuid, conn).await.map(|msp| msp.name)
+}
+
+impl Collection {
+    /// Saves a member's new own folder and their grant to it, both or
+    /// neither: a folder without its grant would count as made, and its
+    /// member would never reach it.
+    pub async fn save_own_folder(&self, user: &UserId, grid: &Grid, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                diesel::insert_into(collections::table).values(self).execute(conn)?;
+                write_user_grant(conn, user, &self.uuid, grid)
+            })
+            .map_res("Error saving a member's own folder")
+        })
+        .await?;
+        User::update_uuid_revision(user, conn).await;
+        Ok(())
+    }
 }
 
 /// The most work sites an organization lists.
@@ -271,6 +293,13 @@ impl CipherCreator {
         .set(keykeeper_cipher_creators::others_edited.eq(true))
         .execute(conn)?;
         Ok(())
+    }
+
+    /// As `note_change`, for a change that isn't a save of the item itself:
+    /// a file added to it or deleted, or the item taken out of the trash. By
+    /// anyone but its maker, it's the organization's to keep from then on.
+    pub async fn note_change_by(cipher: &CipherId, by: &UserId, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| Self::note_change(cipher, by, conn).map_res("Error noting who changed an item")).await
     }
 
     /// An item's record, if the server made one as it saved the item.
