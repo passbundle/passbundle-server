@@ -689,8 +689,11 @@ impl KeyChange {
 /// stamp (this key change's, or `User::save_from`'s): another refresh token
 /// for each device, with its remembered two-step login forgotten, its phones'
 /// push addresses gone, and any two-step login setup ended. The web vault
-/// tabs' reload keys, which are only in memory, go once it's saved.
+/// tabs' reload keys, which are only in memory, go once it's saved. When they
+/// ended is kept, so no device signed out by it approves a new device's
+/// sign-in until it signs in again (keykeeper_new_device, `can_approve`).
 pub(crate) fn end_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+    crate::db::models::SessionsEnded::record(user, Utc::now().naive_utc(), conn)?;
     diesel::delete(push_endpoints::table.filter(push_endpoints::user_uuid.eq(user))).execute(conn)?;
     let own_devices: Vec<DeviceId> =
         devices::table.filter(devices::user_uuid.eq(user)).select(devices::uuid).order(devices::uuid).load(conn)?;
