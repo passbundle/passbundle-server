@@ -1003,5 +1003,6 @@ table! {
         cipher_uuid -> Text,
         user_uuid -> Text,
         sorted_at -> Timestamp,
+        moved_at -> Nullable<Timestamp>,
     }
 }

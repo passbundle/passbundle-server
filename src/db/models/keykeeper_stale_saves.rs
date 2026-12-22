@@ -613,8 +613,14 @@ impl Membership {
 impl Attachment {
     /// A new attachment of an item, or new names and keys for one: from the
     /// owner's session for a personal item, saved only if it hasn't ended
-    /// since it signed in.
-    pub async fn save_signed_in(&self, signed_in: Option<&SignedIn>, conn: &DbConn) -> EmptyResult {
+    /// since it signed in. `noting`, who saved it: a change of someone else's
+    /// item, noted in the same transaction (CipherCreator).
+    pub async fn save_signed_in(
+        &self,
+        signed_in: Option<&SignedIn>,
+        noting: Option<&UserId>,
+        conn: &DbConn,
+    ) -> EmptyResult {
         let file = self;
         write_signed_in(
             signed_in,
@@ -642,6 +648,9 @@ impl Attachment {
                     diesel::update(attachments::table.filter(attachments::id.eq(&file.id))).set(file).execute(conn)?;
                 } else {
                     diesel::insert_into(attachments::table).values(file).execute(conn)?;
+                }
+                if let Some(by) = noting {
+                    super::CipherCreator::note_change(&file.cipher_uuid, by, conn)?;
                 }
                 Ok(())
             },
@@ -689,17 +698,24 @@ impl AuthRequest {
 
 /// When an item was put in the trash, or taken out: only that column and its
 /// revision date, so the rest of the item stays as it's stored, whatever key
-/// it's under now.
-pub async fn save_deleted_at(item: &mut super::Cipher, conn: &DbConn) -> EmptyResult {
+/// it's under now. `noting`, who took it out of the trash: a change of
+/// someone else's item, noted in the same transaction (CipherCreator), so the
+/// one can't be saved without the other.
+pub async fn save_deleted_at(item: &mut super::Cipher, noting: Option<&UserId>, conn: &DbConn) -> EmptyResult {
     item.update_users_revision(conn).await;
     item.updated_at = Utc::now().naive_utc();
     let (id, deleted_at, updated_at): (CipherId, _, _) = (item.uuid.clone(), item.deleted_at, item.updated_at);
     conn.run(move |conn| {
-        diesel::update(ciphers::table.filter(ciphers::uuid.eq(id)))
-            .set((ciphers::deleted_at.eq(deleted_at), ciphers::updated_at.eq(updated_at)))
-            .execute(conn)
+        conn.transaction::<_, diesel::result::Error, _>(|conn| {
+            diesel::update(ciphers::table.filter(ciphers::uuid.eq(&id)))
+                .set((ciphers::deleted_at.eq(deleted_at), ciphers::updated_at.eq(updated_at)))
+                .execute(conn)?;
+            if let Some(by) = noting {
+                super::CipherCreator::note_change(&id, by, conn)?;
+            }
+            Ok(())
+        })
     })
     .await
-    .map(drop)
     .map_res("Error saving cipher")
 }

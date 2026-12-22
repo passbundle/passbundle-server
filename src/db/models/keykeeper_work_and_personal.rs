@@ -63,6 +63,9 @@ impl Collection {
             .map_res("Error saving a member's own folder")
         })
         .await?;
+        // Everyone who reaches it, its member and anyone with every folder,
+        // so their apps sync it.
+        self.update_users_revision(conn).await;
         User::update_uuid_revision(user, conn).await;
         Ok(())
     }
@@ -192,6 +195,8 @@ pub struct SortedItem {
     pub cipher_uuid: CipherId,
     pub user_uuid: UserId,
     pub sorted_at: NaiveDateTime,
+    /// When its person moved it to their other account, if they have.
+    pub moved_at: Option<NaiveDateTime>,
 }
 
 impl SortedItem {
@@ -202,21 +207,21 @@ impl SortedItem {
 
     /// Marks an item as sorted for this person, unless it has a mark already:
     /// one mark per item, ever, never replaced or moved later, so its 7 days
-    /// can't be started again. Whether this one was kept.
+    /// can't be started again. Whether this one was kept. One statement, so
+    /// two marks of the same item at once can't fail each other: the second
+    /// waits for the first, and is left out.
     pub async fn mark(&self, conn: &DbConn) -> Result<bool, crate::error::Error> {
         let row = self.clone();
         conn.run(move |conn| {
-            conn.transaction::<_, diesel::result::Error, _>(|conn| {
-                let marked = keykeeper_sorted_items::table
-                    .filter(keykeeper_sorted_items::cipher_uuid.eq(&row.cipher_uuid))
-                    .count()
-                    .get_result::<i64>(conn)?;
-                if marked > 0 {
-                    return Ok(false);
-                }
-                diesel::insert_into(keykeeper_sorted_items::table).values(&row).execute(conn)?;
-                Ok(true)
-            })
+            crate::on_its_database!(
+                conn,
+                diesel::insert_into(keykeeper_sorted_items::table)
+                    .values(&row)
+                    .on_conflict(keykeeper_sorted_items::cipher_uuid)
+                    .do_nothing()
+                    .execute(conn)
+            )
+            .map(|inserted| inserted == 1)
             .map_res("Error marking a sorted item")
         })
         .await
@@ -282,8 +287,10 @@ impl CipherCreator {
         Ok(())
     }
 
-    /// Notes that someone changed an item's contents, in the save's own
-    /// transaction: anyone but its maker, once, and for good.
+    /// Notes that someone changed an item, in the change's own transaction:
+    /// its contents, a file added or deleted, or the item taken out of the
+    /// trash. By anyone but its maker, once, and for good: it's the
+    /// organization's to keep from then on.
     pub fn note_change(cipher: &CipherId, by: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
         diesel::update(
             keykeeper_cipher_creators::table
@@ -293,13 +300,6 @@ impl CipherCreator {
         .set(keykeeper_cipher_creators::others_edited.eq(true))
         .execute(conn)?;
         Ok(())
-    }
-
-    /// As `note_change`, for a change that isn't a save of the item itself:
-    /// a file added to it or deleted, or the item taken out of the trash. By
-    /// anyone but its maker, it's the organization's to keep from then on.
-    pub async fn note_change_by(cipher: &CipherId, by: &UserId, conn: &DbConn) -> EmptyResult {
-        conn.run(move |conn| Self::note_change(cipher, by, conn).map_res("Error noting who changed an item")).await
     }
 
     /// An item's record, if the server made one as it saved the item.
@@ -476,6 +476,7 @@ mod tests {
             cipher_uuid: CipherId::from("c".to_owned()),
             user_uuid: UserId::from("u".to_owned()),
             sorted_at: now - TimeDelta::days(days) - TimeDelta::minutes(minutes),
+            moved_at: None,
         };
         assert!(sorted(0, 0).within_window(now));
         assert!(sorted(6, 0).within_window(now));
@@ -502,4 +503,40 @@ mod tests {
         assert!(!made("ana", 60, true).only_theirs(&ana));
         assert!(!made("owner", 60, false).only_theirs(&ana));
     }
+
+    /// Two marks of the same item at once, the first not saved yet when the
+    /// second comes, with another item after it in the second: both answer,
+    /// the first mark stays, and the other item is marked too.
+    async fn two_marks_at_once_fail_neither(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let (_, member) = organization(true, None, &conn).await;
+        let mut items = Vec::new();
+        for _ in 0..2 {
+            let mut c = crate::db::models::Cipher::new(1, "2.aXY=|Y3Q=|bWFj".to_owned());
+            c.user_uuid = Some(member.user_uuid.clone());
+            c.save(&conn).await.unwrap();
+            items.push(c.uuid);
+        }
+        let (first, second) = (items[0].clone(), items[1].clone());
+        let mark = |id: &CipherId, at: NaiveDateTime| SortedItem {
+            cipher_uuid: id.clone(),
+            user_uuid: member.user_uuid.clone(),
+            sorted_at: at,
+            moved_at: None,
+        };
+        let earlier = chrono::Utc::now().naive_utc() - TimeDelta::days(1);
+        let other = pool.another_request().await;
+        assert!(mark(&first, earlier).mark(&other).await.unwrap());
+        let committed = other.commit_after(std::time::Duration::from_millis(300));
+        let now = chrono::Utc::now().naive_utc();
+        let again = mark(&first, now).mark(&conn).await;
+        let next = mark(&second, now).mark(&conn).await;
+        committed.await.unwrap();
+        assert_eq!(again.map_err(|e| e.message().to_owned()), Ok(false), "the second waits, and is left out");
+        assert_eq!(next.map_err(|e| e.message().to_owned()), Ok(true), "the next item is marked");
+        let kept = SortedItem::find(&first, &conn).await.unwrap();
+        assert!((kept.sorted_at - earlier).num_seconds().abs() <= 1, "the first mark stays");
+    }
+
+    crate::on_each_database!(two_marks_at_once, 2, two_marks_at_once_fail_neither);
 }

@@ -400,7 +400,9 @@ impl CipherVersion {
 /// `save_item`'s lock on PostgreSQL: the item's own row, locked for update,
 /// so saves of one item go one at a time. A new item has no row yet, and
 /// nothing to lock. On SQLite the transaction holds the write lock already.
-fn lock_item(cipher: &CipherId) -> impl FnOnce(&mut crate::db::DbConnInner) -> Result<(), diesel::result::Error> + '_ {
+pub fn lock_item(
+    cipher: &CipherId,
+) -> impl FnOnce(&mut crate::db::DbConnInner) -> Result<(), diesel::result::Error> + '_ {
     move |conn| {
         #[cfg(not(postgresql))]
         let _ = cipher;

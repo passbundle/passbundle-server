@@ -5,7 +5,7 @@
 // login it sorted to the other account.
 //
 // - Each import marks what it sorted on the server of the account it went to
-//   (`mark_sorted`): only items the caller's own import just made, by the
+//   (`mark_sorted`): only logins the caller's own import just made, by the
 //   server's own record of who made each item and when (CipherCreator), in
 //   their Personal or their own folder. The mark's time is when the item was
 //   made, or an earlier date the app sends: the one the login was first
@@ -13,41 +13,49 @@
 //   start its 7 days again. A later date is never taken. One mark per item,
 //   ever. Their sync says when (`keykeeperSortedAt`, to them alone:
 //   Cipher::to_json).
-// - Moving one out of Work is never silent: the person's app saves the copy
-//   in their personal account first, then asks this server to take the item
-//   out (`move_to_personal`), which moves it to the organization's trash,
-//   where an owner or admin can restore it, and logs an event in the
-//   organization's log, by the item's id. Only the person it was sorted for,
-//   only within the 7 days, only while it's in their own folder and no other,
-//   only if nobody else has changed it, and only while the organization lets
-//   them see its password, share it, and delete it.
-// - Moving one into Work is a new item in their own folder, which their
-//   import's mark follows as any import's does. Nothing about the personal
-//   account reaches the work account's server but that item.
+// - This server is the judge of a move out of its account, either way: its
+//   app asks first (`move_check`, with the revision of the login it has),
+//   and copies the login to the other account only once this server says it
+//   may go; then it asks this server to take it out (`move_to_personal` for
+//   an organization's item, `move_to_work` for a Personal one), which checks
+//   everything again, under the item's lock, in the same transaction that
+//   moves it to the trash. Only the person it was sorted for, only within the
+//   7 days, only the revision their app has, only if nobody else has changed
+//   it, its files, or whether it's in the trash, and only without files. Out
+//   of Work also only from their own folder and no other, and only while
+//   their grant there lets them see its password, share it, and delete it.
+// - A move out of Work is never silent: it's in the organization's trash,
+//   where an owner or admin can restore it, and in its event log, by the
+//   item's id. A move into Work puts the Personal one in its person's trash.
+//   Each move is kept on its mark (`moved_at`), so an app whose answer was
+//   lost can ask whether it went.
 
 use chrono::{DateTime, NaiveDateTime, Utc};
+use diesel::prelude::*;
 use rocket::{Route, http::Status, serde::json::Json};
 use serde_json::json;
 
-use super::{
-    ciphers::{CipherDeleteOptions, delete_cipher_by_uuid},
-    log_event,
-};
+use super::log_event;
 use crate::{
-    api::{JsonResult, Notify},
+    api::{ApiResult, JsonResult, Notify, UpdateType},
     auth::Headers,
     db::{
-        DbConn,
+        DbConn, DbConnInner,
+        keykeeper_schema::{keykeeper_cipher_creators, keykeeper_sorted_items},
         models::{
-            Attachment, Cipher, CipherCreator, CipherId, Collection, EventType, Membership, OrganizationId, SortedItem,
-            UserId,
-            keykeeper_folder_permissions::{collections_of, for_cipher},
+            AttachmentId, Cipher, CipherCreator, CipherId, Collection, CollectionId, EventType, Membership,
+            MembershipId, MembershipStatus, OrganizationId, SortedItem, UserId,
+            keykeeper_folder_permissions::{direct_grid, for_cipher},
+            lock_item,
         },
+        schema::{attachments, ciphers, ciphers_collections, collections, users_organizations},
+        write_locked,
     },
+    error::MapResult,
 };
 
 pub fn routes() -> Vec<Route> {
-    routes![mark_sorted, move_to_personal]
+    routes![mark_sorted, move_check, move_to_personal, move_to_work]
 }
 
 /// The most items one request marks: more than an import sends at once.
@@ -114,43 +122,162 @@ fn sorted_at(made_at: NaiveDateTime, sent: Option<NaiveDateTime>) -> NaiveDateTi
     sent.map_or(made_at, |sent| sent.min(made_at))
 }
 
-/// Whether this person may move this item out of Work now, or why not, in
-/// plain words: an import sorted it for them, within the 7 days; they made it
-/// and nobody else has changed it; it's not in the trash; it's in their own
-/// folder and no other; they may see its password, share it, and delete it
-/// there, as its copy in Personal lets them do everything; and it has no
-/// files, which the copy wouldn't have.
+/// The app's copy is from before the item's last change.
+const OUT_OF_DATE: &str = "This login changed since your app last synced. Sync, then try again.";
+
+/// An app that didn't say which revision it has.
+const NO_REVISION: &str = "Update PassBundle to move this login.";
+
+/// Reads rows for `check`: on PostgreSQL, with `locking`, held for share until
+/// the transaction ends, so a change to them (a grant, a folder, a membership)
+/// waits for the move, or the move for it. On SQLite the move's transaction
+/// holds the database's write lock already (`write_locked`).
+macro_rules! rows {
+    ($conn:ident, $locking:expr, $query:expr, $t:ty) => {
+        match $conn {
+            #[cfg(postgresql)]
+            DbConnInner::Postgresql(pg) => {
+                if $locking {
+                    $query.for_share().load::<$t>(pg)
+                } else {
+                    $query.load::<$t>(pg)
+                }
+            }
+            #[cfg(sqlite)]
+            DbConnInner::Sqlite(sqlite) => {
+                let _ = $locking;
+                $query.load::<$t>(sqlite)
+            }
+        }
+    };
+}
+
+/// Whether this person may move this item out of its account now, or why
+/// not, in plain words: an organization's item to their personal account, or
+/// a Personal one to Work. The same rules for the app's question and, under
+/// the item's lock, for the move itself (`take_out`). `revision` is the
+/// item's revision as the person's app has it (None only in tests). `locking`
+/// holds what it reads (`rows!`). Answers the item's organization, if any.
+fn check(
+    conn: &mut DbConnInner,
+    cipher: &CipherId,
+    user: &UserId,
+    now: NaiveDateTime,
+    revision: Option<NaiveDateTime>,
+    locking: bool,
+) -> QueryResult<Result<Option<OrganizationId>, &'static str>> {
+    type Row = (Option<OrganizationId>, Option<UserId>, Option<NaiveDateTime>, NaiveDateTime, i32);
+    let item = ciphers::table.filter(ciphers::uuid.eq(cipher)).select((
+        ciphers::organization_uuid,
+        ciphers::user_uuid,
+        ciphers::deleted_at,
+        ciphers::updated_at,
+        ciphers::atype,
+    ));
+    let Some((org, owner, deleted_at, updated_at, atype)) = rows!(conn, locking, item, Row)?.pop() else {
+        return Ok(Err(REFUSED));
+    };
+    if deleted_at.is_some() || atype != LOGIN {
+        return Ok(Err(REFUSED));
+    }
+    let sorted = keykeeper_sorted_items::table.filter(keykeeper_sorted_items::cipher_uuid.eq(cipher));
+    let Some(sorted) = rows!(conn, locking, sorted, SortedItem)?.pop() else {
+        return Ok(Err(REFUSED));
+    };
+    if sorted.user_uuid != *user || !sorted.within_window(now) {
+        return Ok(Err(REFUSED));
+    }
+    if revision.is_some_and(|r| r.and_utc().timestamp_millis() != updated_at.and_utc().timestamp_millis()) {
+        return Ok(Err(OUT_OF_DATE));
+    }
+    let made = keykeeper_cipher_creators::table.filter(keykeeper_cipher_creators::cipher_uuid.eq(cipher));
+    if !rows!(conn, locking, made, CipherCreator)?.pop().is_some_and(|c| c.only_theirs(user)) {
+        return Ok(Err(CHANGED));
+    }
+    // Once: taken out of the trash again, it stays.
+    if sorted.moved_at.is_some() {
+        return Ok(Err(REFUSED));
+    }
+    let Some(org_id) = org else {
+        // Into Work: their own Personal item.
+        if owner.as_ref() != Some(user) {
+            return Ok(Err(REFUSED));
+        }
+        return Ok(if has_files(conn, cipher, locking)? {
+            Err(HAS_FILES)
+        } else {
+            Ok(None)
+        });
+    };
+    // Out of Work: from their own folder and no other.
+    let member = users_organizations::table
+        .filter(users_organizations::user_uuid.eq(user))
+        .filter(users_organizations::org_uuid.eq(&org_id))
+        .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+        .select(users_organizations::uuid);
+    let Some(member) = rows!(conn, locking, member, MembershipId)?.pop() else {
+        return Ok(Err(REFUSED));
+    };
+    let own = collections::table
+        .filter(collections::org_uuid.eq(&org_id))
+        .filter(collections::keykeeper_own_member.eq(&member))
+        .select(collections::uuid);
+    let Some(own) = rows!(conn, locking, own, CollectionId)?.pop() else {
+        return Ok(Err(REFUSED));
+    };
+    let folders = ciphers_collections::table
+        .filter(ciphers_collections::cipher_uuid.eq(cipher))
+        .select(ciphers_collections::collection_uuid);
+    if rows!(conn, locking, folders, CollectionId)? != [own.clone()] {
+        return Ok(Err(REFUSED));
+    }
+    // What their grant to it lets them do, as it is now.
+    if !direct_grid(conn, user, &own, locking)?.is_some_and(|g| g.see_passwords && g.share && g.delete) {
+        return Ok(Err(NOT_ALLOWED));
+    }
+    Ok(if has_files(conn, cipher, locking)? {
+        Err(HAS_FILES)
+    } else {
+        Ok(Some(org_id))
+    })
+}
+
+/// Whether the item has a file, which a copy wouldn't have.
+fn has_files(conn: &mut DbConnInner, cipher: &CipherId, locking: bool) -> QueryResult<bool> {
+    let files = attachments::table.filter(attachments::cipher_uuid.eq(cipher)).select(attachments::id);
+    Ok(!rows!(conn, locking, files, AttachmentId)?.is_empty())
+}
+
+/// `check` outside a move, without a revision: for tests.
+#[cfg(test)]
 async fn may_move_out(cipher: &Cipher, user: &UserId, now: NaiveDateTime, conn: &DbConn) -> Result<(), &'static str> {
-    let Some(org_id) = &cipher.organization_uuid else {
-        return Err(REFUSED);
+    may_move(&cipher.uuid, user, now, None, conn).await.map(drop)
+}
+
+/// `check` outside a move, with the revision the app has. A database error
+/// lets nothing out. Where an organization's plan has ended, its items are
+/// closed to their people (`for_cipher`), so they don't leave either.
+async fn may_move(
+    cipher: &CipherId,
+    user: &UserId,
+    now: NaiveDateTime,
+    revision: Option<NaiveDateTime>,
+    conn: &DbConn,
+) -> Result<Option<OrganizationId>, &'static str> {
+    let checked = {
+        let (cipher, user) = (cipher.clone(), user.clone());
+        conn.run(move |conn| check(conn, &cipher, &user, now, revision, false)).await
     };
-    if cipher.deleted_at.is_some() {
-        return Err(REFUSED);
+    let org = checked.map_err(|_| REFUSED)??;
+    if org.is_some() {
+        let Some(item) = Cipher::find_by_uuid(cipher, conn).await else {
+            return Err(REFUSED);
+        };
+        if for_cipher(&item, user, conn).await.ok().flatten().is_none() {
+            return Err(NOT_ALLOWED);
+        }
     }
-    let sorted = SortedItem::find(&cipher.uuid, conn).await;
-    if !sorted.is_some_and(|s| s.user_uuid == *user && s.within_window(now)) {
-        return Err(REFUSED);
-    }
-    if !CipherCreator::find(&cipher.uuid, conn).await.is_some_and(|c| c.only_theirs(user)) {
-        return Err(CHANGED);
-    }
-    let Some(folder) = own_folder_of(user, org_id, conn).await else {
-        return Err(REFUSED);
-    };
-    // In their own folder and no other: one another folder's people reach
-    // isn't theirs to take out.
-    if !collections_of(&cipher.uuid, conn).await.is_ok_and(|folders| folders == [folder.uuid]) {
-        return Err(REFUSED);
-    }
-    // A database error lets nothing out.
-    let allowed = for_cipher(cipher, user, conn).await.ok().flatten();
-    if !allowed.is_some_and(|g| g.see_passwords && g.share && g.delete) {
-        return Err(NOT_ALLOWED);
-    }
-    if !Attachment::find_by_cipher(&cipher.uuid, conn).await.is_empty() {
-        return Err(HAS_FILES);
-    }
-    Ok(())
+    Ok(org)
 }
 
 #[derive(Deserialize)]
@@ -196,6 +323,7 @@ async fn mark_sorted(data: Json<SortedData>, headers: Headers, conn: DbConn) -> 
             cipher_uuid: id.clone(),
             user_uuid: headers.user.uuid.clone(),
             sorted_at: sorted_at(made_at, sent),
+            moved_at: None,
         }
         .mark(&conn)
         .await?;
@@ -206,38 +334,149 @@ async fn mark_sorted(data: Json<SortedData>, headers: Headers, conn: DbConn) -> 
     Ok(Json(json!({ "marked": marked })))
 }
 
-/// Takes an item an import sorted into Work out of the person's own folder,
-/// once their app has saved it in their personal account: into the
-/// organization's trash (upstream's soft delete, with its own event), where
-/// an owner or admin can restore it, and logged as moved to its person's
-/// personal account. An item they can't see is "not found"; anything else
-/// that isn't allowed is a 400 in plain words.
-#[post("/keykeeper/ciphers/<cipher_id>/move-to-personal")]
-async fn move_to_personal(cipher_id: CipherId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
-    let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
-        err_code!("Item not found", Status::NotFound.code)
-    };
-    if !cipher.is_accessible_to_user(&headers.user.uuid, &conn).await {
-        err_code!("Item not found", Status::NotFound.code)
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveData {
+    /// The item's revision date as the person's app has it.
+    revision_date: Option<String>,
+}
+
+/// The revision an app sent; refused without one.
+fn revision_of(data: Option<Json<MoveData>>) -> Result<NaiveDateTime, crate::error::Error> {
+    let sent = data.and_then(|d| d.into_inner().revision_date);
+    match sent.as_deref().map(DateTime::parse_from_rfc3339) {
+        Some(Ok(at)) => Ok(at.naive_utc()),
+        Some(Err(_)) => Err(crate::error::Error::new("That isn't a date.", "")),
+        None => Err(crate::error::Error::new(NO_REVISION, "")),
     }
-    let Some(org_id) = cipher.organization_uuid.clone() else {
-        err!(REFUSED)
-    };
-    if let Err(why) = may_move_out(&cipher, &headers.user.uuid, Utc::now().naive_utc(), &conn).await {
+}
+
+/// The person's item, or "not found" for one they can't see.
+async fn their_item(cipher_id: &CipherId, headers: &Headers, conn: &DbConn) -> ApiResult<Cipher> {
+    match Cipher::find_by_uuid(cipher_id, conn).await {
+        Some(cipher) if cipher.is_accessible_to_user(&headers.user.uuid, conn).await => Ok(cipher),
+        _ => err_code!("Item not found", Status::NotFound.code),
+    }
+}
+
+/// The app's question before it copies a login to the person's other
+/// account: `{moved: false}` when it may move now, at the revision the app
+/// has; `{moved: true}`, the receipt, when this person's move of it went and
+/// it's still in the trash (the answer to a move whose reply was lost); 400
+/// in plain words when it may not.
+#[post("/keykeeper/ciphers/<cipher_id>/move-check", data = "<data>")]
+async fn move_check(cipher_id: CipherId, data: Option<Json<MoveData>>, headers: Headers, conn: DbConn) -> JsonResult {
+    let cipher = their_item(&cipher_id, &headers, &conn).await?;
+    let moved = cipher.deleted_at.is_some()
+        && SortedItem::find(&cipher_id, &conn)
+            .await
+            .is_some_and(|s| s.user_uuid == headers.user.uuid && s.moved_at.is_some());
+    if moved {
+        return Ok(Json(json!({ "moved": true })));
+    }
+    let revision = revision_of(data)?;
+    if let Err(why) = may_move(&cipher_id, &headers.user.uuid, Utc::now().naive_utc(), Some(revision), &conn).await {
         err!(why)
     }
-    delete_cipher_by_uuid(&cipher.uuid, &headers, &conn, &CipherDeleteOptions::SoftSingle, &nt).await?;
-    log_event(
-        EventType::KeykeeperCipherMovedToPersonal,
-        &cipher.uuid,
-        &org_id,
-        &headers.user.uuid,
-        headers.device.atype,
-        &headers.ip.ip,
-        &conn,
-    )
-    .await;
-    Ok(Json(json!({})))
+    Ok(Json(json!({ "moved": false })))
+}
+
+/// Takes the item out of its account, once the person's app has saved its
+/// copy in the other: into the trash, with the move kept on its mark, after
+/// every rule again (`check`), under the item's lock, in one transaction, so
+/// a change since can't pass, and of two moves at once only one goes.
+/// Answers the item's organization, if any.
+async fn take_out(
+    cipher_id: &CipherId,
+    headers: &Headers,
+    revision: NaiveDateTime,
+    conn: &DbConn,
+) -> ApiResult<Option<OrganizationId>> {
+    // Closed by its organization's plan: asked first, outside the lock.
+    if let Err(why) = may_move(cipher_id, &headers.user.uuid, Utc::now().naive_utc(), Some(revision), conn).await {
+        err!(why)
+    }
+    let (id, user) = (cipher_id.clone(), headers.user.uuid.clone());
+    let taken = conn
+        .run(move |conn| {
+            write_locked(conn, lock_item(&id), |conn| {
+                let now = Utc::now().naive_utc();
+                let org = match check(conn, &id, &user, now, Some(revision), true)? {
+                    Ok(org) => org,
+                    Err(why) => return Ok(Err(why)),
+                };
+                diesel::update(ciphers::table.filter(ciphers::uuid.eq(&id)))
+                    .set((ciphers::deleted_at.eq(now), ciphers::updated_at.eq(now)))
+                    .execute(conn)?;
+                diesel::update(keykeeper_sorted_items::table.filter(keykeeper_sorted_items::cipher_uuid.eq(&id)))
+                    .set(keykeeper_sorted_items::moved_at.eq(now))
+                    .execute(conn)?;
+                Ok(Ok(org))
+            })
+        })
+        .await
+        .map_res("Error moving an item")?;
+    match taken {
+        Ok(org) => Ok(org),
+        Err(why) => err!(why),
+    }
+}
+
+/// What everyone who has the item is told once it moved, and the
+/// organization's log.
+async fn moved(cipher_id: &CipherId, org: Option<&OrganizationId>, headers: &Headers, conn: &DbConn, nt: &Notify<'_>) {
+    if let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await {
+        let told = cipher.update_users_revision(conn).await;
+        nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &told, &headers.device, None, conn).await;
+    }
+    if let Some(org_id) = org {
+        for event in [EventType::CipherSoftDeleted, EventType::KeykeeperCipherMovedToPersonal] {
+            log_event(event, cipher_id, org_id, &headers.user.uuid, headers.device.atype, &headers.ip.ip, conn).await;
+        }
+    }
+}
+
+/// An organization's item, out of Work, once its copy is in the person's
+/// personal account: into the organization's trash, where an owner or admin
+/// can restore it, logged as moved to its person's personal account. An item
+/// they can't see is "not found"; anything else not allowed is a 400 in
+/// plain words.
+#[post("/keykeeper/ciphers/<cipher_id>/move-to-personal", data = "<data>")]
+async fn move_to_personal(
+    cipher_id: CipherId,
+    data: Option<Json<MoveData>>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
+    let cipher = their_item(&cipher_id, &headers, &conn).await?;
+    if cipher.organization_uuid.is_none() {
+        err!(REFUSED)
+    }
+    let revision = revision_of(data)?;
+    let org = take_out(&cipher_id, &headers, revision, &conn).await?;
+    moved(&cipher_id, org.as_ref(), &headers, &conn, &nt).await;
+    Ok(Json(json!({ "moved": true })))
+}
+
+/// A Personal item, into Work, once its copy is in the person's own folder:
+/// into their own trash.
+#[post("/keykeeper/ciphers/<cipher_id>/move-to-work", data = "<data>")]
+async fn move_to_work(
+    cipher_id: CipherId,
+    data: Option<Json<MoveData>>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
+    let cipher = their_item(&cipher_id, &headers, &conn).await?;
+    if cipher.organization_uuid.is_some() {
+        err!(REFUSED)
+    }
+    let revision = revision_of(data)?;
+    take_out(&cipher_id, &headers, revision, &conn).await?;
+    moved(&cipher_id, None, &headers, &conn, &nt).await;
+    Ok(Json(json!({ "moved": true })))
 }
 
 #[cfg(test)]
@@ -245,18 +484,24 @@ mod tests {
     use chrono::TimeDelta;
 
     use super::{
-        super::ciphers::{delete_attachment, post_attachment_v2, restore_cipher_put},
+        super::ciphers::{
+            CipherDeleteOptions, delete_attachment, delete_cipher_by_uuid, post_attachment_v2, restore_cipher_put,
+        },
         *,
     };
     use crate::auth::ClientIp;
     use crate::db::{
         DbPool,
         models::{
-            AttachmentId, CipherVersion, CollectionCipher, Device, DeviceId, History, MembershipStatus, MembershipType,
-            OrgPolicy, OrgPolicyType, Organization, User,
+            Attachment, CipherVersion, CollectionCipher, Device, DeviceId, History, MembershipType, OrgPolicy,
+            OrgPolicyType, Organization, User,
             keykeeper_folder_permissions::{self, Grid},
         },
     };
+
+    /// How long another request takes to commit in the tests of moves at the
+    /// same moment.
+    const ANOTHER_SAVE: std::time::Duration = std::time::Duration::from_millis(300);
 
     /// Runs a test that calls the server's routes on a thread of its own,
     /// failing it after a minute: something one waits on for good (a key
@@ -358,6 +603,7 @@ mod tests {
             cipher_uuid: item.uuid.clone(),
             user_uuid: user.uuid.clone(),
             sorted_at: at,
+            moved_at: None,
         }
     }
 
@@ -480,9 +726,20 @@ mod tests {
         CollectionCipher::delete(&shared.uuid, &folder.uuid, &conn).await.unwrap();
         assert_eq!(may_move_out(&shared, &ana_user.uuid, now, &conn).await, Err(REFUSED));
 
+        // Nor one that isn't a login now.
+        let changed_kind = sorted(&conn).await;
+        let id = changed_kind.uuid.clone();
+        conn.run(move |c| {
+            diesel::update(ciphers::table.filter(ciphers::uuid.eq(&id))).set(ciphers::atype.eq(3)).execute(c)
+        })
+        .await
+        .unwrap();
+        assert_eq!(may_move_out(&changed_kind, &ana_user.uuid, now, &conn).await, Err(REFUSED));
+
         // Nor from the trash.
         let mut trashed = sorted(&conn).await;
         trashed.deleted_at = Some(now);
+        crate::db::models::save_deleted_at(&mut trashed, None, &conn).await.unwrap();
         assert_eq!(may_move_out(&trashed, &ana_user.uuid, now, &conn).await, Err(REFUSED));
     }
 
@@ -541,6 +798,7 @@ mod tests {
             cipher_uuid: CipherId::from("item".to_owned()),
             user_uuid: UserId::from("ana".to_owned()),
             sorted_at: sorted_at(made, Some(at)),
+            moved_at: None,
         };
         // Moved on its sixth day, it has one more; past its seventh, none.
         assert!(mark(first).within_window(made));
@@ -666,6 +924,256 @@ mod tests {
         let kept = Cipher::find_by_uuid(&kept.uuid, &conn).await.unwrap();
         assert!(kept.deleted_at.is_none());
         assert_eq!(may_move_out(&kept, &ana_user.uuid, now, &conn).await, Err(CHANGED));
+    }
+
+    /// A login sorted into Ana's own folder, marked, with what the move needs.
+    struct Sorted {
+        ana: User,
+        owner: User,
+        org: Organization,
+        folder: Collection,
+        item: Cipher,
+    }
+
+    async fn sorted_in_work(conn: &DbConn) -> Sorted {
+        let org = policy_org(conn).await;
+        let owner = person("owner", conn).await;
+        let mut owns = join(&owner, &org, MembershipType::Owner, conn).await;
+        owns.access_all = true;
+        owns.save(conn).await.unwrap();
+        let ana = person("ana", conn).await;
+        let member = join(&ana, &org, MembershipType::User, conn).await;
+        let folder = own_folder(&member, "ana@example.test", conn).await;
+        let item = sorted_for(&ana, &org, &folder, conn).await;
+        Sorted {
+            ana,
+            owner,
+            org,
+            folder,
+            item,
+        }
+    }
+
+    /// The item's revision now, as an app that synced would have it.
+    async fn revision(item: &Cipher, conn: &DbConn) -> NaiveDateTime {
+        Cipher::find_by_uuid(&item.uuid, conn).await.unwrap().updated_at
+    }
+
+    #[rocket::async_test]
+    async fn the_check_goes_by_the_revision_the_app_has() {
+        let conn = DbPool::for_test().await;
+        let s = sorted_in_work(&conn).await;
+        let now = Utc::now().naive_utc();
+        let at = revision(&s.item, &conn).await;
+        assert_eq!(may_move(&s.item.uuid, &s.ana.uuid, now, Some(at), &conn).await, Ok(Some(s.org.uuid.clone())));
+        let older = at - TimeDelta::seconds(1);
+        assert_eq!(may_move(&s.item.uuid, &s.ana.uuid, now, Some(older), &conn).await, Err(OUT_OF_DATE));
+        // A Personal login of hers, into Work.
+        let own = made_by(&s.ana, None, None, &conn).await;
+        let at = markable(&own, &s.ana.uuid, now, &conn).await.unwrap();
+        assert!(mark_for(&own, &s.ana, at).mark(&conn).await.unwrap());
+        let at = revision(&own, &conn).await;
+        assert_eq!(may_move(&own.uuid, &s.ana.uuid, now, Some(at), &conn).await, Ok(None));
+        assert_eq!(may_move(&own.uuid, &s.owner.uuid, now, Some(at), &conn).await, Err(REFUSED));
+    }
+
+    /// Between the app's question and the move, the owner takes share away
+    /// (keeping delete), or edits the login: the move, which waits for that
+    /// change, is refused, and the login stays where it was.
+    async fn a_change_meanwhile_stops_the_move(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let s = sorted_in_work(&conn).await;
+        let as_ana = signed_in(&s.ana, &conn).await;
+        let no_share = Grid {
+            share: false,
+            ..Grid::preset(false, false, false)
+        };
+        let at = revision(&s.item, &conn).await;
+        let other = pool.another_request().await;
+        keykeeper_folder_permissions::save_user(&s.ana.uuid, &s.folder.uuid, &no_share, &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let taken = take_out(&s.item.uuid, &as_ana, at, &conn).await;
+        committed.await.unwrap();
+        assert_eq!(taken.map_err(|e| e.message().to_owned()), Err(NOT_ALLOWED.to_owned()), "share taken away");
+        let kept = Cipher::find_by_uuid(&s.item.uuid, &conn).await.unwrap();
+        assert!(kept.deleted_at.is_none());
+        assert!(SortedItem::find(&s.item.uuid, &conn).await.unwrap().moved_at.is_none());
+
+        // Share back; the owner edits it meanwhile.
+        keykeeper_folder_permissions::save_user(&s.ana.uuid, &s.folder.uuid, &Grid::preset(false, false, false), &conn)
+            .await
+            .unwrap();
+        let at = revision(&s.item, &conn).await;
+        let other = pool.another_request().await;
+        let mut edited = Cipher::find_by_uuid(&s.item.uuid, &other).await.unwrap();
+        let before = CipherVersion::of(&edited);
+        edited.name = format!("{}-edited", edited.name);
+        CipherVersion::save_item(&mut edited, History::Replaced(Box::new(before)), &s.owner.uuid, &other)
+            .await
+            .unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let taken = take_out(&s.item.uuid, &as_ana, at, &conn).await;
+        committed.await.unwrap();
+        assert_eq!(taken.map_err(|e| e.message().to_owned()), Err(OUT_OF_DATE.to_owned()), "edited meanwhile");
+        assert!(Cipher::find_by_uuid(&s.item.uuid, &conn).await.unwrap().deleted_at.is_none());
+    }
+
+    crate::on_each_database!(a_change_meanwhile, 2, a_change_meanwhile_stops_the_move);
+
+    /// Two moves of the same login at once: one goes, and the other is
+    /// refused, so only one is logged.
+    async fn two_moves_at_once_one_goes(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let s = sorted_in_work(&conn).await;
+        let at = revision(&s.item, &conn).await;
+        let (a, b) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+        let (headers_a, headers_b) = (signed_in(&s.ana, &a).await, signed_in(&s.ana, &b).await);
+        let (first, second) =
+            tokio::join!(take_out(&s.item.uuid, &headers_a, at, &a), take_out(&s.item.uuid, &headers_b, at, &b));
+        let answers = [first, second].map(|a| a.map(drop).map_err(|e| e.message().to_owned()));
+        assert!(answers.contains(&Ok(())), "{answers:?}");
+        assert!(answers.contains(&Err(REFUSED.to_owned())), "a refusal, never a database error: {answers:?}");
+        let gone = Cipher::find_by_uuid(&s.item.uuid, &conn).await.unwrap();
+        assert!(gone.deleted_at.is_some());
+        assert!(SortedItem::find(&s.item.uuid, &conn).await.unwrap().moved_at.is_some());
+    }
+
+    crate::on_each_database!(two_moves_at_once, 3, two_moves_at_once_one_goes);
+
+    #[test]
+    fn a_move_whose_answer_was_lost_can_be_asked_about() {
+        within_a_minute(asked_after_a_move());
+    }
+
+    async fn asked_after_a_move() {
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let s = sorted_in_work(&conn).await;
+        let at = revision(&s.item, &conn).await.and_utc().to_rfc3339();
+        let data = |at: &str| {
+            Some(Json(MoveData {
+                revision_date: Some(at.to_owned()),
+            }))
+        };
+        let ask = async |at: &str| {
+            move_check(s.item.uuid.clone(), data(at), signed_in(&s.ana, &conn).await, pool.get().await.unwrap())
+                .await
+                .map(|answer| answer.into_inner()["moved"].clone())
+                .map_err(|e| e.message().to_owned())
+        };
+        assert_eq!(ask(&at).await, Ok(json!(false)));
+        move_to_personal(
+            s.item.uuid.clone(),
+            data(&at),
+            signed_in(&s.ana, &conn).await,
+            pool.get().await.unwrap(),
+            nt(),
+        )
+        .await
+        .unwrap();
+        // Asked again, whatever revision the app had: it went.
+        assert_eq!(ask(&at).await, Ok(json!(true)));
+        assert_eq!(ask("2020-01-01T00:00:00Z").await, Ok(json!(true)));
+        // Without a revision, nothing moves.
+        let none = move_to_personal(
+            s.item.uuid.clone(),
+            None,
+            signed_in(&s.ana, &conn).await,
+            pool.get().await.unwrap(),
+            nt(),
+        )
+        .await;
+        assert_eq!(none.map(drop).map_err(|e| e.message().to_owned()), Err(NO_REVISION.to_owned()));
+        // Taken out of the trash by Ana herself: no receipt now, and it
+        // doesn't move a second time.
+        let restore = async |by: &User| {
+            let mut back = Cipher::find_by_uuid(&s.item.uuid, &conn).await.unwrap();
+            back.deleted_at = None;
+            crate::db::models::save_deleted_at(&mut back, Some(&by.uuid), &conn).await.unwrap();
+            revision(&s.item, &conn).await.and_utc().to_rfc3339()
+        };
+        let at = restore(&s.ana).await;
+        assert_eq!(ask(&at).await, Err(REFUSED.to_owned()));
+        // By the owner: it's the organization's to keep.
+        let mut trashed = Cipher::find_by_uuid(&s.item.uuid, &conn).await.unwrap();
+        trashed.deleted_at = Some(Utc::now().naive_utc());
+        crate::db::models::save_deleted_at(&mut trashed, None, &conn).await.unwrap();
+        let at = restore(&s.owner).await;
+        assert_eq!(ask(&at).await, Err(CHANGED.to_owned()));
+    }
+
+    /// A change by someone else and the note of it are one: when the note
+    /// can't be saved (here, the database refuses it), neither is the
+    /// restore, the new file, or the file's deletion.
+    #[test]
+    fn someone_elses_change_is_saved_only_with_its_note() {
+        within_a_minute(saved_with_its_note());
+    }
+
+    async fn saved_with_its_note() {
+        crate::auth::signing_key_for_tests();
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let s = sorted_in_work(&conn).await;
+        // Ana's file, and the item in the trash, before notes can't be saved.
+        let data =
+            serde_json::from_value(json!({ "key": "2.aXY=|Y3Q=|bWFj", "fileName": "2.aXY=|Y3Q=|bWFj", "fileSize": 4 }));
+        let answer = post_attachment_v2(
+            s.item.uuid.clone(),
+            Json(data.unwrap()),
+            signed_in(&s.ana, &conn).await,
+            pool.get().await.unwrap(),
+            nt(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let file = AttachmentId(answer["attachmentId"].as_str().unwrap().to_owned());
+        let mut trashed = Cipher::find_by_uuid(&s.item.uuid, &conn).await.unwrap();
+        trashed.deleted_at = Some(Utc::now().naive_utc());
+        crate::db::models::save_deleted_at(&mut trashed, None, &conn).await.unwrap();
+        conn.run(|c| {
+            diesel::sql_query(
+                "CREATE TRIGGER no_notes BEFORE UPDATE ON keykeeper_cipher_creators BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            )
+            .execute(c)
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            restore_cipher_put(s.item.uuid.clone(), signed_in(&s.owner, &conn).await, pool.get().await.unwrap(), nt())
+                .await
+                .is_err()
+        );
+        assert!(Cipher::find_by_uuid(&s.item.uuid, &conn).await.unwrap().deleted_at.is_some(), "still in the trash");
+        let data =
+            serde_json::from_value(json!({ "key": "2.aXY=|Y3Q=|bWFj", "fileName": "2.aXY=|Y3Q=|bWFj", "fileSize": 4 }));
+        assert!(
+            post_attachment_v2(
+                s.item.uuid.clone(),
+                Json(data.unwrap()),
+                signed_in(&s.owner, &conn).await,
+                pool.get().await.unwrap(),
+                nt()
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            delete_attachment(
+                s.item.uuid.clone(),
+                file.clone(),
+                signed_in(&s.owner, &conn).await,
+                pool.get().await.unwrap(),
+                nt()
+            )
+            .await
+            .is_err()
+        );
+        let files = Attachment::find_by_cipher(&s.item.uuid, &conn).await;
+        assert_eq!(files.iter().map(|a| a.id.clone()).collect::<Vec<_>>(), vec![file], "only hers, still there");
+        assert!(!CipherCreator::find(&s.item.uuid, &conn).await.unwrap().others_edited);
     }
 
     #[test]

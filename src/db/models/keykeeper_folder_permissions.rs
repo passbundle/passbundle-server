@@ -789,6 +789,61 @@ pub async fn collections_of(cipher: &CipherId, conn: &DbConn) -> ApiResult<Vec<C
     .await
 }
 
+/// Takes everyone's grant to a folder away (upstream's
+/// `CollectionUser::delete_all_by_collection`), but `keep`'s: one statement,
+/// so their grant is never gone for a moment. Our rows go with theirs (ON
+/// DELETE CASCADE).
+pub async fn delete_users_except(collection: &CollectionId, keep: Option<&UserId>, conn: &DbConn) -> EmptyResult {
+    for grant in CollectionUser::find_by_collection(collection, conn).await {
+        if keep != Some(&grant.user_uuid) {
+            User::update_uuid_revision(&grant.user_uuid, conn).await;
+        }
+    }
+    let (collection, keep) = (collection.clone(), keep.cloned());
+    conn.run(move |conn| {
+        let grants = users_collections::table.filter(users_collections::collection_uuid.eq(&collection));
+        match &keep {
+            Some(keep) => diesel::delete(grants.filter(users_collections::user_uuid.ne(keep))).execute(conn),
+            None => diesel::delete(grants).execute(conn),
+        }
+        .map(drop)
+        .map_res("Error deleting users from collection")
+    })
+    .await
+}
+
+/// A person's own grant to a folder, as it is now, in the caller's
+/// transaction: their upstream row and ours (`grid_of`), not their groups'
+/// or a role's. On PostgreSQL, with `locking`, both rows are held for share
+/// until the transaction ends, so a change to the grant waits for it. None
+/// without a grant.
+pub fn direct_grid(
+    conn: &mut DbConnInner,
+    user: &UserId,
+    collection: &CollectionId,
+    locking: bool,
+) -> QueryResult<Option<Grid>> {
+    let upstream = users_collections::table
+        .filter(users_collections::user_uuid.eq(user))
+        .filter(users_collections::collection_uuid.eq(collection))
+        .select((users_collections::read_only, users_collections::hide_passwords, users_collections::manage));
+    let ours = keykeeper_users_collections::table
+        .filter(keykeeper_users_collections::user_uuid.eq(user))
+        .filter(keykeeper_users_collections::collection_uuid.eq(collection));
+    let (upstream, ours) = match conn {
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(pg) if locking => {
+            (upstream.for_share().load::<(bool, bool, bool)>(pg)?, ours.for_share().load::<UserRow>(pg)?)
+        }
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(pg) => (upstream.load::<(bool, bool, bool)>(pg)?, ours.load::<UserRow>(pg)?),
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(sqlite) => (upstream.load::<(bool, bool, bool)>(sqlite)?, ours.load::<UserRow>(sqlite)?),
+    };
+    let extra = ours.into_iter().next().map(Extra::from);
+    Ok(upstream.into_iter().next().map(|upstream| grid_of(upstream, extra.as_ref())))
+}
+
 /// What a person can do with an item, without sync data at hand: everything
 /// with their own item, what their folders allow with an organization's, or
 /// None if they can't open it.

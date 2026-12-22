@@ -20,10 +20,10 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            Archive, Attachment, AttachmentId, Cipher, CipherCreator, CipherId, Collection, CollectionCipher,
-            CollectionId, EventType, Favorite, Folder, FolderCipher, FolderId, History, ItemSave, KeyId,
-            MAX_ITEM_BYTES, MAX_PASSWORD_HISTORY, Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId,
-            RepromptType, Send, SignedIn, User, UserId, encrypted_size,
+            Archive, Attachment, AttachmentId, Cipher, CipherId, Collection, CollectionCipher, CollectionId, EventType,
+            Favorite, Folder, FolderCipher, FolderId, History, ItemSave, KeyId, MAX_ITEM_BYTES, MAX_PASSWORD_HISTORY,
+            Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId, RepromptType, Send, SignedIn, User,
+            UserId, encrypted_size,
             keykeeper_folder_permissions::{Access, Grid, collections_of},
             save_deleted_at,
         },
@@ -1755,7 +1755,14 @@ async fn save_attachment(
     // (keykeeper_stale_saves). A row that can't be saved takes the file with
     // it (keykeeper_attachment_uploads).
     let signed_in = cipher.organization_uuid.is_none().then(|| SignedIn::of(&headers.user));
-    super::keykeeper_attachment_uploads::write_then_save(&attachment, data.data, signed_in.as_ref(), &conn).await?;
+    super::keykeeper_attachment_uploads::write_then_save(
+        &attachment,
+        data.data,
+        signed_in.as_ref(),
+        &headers.user.uuid,
+        &conn,
+    )
+    .await?;
 
     notify_attachment_created(&cipher, headers, &conn, &nt).await;
 
@@ -1832,15 +1839,6 @@ pub(super) async fn check_upload(
     Ok((cipher, size))
 }
 
-/// Keykeeper: notes that someone changed an organization's item other than by
-/// saving it (CipherCreator::note_change_by). The change itself is done, so an
-/// error is logged, never answered.
-pub(super) async fn note_change_by(cipher: &CipherId, by: &UserId, conn: &DbConn) {
-    if let Err(e) = CipherCreator::note_change_by(cipher, by, conn).await {
-        error!("{e:?}");
-    }
-}
-
 /// Sends the cipher update to the clients and logs the attachment event
 async fn notify_attachment_created(cipher: &Cipher, headers: &Headers, conn: &DbConn, nt: &Notify<'_>) {
     nt.send_cipher_update(
@@ -1854,7 +1852,6 @@ async fn notify_attachment_created(cipher: &Cipher, headers: &Headers, conn: &Db
     .await;
 
     if let Some(org_id) = &cipher.organization_uuid {
-        note_change_by(&cipher.uuid, &headers.user.uuid, conn).await;
         log_event(
             EventType::CipherAttachmentCreated,
             &cipher.uuid,
@@ -2353,7 +2350,7 @@ pub(super) async fn delete_cipher_by_uuid(
     if *delete_options == CipherDeleteOptions::SoftSingle || *delete_options == CipherDeleteOptions::SoftMulti {
         cipher.deleted_at = Some(Utc::now().naive_utc());
         // Keykeeper: only when, so the rest stays as it's stored (keykeeper_stale_saves).
-        save_deleted_at(&mut cipher, conn).await?;
+        save_deleted_at(&mut cipher, None, conn).await?;
         if *delete_options == CipherDeleteOptions::SoftSingle {
             nt.send_cipher_update(
                 UpdateType::SyncCipherUpdate,
@@ -2440,8 +2437,11 @@ async fn restore_cipher_by_uuid(
     }
 
     cipher.deleted_at = None;
-    // Keykeeper: only when, so the rest stays as it's stored (keykeeper_stale_saves).
-    save_deleted_at(&mut cipher, conn).await?;
+    // Keykeeper: only when, so the rest stays as it's stored
+    // (keykeeper_stale_saves), with who restored it, in the same transaction:
+    // someone else taking an item out of the trash keeps it in Work
+    // (keykeeper_sorted_items).
+    save_deleted_at(&mut cipher, Some(&headers.user.uuid), conn).await?;
 
     if !multi_restore {
         nt.send_cipher_update(
@@ -2456,7 +2456,6 @@ async fn restore_cipher_by_uuid(
     }
 
     if let Some(org_id) = &cipher.organization_uuid {
-        note_change_by(&cipher.uuid, &headers.user.uuid, conn).await;
         log_event(
             EventType::CipherRestored,
             &cipher.uuid.clone(),
@@ -2530,7 +2529,9 @@ async fn delete_cipher_attachment_by_id(
     }
 
     // Delete attachment
-    attachment.delete(conn).await?;
+    // Keykeeper: with who deleted it, in the same transaction
+    // (keykeeper_sorted_items).
+    attachment.delete_noting(&headers.user.uuid, conn).await?;
     nt.send_cipher_update(
         UpdateType::SyncCipherUpdate,
         &cipher,
@@ -2542,7 +2543,6 @@ async fn delete_cipher_attachment_by_id(
     .await;
 
     if let Some(ref org_id) = cipher.organization_uuid {
-        note_change_by(&cipher.uuid, &headers.user.uuid, conn).await;
         log_event(
             EventType::CipherAttachmentDeleted,
             &cipher.uuid,

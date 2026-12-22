@@ -32,11 +32,13 @@ CREATE TABLE keykeeper_cipher_creators (
 );
 
 -- The logins an import sorted, each for its person, with when its import made
--- it ("Fixing a sort (7 days)"): only that person may move one out of Work,
--- and only for 7 days. One mark per item, never replaced.
+-- it ("Fixing a sort (7 days)"): only that person may move one to their other
+-- account, and only for 7 days. One mark per item, never replaced. When it
+-- moved, if it has, so an app whose answer was lost can ask.
 CREATE TABLE keykeeper_sorted_items (
     cipher_uuid TEXT NOT NULL PRIMARY KEY REFERENCES ciphers (uuid) ON DELETE CASCADE,
     user_uuid   TEXT NOT NULL REFERENCES users (uuid) ON DELETE CASCADE,
-    sorted_at   TIMESTAMP NOT NULL
+    sorted_at   TIMESTAMP NOT NULL,
+    moved_at    TIMESTAMP
 );
 CREATE INDEX keykeeper_sorted_items_user ON keykeeper_sorted_items (user_uuid);

@@ -79,7 +79,7 @@ pub use self::keykeeper_browser_autofill::{BrowserAutofillMode, OrgBrowserAutofi
 #[cfg(test)]
 pub use self::keykeeper_cipher_versions::KEY_CHANGE_ALLOWANCE;
 pub use self::keykeeper_cipher_versions::{
-    CipherVersion, History, ItemSave, MAX_ITEM_BYTES, MAX_PASSWORD_HISTORY, encrypted_size, lock_own_items,
+    CipherVersion, History, ItemSave, MAX_ITEM_BYTES, MAX_PASSWORD_HISTORY, encrypted_size, lock_item, lock_own_items,
 };
 pub use self::keykeeper_event_streaming::{
     Added as DestinationAdded, EVENT_EXTRAS, EventDelivery, EventDestination, Kind as EventKind, MAX_DESTINATIONS,

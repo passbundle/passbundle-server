@@ -452,6 +452,29 @@ mod tests {
         assert!(second.save(&conn).await.is_err());
     }
 
+    /// Everyone who reaches a new own folder hears of it: its member, and an
+    /// admin with every folder, whose apps sync only when their revision
+    /// moves on.
+    #[rocket::async_test]
+    async fn a_new_own_folder_moves_on_the_revision_of_everyone_who_reaches_it() {
+        let conn = DbPool::for_test().await;
+        let org = business(true, &conn).await;
+        let owner_user = person("owner", &conn).await;
+        join(&owner_user, &org, MembershipType::Owner, &conn).await;
+        let admin_user = person("admin", &conn).await;
+        let mut admin = join(&admin_user, &org, MembershipType::Admin, &conn).await;
+        admin.access_all = true;
+        admin.save(&conn).await.unwrap();
+        let ana_user = person("ana", &conn).await;
+        let ana = join(&ana_user, &org, MembershipType::User, &conn).await;
+        let revision = async |user: &User| User::find_by_uuid(&user.uuid, &conn).await.unwrap().updated_at;
+        let (admin_before, ana_before) = (revision(&admin_user).await, revision(&ana_user).await);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        make(&ana, NAME, maker(&owner_user), &conn).await.unwrap();
+        assert!(revision(&admin_user).await > admin_before, "the admin with every folder");
+        assert!(revision(&ana_user).await > ana_before, "its member");
+    }
+
     #[rocket::async_test]
     async fn a_folder_whose_grant_cant_be_saved_isnt_made_at_all() {
         let conn = DbPool::for_test().await;
