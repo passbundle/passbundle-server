@@ -243,13 +243,21 @@ impl Checkout {
 
     /// Writes `row`, in place of whatever page was open for its customer,
     /// but never in place of the note that its payer was deleted, which is
-    /// replaced only by another such note.
+    /// replaced only by another such note. A page it replaces is done with,
+    /// and so is any hold on a family's places for it, in the same
+    /// transaction: callers replace only a page nothing can be paid on.
     pub async fn write(row: Self, conn: &DbConn) -> ApiResult<()> {
         conn.run(move |conn| {
             conn.transaction::<_, diesel::result::Error, _>(|conn| {
                 let theirs = billing_checkouts::table
                     .filter(billing_checkouts::provider.eq(&row.provider))
                     .filter(billing_checkouts::customer.eq(&row.customer));
+                let replaced: Vec<String> = theirs
+                    .filter(billing_checkouts::attempt.ne(&row.attempt))
+                    .select(billing_checkouts::attempt)
+                    .load(conn)?;
+                diesel::delete(families_reservations::table.filter(families_reservations::attempt.eq_any(&replaced)))
+                    .execute(conn)?;
                 if row.payer_gone_at.is_some() {
                     diesel::delete(theirs).execute(conn)?;
                 } else {
@@ -265,17 +273,22 @@ impl Checkout {
 
     /// The page for `customer` asked for with `attempt` is done with: only
     /// that page, so a newer one (or the note that its payer was deleted)
-    /// written meanwhile stays.
+    /// written meanwhile stays. Any hold on a family's places for it ends in
+    /// the same transaction.
     pub async fn close_attempt(provider: &str, customer: &str, attempt: &str, conn: &DbConn) -> ApiResult<()> {
         conn.run(move |conn| {
-            diesel::delete(
-                billing_checkouts::table
-                    .filter(billing_checkouts::provider.eq(provider))
-                    .filter(billing_checkouts::customer.eq(customer))
-                    .filter(billing_checkouts::attempt.eq(attempt)),
-            )
-            .execute(conn)
-            .map(|_| ())
+            conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                diesel::delete(
+                    billing_checkouts::table
+                        .filter(billing_checkouts::provider.eq(provider))
+                        .filter(billing_checkouts::customer.eq(customer))
+                        .filter(billing_checkouts::attempt.eq(attempt)),
+                )
+                .execute(conn)?;
+                diesel::delete(families_reservations::table.filter(families_reservations::attempt.eq(attempt)))
+                    .execute(conn)?;
+                Ok(())
+            })
             .map_res("Error closing an open checkout")
         })
         .await
@@ -353,11 +366,20 @@ impl FirstPage {
                     .select((billing_first_pages::plan, billing_first_pages::attempt, billing_first_pages::created_at))
                     .first::<(String, String, NaiveDateTime)>(conn)
                     .optional()?;
-                if let Some((asked_for, attempt, created_at)) = before
-                    && asked_for == plan
-                    && created_at > now - fresh
-                {
-                    return Ok(attempt);
+                match before {
+                    Some((asked_for, attempt, created_at)) if asked_for == plan && created_at > now - fresh => {
+                        return Ok(attempt);
+                    }
+                    // Keykeeper: a first page asked for before and never answered
+                    // is one nobody was given, so nothing can be paid on it: any
+                    // hold on a family's places for it ends with its key.
+                    Some((_, replaced, _)) => {
+                        diesel::delete(
+                            families_reservations::table.filter(families_reservations::attempt.eq(replaced)),
+                        )
+                        .execute(conn)?;
+                    }
+                    None => {}
                 }
                 diesel::delete(
                     billing_first_pages::table
@@ -426,14 +448,43 @@ impl FirstPage {
         .await
     }
 
+    /// Keykeeper: the provider refused `whose` first page asked for with
+    /// `attempt` and made nothing: its key is done with, and so is any hold on
+    /// a family's places for it, together.
+    pub async fn retire(provider: &str, whose: &PlanOwner, attempt: &str, conn: &DbConn) -> ApiResult<()> {
+        let key = owner_key(whose);
+        conn.run(move |conn| {
+            conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                diesel::delete(
+                    billing_first_pages::table
+                        .filter(billing_first_pages::provider.eq(provider))
+                        .filter(billing_first_pages::whose.eq(key))
+                        .filter(billing_first_pages::attempt.eq(attempt)),
+                )
+                .execute(conn)?;
+                diesel::delete(families_reservations::table.filter(families_reservations::attempt.eq(attempt)))
+                    .execute(conn)?;
+                Ok(())
+            })
+            .map_res("Error retiring a first page to pay")
+        })
+        .await
+    }
+
     /// Forgets keys asked with before `before`, which the provider no longer
-    /// honors.
+    /// honors, with any hold on a family's places for them: nobody was given
+    /// those pages, so nothing can be paid on them.
     pub async fn forget_before(before: NaiveDateTime, conn: &DbConn) -> ApiResult<()> {
         conn.run(move |conn| {
-            diesel::delete(billing_first_pages::table.filter(billing_first_pages::created_at.lt(before)))
-                .execute(conn)
-                .map(drop)
-                .map_res("Error forgetting old first pages to pay")
+            conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                let old = billing_first_pages::table.filter(billing_first_pages::created_at.lt(before));
+                let attempts: Vec<String> = old.select(billing_first_pages::attempt).load(conn)?;
+                diesel::delete(families_reservations::table.filter(families_reservations::attempt.eq_any(&attempts)))
+                    .execute(conn)?;
+                diesel::delete(old).execute(conn)?;
+                Ok(())
+            })
+            .map_res("Error forgetting old first pages to pay")
         })
         .await
     }
@@ -770,25 +821,32 @@ fn write_answer(
                 // read (a refund on day three read on day ten ended on day
                 // three; a year whose cancellation was missed ended with the
                 // year); for another one, the later of it and the row's own.
-                let ended = match &ended_paid {
+                // Which gives the end: the provider's paid end (`proven`), or
+                // the row's own.
+                let (ended, proven) = match &ended_paid {
                     Some(paid) if paid.subscription.is_some() && paid.subscription == row.provider_subscription => {
-                        Some(paid.at.min(at))
+                        (Some(paid.at.min(at)), Some(paid))
                     }
-                    Some(paid) => Some(established.map_or(paid.at.min(at), |end| end.max(paid.at.min(at)))),
-                    None => established,
+                    Some(paid) => match established {
+                        Some(end) if end >= paid.at.min(at) => (Some(end), None),
+                        _ => (Some(paid.at.min(at)), Some(paid)),
+                    },
+                    None => (established, None),
                 };
                 // A renewal past its date that the provider said failed, then
-                // gave up on: its payment never came, which the clock's email
-                // at the end says (keykeeper_plan_clock, `ENDED_UNPAID`). Never
-                // on the renewal's date alone.
-                let renewal_failed = ended_paid.is_none()
+                // gave up on, whose grace gives the end: its payment never
+                // came, which the clock's email at the end says
+                // (keykeeper_plan_clock, `ENDED_UNPAID`), whatever an earlier
+                // year paid for says. Never on the renewal's date alone, and
+                // never for an end the provider proved (a refund).
+                let renewal_failed = proven.is_none()
                     && row.standing() == Standing::Until
                     && row.until.is_some_and(|until| until < at && row.renewal_failed(until));
                 if let Some(ended) = ended.filter(|_| renewal_failed) {
                     note_ended_unpaid(conn, &row.uuid, ended, at)?;
                 }
                 (
-                    ended_paid.as_ref().map_or_else(
+                    proven.map_or_else(
                         || answer.map_or_else(|| row.plan.clone(), |answer| answer.plan.as_str().to_owned()),
                         |paid| paid.plan.as_str().to_owned(),
                     ),
@@ -1420,6 +1478,95 @@ mod tests {
         assert!(BillingDeletion::marked(&family, &conn).await.unwrap());
         BillingDeletion::forget_before(noon() + TimeDelta::seconds(1), &conn).await.unwrap();
         assert!(!BillingDeletion::marked(&family, &conn).await.unwrap());
+    }
+
+    /// A hold on a family's places ends with the page or the key it's for,
+    /// in the same transaction, and with nothing else: a page closed, a page
+    /// written over another, a first page's key replaced, turned down, or
+    /// forgotten. Another attempt's hold stays.
+    #[rocket::async_test]
+    async fn a_hold_ends_with_its_page_and_only_then() {
+        use crate::db::models::Membership;
+        let conn = DbPool::for_test().await;
+        let held = async |whose: &PlanOwner| {
+            let PlanOwner::Organization(org) = whose.clone() else {
+                unreachable!()
+            };
+            conn.run(move |conn| crate::db::models::keykeeper_plans::families_pending(conn, &org)).await.unwrap()
+        };
+        let hold = async |whose: &PlanOwner, attempt: &str| {
+            let PlanOwner::Organization(org) = whose else {
+                unreachable!()
+            };
+            Membership::reserve_families(org, 6, attempt, &conn).await.unwrap();
+        };
+        let page = |customer: &str, attempt: &str| Checkout {
+            provider: "standin".to_owned(),
+            customer: customer.to_owned(),
+            plan: "families".to_owned(),
+            attempt: attempt.to_owned(),
+            session: Some(format!("cs_{attempt}")),
+            url: Some(format!("https://pay.example.test/{attempt}")),
+            created_at: noon(),
+            expires_at: noon() + TimeDelta::days(1),
+            payer_gone_at: None,
+            looked_at: None,
+        };
+
+        // Closed by its own key: ended. By another's: it stays.
+        let closed = organization(&conn).await;
+        hold(&closed, "a1").await;
+        Checkout::write(page("cus_closed", "a1"), &conn).await.unwrap();
+        Checkout::close_attempt("standin", "cus_closed", "other", &conn).await.unwrap();
+        assert!(held(&closed).await);
+        Checkout::close_attempt("standin", "cus_closed", "a1", &conn).await.unwrap();
+        assert!(!held(&closed).await);
+
+        // Written over by a page for something else: the old one's hold ends;
+        // written again with the same key (its answer came): it stays.
+        let replaced = organization(&conn).await;
+        hold(&replaced, "b1").await;
+        Checkout::write(page("cus_replaced", "b1"), &conn).await.unwrap();
+        Checkout::write(page("cus_replaced", "b1"), &conn).await.unwrap();
+        assert!(held(&replaced).await);
+        Checkout::write(
+            Checkout {
+                plan: "business".to_owned(),
+                ..page("cus_replaced", "b2")
+            },
+            &conn,
+        )
+        .await
+        .unwrap();
+        assert!(!held(&replaced).await);
+
+        // A first page's key: kept while it's asked for again, ended when it's
+        // replaced for another plan, turned down, or forgotten.
+        let fresh = TimeDelta::hours(23);
+        for (label, end) in [("replaced", 0), ("refused", 1), ("forgotten", 2)] {
+            let family = organization(&conn).await;
+            let first = FirstPage::attempt("standin", &family, "families", noon(), fresh, &conn).await.unwrap();
+            hold(&family, &first).await;
+            let again = FirstPage::attempt("standin", &family, "families", noon(), fresh, &conn).await.unwrap();
+            assert_eq!(again, first);
+            assert!(held(&family).await, "{label}");
+            match end {
+                0 => {
+                    FirstPage::attempt("standin", &family, "business", noon(), fresh, &conn).await.unwrap();
+                }
+                1 => {
+                    FirstPage::retire("standin", &family, "not it", &conn).await.unwrap();
+                    assert!(held(&family).await, "{label}");
+                    FirstPage::retire("standin", &family, &first, &conn).await.unwrap();
+                }
+                _ => {
+                    FirstPage::forget_before(noon(), &conn).await.unwrap();
+                    assert!(held(&family).await, "{label}");
+                    FirstPage::forget_before(noon() + TimeDelta::seconds(1), &conn).await.unwrap();
+                }
+            }
+            assert!(!held(&family).await, "{label}");
+        }
     }
 
     /// A provider's answer waits for a write in progress elsewhere (the

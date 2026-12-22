@@ -1728,6 +1728,82 @@ mod database_tests {
         assert_eq!(clock(until + days(1) + TimeDelta::hours(1)).await, vec![]);
     }
 
+    /// A year paid for and over long ago, then a new one whose renewal the
+    /// provider said failed and gave up on just after grace, before the clock
+    /// ran: the end's email goes once to each owner, as it does without the
+    /// earlier year. A refund of the year itself sends none.
+    #[rocket::async_test]
+    async fn an_earlier_paid_year_never_keeps_this_years_end_email() {
+        let conn = DbPool::for_test().await;
+        let grace = CONFIG.plan_grace_days();
+        let until = noon();
+        let grace_ends = until + days(grace);
+        let year = super::super::ProviderAnswer::new(
+            PlanName::Families,
+            Standing::Until,
+            Some(until),
+            true,
+            Billed::Prepaid,
+            Some("sub_1".to_owned()),
+        )
+        .unwrap();
+        let earlier = Some(super::super::PaidAndEnded {
+            plan: PlanName::Families,
+            at: until - days(400),
+            subscription: Some("sub_0".to_owned()),
+        });
+        let refunded = Some(super::super::PaidAndEnded {
+            plan: PlanName::Families,
+            at: until - days(10),
+            subscription: Some("sub_1".to_owned()),
+        });
+        for (name, ended, emails) in [("without", None, 2), ("earlier", earlier, 2), ("refunded", refunded, 0)] {
+            let family = organization(name, &conn).await;
+            let (ana, ben) = (person(&format!("{name}-ana"), &conn).await, person(&format!("{name}-ben"), &conn).await);
+            owner_of_org(&ana, &family, &conn).await;
+            owner_of_org(&ben, &family, &conn).await;
+            let whose = of_org(&family);
+            let customer = format!("cus_{}", family.uuid);
+            let answer = async |answer: &super::super::ProviderAnswer, at: NaiveDateTime| {
+                super::super::write_provider_answer(&whose, "standin", &customer, Some(answer), at, &conn)
+                    .await
+                    .unwrap();
+            };
+            answer(&year, until - days(30)).await;
+            answer(&year.clone().failed(true), until + days(1)).await;
+            let over = super::super::ProviderAnswer::new(
+                PlanName::Families,
+                Standing::None,
+                None,
+                false,
+                Billed::Prepaid,
+                Some("sub_1".to_owned()),
+            )
+            .unwrap()
+            .ended(ended);
+            answer(&over, grace_ends + TimeDelta::hours(1)).await;
+            let row = row_of(&whose, &conn).await.unwrap();
+            let end = if emails > 0 {
+                grace_ends
+            } else {
+                until - days(10)
+            };
+            assert_eq!((row.plan.as_str(), row.until, row.renews), ("families", Some(end), false), "{name}");
+            let mut sent = 0;
+            for at in [grace_ends + TimeDelta::hours(2), grace_ends + TimeDelta::hours(3)] {
+                let (_, due) = conn.run(move |conn| clock_at(conn, at, grace, 30, 30, true)).await.unwrap();
+                for reminder in due.iter().filter(|due| due.whose == whose) {
+                    assert_eq!((reminder.reminder, reminder.about), (Reminder::GraceEnded, grace_ends), "{name}");
+                    for to in &reminder.to {
+                        ReminderSend::sent(reminder, &to.user, at, &conn).await.unwrap();
+                        sent += 1;
+                    }
+                }
+            }
+            assert_eq!(sent, emails, "{name}");
+        }
+    }
+
     #[rocket::async_test]
     async fn the_clock_tells_people_to_sync_once_for_each_state_it_moves_a_plan_into() {
         let conn = DbPool::for_test().await;

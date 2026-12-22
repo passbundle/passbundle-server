@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::{
-    Event, InvoiceLine, PageState, PayPage, Provider, Secret, StandingRead, Unreachable, loopback_url, plain_id,
-    signature,
+    Event, InvoiceLine, NotMade, PageState, PayPage, Provider, Secret, StandingRead, Unreachable, loopback_url,
+    plain_id, signature,
 };
 use crate::{
     db::models::{Billed, PaidAndEnded, PlanName, PlanOwner, ProviderAnswer, Standing},
@@ -98,6 +98,36 @@ impl Standin {
                 warn!("The stand-in payment provider answered {status}.");
                 Err(Unreachable)
             }
+        }
+    }
+
+    /// Keykeeper: `call`, for a call that makes something: a refusal (a 4xx
+    /// other than a timeout, a conflict, or too many requests) made nothing.
+    async fn make(&self, path: &[&str], body: Value) -> Result<Value, NotMade> {
+        let response = CLIENT
+            .request(Method::POST, self.url(path)?)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.api_key.expose()))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                warn!("The stand-in payment provider couldn't be reached: {}", e.without_url());
+                NotMade::Unreachable
+            })?;
+        let status = response.status();
+        if status == StatusCode::OK {
+            return response.json::<Value>().await.map_err(|_| {
+                warn!("The stand-in payment provider's answer wasn't JSON.");
+                NotMade::Unreachable
+            });
+        }
+        warn!("The stand-in payment provider answered {status}.");
+        if status.is_client_error()
+            && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS)
+        {
+            Err(NotMade::Refused)
+        } else {
+            Err(NotMade::Unreachable)
         }
     }
 
@@ -213,7 +243,7 @@ impl Provider for Standin {
         customer: Option<&str>,
         back: &str,
         attempt: &str,
-    ) -> Result<PayPage, Unreachable> {
+    ) -> Result<PayPage, NotMade> {
         let body = json!({
             "whose": Self::whose(whose),
             "plan": plan.as_str(),
@@ -221,7 +251,7 @@ impl Provider for Standin {
             "back": back,
             "attempt": attempt,
         });
-        let answer = self.call(Method::POST, &["pay"], Some(body)).await?.ok_or(Unreachable)?;
+        let answer = self.make(&["pay"], body).await?;
         Ok(PayPage {
             url: answer["url"].as_str().ok_or(Unreachable)?.to_owned(),
             customer: Self::id(&answer, "customer")?,
@@ -240,7 +270,9 @@ impl Provider for Standin {
         let answer = self.call(Method::POST, &["page"], Some(body)).await?.ok_or(Unreachable)?;
         match answer["state"].as_str() {
             Some("open") => Ok(PageState::Open),
-            Some("complete") => Ok(PageState::Complete),
+            Some("complete") => {
+                Ok(PageState::Complete(answer["subscription"].as_str().filter(|id| plain_id(id)).map(str::to_owned)))
+            }
             Some("expired") => Ok(PageState::Expired),
             _ => Err(Unreachable),
         }

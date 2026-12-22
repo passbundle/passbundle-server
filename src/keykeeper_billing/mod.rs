@@ -78,6 +78,21 @@ impl Secret {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unreachable;
 
+/// Keykeeper: why call 1 gave no page. Only a provider that said no and made
+/// nothing is `Refused`: an answer that was lost or couldn't be read may
+/// have made a page, which asking again with the same attempt gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotMade {
+    Unreachable,
+    Refused,
+}
+
+impl From<Unreachable> for NotMade {
+    fn from(_: Unreachable) -> Self {
+        Self::Unreachable
+    }
+}
+
 /// Call 1's answer: the page, and the provider's customer it's for.
 pub struct PayPage {
     pub url: String,
@@ -112,12 +127,12 @@ impl StandingRead {
 }
 
 /// Keykeeper: where a page to pay stands at the provider.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageState {
     /// It can still take a payment.
     Open,
-    /// It took one.
-    Complete,
+    /// It took one, for the subscription named where the provider says.
+    Complete(Option<String>),
     /// It can't take one any more.
     Expired,
 }
@@ -163,7 +178,7 @@ pub trait Provider {
         customer: Option<&str>,
         back: &str,
         attempt: &str,
-    ) -> Result<PayPage, Unreachable>;
+    ) -> Result<PayPage, NotMade>;
 
     /// Keykeeper: closes page `session`, so nothing can be paid on it any
     /// more. One that's paid or closed already is fine.
@@ -243,7 +258,7 @@ impl Provider for Adapter {
         customer: Option<&str>,
         back: &str,
         attempt: &str,
-    ) -> Result<PayPage, Unreachable> {
+    ) -> Result<PayPage, NotMade> {
         match self {
             Self::Standin(p) => p.pay_page(whose, plan, customer, back, attempt).await,
             Self::Stripe(p) => p.pay_page(whose, plan, customer, back, attempt).await,
@@ -551,7 +566,7 @@ async fn look_held_answer(billing: &Billing, whose: &PlanOwner, customer: &str, 
     // or can't take one, or once it's expired at our asking, so nothing more
     // can be paid there.
     if read.collectible {
-        settle_open_page(billing, whose, customer, conn).await;
+        settle_open_page(billing, whose, customer, &read, conn).await;
     }
     if changed {
         info!("The payment provider's answer changed the plan of {whose}.");
@@ -562,10 +577,12 @@ async fn look_held_answer(billing: &Billing, whose: &PlanOwner, customer: &str, 
 }
 
 /// Keykeeper: the page open for `customer`, if any, once something can
-/// charge them: noted as done with only when the provider says it was paid
-/// or expired, after expiring it if it was still open. A page the provider
-/// can't be asked about stays, and is asked about again.
-async fn settle_open_page(billing: &Billing, whose: &PlanOwner, customer: &str, conn: &DbConn) {
+/// charge them (`read`): noted as done with only when the provider says it
+/// expired, or that it was paid and the payment shows in `read`, after
+/// expiring it if it was still open. A payment on it that doesn't show yet
+/// keeps it, and its hold on a family's places, until it does. A page the
+/// provider can't be asked about stays, and is asked about again.
+async fn settle_open_page(billing: &Billing, whose: &PlanOwner, customer: &str, read: &StandingRead, conn: &DbConn) {
     let Ok(Some(open)) = BillingCheckout::of(billing.name, customer, conn).await else {
         return;
     };
@@ -573,22 +590,22 @@ async fn settle_open_page(billing: &Billing, whose: &PlanOwner, customer: &str, 
         return;
     }
     let done = match &open.session {
-        Some(session) => match billing.provider().page_state(session).await {
-            Ok(PageState::Complete) => true,
-            Ok(PageState::Expired) => {
-                release_families_hold(whose, &open, conn).await;
-                true
-            }
-            Ok(PageState::Open) => {
-                let closed = billing.provider().expire_page(session).await.is_ok()
-                    || billing.provider().page_state(session).await.is_ok_and(|state| state != PageState::Open);
-                if closed {
-                    release_families_hold(whose, &open, conn).await;
+        Some(session) => {
+            // Expired, or paid meanwhile: the provider's word after asking it
+            // to close the page says which.
+            let state = match billing.provider().page_state(session).await {
+                Ok(PageState::Open) => {
+                    let _ = billing.provider().expire_page(session).await;
+                    billing.provider().page_state(session).await
                 }
-                closed
+                state => state,
+            };
+            match state {
+                Ok(PageState::Expired) => true,
+                Ok(PageState::Complete(paid_by)) => payment_on(&open, paid_by.as_deref(), read) != Payment::NotYet,
+                Ok(PageState::Open) | Err(Unreachable) => false,
             }
-            Err(Unreachable) => false,
-        },
+        }
         // Asked for, and its answer never came: it can't be told apart from
         // one that's open, so it stays until it can't be paid any more.
         None => Utc::now().naive_utc() > open.expires_at + PAGE_LATE_BY,
@@ -596,6 +613,92 @@ async fn settle_open_page(billing: &Billing, whose: &PlanOwner, customer: &str, 
     if done && let Err(e) = BillingCheckout::close_attempt(billing.name, customer, &open.attempt, conn).await {
         warn!("The open page to pay for the plan of {whose} couldn't be noted as done with: {e:#?}");
     }
+}
+
+/// Keykeeper: what the provider says now of a payment taken on `page`, for
+/// subscription `paid_by` where it said which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Payment {
+    /// In effect (or past due): the answer is that plan.
+    Shows,
+    /// Paid for and over since (refunded, or canceled early).
+    Over,
+    /// Not in the answer yet: nothing may be decided on it.
+    NotYet,
+}
+
+/// Keykeeper: whether the payment taken on `page` shows in `read`, a
+/// standing asked for after the page was seen paid. Where the provider named
+/// what the page bought, only that counts; where it didn't, a plan in effect,
+/// or one that ended after the page was made.
+fn payment_on(page: &BillingCheckout, paid_by: Option<&str>, read: &StandingRead) -> Payment {
+    let Some(answer) = &read.answer else {
+        return Payment::NotYet;
+    };
+    let bought = |subscription: Option<&str>| paid_by.is_none_or(|paid_by| subscription == Some(paid_by));
+    if answer.standing != Standing::None && bought(answer.subscription.as_deref()) {
+        return Payment::Shows;
+    }
+    match &answer.ended {
+        Some(ended)
+            if paid_by
+                .map_or(ended.at >= page.created_at, |paid_by| ended.subscription.as_deref() == Some(paid_by)) =>
+        {
+            Payment::Over
+        }
+        _ => Payment::NotYet,
+    }
+}
+
+/// Keykeeper: what a person reads when a payment was just taken on the page
+/// they'd be given, and the provider doesn't show it yet.
+pub const PAYMENT_UNDER_WAY: &str =
+    "A payment for this plan was just made and is still being confirmed. Try again in a few minutes.";
+
+/// Keykeeper: what a person reads when the provider turned down making a page.
+pub const PAGE_REFUSED: &str = "The payment provider couldn't open a page to pay right now. Try again later.";
+
+/// Keykeeper: a page found paid while asking for another (`pay_page`): the
+/// provider is asked again, now, and that decides. A payment that shows is
+/// theirs to manage; one over since (refunded) leaves the way open for a new
+/// page; one that doesn't show yet keeps the page, and its hold on a family's
+/// places, and is reported as under way, or sent to manage what can still
+/// charge them.
+async fn after_payment(
+    billing: &Billing,
+    whose: &PlanOwner,
+    customer: &str,
+    page: &BillingCheckout,
+    paid_by: Option<&str>,
+    back: &str,
+    conn: &DbConn,
+) -> ApiResult<Option<String>> {
+    let Some(read) = look_held_answer(billing, whose, customer, conn).await else {
+        err!(PROVIDER_UNREACHABLE)
+    };
+    match payment_on(page, paid_by, &read) {
+        Payment::Over => {
+            BillingCheckout::close_attempt(billing.name, customer, &page.attempt, conn).await?;
+            if read.collectible {
+                return manage_or_unreachable(billing, whose, back, conn).await.map(Some);
+            }
+            Ok(None)
+        }
+        Payment::Shows => {
+            BillingCheckout::close_attempt(billing.name, customer, &page.attempt, conn).await?;
+            manage_or_unreachable(billing, whose, back, conn).await.map(Some)
+        }
+        Payment::NotYet if read.collectible => manage_or_unreachable(billing, whose, back, conn).await.map(Some),
+        Payment::NotYet => err!(PAYMENT_UNDER_WAY),
+    }
+}
+
+/// The page to manage `whose` plan, or the provider can't be reached.
+async fn manage_or_unreachable(billing: &Billing, whose: &PlanOwner, back: &str, conn: &DbConn) -> ApiResult<String> {
+    let Some(url) = manage_page(billing, whose, back, conn).await? else {
+        err!(PROVIDER_UNREACHABLE)
+    };
+    Ok(url)
 }
 
 /// The look webhook `event_id` asked for, about `customer`, once it's its
@@ -823,6 +926,8 @@ pub async fn pay_page(
     }
     let known = BillingCustomer::of(billing.name, whose, conn).await?;
     let now = Utc::now().naive_utc();
+    // The page open for them, and where it stands at the provider.
+    let mut open: Option<(BillingCheckout, Option<PageState>)> = None;
     if let Some(customer) = &known {
         // Keykeeper: whatever can still charge them (past due, after our own
         // grace, included) is theirs to manage; a second subscription is
@@ -835,10 +940,41 @@ pub async fn pay_page(
             info!(
                 "The provider can still charge for the plan of {whose}, so asking to pay again gets the page to manage it."
             );
-            if let Some(url) = manage_page(billing, whose, back, conn).await? {
-                return Ok(url);
+            return manage_or_unreachable(billing, whose, back, conn).await;
+        }
+        // Keykeeper: the page open for them, as the provider says it stands
+        // now. One paid since the read above is decided by asking again
+        // (`after_payment`), never by that read; one expired is done with.
+        if let Some(page) =
+            BillingCheckout::of(billing.name, customer, conn).await?.filter(|page| page.payer_gone_at.is_none())
+        {
+            let state = match &page.session {
+                Some(session) => {
+                    let Ok(state) = billing.provider().page_state(session).await else {
+                        err!(PROVIDER_UNREACHABLE)
+                    };
+                    Some(state)
+                }
+                None => None,
+            };
+            match state {
+                Some(PageState::Complete(paid_by)) => {
+                    if let Some(url) =
+                        after_payment(billing, whose, customer, &page, paid_by.as_deref(), back, conn).await?
+                    {
+                        return Ok(url);
+                    }
+                }
+                Some(PageState::Expired) => {
+                    BillingCheckout::close_attempt(billing.name, customer, &page.attempt, conn).await?;
+                }
+                // Asked for, its answer never came, and too long ago for
+                // anything to be paid on it.
+                None if page.url.is_none() && now > page.expires_at + PAGE_LATE_BY => {
+                    BillingCheckout::close_attempt(billing.name, customer, &page.attempt, conn).await?;
+                }
+                state => open = Some((page, state)),
             }
-            err!(PROVIDER_UNREACHABLE)
         }
     }
     // Someone who pays already gets the page to manage it, whatever they
@@ -854,32 +990,20 @@ pub async fn pay_page(
     };
     let attempt = if let Some(customer) = &known {
         let mut attempt = None;
-        if let Some(open) = BillingCheckout::of(billing.name, customer, conn).await?
-            && open.payer_gone_at.is_none()
-            && now < open.expires_at
-        {
-            match (&open.url, &open.session) {
-                // The same plan's page: handed out again only while the
-                // provider says it can still take its payment. One paid
-                // (and refunded since) or expired is done with.
-                (Some(url), Some(session)) if open.plan == plan.as_str() => {
-                    match billing.provider().page_state(session).await {
-                        Ok(PageState::Open) => return Ok(url.clone()),
-                        Ok(PageState::Complete | PageState::Expired) => {
-                            BillingCheckout::close_attempt(billing.name, customer, &open.attempt, conn).await?;
-                            release_families_hold(whose, &open, conn).await;
-                        }
-                        Err(Unreachable) => err!(PROVIDER_UNREACHABLE),
-                    }
-                }
-                (Some(url), None) if open.plan == plan.as_str() => return Ok(url.clone()),
+        if let Some((open, state)) = open {
+            match (&open.url, &state) {
+                // The same plan's page, which the provider says can still take
+                // its payment: the page.
+                (Some(url), Some(PageState::Open)) if open.plan == plan.as_str() => return Ok(url.clone()),
+                (Some(url), None) if open.plan == plan.as_str() && now < open.expires_at => return Ok(url.clone()),
                 // Asked for before, and the answer never came: the same key.
-                (None, _) if open.plan == plan.as_str() => attempt = Some(open.attempt.clone()),
-                // Another plan's page, open: closed first, never just
-                // forgotten. One whose answer never came is asked for again
-                // with its own key, which gets the same page, to close it.
-                (_, session) => {
-                    let session = match session {
+                (None, None) if open.plan == plan.as_str() => attempt = Some(open.attempt.clone()),
+                // Another plan's page: closed first, never just forgotten. One
+                // whose answer never came is asked for again with its own key,
+                // which gets the same page, to close it. Writing the new page
+                // below ends it, with any hold for it.
+                _ => {
+                    let session = match &open.session {
                         Some(session) => Some(session.clone()),
                         None => match PlanName::parse(&open.plan) {
                             Some(old) => billing
@@ -894,12 +1018,20 @@ pub async fn pay_page(
                     let Some(session) = session else {
                         err!(PROVIDER_UNREACHABLE)
                     };
-                    if billing.provider().expire_page(&session).await.is_err()
-                        && billing.provider().page_state(&session).await != Ok(PageState::Expired)
-                    {
-                        err!(PROVIDER_UNREACHABLE)
+                    // Expired, or paid meanwhile: the provider's word after
+                    // asking it to close the page says which.
+                    let _ = billing.provider().expire_page(&session).await;
+                    match billing.provider().page_state(&session).await {
+                        Ok(PageState::Expired) => {}
+                        Ok(PageState::Complete(paid_by)) => {
+                            if let Some(url) =
+                                after_payment(billing, whose, customer, &open, paid_by.as_deref(), back, conn).await?
+                            {
+                                return Ok(url);
+                            }
+                        }
+                        Ok(PageState::Open) | Err(Unreachable) => err!(PROVIDER_UNREACHABLE),
                     }
-                    release_families_hold(whose, &open, conn).await;
                 }
             }
         }
@@ -944,7 +1076,18 @@ pub async fn pay_page(
             error!("The payment provider's page to pay for the plan of {whose} couldn't be used.");
             err!(PROVIDER_UNREACHABLE)
         }
-        Err(Unreachable) => err!(PROVIDER_UNREACHABLE),
+        Err(NotMade::Unreachable) => err!(PROVIDER_UNREACHABLE),
+        // Keykeeper: the provider said no and made nothing: the attempt is
+        // done with, and so is its hold on a family's places, at once. A
+        // lost answer keeps both, to be asked for again with the same key.
+        Err(NotMade::Refused) => {
+            warn!("The payment provider turned down a page to pay for the plan of {whose}.");
+            if let Some(customer) = &known {
+                BillingCheckout::close_attempt(billing.name, customer, &attempt, conn).await?;
+            }
+            FirstPage::retire(billing.name, whose, &attempt, conn).await?;
+            err!(PAGE_REFUSED)
+        }
     };
     if known.as_ref().is_some_and(|known| *known != page.customer) {
         error!("The payment provider answered another customer for the plan of {whose}, so its page wasn't used.");
@@ -989,20 +1132,6 @@ async fn hold_families(org: Option<&OrganizationId>, attempt: &str, conn: &DbCon
     Ok(())
 }
 
-/// Keykeeper: the page `open` is done with and nothing was paid on it: if it
-/// was for Families, the organization's hold for it ends at once.
-async fn release_families_hold(whose: &PlanOwner, open: &BillingCheckout, conn: &DbConn) {
-    if open.plan != PlanName::Families.as_str() {
-        return;
-    }
-    let PlanOwner::Organization(org) = whose else {
-        return;
-    };
-    if let Err(e) = Membership::release_families(org, Some(&open.attempt), conn).await {
-        warn!("The hold on {whose}'s places for its payment couldn't be ended: {e:#?}");
-    }
-}
-
 /// Keykeeper: closes the page to pay that's open for `whose` plan, for
 /// someone who may no longer pay for it by the time it was made (DESIGN.md,
 /// "One page to pay at a time"). When the provider can't be reached, the
@@ -1018,20 +1147,20 @@ pub async fn retire_page(billing: &Billing, whose: &PlanOwner, conn: &DbConn) {
     if open.payer_gone_at.is_some() {
         return;
     }
-    if let Some(session) = &open.session
-        && billing.provider().expire_page(session).await.is_err()
-    {
-        warn!("A page to pay for the plan of {whose} couldn't be closed, and expires on its own.");
-        return;
-    }
-    if open.session.is_none() {
+    let Some(session) = &open.session else {
         // Its answer never came: it stays until it can't be paid any more.
+        return;
+    };
+    // Keykeeper: done with only once the provider says it's expired; one paid
+    // meanwhile stays for the billing job, which waits for its payment to show.
+    let _ = billing.provider().expire_page(session).await;
+    if billing.provider().page_state(session).await != Ok(PageState::Expired) {
+        warn!("A page to pay for the plan of {whose} couldn't be closed, and expires on its own.");
         return;
     }
     if let Err(e) = BillingCheckout::close_attempt(billing.name, &customer, &open.attempt, conn).await {
         warn!("A closed page to pay for the plan of {whose} couldn't be noted: {e:#?}");
     }
-    release_families_hold(whose, &open, conn).await;
 }
 
 /// A page to manage `whose` plan (call 2): its card, past invoices, and
@@ -1184,18 +1313,26 @@ async fn reconcile_pages(billing: &Billing, now: NaiveDateTime, conn: &DbConn) {
         if read.collectible {
             continue;
         }
+        // Keykeeper: a page paid is done with only once its payment shows in
+        // an answer asked for after it was seen paid: in effect, or over since
+        // (refunded). Until then it stays, with its hold on a family's places,
+        // and is asked about again, however long the provider takes.
         let done = match &page.session {
-            Some(session) => {
-                matches!(billing.provider().page_state(session).await, Ok(PageState::Expired | PageState::Complete))
-            }
+            Some(session) => match billing.provider().page_state(session).await {
+                Ok(PageState::Expired) => true,
+                Ok(PageState::Complete(paid_by)) => {
+                    match look_held_answer(billing, &whose, &page.customer, conn).await {
+                        Some(again) => payment_on(&page, paid_by.as_deref(), &again) != Payment::NotYet,
+                        None => false,
+                    }
+                }
+                Ok(PageState::Open) | Err(Unreachable) => false,
+            },
             None => now > page.expires_at + PAGE_LATE_BY,
         };
-        if done {
-            if let Err(e) = BillingCheckout::close_attempt(billing.name, &page.customer, &page.attempt, conn).await {
-                warn!("A page to pay that's done with couldn't be cleared: {e:#?}");
-                continue;
-            }
-            release_families_hold(&whose, &page, conn).await;
+        if done && let Err(e) = BillingCheckout::close_attempt(billing.name, &page.customer, &page.attempt, conn).await
+        {
+            warn!("A page to pay that's done with couldn't be cleared: {e:#?}");
         }
     }
     // Keykeeper: a hold on a family's places for a payment whose page was

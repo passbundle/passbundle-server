@@ -753,8 +753,8 @@ mod tests {
             _customer: Option<&str>,
             _back: &str,
             _attempt: &str,
-        ) -> Result<PayPage, Unreachable> {
-            Err(Unreachable)
+        ) -> Result<PayPage, crate::keykeeper_billing::NotMade> {
+            Err(crate::keykeeper_billing::NotMade::Unreachable)
         }
 
         async fn expire_page(&self, _session: &str) -> Result<(), Unreachable> {

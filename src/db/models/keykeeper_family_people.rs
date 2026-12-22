@@ -418,7 +418,9 @@ impl Membership {
     /// Keykeeper: the payment for Families asked for with `attempt` (or any,
     /// with None) is resolved without one: the provider said its page expired
     /// or was closed unpaid, or it was never made. `org` is held to its own
-    /// plan's limit again at once.
+    /// plan's limit again at once. (The server ends a hold with the page or
+    /// the key it's for, `keykeeper_billing`; this is for tests.)
+    #[cfg(test)]
     pub async fn release_families(org: &OrganizationId, attempt: Option<&str>, conn: &DbConn) -> ApiResult<()> {
         let (org, attempt) = (org.clone(), attempt.map(str::to_owned));
         conn.run(move |conn| {

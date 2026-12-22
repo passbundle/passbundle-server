@@ -62,7 +62,7 @@ use serde_json::Value;
 use url::Url;
 
 use super::{
-    Event, InvoiceLine, PageState, PayPage, Provider, Secret, StandingRead, Unreachable,
+    Event, InvoiceLine, NotMade, PageState, PayPage, Provider, Secret, StandingRead, Unreachable,
     invoices::{CURRENCY, month_period},
     loopback_url, plain_id, signature,
 };
@@ -471,6 +471,41 @@ impl Stripe {
         Err(Unreachable)
     }
 
+    /// Keykeeper: `send`, for a call that makes something: Stripe's refusal
+    /// (a 4xx other than a timeout, a conflict, too many requests, or an
+    /// idempotency key used another way, which means a first asking made
+    /// something) made nothing.
+    async fn make<T: DeserializeOwned>(&self, call: &Call) -> Result<T, NotMade> {
+        let what = call.what;
+        let response = self.request(call)?.send().await.map_err(|e| {
+            warn!("Stripe couldn't be reached while {what}: {}", e.without_url());
+            NotMade::Unreachable
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            return response.json::<T>().await.map_err(|_| {
+                warn!("Stripe's answer while {what} couldn't be read.");
+                NotMade::Unreachable
+            });
+        }
+        if matches!(status.as_u16(), 401 | 403) {
+            error!(
+                "Stripe refused the server's key ({status}) while {what}. Check BILLING_API_KEY and the permissions deploy/README.md (\"Plans\") lists for it."
+            );
+        } else {
+            warn!("Stripe answered {status} while {what}.");
+        }
+        let kind = response.json::<ErrorBody>().await.ok().and_then(|body| body.error.kind);
+        if status.is_client_error()
+            && !matches!(status.as_u16(), 408 | 409 | 429)
+            && kind.as_deref() != Some("idempotency_error")
+        {
+            Err(NotMade::Refused)
+        } else {
+            Err(NotMade::Unreachable)
+        }
+    }
+
     /// Every subscription the customer has, in every status.
     async fn all_subscriptions(&self, customer: &str) -> Result<Vec<Subscription>, Unreachable> {
         let mut all = Vec::new();
@@ -775,6 +810,21 @@ struct Session {
     /// `open`, `complete`, or `expired`.
     #[serde(default)]
     status: Option<String>,
+    /// Keykeeper: the subscription a Checkout Session made, once complete.
+    #[serde(default)]
+    subscription: Value,
+}
+
+/// Keykeeper: the part of Stripe's error the adapter reads: its type.
+#[derive(Deserialize)]
+struct ErrorBody {
+    error: ErrorPart,
+}
+
+#[derive(Deserialize)]
+struct ErrorPart {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
 }
 
 /// One page of a list.
@@ -1013,6 +1063,31 @@ fn read_standing(subscriptions: &[Subscription], prices: &Prices) -> Result<Read
     })
 }
 
+/// Keykeeper: the standing from the subscriptions (`read`) and, with none in
+/// effect, from a pool's card on file (`pool`). A card on file, or an invoice
+/// on it that failed, is the plan billed by the day. A pool with nothing on
+/// file now (its card removed) says nothing about a plan paid for and over
+/// since, so the subscriptions' answer stands when it proves one: its paid
+/// end is the plan's end. Whether anything can still charge them goes with
+/// whichever answer is given, and on its own when there's none (a first
+/// payment still under way).
+fn with_pool(read: Read, pool: Option<ProviderAnswer>) -> StandingRead {
+    match pool {
+        Some(pool) if pool.standing != Standing::None => StandingRead {
+            answer: Some(pool),
+            collectible: true,
+        },
+        Some(pool) if read.answer.as_ref().is_none_or(|answer| answer.ended.is_none()) => StandingRead {
+            answer: Some(pool),
+            collectible: read.collectible,
+        },
+        _ => StandingRead {
+            answer: read.answer,
+            collectible: read.collectible,
+        },
+    }
+}
+
 /// The parts of an event the adapter reads: its id, its mode, and the object
 /// it's about, for the customer. Anything else in it is ignored.
 #[derive(Deserialize)]
@@ -1071,24 +1146,24 @@ impl Provider for Stripe {
         customer: Option<&str>,
         back: &str,
         attempt: &str,
-    ) -> Result<PayPage, Unreachable> {
+    ) -> Result<PayPage, NotMade> {
         let customer = if let Some(customer) = customer {
             customer.to_owned()
         } else {
             let mut call = Self::new_customer(whose);
             call.idempotency = Some(format!("passbundle-customer-{attempt}"));
-            let made: Made = self.send(&call).await?;
+            let made: Made = self.make(&call).await?;
             made.id
         };
         if !plain_id(&customer) {
             warn!("Stripe's answer while making a customer had no usable id.");
-            return Err(Unreachable);
+            return Err(NotMade::Unreachable);
         }
         let mut call = self.checkout(whose, plan, &customer, back).ok_or(Unreachable)?;
         // Keykeeper: one page for one attempt, however often it's asked for
         // (DESIGN.md, "One page to pay at a time").
         call.idempotency = Some(format!("passbundle-checkout-{attempt}"));
-        let session: Session = self.send(&call).await?;
+        let session: Session = self.make(&call).await?;
         Ok(PayPage {
             url: session.url.ok_or(Unreachable)?,
             customer,
@@ -1117,7 +1192,7 @@ impl Provider for Stripe {
         let read: Session = self.send(&call).await?;
         match read.status.as_deref() {
             Some("open") => Ok(PageState::Open),
-            Some("complete") => Ok(PageState::Complete),
+            Some("complete") => Ok(PageState::Complete(id_of(&read.subscription))),
             Some("expired") => Ok(PageState::Expired),
             _ => Err(Unreachable),
         }
@@ -1198,23 +1273,11 @@ impl Provider for Stripe {
             PlanOwner::Organization(_) => Some(PlanName::Business),
             PlanOwner::User(_) => None,
         };
-        // Keykeeper: whether anything can still charge them goes with whichever
-        // answer is given, and on its own when there's none (a first payment
-        // still under way).
-        if read.in_effect == 0
-            && let Some(plan) = by_the_day
-            && let Some(answer) = self.pool_standing(customer, plan).await?
-        {
-            let card = answer.standing != Standing::None;
-            return Ok(StandingRead {
-                answer: Some(answer),
-                collectible: read.collectible || card,
-            });
-        }
-        Ok(StandingRead {
-            answer: read.answer,
-            collectible: read.collectible,
-        })
+        let pool = match by_the_day {
+            Some(plan) if read.in_effect == 0 => self.pool_standing(customer, plan).await?,
+            _ => None,
+        };
+        Ok(with_pool(read, pool))
     }
 
     async fn cancel(&self, customer: &str) -> Result<usize, Unreachable> {
@@ -1904,6 +1967,67 @@ mod tests {
         }
         // The attempt alone: no paid end.
         assert_eq!(read(vec![attempt]).unwrap().answer.unwrap().ended, None);
+    }
+
+    /// A former Business customer whose card on file was removed, then paid
+    /// for Families and was refunded: the pool's nothing on file never hides
+    /// the paid year's end, with or without a newer attempt that never took a
+    /// payment, however often it's read; a live card is still Business.
+    #[test]
+    fn a_removed_card_never_hides_a_paid_end() {
+        let start = NOW - 10 * DAY;
+        let end = start + 365 * DAY;
+        let mut paid_year = subscription("sub_paid", "canceled", FAMILIES, start, end);
+        paid_year["metadata"] = json!({ "plan": "families" });
+        paid_year["ended_at"] = json!(start + 3 * DAY);
+        paid_year["latest_invoice"] = json!({ "status": "paid", "amount_paid": 9900 });
+        let mut attempt =
+            subscription("sub_try", "incomplete_expired", FAMILIES, start + 5 * DAY, start + 5 * DAY + 365 * DAY);
+        attempt["metadata"] = json!({ "plan": "families" });
+        attempt["ended_at"] = json!(start + 6 * DAY);
+        attempt["latest_invoice"] = json!({ "status": "void", "amount_paid": 0 });
+        let removed = || read_pool(PlanName::Business, false, &[]).ok();
+        let paid_end = PaidAndEnded {
+            plan: PlanName::Families,
+            at: at(start + 3 * DAY),
+            subscription: Some("sub_paid".to_owned()),
+        };
+        for subscriptions in [
+            vec![paid_year.clone()],
+            vec![paid_year.clone(), attempt.clone()],
+            vec![attempt.clone(), paid_year.clone()],
+        ] {
+            for _ in 0..2 {
+                let standing = with_pool(read(subscriptions.clone()).unwrap(), removed());
+                let answer = standing.answer.unwrap();
+                assert_eq!(answer.plan, PlanName::Families);
+                assert_eq!(answer.standing, Standing::None);
+                assert!(!answer.failed);
+                assert_eq!(answer.ended, Some(paid_end.clone()));
+                assert!(!standing.collectible);
+            }
+        }
+        // Nothing paid and over: the pool's answer, Business with nothing on file.
+        let none = with_pool(read(vec![attempt.clone()]).unwrap(), removed());
+        assert_eq!(
+            none.answer.map(|answer| (answer.plan, answer.standing)),
+            Some((PlanName::Business, Standing::None))
+        );
+        // A live card on file is Business billed by the day, and can charge.
+        let live = with_pool(read(vec![paid_year, attempt]).unwrap(), read_pool(PlanName::Business, true, &[]).ok());
+        assert!(live.collectible);
+        assert_eq!(
+            live.answer.map(|answer| (answer.plan, answer.standing, answer.billed)),
+            Some((PlanName::Business, Standing::Open, Billed::ByTheDay))
+        );
+        // No pool at all: the subscriptions' answer.
+        assert_eq!(
+            with_pool(read(vec![]).unwrap(), None),
+            StandingRead {
+                answer: None,
+                collectible: false
+            }
+        );
     }
 
     /// Every status a subscription can have, by DESIGN.md's table.
