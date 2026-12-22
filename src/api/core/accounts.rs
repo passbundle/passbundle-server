@@ -881,15 +881,14 @@ pub(super) async fn post_password(
     .await?;
 
     // Keykeeper: a refused change signs nobody out, and isn't logged as a
-    // change (keykeeper_stale_saves).
-    user.save_from(&read, &conn).await?;
+    // change (keykeeper_stale_saves). A saved one puts every legacy contact
+    // who asked for access, or was approved, back to confirmed in the same
+    // transaction (DESIGN.md, "Legacy contacts").
+    user.save_new_master_key(&read, &conn).await?;
     log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
     // Keykeeper: a new master password cancels every request to get back in
     // (keykeeper_recovery::password_changed).
     super::keykeeper_recovery::password_changed(&user, &conn).await?;
-    // Keykeeper: and every legacy contact's request or approval (DESIGN.md,
-    // "Legacy contacts").
-    super::emergency_access::back_to_confirmed(&user.uuid, &conn).await?;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
@@ -1026,10 +1025,10 @@ pub(super) async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: 
     )
     .await?;
     // Keykeeper: a refused change signs nobody out (keykeeper_stale_saves).
-    user.save_from(&read, &conn).await?;
-    // Keykeeper: a new master key cancels every legacy contact's request or
-    // approval (DESIGN.md, "Legacy contacts").
-    super::emergency_access::back_to_confirmed(&user.uuid, &conn).await?;
+    // A saved one puts every legacy contact who asked for access, or was
+    // approved, back to confirmed in the same transaction (DESIGN.md, "Legacy
+    // contacts").
+    user.save_new_master_key(&read, &conn).await?;
 
     nt.send_logout(&user, Some(&headers.device), &conn).await;
 
@@ -1250,11 +1249,8 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
 
     let user_id = &headers.user.uuid;
 
-    // Keykeeper: a new key cancels every legacy contact's request or approval
-    // first, so it's never wrapped for a contact who could take over without
-    // a wait (DESIGN.md, "Legacy contacts").
-    super::emergency_access::back_to_confirmed(user_id, &conn).await?;
-
+    // Keykeeper: the key change's save also puts every legacy contact back to
+    // confirmed, in its transaction (keykeeper_whole_saves, `KeyChange::write`).
     let mut existing_ciphers = Cipher::find_owned_by_user(user_id, &conn).await;
     let mut existing_folders = Folder::find_by_user(user_id, &conn).await;
     let mut existing_emergency_access = EmergencyAccess::find_all_confirmed_by_grantor_uuid(user_id, &conn).await;
@@ -3039,6 +3035,17 @@ mod tests {
         let lee = account("lee-contacts@example.test", "hash", &conn).await;
         contact(&lee, EmergencyAccessStatus::RecoveryApproved).await;
         contact(&lee, EmergencyAccessStatus::RecoveryInitiated).await;
+        // A refused change leaves them as they were.
+        let refused = post_password(
+            password_change(&lee.email, 599_999),
+            headers(&lee.uuid, &conn).await,
+            pool.get().await.unwrap(),
+            nt,
+        )
+        .await;
+        assert_eq!(refusal(refused), TOO_FEW);
+        let asked = |(status, _): &(i32, bool)| *status > EmergencyAccessStatus::Confirmed as i32;
+        assert!(statuses(&lee).await.iter().all(|c| asked(c) && !c.1));
         post_password(
             password_change(&lee.email, 600_000),
             headers(&lee.uuid, &conn).await,

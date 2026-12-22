@@ -55,28 +55,6 @@ async fn refuse_takeover_of_msp_staff(grantor: &UserId, atype: i32, conn: &DbCon
     Ok(())
 }
 
-/// Keykeeper: puts every one of the grantor's legacy contacts that asked for
-/// access, or was approved, back to confirmed: after a takeover, and after
-/// the grantor changes their master password, KDF settings, or key. So an
-/// approval never outlives any of them, and is never handed the new key:
-/// another takeover needs another request and its wait (DESIGN.md, "Legacy
-/// contacts").
-pub(super) async fn back_to_confirmed(grantor: &UserId, conn: &DbConn) -> EmptyResult {
-    for mut contact in EmergencyAccess::find_all_by_grantor_uuid(grantor, conn).await {
-        if contact.status <= EmergencyAccessStatus::Confirmed as i32 {
-            continue;
-        }
-        let read = ContactRead::of(&contact);
-        contact.status = EmergencyAccessStatus::Confirmed as i32;
-        contact.updated_at = Utc::now().naive_utc();
-        contact.recovery_initiated_at = None;
-        contact.last_notification_at = None;
-        let columns = [ContactColumn::Status, ContactColumn::AskedAt, ContactColumn::RemindedAt];
-        contact.save_from(&read, &columns, None, conn).await?;
-    }
-    Ok(())
-}
-
 /// Keykeeper: whether someone other than this member is one of its
 /// organization's own owners, confirmed: never an owner's place an MSP's
 /// staff have there (keykeeper_offboarding::is_own_owner), so a client keeps
@@ -847,16 +825,15 @@ pub(super) async fn password_emergency_access(
             err!("Invalid request!")
         };
 
-    // Keykeeper: every one of the grantor's legacy contacts goes back to
-    // confirmed first, this one included, so no approval outlives the
-    // takeover: another needs its wait again (DESIGN.md, "Legacy contacts").
-    back_to_confirmed(&grantor_user.uuid, &conn).await?;
-
     // change grantor_user password
     grantor_user.set_password(&new_master_password_hash, Some(new_key), true, None, &conn).await?;
     // Keykeeper: and a new API key, so nothing signs in with the old one.
     grantor_user.api_key = Some(crate::crypto::generate_api_key());
-    grantor_user.save_from(&read, &conn).await?;
+    // Keykeeper: saved with every one of the grantor's legacy contacts back
+    // to confirmed, this one included, in one transaction: no approval
+    // outlives the takeover, and another needs its wait again (DESIGN.md,
+    // "Legacy contacts").
+    grantor_user.save_new_master_key(&read, &conn).await?;
     // Keykeeper: and no device's request to sign in, waiting or approved,
     // outlives it.
     AuthRequest::delete_all_by_user(&grantor_user.uuid, &conn).await?;

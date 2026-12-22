@@ -20,7 +20,7 @@
 //
 // See DESIGN.md, "Key changes and imports: everything or nothing".
 
-use chrono::Utc;
+use chrono::{NaiveDateTime, Utc};
 use diesel::{prelude::*, result::Error::NotFound};
 
 use crate::{
@@ -34,7 +34,10 @@ use crate::{
     util::get_uuid,
 };
 
-use super::{Attachment, AuthRequest, CipherId, EmergencyAccess, Folder, KeyId, Membership, Send, User, UserId};
+use super::{
+    Attachment, AuthRequest, CipherId, EmergencyAccess, EmergencyAccessStatus, Folder, KeyId, Membership, Send, User,
+    UserId,
+};
 
 /// An account changed between a request's read and its save.
 pub const ACCOUNT_CHANGED: &str =
@@ -126,6 +129,20 @@ impl User {
     /// transaction, and the web vault tabs' reload keys once it's saved, so a
     /// refused save signs nobody out.
     pub async fn save_from(&mut self, read: &Credentials, conn: &DbConn) -> EmptyResult {
+        self.save_from_then(read, false, conn).await
+    }
+
+    /// `save_from` for a new master key: a new master password or KDF
+    /// settings, the grantor's own or a legacy contact's takeover. In the same
+    /// transaction, every legacy contact who asked for access, or was
+    /// approved, goes back to confirmed (`EmergencyAccess::back_to_confirmed`),
+    /// so a refused change leaves them as they were, and a saved one never
+    /// leaves an approval behind (DESIGN.md, "Legacy contacts").
+    pub async fn save_new_master_key(&mut self, read: &Credentials, conn: &DbConn) -> EmptyResult {
+        self.save_from_then(read, true, conn).await
+    }
+
+    async fn save_from_then(&mut self, read: &Credentials, contacts_back: bool, conn: &DbConn) -> EmptyResult {
         // As `User::save` checks.
         if !crate::util::is_valid_email(&self.email) {
             err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
@@ -147,6 +164,9 @@ impl User {
                                 crate::api::core::end_sessions(&user.uuid, conn)?;
                             }
                             diesel::update(users::table.filter(users::uuid.eq(&user.uuid))).set(user).execute(conn)?;
+                            if contacts_back {
+                                EmergencyAccess::back_to_confirmed(&user.uuid, user.updated_at, conn)?;
+                            }
                             Ok(())
                         }
                         // Not as the request read it: nothing is saved.
@@ -520,6 +540,27 @@ impl Send {
 }
 
 impl EmergencyAccess {
+    /// Puts every one of the grantor's legacy contacts who asked for access,
+    /// or was approved, back to confirmed, in the caller's transaction: a new
+    /// master key's (`User::save_new_master_key`). Another takeover needs
+    /// another request and its wait. A key change does it in its own writes
+    /// (keykeeper_whole_saves).
+    pub(super) fn back_to_confirmed(grantor: &UserId, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::update(
+            emergency_access::table
+                .filter(emergency_access::grantor_uuid.eq(grantor))
+                .filter(emergency_access::status.gt(EmergencyAccessStatus::Confirmed as i32)),
+        )
+        .set((
+            emergency_access::status.eq(EmergencyAccessStatus::Confirmed as i32),
+            emergency_access::recovery_initiated_at.eq(None::<NaiveDateTime>),
+            emergency_access::last_notification_at.eq(None::<NaiveDateTime>),
+            emergency_access::updated_at.eq(now),
+        ))
+        .execute(conn)
+        .map(drop)
+    }
+
     /// Upstream's save, except that a legacy contact already saved keeps its
     /// stored key (the grantor's user key, encrypted to the contact). Only
     /// the grantor's session (`save_from` with `SignedIn`) and a key change

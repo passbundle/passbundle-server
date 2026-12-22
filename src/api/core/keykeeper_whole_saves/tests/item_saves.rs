@@ -172,6 +172,46 @@ async fn a_key_change_puts_an_approved_legacy_contact_back_to_confirmed() {
     assert_eq!(after.key_encrypted.as_deref(), Some("new:legacy"));
 }
 
+/// A key change that's refused leaves a legacy contact's approval as it
+/// was: its status, when they asked, and the key it holds. Refused by her
+/// KDF settings, by an item that changed since her app read it, and by a
+/// folder left out, each after every check before it passed.
+#[rocket::async_test]
+async fn a_refused_key_change_leaves_a_legacy_contacts_approval_as_it_was() {
+    let pool = DbPool::for_test_pool_of(2);
+    let conn = pool.get().await.unwrap();
+    let mia = mia("refused-contact", &conn).await;
+    let asked = Utc::now().naive_utc() - TimeDelta::days(3);
+    let mut approved =
+        EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
+    approved.status = EmergencyAccessStatus::RecoveryApproved as i32;
+    approved.recovery_initiated_at = Some(asked);
+    approved.save(&conn).await.unwrap();
+    let before = EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
+
+    let stale = json!(format_date(&(mia.card.updated_at - TimeDelta::seconds(3))));
+    for (at, value, refusal) in [
+        (
+            "/accountUnlockData/masterPasswordUnlockData/kdfIterations",
+            json!(7),
+            "Changing the kdf variant or email is not supported during key rotation",
+        ),
+        ("/accountData/ciphers/2/lastKnownRevisionDate", stale, STALE),
+        ("/accountData/folders/2", Value::Null, "All existing folders must be included in the rotation"),
+    ] {
+        let mut data = mia.key_change("new");
+        put(&mut data, at, value);
+        assert_eq!(change_key(&mia, data, &pool).await, Err(refusal.to_owned()), "{at}");
+        let after =
+            EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
+        assert_eq!(
+            (after.status, after.recovery_initiated_at, after.key_encrypted),
+            (before.status, before.recovery_initiated_at, before.key_encrypted.clone()),
+            "{at}"
+        );
+    }
+}
+
 /// Mia, and two of Acme's shared folders: Team, where she can do anything,
 /// and Viewing, where she can only look.
 struct Movable {
