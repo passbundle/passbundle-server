@@ -362,7 +362,7 @@ async fn email_code(
     };
     if let Err(e) = mail::send_recovery_notice(&user.email, &notice).await {
         error!("Error sending a reset's code by email: {e:#?}");
-        RecoveryRequest::email_code_not_sent(&request.uuid, conn).await?;
+        RecoveryRequest::email_code_not_sent(&request.uuid, sso_hash(&code), conn).await?;
         err!("The email with your code couldn't be sent. Try again in a few minutes.")
     }
     Ok((request, true))
