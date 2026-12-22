@@ -116,7 +116,7 @@ pub use self::keykeeper_msp_link::{
 };
 pub use self::keykeeper_msp_own_company::MspOwnCompany;
 pub use self::keykeeper_msp_seats::{ClientSeats, Payers};
-pub use self::keykeeper_new_device::{KnownDeviceToken, NewDeviceCheck};
+pub use self::keykeeper_new_device::{KnownDeviceToken, NewDeviceCheck, SessionsEnded};
 pub use self::keykeeper_offboarding::RemovedMember;
 // Keykeeper: an item's files, never lost or left half made
 // (`src/db/models/keykeeper_attachment_uploads.rs`).

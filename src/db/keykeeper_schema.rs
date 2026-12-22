@@ -707,6 +707,13 @@ table! {
 }
 
 table! {
+    sessions_ended (user_uuid) {
+        user_uuid -> Text,
+        ended_at -> Timestamp,
+    }
+}
+
+table! {
     org_member_health (org_uuid) {
         org_uuid -> Text,
         enabled -> Bool,
