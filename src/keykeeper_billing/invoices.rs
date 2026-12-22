@@ -752,7 +752,12 @@ mod tests {
             _plan: PlanName,
             _customer: Option<&str>,
             _back: &str,
+            _attempt: &str,
         ) -> Result<PayPage, Unreachable> {
+            Err(Unreachable)
+        }
+
+        async fn expire_page(&self, _session: &str) -> Result<(), Unreachable> {
             Err(Unreachable)
         }
 
@@ -1208,7 +1213,8 @@ mod tests {
             .unwrap();
         take_on(&msp, &direct, &conn).await;
         MspClient::set_client_pays(&direct.uuid, true, &conn).await.unwrap();
-        let mut read = crate::db::models::business_orgs_of_their_own(&conn).await.unwrap();
+        let payers = crate::db::models::Payers::now(&conn).await.unwrap();
+        let mut read = crate::db::models::business_orgs_of_their_own(&payers, &conn).await.unwrap();
         read.sort_by_key(|(org, _)| org.to_string());
         let mut expected = vec![(own.uuid.clone(), false), (client.uuid.clone(), true), (direct.uuid.clone(), false)];
         expected.sort_by_key(|(org, _)| org.to_string());

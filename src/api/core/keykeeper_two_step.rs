@@ -1195,12 +1195,15 @@ async fn hold_unaccepted_roles(
 /// role: they'd come back confirmed, in a role the rule covers where their
 /// organization requires it, which they never accepted (must_accept_first).
 /// If so, they're held (RevokedUntilAccepted), and accepting restores them.
-/// For an owner's or admin's restore and the directory's.
+/// For an owner's or admin's restore and the directory's. The hold takes a
+/// family's place, so it's counted with its write under the family's lock,
+/// and refused when there's no room or the plan has ended
+/// (keykeeper_plan_limits, `hold_counted`).
 pub async fn restore_waits_for_them(member: &Membership, conn: &DbConn) -> ApiResult<bool> {
     if member.get_unrevoked_status() != MembershipStatus::Confirmed as i32 || !must_accept_first(member, conn).await {
         return Ok(false);
     }
-    RevokedUntilAccepted::hold(&member.uuid, conn).await?;
+    super::keykeeper_plan_limits::hold_counted(member, conn).await?;
     Ok(true)
 }
 

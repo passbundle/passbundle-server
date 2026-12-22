@@ -8,17 +8,19 @@ use chrono::NaiveDateTime;
 use diesel::prelude::*;
 
 use crate::{
+    CONFIG,
     api::ApiResult,
     db::{
         DbConn, DbConnInner,
-        keykeeper_schema::{billing_customers, billing_events, plans},
+        keykeeper_schema::{billing_checkouts, billing_customers, billing_events, plans},
     },
     error::MapResult,
     keykeeper_billing::plain_id,
 };
 
 use super::{
-    Billed, MspId, OrganizationId, Plan, PlanName, PlanOwner, SetBy, Standing, UserId,
+    Billed, FreeWhy, MspId, OrganizationId, Plan, PlanName, PlanOwner, SetBy, Standing, UserId,
+    keykeeper_plan_clock::note_ended_unpaid,
     keykeeper_plans::{find_row, writing_plan},
 };
 
@@ -167,6 +169,104 @@ impl BillingEvent {
     }
 }
 
+/// Keykeeper: the page to pay that's open for one of the provider's
+/// customers (DESIGN.md, "One page to pay at a time"), kept with no tie to
+/// whoever it's for, so it outlives them.
+#[derive(Clone, Debug, PartialEq, Eq, Queryable, Insertable)]
+#[diesel(table_name = billing_checkouts)]
+pub struct Checkout {
+    pub provider: String,
+    pub customer: String,
+    pub plan: String,
+    /// The idempotency key the page was asked for with.
+    pub attempt: String,
+    /// The provider's id for the page, and its address, once it answered.
+    pub session: Option<String>,
+    pub url: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub expires_at: NaiveDateTime,
+    /// Whoever it was for was deleted.
+    pub payer_gone_at: Option<NaiveDateTime>,
+    /// When the billing job last asked about it.
+    pub looked_at: Option<NaiveDateTime>,
+}
+
+impl Checkout {
+    /// The page open for `customer`, if any.
+    pub async fn of(provider: &str, customer: &str, conn: &DbConn) -> ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            billing_checkouts::table
+                .filter(billing_checkouts::provider.eq(provider))
+                .filter(billing_checkouts::customer.eq(customer))
+                .first::<Self>(conn)
+                .optional()
+                .map_res("Error loading an open checkout")
+        })
+        .await
+    }
+
+    /// Writes `row`, in place of whatever page was open for its customer.
+    pub async fn write(row: Self, conn: &DbConn) -> ApiResult<()> {
+        conn.run(move |conn| {
+            conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                diesel::delete(
+                    billing_checkouts::table
+                        .filter(billing_checkouts::provider.eq(&row.provider))
+                        .filter(billing_checkouts::customer.eq(&row.customer)),
+                )
+                .execute(conn)?;
+                diesel::insert_into(billing_checkouts::table).values(&row).execute(conn)?;
+                Ok(())
+            })
+            .map_res("Error writing an open checkout")
+        })
+        .await
+    }
+
+    /// The page for `customer` is done with: paid, expired, or never to be
+    /// paid. Nothing when there's none.
+    pub async fn close(provider: &str, customer: &str, conn: &DbConn) -> ApiResult<()> {
+        conn.run(move |conn| {
+            diesel::delete(
+                billing_checkouts::table
+                    .filter(billing_checkouts::provider.eq(provider))
+                    .filter(billing_checkouts::customer.eq(customer)),
+            )
+            .execute(conn)
+            .map(|_| ())
+            .map_res("Error closing an open checkout")
+        })
+        .await
+    }
+
+    /// The billing job asked about the page for `customer` at `at`.
+    pub async fn looked(provider: &str, customer: &str, at: NaiveDateTime, conn: &DbConn) -> ApiResult<()> {
+        conn.run(move |conn| {
+            diesel::update(
+                billing_checkouts::table
+                    .filter(billing_checkouts::provider.eq(provider))
+                    .filter(billing_checkouts::customer.eq(customer)),
+            )
+            .set(billing_checkouts::looked_at.eq(Some(at)))
+            .execute(conn)
+            .map(|_| ())
+            .map_res("Error noting a look at an open checkout")
+        })
+        .await
+    }
+
+    /// Every page still to be watched, for the billing job.
+    pub async fn all(provider: &str, conn: &DbConn) -> ApiResult<Vec<Self>> {
+        conn.run(move |conn| {
+            billing_checkouts::table
+                .filter(billing_checkouts::provider.eq(provider))
+                .load::<Self>(conn)
+                .map_res("Error loading the open checkouts")
+        })
+        .await
+    }
+}
+
 /// Whose plan each of the provider's customers pays for. The server's own
 /// record: written when it first asks the provider for a page to pay, and
 /// never from what a provider or a webhook says.
@@ -297,14 +397,35 @@ fn write_answer(
                 answer.billed.as_str().to_owned(),
                 answer.subscription.clone(),
             ),
-            (None, Some(row)) if provider_set(row) => (
-                answer.map_or_else(|| row.plan.clone(), |answer| answer.plan.as_str().to_owned()),
-                Standing::None,
-                None,
-                false,
-                answer.map_or_else(|| row.billed.clone(), |answer| answer.billed.as_str().to_owned()),
-                answer.and_then(|answer| answer.subscription.clone()),
-            ),
+            // Keykeeper: nothing paid now keeps when the plan was last in
+            // effect as its end, so the 30 days that follow (and every date
+            // after) count from it however late or often this is said: the
+            // end of what was paid, with a failed renewal's grace, or now,
+            // for one ended early (DESIGN.md, "What happens when payment
+            // stops").
+            (None, Some(row)) if provider_set(row) => {
+                let ended = row.last_in_effect(at, CONFIG.plan_grace_days());
+                // A renewal past its date that the provider gave up on: its
+                // payment never came, which the clock's email at the end
+                // says (keykeeper_plan_clock, `ENDED_UNPAID`).
+                let renewal_failed =
+                    row.renews && row.standing() == Standing::Until && row.until.is_some_and(|until| until < at);
+                if let Some(ended) = ended.filter(|_| renewal_failed) {
+                    note_ended_unpaid(conn, &row.uuid, ended, at)?;
+                }
+                (
+                    answer.map_or_else(|| row.plan.clone(), |answer| answer.plan.as_str().to_owned()),
+                    if ended.is_some() {
+                        Standing::Until
+                    } else {
+                        Standing::None
+                    },
+                    ended,
+                    false,
+                    answer.map_or_else(|| row.billed.clone(), |answer| answer.billed.as_str().to_owned()),
+                    answer.and_then(|answer| answer.subscription.clone()),
+                )
+            }
             (None, Some(row)) => {
                 diesel::update(plans::table.filter(plans::uuid.eq(&row.uuid)))
                     .set(plans::checked_at.eq(at))
@@ -338,7 +459,19 @@ fn write_answer(
                 .execute(conn)?;
             return Ok(true);
         };
-        let changed = row.plan != plan
+        // Keykeeper: paying for Families ends the organization's introductory
+        // trial (a family's own, or the Business trial it began on), so it
+        // never comes back if the year ends early; an offer stays (DESIGN.md,
+        // "Learning who has paid").
+        let ends_trial = paid.is_some_and(|answer| answer.plan == PlanName::Families)
+            && row.free_why.as_deref() == Some(FreeWhy::Trial.as_str());
+        if ends_trial {
+            diesel::update(plans::table.filter(plans::uuid.eq(&row.uuid)))
+                .set((plans::free_until.eq(None::<NaiveDateTime>), plans::free_why.eq(None::<String>)))
+                .execute(conn)?;
+        }
+        let changed = ends_trial
+            || row.plan != plan
             || row.standing() != standing
             || row.until != until
             || row.renews != renews
@@ -420,7 +553,7 @@ mod tests {
     use super::*;
     use crate::db::{
         DbPool,
-        models::{FreeWhy, Organization, PlanWrite, User},
+        models::{FreeWhy, Organization, PlanState, PlanWrite, User},
     };
 
     fn noon() -> NaiveDateTime {
@@ -497,15 +630,93 @@ mod tests {
         let row = Plan::find(&ana, &conn).await.unwrap().unwrap();
         assert_eq!((row.checked_at, row.updated_at), (Some(later), noon()));
 
-        // Canceled, then over: the provider's plan ends when it says so.
+        // Canceled, then over: the provider's plan ends when it says so,
+        // and that moment is kept as its end.
         assert!(write(&ana, Some(&paid(PlanName::Premium, year, false)), later, &conn).await);
         assert!(write(&ana, None, later, &conn).await);
         let row = Plan::find(&ana, &conn).await.unwrap().unwrap();
         assert_eq!(
             (row.plan.as_str(), row.standing(), row.until, row.renews),
-            ("premium", Standing::None, None, false)
+            ("premium", Standing::Until, Some(later), false)
         );
         assert_eq!(row.provider_subscription, None);
+    }
+
+    async fn organization(conn: &DbConn) -> PlanOwner {
+        let org = Organization::new("Family".to_owned(), "billing@example.test", None, None);
+        org.save(conn).await.unwrap();
+        PlanOwner::Organization(org.uuid)
+    }
+
+    async fn free(whose: &PlanOwner, until: NaiveDateTime, why: FreeWhy, conn: &DbConn) {
+        let write = PlanWrite {
+            plan: PlanName::Business,
+            free_until: Some(until),
+            free_why: Some(why),
+            standing: Standing::None,
+            until: None,
+            renews: false,
+            billed: Billed::ByTheDay,
+        };
+        Plan::set(whose, write, SetBy::Server, conn).await.unwrap();
+    }
+
+    /// The provider's word that nothing is paid keeps the last moment the
+    /// plan was in effect as its end, however late or often it's said: so
+    /// the 30 days after it, and an organization's shared items, count from
+    /// it, never from a trial long before. Paying for Families ends the
+    /// trial it began in; an offer stays, and so does a Business trial paid
+    /// for during it.
+    #[rocket::async_test]
+    async fn the_end_stays_where_it_was_however_late_or_often_its_said() {
+        let conn = DbPool::for_test().await;
+        let terms = crate::db::models::Terms::from_config();
+        let days = TimeDelta::days;
+        let year = noon() + days(365);
+
+        // A trial long before, then a year canceled to end with the year.
+        let family = organization(&conn).await;
+        free(&family, noon() - days(330), FreeWhy::Trial, &conn).await;
+        assert!(write(&family, Some(&paid(PlanName::Families, year, false)), noon(), &conn).await);
+        let row = Plan::find(&family, &conn).await.unwrap().unwrap();
+        assert_eq!((row.free_until, row.free_why), (None, None));
+        for at in [year + days(1), year + days(5), year + days(5)] {
+            write(&family, Some(&over(PlanName::Families)), at, &conn).await;
+            let row = Plan::find(&family, &conn).await.unwrap().unwrap();
+            assert_eq!((row.standing(), row.until, row.renews), (Standing::Until, Some(year), false), "{at}");
+            assert_eq!(row.ends_at(terms.grace_days), Some(year));
+            let state = row.state_at(at, terms.grace_days);
+            assert_eq!(state, PlanState::Ended);
+            assert_eq!(
+                crate::db::models::keykeeper_plans::owners_only_from(&row, state, &terms),
+                Some(year + days(30))
+            );
+        }
+
+        // A renewal that failed, its grace used up, said a month late: the
+        // end of its grace.
+        let ana = person(&conn).await;
+        assert!(write(&ana, Some(&paid(PlanName::Premium, noon(), true)), noon() + days(1), &conn).await);
+        write(&ana, None, noon() + days(30), &conn).await;
+        let row = Plan::find(&ana, &conn).await.unwrap().unwrap();
+        assert_eq!(row.until, Some(noon() + days(terms.grace_days)));
+
+        // Refunded on its tenth day: that day is its end, and the Business
+        // trial it began in doesn't come back.
+        let refunded = organization(&conn).await;
+        free(&refunded, noon() + days(20), FreeWhy::Trial, &conn).await;
+        write(&refunded, Some(&paid(PlanName::Families, year, true)), noon(), &conn).await;
+        write(&refunded, Some(&over(PlanName::Families)), noon() + days(10), &conn).await;
+        let row = Plan::find(&refunded, &conn).await.unwrap().unwrap();
+        assert_eq!((row.until, row.free_until), (Some(noon() + days(10)), None));
+        assert_eq!(row.state_at(noon() + days(11), terms.grace_days), PlanState::Ended);
+
+        // An offer isn't a trial: it stays under a year paid for.
+        let offered = organization(&conn).await;
+        free(&offered, noon() + days(100), FreeWhy::Offer, &conn).await;
+        write(&offered, Some(&paid(PlanName::Families, year, true)), noon(), &conn).await;
+        let row = Plan::find(&offered, &conn).await.unwrap().unwrap();
+        assert_eq!((row.free_until, row.free_why()), (Some(noon() + days(100)), Some(FreeWhy::Offer)));
     }
 
     /// A provider's answer waits for a write in progress elsewhere (the

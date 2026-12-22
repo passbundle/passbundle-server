@@ -102,20 +102,49 @@ pub async fn all_msps(conn: &DbConn) -> ApiResult<Vec<MspId>> {
     conn.run(move |conn| msps::table.select(msps::uuid).load::<MspId>(conn).map_res("Error loading MSPs")).await
 }
 
-/// An MSP's clients now, with their names, by name, and whether each pays
-/// directly (DESIGN.md, "Who pays for a client"): the pool's reading counts
-/// such a client at 0, so a day it paid for itself is never the pool's, and
-/// still reads it, so a day the MSP has only such clients is a day with a
-/// reading rather than one taken from the days either side.
-pub async fn clients_now(msp_uuid: &MspId, conn: &DbConn) -> ApiResult<Vec<(OrganizationId, String, bool)>> {
+/// Keykeeper: who pays for each MSP's client, read once (`msp_clients`): its
+/// MSP, and whether the client pays directly (DESIGN.md, "Who pays for a
+/// client"). The daily seats job takes one at its start and reads both sides
+/// from it, the pools' clients and the organizations billed on their own, so
+/// a client whose payer changes while it runs (paying directly, back to the
+/// pool, or another MSP) is counted by exactly one of them that day; the next
+/// day's reading follows the change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Payers(HashMap<OrganizationId, (MspId, bool)>);
+
+impl Payers {
+    /// Who pays for each client, now.
+    pub async fn now(conn: &DbConn) -> ApiResult<Self> {
+        conn.run(move |conn| {
+            msp_clients::table
+                .select((msp_clients::org_uuid, msp_clients::msp_uuid, msp_clients::client_pays))
+                .load::<(OrganizationId, MspId, bool)>(conn)
+                .map(|rows| Self(rows.into_iter().map(|(org, msp, pays)| (org, (msp, pays))).collect()))
+                .map_res("Error loading who pays for MSPs' clients")
+        })
+        .await
+    }
+
+    /// Whether an MSP's pool covers `org`: a client that doesn't pay directly.
+    pub fn pooled(&self, org: &OrganizationId) -> bool {
+        self.0.get(org).is_some_and(|(_, pays)| !pays)
+    }
+}
+
+/// An MSP's clients, as `payers` has them, with their names, by name, and
+/// whether each pays directly (DESIGN.md, "Who pays for a client"): the
+/// pool's reading counts such a client at 0, so a day it paid for itself is
+/// never the pool's, and still reads it, so a day the MSP has only such
+/// clients is a day with a reading rather than one taken from the days
+/// either side.
+pub async fn clients_now(
+    msp_uuid: &MspId,
+    payers: &Payers,
+    conn: &DbConn,
+) -> ApiResult<Vec<(OrganizationId, String, bool)>> {
+    let paying: HashMap<OrganizationId, bool> =
+        payers.0.iter().filter(|(_, (msp, _))| msp == msp_uuid).map(|(org, (_, pays))| (org.clone(), *pays)).collect();
     conn.run(move |conn| {
-        let paying: HashMap<OrganizationId, bool> = msp_clients::table
-            .filter(msp_clients::msp_uuid.eq(msp_uuid))
-            .select((msp_clients::org_uuid, msp_clients::client_pays))
-            .load::<(OrganizationId, bool)>(conn)
-            .map_res("Error loading an MSP's clients")?
-            .into_iter()
-            .collect();
         let ids: Vec<OrganizationId> = paying.keys().cloned().collect();
         let named = organizations::table
             .filter(organizations::uuid.eq_any(ids))

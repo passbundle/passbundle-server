@@ -284,6 +284,11 @@ impl Plan {
     fn standing_ends(&self, grace_days: i64) -> StandingEnds {
         match (self.standing(), self.until) {
             (Standing::Open, _) => StandingEnds::Never,
+            // Keykeeper: a renewal the provider hasn't answered about since its
+            // date keeps everything as it was until a check answers: crossing
+            // the date proves nothing (DESIGN.md, "Learning who has paid").
+            // A failed renewal is the provider's answer after the date.
+            (Standing::Until, Some(until)) if self.renewal_unconfirmed(until) => StandingEnds::Never,
             (Standing::Until, Some(until)) => {
                 // A plan someone canceled (`renews` false) gets no grace.
                 let grace = TimeDelta::try_days(grace_days).filter(|_| self.renews);
@@ -344,6 +349,28 @@ impl Plan {
                 ..
             } => Some(self.free_until.map_or(grace_through, |free_until| free_until.max(grace_through))),
             StandingEnds::Unpaid => self.free_until,
+        }
+    }
+
+    /// Whether this is a renewal the payment provider set that hasn't been
+    /// answered about since `until`: neither confirmed nor refused yet.
+    fn renewal_unconfirmed(&self, until: NaiveDateTime) -> bool {
+        self.renews && self.set_by == SetBy::Provider.as_str() && self.checked_at.is_none_or(|checked| checked < until)
+    }
+
+    /// The last moment the plan was in effect, when a provider has just said
+    /// nothing is paid any more at `at`: the end of what was paid (with the
+    /// grace of a renewal that failed) or `at` itself, whichever came first.
+    /// None for a plan nothing was paid for.
+    pub fn last_in_effect(&self, at: NaiveDateTime, grace_days: i64) -> Option<NaiveDateTime> {
+        match (self.standing(), self.until) {
+            (Standing::Open, _) => Some(at),
+            (Standing::Until, Some(until)) => {
+                let grace = TimeDelta::try_days(grace_days).filter(|_| self.renews);
+                let through = grace.and_then(|grace| until.checked_add_signed(grace)).unwrap_or(until);
+                Some(through.min(at))
+            }
+            _ => None,
         }
     }
 
@@ -903,6 +930,37 @@ pub async fn plan_at(
     conn.run(move |conn| plan_now(conn, whose, asker, at, &terms).map_res("Error working out a plan")).await
 }
 
+/// Keykeeper: what an organization's plan says about adding someone now, read
+/// in the transaction that counts its people and writes the way in
+/// (keykeeper_family_people, `Limit::plan`), so a plan that changed since the
+/// request looked (a trial paid for as Families, or a plan that ended) is the
+/// one it's held to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Adding {
+    /// How many people the plan covers: None for no limit.
+    pub limit: Option<i64>,
+    /// The plan has ended, so nobody new is added.
+    pub ended: bool,
+}
+
+/// `Adding` for `org` now, on a server that enforces plans or not
+/// (PLANS_ENFORCED). Where they aren't: no limit, never ended, with nothing
+/// looked up.
+pub fn adding_to(conn: &mut DbConnInner, org: &OrganizationId, enforced: bool) -> Query<Adding> {
+    if !enforced {
+        return Ok(Adding {
+            limit: None,
+            ended: false,
+        });
+    }
+    let terms = Terms::from_config();
+    let plan = plan_now(conn, &PlanOwner::Organization(org.clone()), None, Utc::now().naive_utc(), &terms)?;
+    Ok(Adding {
+        limit: plan.people_limit(),
+        ended: plan.state == Some(PlanState::Ended),
+    })
+}
+
 /// Whether `asker` may manage `whose` plan. See `may_manage`.
 pub async fn may_manage_plan(asker: &UserId, whose: &PlanOwner, conn: &DbConn) -> ApiResult<bool> {
     conn.run(move |conn| may_manage(conn, asker, whose).map_res("Error checking who manages a plan")).await
@@ -1344,6 +1402,71 @@ mod tests {
             checked_at: None,
             updated_at: noon(),
         }
+    }
+
+    /// A renewal the provider set: crossing its date proves nothing, so the
+    /// plan stays in effect until the provider answers after it, and only
+    /// that answer's word of a failed payment starts the grace. A renewal set
+    /// by hand, with no provider to ask, has its grace as before.
+    #[test]
+    fn a_renewal_nobody_could_confirm_keeps_the_plan_in_effect() {
+        let until = noon();
+        let renewal = |set_by: SetBy, checked_at: Option<NaiveDateTime>| Plan {
+            standing: Standing::Until.as_str().to_owned(),
+            until: Some(until),
+            renews: true,
+            set_by: set_by.as_str().to_owned(),
+            checked_at,
+            ..row(PlanName::Premium)
+        };
+        let days = |n: i64| TimeDelta::days(n);
+        let grace_days = CONFIG.plan_grace_days();
+
+        // Last asked the day before: in effect, with no end and no grace,
+        // a day, a week, and a month on.
+        let unconfirmed = renewal(SetBy::Provider, Some(until - days(1)));
+        for at in [until + second(), until + days(8), until + days(40)] {
+            assert_eq!(unconfirmed.state_at(at, grace_days), PlanState::Active, "{at}");
+        }
+        assert_eq!((unconfirmed.ends_at(grace_days), unconfirmed.grace_ends(grace_days)), (None, None));
+        assert_eq!(renewal(SetBy::Provider, None).state_at(until + days(8), grace_days), PlanState::Active);
+
+        // Answered after the date that it wasn't paid: grace from the date.
+        let failed = renewal(SetBy::Provider, Some(until + second()));
+        assert_eq!(failed.state_at(until + second(), grace_days), PlanState::PaymentDue);
+        assert_eq!(failed.state_at(until + grace() + second(), grace_days), PlanState::Ended);
+        assert_eq!(failed.ends_at(grace_days), Some(until + grace()));
+
+        // Set by hand: the grace, as always.
+        let by_hand = renewal(SetBy::Operator, None);
+        assert_eq!(by_hand.state_at(until + second(), grace_days), PlanState::PaymentDue);
+        assert_eq!(by_hand.state_at(until + grace() + second(), grace_days), PlanState::Ended);
+    }
+
+    /// When nothing is paid any more, the last moment a plan was in effect:
+    /// the end of what was paid, with a failed renewal's grace, or the moment
+    /// it's said, for one that ended early.
+    #[test]
+    fn the_last_moment_a_plan_was_in_effect() {
+        let until = noon();
+        let grace_days = CONFIG.plan_grace_days();
+        let paid = |renews: bool| Plan {
+            standing: Standing::Until.as_str().to_owned(),
+            until: Some(until),
+            renews,
+            ..row(PlanName::Families)
+        };
+        let later = until + TimeDelta::days(40);
+        assert_eq!(paid(false).last_in_effect(later, grace_days), Some(until));
+        assert_eq!(paid(true).last_in_effect(later, grace_days), Some(until + grace()));
+        let early = until - TimeDelta::days(355);
+        assert_eq!(paid(false).last_in_effect(early, grace_days), Some(early));
+        let open = Plan {
+            standing: Standing::Open.as_str().to_owned(),
+            ..row(PlanName::Msp)
+        };
+        assert_eq!(open.last_in_effect(later, grace_days), Some(later));
+        assert_eq!(row(PlanName::Premium).last_in_effect(later, grace_days), None);
     }
 
     fn nothing(plan: PlanName) -> PlanWrite {

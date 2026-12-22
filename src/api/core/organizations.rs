@@ -1317,6 +1317,25 @@ impl InviteData {
             super::keykeeper_enrollment::checked_expiring_seal(Some(seal))?;
         }
 
+        // Keykeeper: the list is settled before anything is saved or sent:
+        // at least one address, each once, and nobody already in it, so a
+        // family's places are taken by each person once or not at all
+        // (DESIGN.md, "The people limit").
+        if self.emails.is_empty() {
+            err!("Add an email address to invite.")
+        }
+        let mut seen = HashSet::new();
+        for email in &self.emails {
+            if !seen.insert(email.trim().to_lowercase()) {
+                err!(format!("{} is in the list twice. Invite each address once.", email.trim().escape_debug()))
+            }
+            if let Some(user) = User::find_by_mail(email, conn).await
+                && Membership::find_by_user_and_org(&user.uuid, org_id, conn).await.is_some()
+            {
+                err!(format!("User already in organization: {}", email.escape_debug()))
+            }
+        }
+
         Ok(())
     }
 }
@@ -1452,8 +1471,11 @@ async fn send_invite(
         // Keykeeper: a family's people are counted as each one is added, so
         // invitations at once can't take one place twice.
         if let Err(e) = super::keykeeper_plan_limits::save_counted(&new_member, &conn).await {
+            // Keykeeper: only this invitation's own work goes, and the account
+            // it made only while nobody else uses it (an invitation to it
+            // elsewhere may have come meanwhile).
             if user_created {
-                user.delete(&conn).await?;
+                User::delete_if_unused_placeholder(&user.uuid, &conn).await?;
             }
             return Err(e);
         }
@@ -1496,10 +1518,11 @@ async fn send_invite(
             .await
             {
                 // Upon error delete the user, invite and org member records when needed
+                // Keykeeper: this invitation's place, then the account it
+                // made only while nothing else uses it.
+                new_member.delete(&conn).await?;
                 if user_created {
-                    user.delete(&conn).await?;
-                } else {
-                    new_member.delete(&conn).await?;
+                    User::delete_if_unused_placeholder(&user.uuid, &conn).await?;
                 }
 
                 err!(format!("Error sending invite: {e:?} "));

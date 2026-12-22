@@ -628,7 +628,12 @@ fn setup_card(sessions: &[SessionRead], customer: &str) -> Setup {
         }
         card.get("id").and_then(Value::as_str).filter(|id| plain_id(id)).map(str::to_owned)
     };
-    setups.into_iter().find_map(saved).map_or(Setup::CardGone, Setup::Card)
+    // Keykeeper: only the latest setup that succeeded says which card: one
+    // removed since is gone, and an older card is never put back in its
+    // place without the payer choosing it again (DESIGN.md, "Stripe, the first provider").
+    let succeeded =
+        |session: &&SessionRead| session.setup_intent.get("status").and_then(Value::as_str) == Some("succeeded");
+    setups.into_iter().find(succeeded).and_then(saved).map_or(Setup::CardGone, Setup::Card)
 }
 
 /// The parts of a customer the adapter reads.
@@ -754,6 +759,11 @@ struct Made {
 #[derive(Deserialize)]
 struct Session {
     url: Option<String>,
+    /// Keykeeper: a Checkout Session's id, and when it expires.
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    expires_at: Option<i64>,
 }
 
 /// One page of a list.
@@ -1002,23 +1012,43 @@ impl Provider for Stripe {
         plan: PlanName,
         customer: Option<&str>,
         back: &str,
+        attempt: &str,
     ) -> Result<PayPage, Unreachable> {
         let customer = if let Some(customer) = customer {
             customer.to_owned()
         } else {
-            let made: Made = self.send(&Self::new_customer(whose)).await?;
+            let mut call = Self::new_customer(whose);
+            call.idempotency = Some(format!("passbundle-customer-{attempt}"));
+            let made: Made = self.send(&call).await?;
             made.id
         };
         if !plain_id(&customer) {
             warn!("Stripe's answer while making a customer had no usable id.");
             return Err(Unreachable);
         }
-        let call = self.checkout(whose, plan, &customer, back).ok_or(Unreachable)?;
+        let mut call = self.checkout(whose, plan, &customer, back).ok_or(Unreachable)?;
+        // Keykeeper: one page for one attempt, however often it's asked for
+        // (DESIGN.md, "One page to pay at a time").
+        call.idempotency = Some(format!("passbundle-checkout-{attempt}"));
         let session: Session = self.send(&call).await?;
         Ok(PayPage {
             url: session.url.ok_or(Unreachable)?,
             customer,
+            session: session.id.filter(|id| plain_id(id)),
+            expires_at: session.expires_at.and_then(|at| moment(Some(at)).ok()),
         })
+    }
+
+    /// `POST /v1/checkout/sessions/<id>/expire`. A session that's complete or
+    /// expired already can't be expired, which Stripe answers with an error;
+    /// whether anything was paid on it is the subscriptions' to say.
+    async fn expire_page(&self, session: &str) -> Result<(), Unreachable> {
+        if !plain_id(session) {
+            return Err(Unreachable);
+        }
+        let call =
+            Call::new(Method::POST, &["v1", "checkout", "sessions", session, "expire"], "expiring a Checkout Session");
+        self.send::<Session>(&call).await.map(drop)
     }
 
     async fn manage_page(&self, customer: &str, back: &str) -> Result<String, Unreachable> {
@@ -1497,11 +1527,20 @@ mod tests {
             ]),
             Setup::Card("pm_new".to_owned())
         );
-        // Removed from the customer since: an older card that's still theirs, or none.
+        // Removed from the customer since: gone, even with an older card of
+        // theirs still there, which is never put back without their choice.
         assert_eq!(
             setups(vec![
                 session("cs_1", NOW - DAY, "setup", intent("succeeded", "pm_old", json!("cus_9"))),
                 session("cs_2", NOW, "setup", intent("succeeded", "pm_new", Value::Null)),
+            ]),
+            Setup::CardGone
+        );
+        // A later setup that didn't succeed leaves the latest one that did.
+        assert_eq!(
+            setups(vec![
+                session("cs_1", NOW - DAY, "setup", intent("succeeded", "pm_old", json!("cus_9"))),
+                session("cs_2", NOW, "setup", intent("requires_payment_method", "pm_new", json!("cus_9"))),
             ]),
             Setup::Card("pm_old".to_owned())
         );

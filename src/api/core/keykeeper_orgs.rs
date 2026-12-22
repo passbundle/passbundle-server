@@ -178,8 +178,14 @@ async fn create_organization(headers: Headers, data: Json<CreateOrgData>, conn: 
     org.insert_new(&conn).await?;
     owner.save(&conn).await?;
     collection.save(&conn).await?;
+    if family {
+        // Remembered, with no install command and no collection for people
+        // who join: the family invite link names its own. Before its trial,
+        // which is Families' for a family.
+        OrgSetup::new(org.uuid.clone(), Some(FAMILY_PRESET.to_owned()), None, false)?.insert(&conn).await?;
+    }
     // Keykeeper: its trial starts now, where plans are enforced (DESIGN.md,
-    // "The trial clock").
+    // "The trial clock"): Families' for a family, Business's otherwise.
     crate::db::models::start_trial_now(&crate::db::models::PlanOwner::Organization(org.uuid.clone()), &conn).await?;
     if business {
         if let Some(admins) = admins_collection {
@@ -189,11 +195,6 @@ async fn create_organization(headers: Headers, data: Json<CreateOrgData>, conn: 
         OrgSetup::new(org.uuid.clone(), Some(BUSINESS_PRESET.to_owned()), Some(collection.uuid.clone()), true)?
             .insert(&conn)
             .await?;
-    }
-    if family {
-        // Remembered, with no install command and no collection for people
-        // who join: the family invite link names its own.
-        OrgSetup::new(org.uuid.clone(), Some(FAMILY_PRESET.to_owned()), None, false)?.insert(&conn).await?;
     }
     Ok(Json(org.to_json()))
 }

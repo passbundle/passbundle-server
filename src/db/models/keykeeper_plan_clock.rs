@@ -4,12 +4,13 @@
 //
 // - The server writes a trial (`free_until` PLAN_TRIAL_DAYS out, reason
 //   `trial`) for a new organization, a new MSP's pool, a client the moment it
-//   leaves its MSP, and an organization or an MSP found with no row. Every
-//   new organization starts as Business: there's no Family preset yet.
+//   leaves its MSP, and an organization or an MSP found with no row. An
+//   organization made as a family starts on Families, any other on Business.
 // - The reminders: a trial's 7 and 1 days before `free_until`, and for a plan
-//   set to renew, 3 days before its grace ends and when it has. Which one is
-//   due is worked out from a row and a time (`reminder_due`), and
-//   `plan_notices` keeps each from going twice.
+//   set to renew, when its payment failed, 3 days before its grace ends, and
+//   when it has. Which one is due is worked out from a row and a time
+//   (`reminder_due`), and `plan_reminder_sends` sends each to each person who
+//   manages the plan once, trying again one that didn't go.
 // - When the clock moves a plan into another state, the people it reaches
 //   are sent the sync notice once (`clock_changes`), and once more when only
 //   an organization's own owners can open its shared items, 30 days after its
@@ -29,7 +30,7 @@ use crate::{
     api::ApiResult,
     db::{
         DbConn, DbConnInner,
-        keykeeper_schema::{msp_clients, msp_staff, msps, plan_notices, plans},
+        keykeeper_schema::{msp_clients, msp_staff, msps, org_setups, plan_notices, plan_reminder_sends, plans},
         schema::{organizations, users, users_organizations},
     },
     error::MapResult,
@@ -56,15 +57,30 @@ fn insert_once(conn: &mut DbConnInner, insert: impl FnOnce(&mut DbConnInner) -> 
     }
 }
 
+/// The trial the server writes for an organization that isn't a family, or
+/// an MSP: `days` from `at`, nothing paid.
+#[cfg(test)]
+fn trial_row(whose: &PlanOwner, at: NaiveDateTime, days: i64) -> Option<Plan> {
+    trial_row_of(whose, at, days, false)
+}
+
 /// The trial the server writes for an organization or an MSP: `days` from
 /// `at`, nothing paid. A person gets none: Free is how a person tries
-/// PassBundle. Every organization is Business, since there's no Family
-/// preset yet.
-fn trial_row(whose: &PlanOwner, at: NaiveDateTime, days: i64) -> Option<Plan> {
+/// PassBundle. An organization made as a family (`family`) gets Families',
+/// with a family's limits from its first day, and is asked to pay for
+/// Families (decided by the owner: a family starts on Families limits),
+/// billed for the year; any other organization gets Business's.
+fn trial_row_of(whose: &PlanOwner, at: NaiveDateTime, days: i64, family: bool) -> Option<Plan> {
     let (org_uuid, msp_uuid, plan) = match whose {
+        PlanOwner::Organization(id) if family => (Some(id.clone()), None, PlanName::Families),
         PlanOwner::Organization(id) => (Some(id.clone()), None, PlanName::Business),
         PlanOwner::Msp(id) => (None, Some(id.clone()), PlanName::Msp),
         PlanOwner::User(_) => return None,
+    };
+    let billed = if family {
+        Billed::Prepaid
+    } else {
+        Billed::ByTheDay
     };
     Some(Plan {
         uuid: crate::util::get_uuid(),
@@ -77,7 +93,7 @@ fn trial_row(whose: &PlanOwner, at: NaiveDateTime, days: i64) -> Option<Plan> {
         standing: Standing::None.as_str().to_owned(),
         until: None,
         renews: false,
-        billed: Billed::ByTheDay.as_str().to_owned(),
+        billed: billed.as_str().to_owned(),
         set_by: SetBy::Server.as_str().to_owned(),
         provider: None,
         provider_customer: None,
@@ -101,7 +117,11 @@ pub(super) fn start_trial(
     if let Some(row) = find_row(conn, whose)? {
         return Ok(Some(row));
     }
-    let Some(trial) = trial_row(whose, at, days) else {
+    let family = match whose {
+        PlanOwner::Organization(org) => made_as_family(conn, org)?,
+        _ => false,
+    };
+    let Some(trial) = trial_row_of(whose, at, days, family) else {
         return Ok(None);
     };
     writing_plan(conn, whose, |conn| {
@@ -116,8 +136,20 @@ pub(super) fn start_trial(
     })
 }
 
+/// Whether the organization was made as a family (`OrgSetup::made_as_family`),
+/// on the caller's connection.
+fn made_as_family(conn: &mut DbConnInner, org: &OrganizationId) -> Query<bool> {
+    Ok(org_setups::table
+        .filter(org_setups::org_uuid.eq(org))
+        .filter(org_setups::preset.eq(super::FAMILY_PRESET))
+        .count()
+        .get_result::<i64>(conn)?
+        > 0)
+}
+
 /// The organization or the MSP was just created: its trial starts now
-/// (PLAN_TRIAL_DAYS). Only where plans are enforced.
+/// (PLAN_TRIAL_DAYS), Families' for an organization made as a family. Only
+/// where plans are enforced.
 pub async fn start_trial_now(whose: &PlanOwner, conn: &DbConn) -> ApiResult<()> {
     if !CONFIG.plans_enforced() {
         return Ok(());
@@ -147,15 +179,26 @@ pub(super) fn left_msp(conn: &mut DbConnInner, org: &OrganizationId, at: NaiveDa
     };
     writing_plan(conn, &whose, |conn| match find_row(conn, &whose)? {
         Some(row) if row.free_until.is_some_and(|free_until| free_until >= until) => Ok(()),
-        Some(row) => diesel::update(plans::table.filter(plans::uuid.eq(&row.uuid)))
-            .set((
-                plans::free_until.eq(Some(until)),
-                plans::free_why.eq(Some(FreeWhy::Trial.as_str())),
-                plans::set_by.eq(SetBy::Server.as_str()),
-                plans::updated_at.eq(at),
-            ))
-            .execute(conn)
-            .map(|_| ()),
+        // Keykeeper: a plan the provider set stays the provider's, so the
+        // billing job keeps asking about it and its answers keep counting:
+        // the trial is added beside what it says, never in its place
+        // (DESIGN.md, "Learning who has paid").
+        Some(row) => {
+            let set_by = if row.set_by == SetBy::Provider.as_str() {
+                SetBy::Provider
+            } else {
+                SetBy::Server
+            };
+            diesel::update(plans::table.filter(plans::uuid.eq(&row.uuid)))
+                .set((
+                    plans::free_until.eq(Some(until)),
+                    plans::free_why.eq(Some(FreeWhy::Trial.as_str())),
+                    plans::set_by.eq(set_by.as_str()),
+                    plans::updated_at.eq(at),
+                ))
+                .execute(conn)
+                .map(|_| ())
+        }
         None => start_trial(conn, &whose, at, days).map(|_| ()),
     })
 }
@@ -207,17 +250,21 @@ fn start_missing_trials(conn: &mut DbConnInner, at: NaiveDateTime, days: i64) ->
     Ok(missing.len())
 }
 
-/// The reminder emails ("What happens when payment stops"). "At the
-/// failure" waits for a payment provider (pieces 8 and 9).
+/// The reminder emails ("What happens when payment stops").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reminder {
     /// A trial or an offer that ends in 7 days or less, with nothing paid.
     TrialSevenDays,
     /// The same, in a day or less.
     TrialOneDay,
+    /// A plan set to renew whose payment failed: in grace, with more than 3
+    /// days of it left. Only once the provider has said so, since a renewal
+    /// nobody could check keeps the plan in effect.
+    PaymentFailed,
     /// A plan set to renew, in grace, whose grace ends in 3 days or less.
     GraceThreeDays,
-    /// The same plan, whose grace has ended.
+    /// The same plan, whose grace has ended, or that ended when the provider
+    /// gave up on its payment.
     GraceEnded,
 }
 
@@ -235,6 +282,7 @@ impl Reminder {
         match self {
             Self::TrialSevenDays => "trial_7_days",
             Self::TrialOneDay => "trial_1_day",
+            Self::PaymentFailed => "payment_failed",
             Self::GraceThreeDays => "grace_3_days",
             Self::GraceEnded => "grace_ended",
         }
@@ -248,10 +296,17 @@ impl Reminder {
 ///
 /// - A trial's, while it's a trial that ends with nothing to follow it: not
 ///   once it's paid for, nor when grace would follow it.
-/// - Grace's, while payment is due, for a plan that was set to renew.
+/// - Grace's, while payment is due, for a plan that was set to renew: the
+///   failure's, then 3 days before the end.
 /// - Grace's end, for such a plan once its grace has ended, unless free time
-///   ran on past it.
-pub fn reminder_due(row: &Plan, at: NaiveDateTime, grace_days: i64) -> Option<(Reminder, NaiveDateTime)> {
+///   ran on past it, and for one that ended when the provider gave up on its
+///   payment (`ended_unpaid`, `ENDED_UNPAID`), whose row no longer renews.
+pub fn reminder_due(
+    row: &Plan,
+    at: NaiveDateTime,
+    grace_days: i64,
+    ended_unpaid: bool,
+) -> Option<(Reminder, NaiveDateTime)> {
     match row.state_at(at, grace_days) {
         PlanState::Trial => {
             let free_until = row.free_until?;
@@ -269,12 +324,17 @@ pub fn reminder_due(row: &Plan, at: NaiveDateTime, grace_days: i64) -> Option<(R
         }
         PlanState::PaymentDue => {
             let ends = row.grace_ends(grace_days)?;
-            (ends - at <= TimeDelta::days(GRACE_LAST)).then_some((Reminder::GraceThreeDays, ends))
+            if ends - at <= TimeDelta::days(GRACE_LAST) {
+                Some((Reminder::GraceThreeDays, ends))
+            } else {
+                Some((Reminder::PaymentFailed, ends))
+            }
         }
         PlanState::Ended => {
-            let ends = row.grace_ends(grace_days)?;
-            let ended_by_grace = row.ends_at(grace_days) == Some(ends);
-            (ended_by_grace && at - ends <= TimeDelta::days(ENDED_LATE)).then_some((Reminder::GraceEnded, ends))
+            let ends = row.ends_at(grace_days)?;
+            let ended_by_grace = row.grace_ends(grace_days) == Some(ends);
+            ((ended_by_grace || ended_unpaid) && at - ends <= TimeDelta::days(ENDED_LATE))
+                .then_some((Reminder::GraceEnded, ends))
         }
         PlanState::Active => None,
     }
@@ -395,14 +455,14 @@ pub struct DueReminder {
     pub name: Option<String>,
     /// How many clients an MSP's pool covers.
     pub clients: usize,
-    /// Whoever manages the plan: the person, an organization's confirmed
-    /// owners, or an MSP's admins.
-    pub to: Vec<String>,
+    /// Whoever manages the plan and hasn't had it: the person, an
+    /// organization's confirmed owners, or an MSP's admins.
+    pub to: Vec<Recipient>,
 }
 
-/// The email addresses of whoever manages a plan (the rule in `may_manage`,
-/// keykeeper_plans.rs, for a plan that isn't a covered client's).
-fn managers(conn: &mut DbConnInner, whose: &PlanOwner) -> Query<Vec<String>> {
+/// Whoever manages a plan, with their email addresses (the rule in
+/// `may_manage`, keykeeper_plans.rs, for a plan that isn't a covered client's).
+fn managers(conn: &mut DbConnInner, whose: &PlanOwner) -> Query<Vec<Recipient>> {
     let people: Vec<UserId> = match whose {
         PlanOwner::User(user) => vec![user.clone()],
         PlanOwner::Organization(org) => users_organizations::table
@@ -417,22 +477,112 @@ fn managers(conn: &mut DbConnInner, whose: &PlanOwner) -> Query<Vec<String>> {
             .select(msp_staff::user_uuid)
             .load::<UserId>(conn)?,
     };
-    let mut emails = users::table.filter(users::uuid.eq_any(people)).select(users::email).load::<String>(conn)?;
-    emails.sort();
-    Ok(emails)
+    let mut found: Vec<Recipient> = users::table
+        .filter(users::uuid.eq_any(people))
+        .select((users::uuid, users::email))
+        .load::<(UserId, String)>(conn)?
+        .into_iter()
+        .map(|(user, email)| Recipient {
+            user,
+            email,
+        })
+        .collect();
+    found.sort_by(|a, b| a.email.cmp(&b.email));
+    Ok(found)
 }
 
-/// The reminders due at `at`, each noted as sent before it's answered, so
-/// none goes twice. A reminder that couldn't be sent to anyone is forgotten
-/// again (`PlanNotice::forget`), and tried at the next run while it's due.
+/// Whom a reminder goes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recipient {
+    pub user: UserId,
+    pub email: String,
+}
+
+/// How long a run of the job that took a reminder to send has to send it
+/// before another run takes it again: the job runs hourly, so the next run
+/// after one that stopped.
+const CLAIM_FOR: TimeDelta = TimeDelta::minutes(30);
+
+/// Takes the reminder for `user` to send at `at`, and answers whether it's
+/// this run's to send: the first time, or when the run that took it before
+/// never said it went and has had `CLAIM_FOR`. Never once it went.
+fn claim(
+    conn: &mut DbConnInner,
+    plan: &str,
+    reminder: Reminder,
+    about: NaiveDateTime,
+    user: &UserId,
+    at: NaiveDateTime,
+) -> Query<bool> {
+    let row = (
+        plan_reminder_sends::plan_uuid.eq(plan),
+        plan_reminder_sends::notice.eq(reminder.as_str()),
+        plan_reminder_sends::about.eq(about),
+        plan_reminder_sends::user_uuid.eq(user.to_string()),
+        plan_reminder_sends::claimed_at.eq(at),
+    );
+    if insert_once(conn, |conn| diesel::insert_into(plan_reminder_sends::table).values(row).execute(conn))? {
+        return Ok(true);
+    }
+    let taken = diesel::update(
+        plan_reminder_sends::table
+            .filter(plan_reminder_sends::plan_uuid.eq(plan))
+            .filter(plan_reminder_sends::notice.eq(reminder.as_str()))
+            .filter(plan_reminder_sends::about.eq(about))
+            .filter(plan_reminder_sends::user_uuid.eq(user.to_string()))
+            .filter(plan_reminder_sends::sent_at.is_null())
+            .filter(plan_reminder_sends::claimed_at.le(at - CLAIM_FOR)),
+    )
+    .set(plan_reminder_sends::claimed_at.eq(at))
+    .execute(conn)?;
+    Ok(taken > 0)
+}
+
+/// The notice `write_provider_answer` leaves when the provider says a plan set
+/// to renew is over after its date (its payment never came, and the provider
+/// gave up), about the moment it ended: the row no longer renews, so it's how
+/// the clock knows to send the end's email.
+pub const ENDED_UNPAID: &str = "ended_unpaid";
+
+/// Whether the provider said the plan ended unpaid at `ends`.
+fn ended_unpaid(conn: &mut DbConnInner, plan: &str, ends: Option<NaiveDateTime>) -> Query<bool> {
+    let Some(ends) = ends else {
+        return Ok(false);
+    };
+    let found = plan_notices::table
+        .filter(plan_notices::plan_uuid.eq(plan))
+        .filter(plan_notices::notice.eq(ENDED_UNPAID))
+        .filter(plan_notices::about.eq(ends))
+        .count()
+        .get_result::<i64>(conn)?;
+    Ok(found > 0)
+}
+
+/// Leaves the `ENDED_UNPAID` notice for `plan`, ended at `ends`, once.
+pub fn note_ended_unpaid(conn: &mut DbConnInner, plan: &str, ends: NaiveDateTime, at: NaiveDateTime) -> Query<()> {
+    note(conn, plan, ENDED_UNPAID, ends, at).map(drop)
+}
+
+/// The reminders due at `at`, each to whoever manages its plan now and
+/// hasn't had it, taken by this run to send (`claim`) before it's answered,
+/// so none goes twice. Each one sent is marked as sent (`ReminderSend::sent`);
+/// one that couldn't be sent is let go (`ReminderSend::release`) and tried at
+/// the next run while it's still due, as is one a run took and never said
+/// it sent.
 fn due_reminders_at(conn: &mut DbConnInner, at: NaiveDateTime, grace_days: i64) -> Query<Vec<DueReminder>> {
     let mut due = Vec::new();
     for (row, whose) in rows_in_force(conn)? {
-        let Some((reminder, about)) = reminder_due(&row, at, grace_days) else {
+        let unpaid = ended_unpaid(conn, &row.uuid, row.ends_at(grace_days))?;
+        let Some((reminder, about)) = reminder_due(&row, at, grace_days, unpaid) else {
             continue;
         };
-        let to = managers(conn, &whose)?;
-        if to.is_empty() || !note(conn, &row.uuid, reminder.as_str(), about, at)? {
+        let mut to = Vec::new();
+        for recipient in managers(conn, &whose)? {
+            if claim(conn, &row.uuid, reminder, about, &recipient.user, at)? {
+                to.push(recipient);
+            }
+        }
+        if to.is_empty() {
             continue;
         }
         let (name, clients) = match &whose {
@@ -476,6 +626,10 @@ fn due_reminders_at(conn: &mut DbConnInner, at: NaiveDateTime, grace_days: i64) 
 /// clock at the same moment keeps its notes, where looking first and
 /// deleting after forgot them as a gone plan's.
 fn forget_gone(conn: &mut DbConnInner) -> Query<usize> {
+    diesel::delete(
+        plan_reminder_sends::table.filter(plan_reminder_sends::plan_uuid.ne_all(plans::table.select(plans::uuid))),
+    )
+    .execute(conn)?;
     diesel::delete(plan_notices::table.filter(plan_notices::plan_uuid.ne_all(plans::table.select(plans::uuid))))
         .execute(conn)
 }
@@ -512,19 +666,45 @@ fn clock_at(
     Ok((changed, due))
 }
 
-impl PlanNotice {
-    /// Forgets a reminder that reached nobody, so it's tried again.
-    pub async fn forget(plan_uuid: &str, reminder: Reminder, about: NaiveDateTime, conn: &DbConn) -> ApiResult<()> {
+/// One reminder to one person (`plan_reminder_sends`).
+pub struct ReminderSend;
+
+impl ReminderSend {
+    /// The reminder went to `user` at `at`: it never goes to them again.
+    pub async fn sent(due: &DueReminder, user: &UserId, at: NaiveDateTime, conn: &DbConn) -> ApiResult<()> {
+        let (plan, notice, about, user) = (due.plan_uuid.clone(), due.reminder.as_str(), due.about, user.clone());
+        conn.run(move |conn| {
+            diesel::update(
+                plan_reminder_sends::table
+                    .filter(plan_reminder_sends::plan_uuid.eq(plan))
+                    .filter(plan_reminder_sends::notice.eq(notice))
+                    .filter(plan_reminder_sends::about.eq(about))
+                    .filter(plan_reminder_sends::user_uuid.eq(user.to_string())),
+            )
+            .set(plan_reminder_sends::sent_at.eq(Some(at)))
+            .execute(conn)
+            .map(drop)
+            .map_res("Error noting a reminder as sent")
+        })
+        .await
+    }
+
+    /// The reminder couldn't be sent to `user`: the next run tries again,
+    /// while it's still due and they still manage the plan.
+    pub async fn release(due: &DueReminder, user: &UserId, conn: &DbConn) -> ApiResult<()> {
+        let (plan, notice, about, user) = (due.plan_uuid.clone(), due.reminder.as_str(), due.about, user.clone());
         conn.run(move |conn| {
             diesel::delete(
-                plan_notices::table
-                    .filter(plan_notices::plan_uuid.eq(plan_uuid))
-                    .filter(plan_notices::notice.eq(reminder.as_str()))
-                    .filter(plan_notices::about.eq(about)),
+                plan_reminder_sends::table
+                    .filter(plan_reminder_sends::plan_uuid.eq(plan))
+                    .filter(plan_reminder_sends::notice.eq(notice))
+                    .filter(plan_reminder_sends::about.eq(about))
+                    .filter(plan_reminder_sends::user_uuid.eq(user.to_string()))
+                    .filter(plan_reminder_sends::sent_at.is_null()),
             )
             .execute(conn)
-            .map(|_| ())
-            .map_res("Error forgetting a reminder")
+            .map(drop)
+            .map_res("Error letting a reminder go")
         })
         .await
     }
@@ -597,7 +777,7 @@ mod tests {
     fn a_trials_reminders_come_7_days_and_1_day_before_it_ends() {
         let ends = noon();
         let row = trial(ends);
-        let due = |at: NaiveDateTime| reminder_due(&row, at, GRACE);
+        let due = |at: NaiveDateTime| reminder_due(&row, at, GRACE, false);
 
         assert_eq!(due(ends - days(30)), None);
         assert_eq!(due(ends - days(7) - second()), None);
@@ -614,7 +794,7 @@ mod tests {
             free_why: Some("offer".to_owned()),
             ..row.clone()
         };
-        assert_eq!(reminder_due(&offer, ends - days(3), GRACE), Some((Reminder::TrialSevenDays, ends)));
+        assert_eq!(reminder_due(&offer, ends - days(3), GRACE, false), Some((Reminder::TrialSevenDays, ends)));
 
         // Paid for during the trial: no reminder, since nothing stops.
         let paying = Plan {
@@ -622,13 +802,13 @@ mod tests {
             renews: true,
             ..row.clone()
         };
-        assert_eq!(reminder_due(&paying, ends - days(3), GRACE), None);
+        assert_eq!(reminder_due(&paying, ends - days(3), GRACE, false), None);
         let paid_past_it = Plan {
             standing: "until".to_owned(),
             until: Some(ends + days(300)),
             ..row.clone()
         };
-        assert_eq!(reminder_due(&paid_past_it, ends - second(), GRACE), None);
+        assert_eq!(reminder_due(&paid_past_it, ends - second(), GRACE, false), None);
         // Free time over a payment that's due, where grace runs on past it:
         // nothing stops at its end either, so no trial reminder.
         let grace_after = Plan {
@@ -638,19 +818,24 @@ mod tests {
             ..row
         };
         assert_eq!(grace_after.state_at(ends - days(3), GRACE), PlanState::Trial);
-        assert_eq!(reminder_due(&grace_after, ends - days(3), GRACE), None);
+        assert_eq!(reminder_due(&grace_after, ends - days(3), GRACE, false), None);
     }
 
     #[test]
-    fn grace_has_its_reminder_3_days_before_it_ends_and_one_when_it_has() {
+    fn grace_has_its_reminders_at_the_failure_3_days_before_it_ends_and_when_it_has() {
         let until = noon();
-        let row = paid(until, true);
+        // The provider said the payment failed, the moment it was due.
+        let row = Plan {
+            set_by: SetBy::Provider.as_str().to_owned(),
+            checked_at: Some(until),
+            ..paid(until, true)
+        };
         let grace_ends = until + days(GRACE);
-        let due = |at: NaiveDateTime| reminder_due(&row, at, GRACE);
+        let due = |at: NaiveDateTime| reminder_due(&row, at, GRACE, false);
 
         assert_eq!(due(until), None);
-        assert_eq!(due(until + second()), None);
-        assert_eq!(due(grace_ends - days(3) - second()), None);
+        assert_eq!(due(until + second()), Some((Reminder::PaymentFailed, grace_ends)));
+        assert_eq!(due(grace_ends - days(3) - second()), Some((Reminder::PaymentFailed, grace_ends)));
         assert_eq!(due(grace_ends - days(3)), Some((Reminder::GraceThreeDays, grace_ends)));
         assert_eq!(due(grace_ends), Some((Reminder::GraceThreeDays, grace_ends)));
         assert_eq!(due(grace_ends + second()), Some((Reminder::GraceEnded, grace_ends)));
@@ -659,14 +844,40 @@ mod tests {
         assert_eq!(due(grace_ends + days(7) + second()), None);
 
         // The grace is the setting's.
-        assert_eq!(reminder_due(&row, until + days(5), 7), Some((Reminder::GraceThreeDays, until + days(7))));
+        assert_eq!(reminder_due(&row, until + days(5), 7, false), Some((Reminder::GraceThreeDays, until + days(7))));
         // With none, the plan ends at until, and that email goes.
-        assert_eq!(reminder_due(&row, until + second(), 0), Some((Reminder::GraceEnded, until)));
+        assert_eq!(reminder_due(&row, until + second(), 0, false), Some((Reminder::GraceEnded, until)));
+
+        // A renewal nobody could check since its date: nothing, since nothing
+        // stops until the provider answers.
+        let unchecked = Plan {
+            checked_at: Some(until - days(1)),
+            ..row.clone()
+        };
+        for at in [until + second(), grace_ends, grace_ends + days(1)] {
+            assert_eq!(reminder_due(&unchecked, at, GRACE, false), None, "{at}");
+        }
+
+        // The provider gave up on the payment on the grace's last day, before
+        // the clock ran: the row ends then and no longer renews, and the end's
+        // email still goes, once the provider's word is noted.
+        let gave_up = Plan {
+            until: Some(grace_ends),
+            renews: false,
+            checked_at: Some(grace_ends),
+            ..row.clone()
+        };
+        assert_eq!(
+            reminder_due(&gave_up, grace_ends + second(), GRACE, true),
+            Some((Reminder::GraceEnded, grace_ends))
+        );
+        assert_eq!(reminder_due(&gave_up, grace_ends + second(), GRACE, false), None);
+        assert_eq!(reminder_due(&gave_up, grace_ends + days(8), GRACE, true), None);
 
         // A plan someone canceled ends as they chose, with no email.
         let canceled = paid(until, false);
         for at in [until - days(2), until + second(), until + days(2)] {
-            assert_eq!(reminder_due(&canceled, at, GRACE), None, "{at}");
+            assert_eq!(reminder_due(&canceled, at, GRACE, false), None, "{at}");
         }
         // Good with no end: nothing.
         let open = Plan {
@@ -674,19 +885,19 @@ mod tests {
             until: None,
             ..row.clone()
         };
-        assert_eq!(reminder_due(&open, until + days(400), GRACE), None);
+        assert_eq!(reminder_due(&open, until + days(400), GRACE, false), None);
         // Free time that runs past grace ends it, not grace: no grace email.
         let free_later = Plan {
             free_until: Some(grace_ends + days(10)),
             free_why: Some("offer".to_owned()),
             ..row
         };
-        assert_eq!(reminder_due(&free_later, grace_ends + second(), GRACE), None);
+        assert_eq!(reminder_due(&free_later, grace_ends + second(), GRACE, false), None);
         assert_eq!(
-            reminder_due(&free_later, grace_ends + days(4), GRACE),
+            reminder_due(&free_later, grace_ends + days(4), GRACE, false),
             Some((Reminder::TrialSevenDays, grace_ends + days(10)))
         );
-        assert_eq!(reminder_due(&free_later, grace_ends + days(10) + second(), GRACE), None);
+        assert_eq!(reminder_due(&free_later, grace_ends + days(10) + second(), GRACE, false), None);
     }
 }
 
@@ -762,6 +973,15 @@ mod database_tests {
         Plan::find(whose, conn).await.unwrap()
     }
 
+    /// The job sent each reminder that was due to each person it was for.
+    async fn sent_all(due: &[DueReminder], at: NaiveDateTime, conn: &DbConn) {
+        for reminder in due {
+            for to in &reminder.to {
+                ReminderSend::sent(reminder, &to.user, at, conn).await.unwrap();
+            }
+        }
+    }
+
     async fn clock(at: NaiveDateTime, conn: &DbConn) -> (Vec<PlanOwner>, Vec<DueReminder>) {
         conn.run(move |conn| clock_at(conn, at, GRACE, 30, 30, true)).await.unwrap()
     }
@@ -783,6 +1003,50 @@ mod database_tests {
         let ana = person("ana", &conn).await;
         let hers = PlanOwner::User(ana.uuid.clone());
         assert_eq!(conn.run(move |conn| start_trial(conn, &hers, noon(), 30)).await.unwrap(), None);
+    }
+
+    /// An organization made as a family starts on Families' trial, with a
+    /// family's limits from its first day and Families to pay for; any other
+    /// organization starts on Business's. Both when it's made and when the
+    /// clock finds one with no plan.
+    #[rocket::async_test]
+    async fn a_family_starts_on_families_and_any_other_organization_on_business() {
+        let conn = DbPool::for_test().await;
+        let rivera = organization("Rivera family", &conn).await;
+        crate::db::models::OrgSetup::new(
+            rivera.uuid.clone(),
+            Some(crate::db::models::FAMILY_PRESET.to_owned()),
+            None,
+            false,
+        )
+        .unwrap()
+        .insert(&conn)
+        .await
+        .unwrap();
+        let acme = organization("Acme", &conn).await;
+        let started = noon();
+        let whose = of_org(&rivera);
+        conn.run(move |conn| start_trial(conn, &whose, started, 30)).await.unwrap();
+        clock(started, &conn).await;
+
+        let family = row_of(&of_org(&rivera), &conn).await.unwrap();
+        assert_eq!(
+            (family.plan.as_str(), family.free_until, family.free_why.as_deref(), family.billed.as_str()),
+            ("families", Some(started + days(30)), Some("trial"), "prepaid")
+        );
+        assert_eq!(family.state_at(started + days(1), GRACE), PlanState::Trial);
+        let business = row_of(&of_org(&acme), &conn).await.unwrap();
+        assert_eq!((business.plan.as_str(), business.free_why.as_deref()), ("business", Some("trial")));
+        assert_eq!(business.free_until, Some(started + days(30)));
+
+        // The family's people limit is a family's from its first day.
+        let terms = Terms::from_config();
+        let plan =
+            conn.run(move |conn| super::super::keykeeper_plans::adding_to(conn, &rivera.uuid, true)).await.unwrap();
+        assert_eq!(plan.limit, Some(terms.families_people));
+        let other =
+            conn.run(move |conn| super::super::keykeeper_plans::adding_to(conn, &acme.uuid, true)).await.unwrap();
+        assert_eq!(other.limit, None);
     }
 
     #[rocket::async_test]
@@ -854,6 +1118,48 @@ mod database_tests {
         let id = offered.uuid.clone();
         conn.run(move |conn| left_msp(conn, &id, left, 30)).await.unwrap();
         assert_eq!(row_of(&of_org(&offered), &conn).await.unwrap(), written);
+    }
+
+    /// A client that leaves its MSP with a plan of its own the provider set
+    /// (a card on file, billed by the day) gets its 30 days beside it, and the
+    /// plan stays the provider's: when the card goes, the trial is what's left,
+    /// and then the plan ends on its date.
+    #[rocket::async_test]
+    async fn a_plan_the_provider_set_stays_the_providers_when_its_client_leaves() {
+        let conn = DbPool::for_test().await;
+        let left = noon();
+        let shop = organization("Shop", &conn).await;
+        let whose = of_org(&shop);
+        let open = crate::db::models::ProviderAnswer::new(
+            PlanName::Business,
+            Standing::Open,
+            None,
+            true,
+            Billed::ByTheDay,
+            None,
+        )
+        .unwrap();
+        crate::db::models::write_provider_answer(&whose, "standin", "cus_shop", Some(&open), left - days(40), &conn)
+            .await
+            .unwrap();
+        let id = shop.uuid.clone();
+        conn.run(move |conn| left_msp(conn, &id, left, 30)).await.unwrap();
+        let row = row_of(&whose, &conn).await.unwrap();
+        assert_eq!((row.set_by.as_str(), row.free_until), ("provider", Some(left + days(30))));
+        assert!(
+            crate::db::models::plans_a_provider_set("standin", &conn)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(owner, customer, _, _)| *owner == whose && customer == "cus_shop")
+        );
+        // The card goes: the provider's word counts, and the trial is left.
+        crate::db::models::write_provider_answer(&whose, "standin", "cus_shop", None, left + days(1), &conn)
+            .await
+            .unwrap();
+        let row = row_of(&whose, &conn).await.unwrap();
+        assert_eq!(row.state_at(left + days(2), GRACE), PlanState::Trial);
+        assert_eq!(row.state_at(left + days(30), GRACE), PlanState::Ended);
     }
 
     /// A client leaving its MSP has its 30 days written in a transaction that
@@ -950,8 +1256,10 @@ mod database_tests {
 
         // Seven days out: one reminder each, to the owners and to the MSP's admins.
         let (_, due) = clock(noon() - days(7), &conn).await;
+        sent_all(&due, noon() - days(7), &conn).await;
+        let emails = |d: &DueReminder| d.to.iter().map(|r| r.email.clone()).collect::<Vec<_>>();
         let mut sent: Vec<(Reminder, Option<String>, Vec<String>, usize)> =
-            due.iter().map(|d| (d.reminder, d.name.clone(), d.to.clone(), d.clients)).collect();
+            due.iter().map(|d| (d.reminder, d.name.clone(), emails(d), d.clients)).collect();
         sent.sort_by(|a, b| a.1.cmp(&b.1));
         assert_eq!(
             sent,
@@ -976,6 +1284,7 @@ mod database_tests {
         assert!(clock(noon() - days(2), &conn).await.1.is_empty());
         // The day before: the last one, once.
         let (_, due) = clock(noon() - days(1), &conn).await;
+        sent_all(&due, noon() - days(1), &conn).await;
         assert_eq!(due.iter().map(|d| d.reminder).collect::<Vec<_>>(), vec![Reminder::TrialOneDay; 2]);
         assert!(clock(noon() - TimeDelta::hours(1), &conn).await.1.is_empty());
 
@@ -994,10 +1303,16 @@ mod database_tests {
         assert_eq!(due.len(), 1);
         assert_eq!((due[0].reminder, due[0].about), (Reminder::TrialSevenDays, noon() + days(10)));
 
-        // A reminder that reached nobody is forgotten, and goes at the next run.
-        PlanNotice::forget(&due[0].plan_uuid, due[0].reminder, due[0].about, &conn).await.unwrap();
-        assert_eq!(clock(noon() + days(3), &conn).await.1.len(), 1);
-        assert!(clock(noon() + days(3), &conn).await.1.is_empty());
+        // A reminder that couldn't be sent to one owner goes to them, and only
+        // them, at the next run; one sent never goes again.
+        let (owner_one, owner_two) = (&due[0].to[0], &due[0].to[1]);
+        ReminderSend::sent(&due[0], &owner_one.user, noon() + days(3), &conn).await.unwrap();
+        ReminderSend::release(&due[0], &owner_two.user, &conn).await.unwrap();
+        let (_, again) = clock(noon() + days(3), &conn).await;
+        assert_eq!(again.len(), 1);
+        assert_eq!(emails(&again[0]), vec![owner_two.email.clone()]);
+        ReminderSend::sent(&again[0], &owner_two.user, noon() + days(3), &conn).await.unwrap();
+        assert!(clock(noon() + days(3) + TimeDelta::hours(2), &conn).await.1.is_empty());
 
         // Without email, nothing is due and nothing is noted.
         let (_, due) = conn
@@ -1006,6 +1321,122 @@ mod database_tests {
             .unwrap();
         assert!(due.is_empty());
         assert_eq!(clock(noon() + days(9) + TimeDelta::hours(13), &conn).await.1.len(), 1);
+    }
+
+    /// A run that stopped after taking its reminders and before sending them
+    /// leaves them to a later run, which takes them again half an hour on,
+    /// for whoever still manages the plan, and only while they're still due.
+    #[rocket::async_test]
+    async fn a_reminder_a_run_never_sent_goes_at_a_later_run() {
+        let conn = DbPool::for_test().await;
+        let acme = organization("Acme", &conn).await;
+        let owner = person("owner", &conn).await;
+        let leaving = person("leaving", &conn).await;
+        owner_of_org(&owner, &acme, &conn).await;
+        owner_of_org(&leaving, &acme, &conn).await;
+        clock(noon() - days(30), &conn).await;
+        let emails = |d: &DueReminder| d.to.iter().map(|r| r.email.clone()).collect::<Vec<_>>();
+
+        let taken = noon() - days(7);
+        let (_, due) = clock(taken, &conn).await;
+        assert_eq!(due.len(), 1);
+        assert_eq!(emails(&due[0]), vec!["leaving@example.test".to_owned(), "owner@example.test".to_owned()]);
+        // That run stopped. Another soon after leaves them to it.
+        assert!(clock(taken + TimeDelta::minutes(29), &conn).await.1.is_empty());
+        // Half an hour on, they're taken again, without the owner who left.
+        Membership::find_by_user_and_org(&leaving.uuid, &acme.uuid, &conn).await.unwrap().delete(&conn).await.unwrap();
+        let (_, again) = clock(taken + TimeDelta::minutes(30), &conn).await;
+        assert_eq!(again.len(), 1);
+        assert_eq!(emails(&again[0]), vec!["owner@example.test".to_owned()]);
+        // Paid for meanwhile: nothing's due any more, so nothing goes.
+        let paid = PlanWrite {
+            plan: PlanName::Business,
+            free_until: None,
+            free_why: None,
+            standing: Standing::Open,
+            until: None,
+            renews: true,
+            billed: Billed::ByTheDay,
+        };
+        Plan::set(&of_org(&acme), paid, SetBy::Operator, &conn).await.unwrap();
+        assert!(clock(taken + TimeDelta::hours(2), &conn).await.1.is_empty());
+    }
+
+    /// A failed renewal gets three emails, once each: when the provider says
+    /// it failed (never before, as crossing the date proves nothing), 3 days
+    /// before grace ends, and at the end, even when the provider's last word
+    /// that nothing is paid came before the clock ran.
+    #[rocket::async_test]
+    async fn a_failed_payment_gets_its_three_emails_once_each_even_when_the_end_is_said_first() {
+        let conn = DbPool::for_test().await;
+        let family = organization("Family", &conn).await;
+        let owner = person("owner", &conn).await;
+        owner_of_org(&owner, &family, &conn).await;
+        let whose = of_org(&family);
+        let grace = CONFIG.plan_grace_days();
+        let clock = async |at: NaiveDateTime| {
+            let (_, due) = conn.run(move |conn| clock_at(conn, at, grace, 30, 30, true)).await.expect("the clock runs");
+            for reminder in &due {
+                for to in &reminder.to {
+                    ReminderSend::sent(reminder, &to.user, at, &conn).await.unwrap();
+                }
+            }
+            due.iter().map(|d| (d.reminder, d.about)).collect::<Vec<_>>()
+        };
+        let until = noon();
+        let grace_ends = until + days(grace);
+        let year = super::super::ProviderAnswer::new(
+            PlanName::Families,
+            Standing::Until,
+            Some(until),
+            true,
+            Billed::Prepaid,
+            Some("sub_1".to_owned()),
+        )
+        .unwrap();
+        let answer = async |answer: Option<&super::super::ProviderAnswer>, at: NaiveDateTime| {
+            super::super::write_provider_answer(&whose, "standin", "cus_1", answer, at, &conn).await.unwrap();
+        };
+        answer(Some(&year), until - days(30)).await;
+
+        // Its date passes with nobody able to ask the provider: nothing.
+        assert_eq!(clock(until + days(1)).await, vec![]);
+        // The provider says the renewal failed: its email, once.
+        answer(Some(&year), until + days(1)).await;
+        assert_eq!(clock(until + days(1) + TimeDelta::hours(1)).await, vec![(Reminder::PaymentFailed, grace_ends)]);
+        assert_eq!(clock(until + days(2)).await, vec![]);
+        // Three days before the end, once.
+        answer(Some(&year), grace_ends - days(3)).await;
+        assert_eq!(clock(grace_ends - days(3)).await, vec![(Reminder::GraceThreeDays, grace_ends)]);
+        assert_eq!(clock(grace_ends - days(1)).await, vec![]);
+        // The provider gives up just after the end, before the clock runs:
+        // the end's email still goes, once, about the end.
+        answer(None, grace_ends + TimeDelta::hours(1)).await;
+        let row = row_of(&whose, &conn).await.unwrap();
+        assert_eq!((row.until, row.renews), (Some(grace_ends), false));
+        assert_eq!(clock(grace_ends + TimeDelta::hours(2)).await, vec![(Reminder::GraceEnded, grace_ends)]);
+        assert_eq!(clock(grace_ends + days(1)).await, vec![]);
+        // Said again later, nothing moves and nothing goes again.
+        answer(None, grace_ends + days(3)).await;
+        assert_eq!(clock(grace_ends + days(3)).await, vec![]);
+
+        // A plan canceled by the person, over at its date: no email.
+        let ana = person("ana", &conn).await;
+        let premium = super::super::ProviderAnswer::new(
+            PlanName::Premium,
+            Standing::Until,
+            Some(until),
+            false,
+            Billed::Prepaid,
+            Some("sub_2".to_owned()),
+        )
+        .unwrap();
+        let mine = PlanOwner::User(ana.uuid.clone());
+        super::super::write_provider_answer(&mine, "standin", "cus_2", Some(&premium), until - days(30), &conn)
+            .await
+            .unwrap();
+        super::super::write_provider_answer(&mine, "standin", "cus_2", None, until + days(1), &conn).await.unwrap();
+        assert_eq!(clock(until + days(1) + TimeDelta::hours(1)).await, vec![]);
     }
 
     #[rocket::async_test]

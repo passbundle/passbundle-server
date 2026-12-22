@@ -15,8 +15,6 @@
 // Only the seats job and `src/keykeeper_billing` call this, and only where
 // PLANS_ENFORCED and BILLING_PROVIDER are both set.
 
-use std::collections::HashSet;
-
 use chrono::NaiveDateTime;
 use diesel::prelude::*;
 use serde_json::Value;
@@ -25,7 +23,7 @@ use crate::{
     api::{ApiResult, EmptyResult},
     db::{
         DbConn,
-        keykeeper_schema::{msp_clients, org_seats, plan_invoices, plans},
+        keykeeper_schema::{org_seats, plan_invoices, plans},
     },
     error::MapResult,
     util::format_date,
@@ -92,33 +90,31 @@ impl OrgSeats {
 }
 
 /// The organizations the seats job reads each day: each with a Business plan
-/// of its own, and whether an MSP's pool covers it now, when its seats are the
-/// MSP's and its own reading is 0. A client that pays directly has its own
-/// plan (DESIGN.md, "Who pays for a client"), so it's read as its own.
-pub async fn business_orgs_of_their_own(conn: &DbConn) -> ApiResult<Vec<(OrganizationId, bool)>> {
-    conn.run(move |conn| {
-        let orgs = plans::table
-            .filter(plans::plan.eq(PlanName::Business.as_str()))
-            .filter(plans::org_uuid.is_not_null())
-            .select(plans::org_uuid.assume_not_null())
-            .load::<OrganizationId>(conn)?;
-        let clients: HashSet<OrganizationId> = msp_clients::table
-            .filter(msp_clients::client_pays.eq(false))
-            .select(msp_clients::org_uuid)
-            .load::<OrganizationId>(conn)?
-            .into_iter()
-            .collect();
-        Ok::<_, diesel::result::Error>(
-            orgs.into_iter()
-                .map(|org| {
-                    let client = clients.contains(&org);
-                    (org, client)
-                })
-                .collect(),
-        )
-    })
-    .await
-    .map_res("Error loading the organizations billed on their own")
+/// of its own, and whether an MSP's pool covers it, as `payers` has it (the
+/// job's one reading of who pays), when its seats are the MSP's and its own
+/// reading is 0. A client that pays directly has its own plan (DESIGN.md,
+/// "Who pays for a client"), so it's read as its own.
+pub async fn business_orgs_of_their_own(
+    payers: &super::Payers,
+    conn: &DbConn,
+) -> ApiResult<Vec<(OrganizationId, bool)>> {
+    let orgs = conn
+        .run(move |conn| {
+            plans::table
+                .filter(plans::plan.eq(PlanName::Business.as_str()))
+                .filter(plans::org_uuid.is_not_null())
+                .select(plans::org_uuid.assume_not_null())
+                .load::<OrganizationId>(conn)
+        })
+        .await
+        .map_res("Error loading the organizations billed on their own")?;
+    Ok(orgs
+        .into_iter()
+        .map(|org| {
+            let client = payers.pooled(&org);
+            (org, client)
+        })
+        .collect())
 }
 
 /// The plans billed by the day through `provider`: an MSP's pool, or a

@@ -11,8 +11,11 @@
 // that holds a write lock (SQLite's immediate transaction, or PostgreSQL's
 // lock on the organization's row), so invitations sent at once can't both
 // take the last place. Whether an organization has a limit, and what it is,
-// is the one function's answer (`PlanNow::people_limit`); this only counts
-// and writes.
+// is the one function's answer (`PlanNow::people_limit`), read in that same
+// transaction (`Limit::plan`), so a plan paid for as Families, or ended,
+// while a request waited is the one it's held to; this counts and writes.
+// So is a hold on a place (a restore that waits for its person to accept
+// their role, `hold_within`), which counts as soon as it's written.
 
 use diesel::prelude::*;
 
@@ -23,7 +26,8 @@ use crate::{
 };
 
 use super::{
-    MemberColumn, MemberRead, Membership, MembershipStatus, OrganizationId, User, keykeeper_stale_memberships,
+    MemberColumn, MemberRead, Membership, MembershipStatus, OrganizationId, RevokedUntilAccepted, User,
+    keykeeper_plans::adding_to, keykeeper_stale_memberships,
 };
 
 /// The statuses that hold a place: invited, accepted, and confirmed.
@@ -40,6 +44,54 @@ pub enum Within {
     Full {
         has: i64,
     },
+    /// Nothing written: the organization's plan has ended (`Limit::plan`).
+    Ended,
+}
+
+/// The limit a way in is counted against: so many people (`Limit::of`), or
+/// whatever the organization's plan says when the count is taken, in the
+/// same transaction (`Limit::plan`): no limit for most, a family's for
+/// Families, and nobody new once the plan has ended. Where plans aren't
+/// enforced (`enforced`, PLANS_ENFORCED), the plan's is no limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limit {
+    people: Option<i64>,
+    enforced: bool,
+}
+
+impl Limit {
+    pub const fn of(people: i64) -> Self {
+        Self {
+            people: Some(people),
+            enforced: true,
+        }
+    }
+
+    pub const fn plan(enforced: bool) -> Self {
+        Self {
+            people: None,
+            enforced,
+        }
+    }
+}
+
+impl From<i64> for Limit {
+    fn from(people: i64) -> Self {
+        Self::of(people)
+    }
+}
+
+/// What the count is held to, read under the lock.
+fn read_limit(limit: Limit, org: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<Result<Option<i64>, Within>> {
+    if let Some(people) = limit.people {
+        return Ok(Ok(Some(people)));
+    }
+    let adding = adding_to(conn, org, limit.enforced)?;
+    Ok(if adding.ended {
+        Err(Within::Ended)
+    } else {
+        Ok(adding.limit)
+    })
 }
 
 /// Whether a row of `users_organizations` holds a place: counted, or held
@@ -86,57 +138,102 @@ impl Membership {
     /// people: the membership is written only if, with it, the people the
     /// limit counts are no more than `limit`. The count and the write are one
     /// transaction that holds a write lock, so two requests at once can't
-    /// both get under it.
-    pub async fn save_within(&self, limit: i64, conn: &DbConn) -> ApiResult<Within> {
+    /// both get under it. With `Limit::plan`, the plan is read in it too.
+    pub async fn save_within(&self, limit: impl Into<Limit>, conn: &DbConn) -> ApiResult<Within> {
+        self.save_within_with(limit, conn, |_| Ok(())).await
+    }
+
+    /// `save_within`, with `also` written in the same transaction when the
+    /// membership is (a join's record, for the family link).
+    pub async fn save_within_with(
+        &self,
+        limit: impl Into<Limit>,
+        conn: &DbConn,
+        also: impl FnOnce(&mut DbConnInner) -> QueryResult<()> + Send,
+    ) -> ApiResult<Within> {
+        let limit = limit.into();
         let counts_after = COUNTED.contains(&self.status);
-        // The same count and write for either database.
-        macro_rules! count_and_save {
-            ($conn:ident) => {{
-                let held = held!($conn)?;
-                let everyone = everyone!($conn, &self.org_uuid, &held)?;
-                let this_one = users_organizations::table
-                    .filter(users_organizations::uuid.eq(&self.uuid))
-                    .filter(users_organizations::org_uuid.eq(&self.org_uuid))
-                    .filter(holds_a_place!(&held))
-                    .count()
-                    .get_result::<i64>($conn)?;
-                let others = everyone - this_one;
-                if counts_after && others.saturating_add(1) > limit {
-                    Ok(Within::Full {
-                        has: everyone,
-                    })
-                } else {
-                    diesel::insert_into(users_organizations::table)
-                        .values(self)
-                        .on_conflict(users_organizations::uuid)
-                        .do_update()
-                        .set(self)
-                        .execute($conn)?;
-                    Ok(Within::Saved)
-                }
-            }};
-        }
-        let within: Result<Within, diesel::result::Error> = db_run! { conn:
-            sqlite {
-                conn.immediate_transaction(|conn| count_and_save!(conn))
-            }
-            postgresql {
-                conn.transaction(|conn| {
-                    use crate::db::schema::organizations;
-                    organizations::table
-                        .filter(organizations::uuid.eq(&self.org_uuid))
-                        .select(organizations::uuid)
-                        .for_update()
-                        .first::<OrganizationId>(conn)?;
-                    count_and_save!(conn)
-                })
-            }
-        };
+        let member = self;
+        let within = conn
+            .run(move |conn| {
+                write_locked(
+                    conn,
+                    |conn| lock_organization(&member.org_uuid, conn),
+                    |conn| {
+                        let limit = match read_limit(limit, &member.org_uuid, conn)? {
+                            Ok(limit) => limit,
+                            Err(refused) if counts_after => return Ok(refused),
+                            Err(_) => None,
+                        };
+                        if counts_after && let Some(limit) = limit {
+                            let held = held!(conn)?;
+                            let everyone = everyone!(conn, &member.org_uuid, &held)?;
+                            let this_one = users_organizations::table
+                                .filter(users_organizations::uuid.eq(&member.uuid))
+                                .filter(users_organizations::org_uuid.eq(&member.org_uuid))
+                                .filter(holds_a_place!(&held))
+                                .count()
+                                .get_result::<i64>(conn)?;
+                            if (everyone - this_one).saturating_add(1) > limit {
+                                return Ok(Within::Full {
+                                    has: everyone,
+                                });
+                            }
+                        }
+                        upsert_membership(member, conn)?;
+                        also(conn)?;
+                        Ok(Within::Saved)
+                    },
+                )
+            })
+            .await;
         let within = within.map_res("Error adding a person to a family")?;
         if within == Within::Saved {
             User::update_uuid_revision(&self.user_uuid, conn).await;
         }
         Ok(within)
+    }
+
+    /// Holds a revoked member's place until they accept their role
+    /// (RevokedUntilAccepted), for a restore that waits for them: the hold
+    /// counts as soon as it's written, so it's counted and written under the
+    /// same lock as every other way in, and refused when the family has no
+    /// room or the plan has ended. One held already keeps its place.
+    pub async fn hold_within(&self, limit: impl Into<Limit>, conn: &DbConn) -> ApiResult<Within> {
+        let limit = limit.into();
+        let member = self;
+        let within = conn
+            .run(move |conn| {
+                write_locked(
+                    conn,
+                    |conn| lock_organization(&member.org_uuid, conn),
+                    |conn| {
+                        let limit = match read_limit(limit, &member.org_uuid, conn)? {
+                            Ok(limit) => limit,
+                            Err(refused) => return Ok(refused),
+                        };
+                        if let Some(limit) = limit {
+                            let held = held!(conn)?;
+                            let everyone = everyone!(conn, &member.org_uuid, &held)?;
+                            let this_one = users_organizations::table
+                                .filter(users_organizations::uuid.eq(&member.uuid))
+                                .filter(users_organizations::org_uuid.eq(&member.org_uuid))
+                                .filter(holds_a_place!(&held))
+                                .count()
+                                .get_result::<i64>(conn)?;
+                            if (everyone - this_one).saturating_add(1) > limit {
+                                return Ok(Within::Full {
+                                    has: everyone,
+                                });
+                            }
+                        }
+                        RevokedUntilAccepted::hold_in(&member.uuid, conn)?;
+                        Ok(Within::Saved)
+                    },
+                )
+            })
+            .await;
+        within.map_res("Error holding a place in a family")
     }
 
     /// `save_within`, for a restore of a membership its request read as
@@ -146,11 +243,12 @@ impl Membership {
     /// the count always takes it, then the membership's.
     pub async fn save_within_from(
         &self,
-        limit: i64,
+        limit: impl Into<Limit>,
         read: &MemberRead,
         conn: &DbConn,
         also: impl FnOnce(&mut DbConnInner) -> QueryResult<()> + Send,
     ) -> ApiResult<Within> {
+        let limit = limit.into();
         let counts_after = COUNTED.contains(&self.status);
         let member = self;
         let within = conn
@@ -159,18 +257,25 @@ impl Membership {
                     conn,
                     |conn| lock_organization(&member.org_uuid, conn),
                     |conn| {
-                        let held = held!(conn)?;
-                        let everyone = everyone!(conn, &member.org_uuid, &held)?;
-                        let this_one = users_organizations::table
-                            .filter(users_organizations::uuid.eq(&member.uuid))
-                            .filter(users_organizations::org_uuid.eq(&member.org_uuid))
-                            .filter(holds_a_place!(&held))
-                            .count()
-                            .get_result::<i64>(conn)?;
-                        if counts_after && (everyone - this_one).saturating_add(1) > limit {
-                            return Ok(Within::Full {
-                                has: everyone,
-                            });
+                        let limit = match read_limit(limit, &member.org_uuid, conn)? {
+                            Ok(limit) => limit,
+                            Err(refused) if counts_after => return Ok(refused),
+                            Err(_) => None,
+                        };
+                        if counts_after && let Some(limit) = limit {
+                            let held = held!(conn)?;
+                            let everyone = everyone!(conn, &member.org_uuid, &held)?;
+                            let this_one = users_organizations::table
+                                .filter(users_organizations::uuid.eq(&member.uuid))
+                                .filter(users_organizations::org_uuid.eq(&member.org_uuid))
+                                .filter(holds_a_place!(&held))
+                                .count()
+                                .get_result::<i64>(conn)?;
+                            if (everyone - this_one).saturating_add(1) > limit {
+                                return Ok(Within::Full {
+                                    has: everyone,
+                                });
+                            }
                         }
                         member.write_from(read, &[MemberColumn::Status], false, conn)?;
                         also(conn)?;
@@ -184,6 +289,28 @@ impl Membership {
             self.after_saved(conn).await?;
         }
         Ok(within)
+    }
+}
+
+/// Writes the membership, new or over the row it has, on either database.
+fn upsert_membership(member: &Membership, conn: &mut DbConnInner) -> QueryResult<()> {
+    match conn {
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(pg) => diesel::insert_into(users_organizations::table)
+            .values(member)
+            .on_conflict(users_organizations::uuid)
+            .do_update()
+            .set(member)
+            .execute(pg)
+            .map(drop),
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(sqlite) => diesel::insert_into(users_organizations::table)
+            .values(member)
+            .on_conflict(users_organizations::uuid)
+            .do_update()
+            .set(member)
+            .execute(sqlite)
+            .map(drop),
     }
 }
 
@@ -406,6 +533,7 @@ mod tests {
                 Ok(Within::Full {
                     has,
                 }) => assert_eq!(has, 6),
+                Ok(Within::Ended) => panic!("no plan ended"),
                 Err(e) => panic!("an invitation failed instead of being refused: {e}"),
             }
         }
@@ -418,5 +546,116 @@ mod tests {
             .filter(|m| m.status == MembershipStatus::Invited as i32)
             .count();
         assert_eq!(invited, 1);
+    }
+
+    /// Holds for a family's last place at once (two restores that each wait
+    /// for their person to accept a role): the hold is counted and written
+    /// under the same lock as every other way in, so one holds the place and
+    /// the other is refused, and the family ends with six.
+    async fn holds_at_once_for_the_last_place_hold_one(pool: DbPool) {
+        let pool = std::sync::Arc::new(pool);
+        let conn = pool.get().await.unwrap();
+        let org = family(&conn).await;
+        for n in 1..=5 {
+            already(&format!("member{n}"), &org, MembershipStatus::Confirmed, &conn).await;
+        }
+        let mut revoked = Vec::new();
+        for n in 0..2 {
+            let mut member = already(&format!("revoked{n}"), &org, MembershipStatus::Confirmed, &conn).await;
+            assert!(member.revoke());
+            member.save(&conn).await.unwrap();
+            revoked.push(member);
+        }
+        assert_eq!(count(&org, &conn).await, 5);
+        drop(conn);
+
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(revoked.len()));
+        let mut tasks = Vec::new();
+        for member in revoked {
+            let (pool, start) = (std::sync::Arc::clone(&pool), std::sync::Arc::clone(&start));
+            tasks.push(tokio::spawn(async move {
+                let conn = pool.get().await.unwrap();
+                start.wait().await;
+                member.hold_within(6, &conn).await.map_err(|e| e.message().to_owned())
+            }));
+        }
+        let mut answers = Vec::new();
+        for task in tasks {
+            answers.push(task.await.unwrap().expect("a hold is written or refused"));
+        }
+        answers.sort_by_key(|within| within == &Within::Saved);
+        assert_eq!(
+            answers,
+            vec![
+                Within::Full {
+                    has: 6
+                },
+                Within::Saved
+            ]
+        );
+        let conn = pool.get().await.unwrap();
+        assert_eq!(count(&org, &conn).await, 6);
+    }
+
+    crate::on_each_database!(holds_at_once, 2, holds_at_once_for_the_last_place_hold_one);
+
+    /// The limit a way in is held to is the plan's when the count is taken:
+    /// a family that had six on a Business trial, paid for as Families while
+    /// an invitation waited, refuses it; one whose plan ended refuses anyone;
+    /// and a hold is the same.
+    #[rocket::async_test]
+    async fn the_plan_read_with_the_count_is_the_one_held_to() {
+        use crate::db::models::{Billed, Plan, PlanName, PlanOwner, PlanWrite, SetBy, Standing};
+        let conn = DbPool::for_test().await;
+        let org = family(&conn).await;
+        let whose = PlanOwner::Organization(org.uuid.clone());
+        let now = chrono::Utc::now().naive_utc();
+        let plan = |plan: PlanName, until: chrono::NaiveDateTime| PlanWrite {
+            plan,
+            free_until: None,
+            free_why: None,
+            standing: Standing::Until,
+            until: Some(until),
+            renews: false,
+            billed: Billed::ByHand,
+        };
+        let year = now + chrono::TimeDelta::days(365);
+        Plan::set(&whose, plan(PlanName::Business, year), SetBy::Operator, &conn).await.unwrap();
+        for n in 1..=6 {
+            already(&format!("member{n}"), &org, MembershipStatus::Confirmed, &conn).await;
+        }
+        let from_plan = Limit::plan(true);
+        // On Business, no limit.
+        let seventh = membership(&person("seventh", &conn).await, &org, MembershipStatus::Invited);
+        let eighth = membership(&person("eighth", &conn).await, &org, MembershipStatus::Invited);
+        assert_eq!(seventh.save_within(from_plan, &conn).await.unwrap(), Within::Saved);
+        // Paid for as Families meanwhile: six, and it has seven.
+        Plan::set(&whose, plan(PlanName::Families, year), SetBy::Operator, &conn).await.unwrap();
+        assert_eq!(
+            eighth.save_within(from_plan, &conn).await.unwrap(),
+            Within::Full {
+                has: 7
+            }
+        );
+        let mut waiting = already("waiting", &org, MembershipStatus::Confirmed, &conn).await;
+        assert!(waiting.revoke());
+        waiting.save(&conn).await.unwrap();
+        assert_eq!(
+            waiting.hold_within(from_plan, &conn).await.unwrap(),
+            Within::Full {
+                has: 7
+            }
+        );
+        assert!(!RevokedUntilAccepted::is(&waiting.uuid, &conn).await);
+        // Where plans aren't enforced, no limit.
+        assert_eq!(eighth.save_within(Limit::plan(false), &conn).await.unwrap(), Within::Saved);
+        // Ended: nobody new.
+        Plan::set(&whose, plan(PlanName::Families, now - chrono::TimeDelta::days(1)), SetBy::Operator, &conn)
+            .await
+            .unwrap();
+        let ninth = membership(&person("ninth", &conn).await, &org, MembershipStatus::Invited);
+        assert_eq!(ninth.save_within(from_plan, &conn).await.unwrap(), Within::Ended);
+        assert_eq!(waiting.hold_within(from_plan, &conn).await.unwrap(), Within::Ended);
+        assert_eq!(count(&org, &conn).await, 8);
     }
 }

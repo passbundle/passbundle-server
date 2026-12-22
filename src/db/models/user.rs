@@ -10,7 +10,7 @@ use crate::{
     db::{
         DbConn,
         models::DeviceId,
-        schema::{invitations, sso_users, twofactor_incomplete, users},
+        schema::{emergency_access, invitations, sso_users, twofactor_incomplete, users, users_organizations},
     },
     error::MapResult,
     sso::OIDCIdentifier,
@@ -335,6 +335,47 @@ impl User {
 }
 
 /// Database methods
+impl User {
+    /// Keykeeper: deletes the account an invitation made, after that
+    /// invitation couldn't go through, but only while it's still an unused
+    /// placeholder: never registered, in no organization, and no one's
+    /// emergency contact. Another invitation may have taken it meanwhile, and
+    /// that one stays. Its invitation goes with it, so a server that's closed
+    /// to sign-ups doesn't keep letting that address in. Answers whether it
+    /// was deleted.
+    pub async fn delete_if_unused_placeholder(uuid: &UserId, conn: &DbConn) -> crate::api::ApiResult<bool> {
+        conn.run(move |conn| {
+            conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                let Some(email) = users::table
+                    .filter(users::uuid.eq(uuid))
+                    .filter(users::password_hash.eq(Vec::<u8>::new()))
+                    .select(users::email)
+                    .first::<String>(conn)
+                    .optional()?
+                else {
+                    return Ok(false);
+                };
+                let places = users_organizations::table.filter(users_organizations::user_uuid.eq(uuid));
+                let contacts = emergency_access::table.filter(emergency_access::grantee_uuid.eq(uuid));
+                let deleted = diesel::delete(
+                    users::table
+                        .filter(users::uuid.eq(uuid))
+                        .filter(users::password_hash.eq(Vec::<u8>::new()))
+                        .filter(diesel::dsl::not(diesel::dsl::exists(places)))
+                        .filter(diesel::dsl::not(diesel::dsl::exists(contacts))),
+                )
+                .execute(conn)?;
+                if deleted > 0 {
+                    diesel::delete(invitations::table.filter(invitations::email.eq(email))).execute(conn)?;
+                }
+                Ok(deleted > 0)
+            })
+            .map_res("Error deleting an unused invited account")
+        })
+        .await
+    }
+}
+
 impl User {
     pub fn verified(&self) -> bool {
         !CONFIG.mail_enabled() || self.verified_at.is_some()
@@ -778,5 +819,55 @@ mod tests {
         }
         // No code kept: nothing matches.
         assert!(!keeping(None).check_valid_recovery_code(TYPED[0]));
+    }
+}
+
+// Keykeeper: an invitation that couldn't go through removes the account it
+// made only while nothing else uses it.
+#[cfg(all(test, sqlite))]
+mod keykeeper_placeholder_tests {
+    use super::*;
+    use crate::db::{
+        DbPool,
+        models::{MembershipStatus, Organization},
+    };
+
+    async fn placeholder(conn: &DbConn) -> User {
+        let mut user = User::new(&format!("{}@example.test", get_uuid()), None);
+        user.save(conn).await.unwrap();
+        Invitation::new(&user.email).save(conn).await.unwrap();
+        user
+    }
+
+    #[rocket::async_test]
+    async fn only_an_unused_invited_account_is_removed() {
+        let conn = DbPool::for_test().await;
+
+        // Unused: removed, with its invitation.
+        let unused = placeholder(&conn).await;
+        assert!(User::delete_if_unused_placeholder(&unused.uuid, &conn).await.unwrap());
+        assert!(User::find_by_uuid(&unused.uuid, &conn).await.is_none());
+        assert!(Invitation::find_by_mail(&unused.email, &conn).await.is_none());
+
+        // Another organization invited it meanwhile: it stays, and so does
+        // that invitation.
+        let taken = placeholder(&conn).await;
+        let other = Organization::new("Other family".to_owned(), "billing@example.test", None, None);
+        other.save(&conn).await.unwrap();
+        let mut place = Membership::new(taken.uuid.clone(), other.uuid.clone(), None);
+        place.status = MembershipStatus::Invited as i32;
+        place.save(&conn).await.unwrap();
+        assert!(!User::delete_if_unused_placeholder(&taken.uuid, &conn).await.unwrap());
+        assert!(User::find_by_uuid(&taken.uuid, &conn).await.is_some());
+        assert!(Membership::find_by_user_and_org(&taken.uuid, &other.uuid, &conn).await.is_some());
+        assert!(Invitation::find_by_mail(&taken.email, &conn).await.is_some());
+
+        // Registered meanwhile: it stays.
+        let mut registered = placeholder(&conn).await;
+        let read = crate::db::models::Credentials::of(&registered);
+        registered.password_hash = vec![1, 2, 3];
+        registered.save_from(&read, &conn).await.unwrap();
+        assert!(!User::delete_if_unused_placeholder(&registered.uuid, &conn).await.unwrap());
+        assert!(User::find_by_uuid(&registered.uuid, &conn).await.is_some());
     }
 }

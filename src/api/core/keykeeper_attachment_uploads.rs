@@ -18,7 +18,9 @@ use crate::{
     crypto,
     db::{
         DbConn, DbPool,
-        models::{Attachment, AttachmentId, Cipher, CipherId, EventType, SignedIn, UPLOAD_TIME, UnfinishedUpload},
+        models::{
+            Attachment, AttachmentId, Cipher, CipherId, EventType, SignedIn, StorageRoom, UPLOAD_TIME, UnfinishedUpload,
+        },
     },
 };
 
@@ -46,7 +48,7 @@ async fn forget_file(path: &str) {
 }
 
 /// A v2 file's upload, the second of its two requests: the row the first
-/// saved (`post_attachment_v2`, with `save_unfinished`) waits for this file.
+/// saved (`post_attachment_v2`, with `save_unfinished_within`) waits for this file.
 /// Only for a file whose upload hasn't finished, from whoever asked for its
 /// row, so a file that's there is never written over and no one else's
 /// request can cancel it. Then every refusal or failure deletes the row and
@@ -121,12 +123,14 @@ async fn cancel(attachment: &Attachment, headers: &Headers, conn: &DbConn, nt: &
 }
 
 /// A file in one request (legacy): the file first, then its row. A row that
-/// can't be saved (a session that has ended, a database error) takes the
-/// file with it.
+/// can't be saved (a session that has ended, a database error, or, where
+/// plans are enforced, no room left once other files were saved meanwhile:
+/// `room`, with its sentence) takes the file with it.
 pub(super) async fn write_then_save(
     attachment: &Attachment,
     file: TempFile<'_>,
     signed_in: Option<&SignedIn>,
+    room: Option<(StorageRoom, String)>,
     conn: &DbConn,
 ) -> EmptyResult {
     let path = attachment.get_file_path();
@@ -134,11 +138,17 @@ pub(super) async fn write_then_save(
         forget_file(&path).await;
         return Err(e);
     }
-    if let Err(e) = attachment.save_signed_in(signed_in, conn).await {
-        forget_file(&path).await;
-        return Err(e);
+    match attachment.save_new_within(signed_in, room.as_ref().map(|(room, _)| room), conn).await {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            forget_file(&path).await;
+            err!(room.map(|(_, full)| full).unwrap_or_default())
+        }
+        Err(e) => {
+            forget_file(&path).await;
+            Err(e)
+        }
     }
-    Ok(())
 }
 
 /// The old way to move a file into an organization

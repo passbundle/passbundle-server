@@ -26,6 +26,7 @@ use rocket::{
 
 use super::keykeeper_plans::whose_plan;
 use crate::{
+    CONFIG,
     api::{ApiResult, JsonResult},
     auth::{ClientIp, Headers},
     db::{
@@ -37,6 +38,7 @@ use crate::{
     },
     keykeeper_billing::{
         Billing, Looked, Provider, back_to_plan, billing, look, look_for_webhook, manage_page, may_look_now, pay_page,
+        retire_page,
     },
 };
 
@@ -193,6 +195,10 @@ async fn payable(asker: &UserId, whose: &PlanOwner, conn: &DbConn) -> ApiResult<
     err_code!("Plan not found", Status::NotFound.code)
 }
 
+/// What an owner reads who asks to pay for Families with more people than
+/// it covers.
+const TOO_MANY_FOR_FAMILIES: &str = "Families is for up to six people: remove someone first, or stay on Business.";
+
 /// Whose plan, as the payment routes take it: `organization` or `msp`, or
 /// neither for the person's own, as `GET /api/keykeeper/plan` names them.
 #[derive(Deserialize)]
@@ -225,7 +231,24 @@ async fn pay(data: Json<PayData>, headers: Headers, conn: DbConn) -> JsonResult 
             "Ask to pay for a plan this can have: premium for a person, families or business for an organization, msp for an MSP"
         )
     };
+    // Keykeeper: Families is for six people. A family with more, from its
+    // Business trial, makes room first: nobody is removed for it, and it
+    // can't buy six places while it keeps seven (decided by the owner,
+    // December 21, 2026).
+    if plan == PlanName::Families
+        && let PlanOwner::Organization(org) = &whose
+        && crate::db::models::Membership::people_counted(org, &conn).await? > CONFIG.plan_families_people()
+    {
+        err!(TOO_MANY_FOR_FAMILIES)
+    }
     let url = pay_page(billing, &whose, plan, &back_to_plan(&whose), &conn).await?;
+    // Keykeeper: the provider can be slow, and who pays can change meanwhile
+    // (an owner removed, a pool now covering it). Asked again before the page
+    // is handed over; a page for someone who no longer may pay is closed.
+    if payable(&headers.user.uuid, &whose, &conn).await.is_err() {
+        retire_page(billing, &whose, &conn).await;
+        err_code!("Plan not found", Status::NotFound.code)
+    }
     Ok(Json(json!({ "url": url })))
 }
 
@@ -239,6 +262,8 @@ async fn manage(data: Json<WhoseData>, headers: Headers, conn: DbConn) -> JsonRe
     let Some(url) = manage_page(billing, &whose, &back_to_plan(&whose), &conn).await? else {
         err!("Nothing has been paid for this plan yet, so there's nothing to manage.")
     };
+    // Keykeeper: asked again, for the same reason as a page to pay.
+    payable(&headers.user.uuid, &whose, &conn).await?;
     Ok(Json(json!({ "url": url })))
 }
 

@@ -186,16 +186,26 @@ pub struct FamilyLinkJoin {
     /// Whether the link let people in automatically when they joined.
     pub automatic: bool,
     pub joined_at: NaiveDateTime,
+    /// When the family's owners were told. None until then: a join that
+    /// stopped before tells them when its person tries again.
+    pub owners_told_at: Option<NaiveDateTime>,
 }
 
 impl FamilyLinkJoin {
-    pub async fn insert(&self, conn: &DbConn) -> EmptyResult {
+    /// `insert`, in a transaction the caller holds: the membership's own, so
+    /// the place and the record of how it was taken are written together.
+    pub fn insert_in(&self, conn: &mut crate::db::DbConnInner) -> QueryResult<()> {
+        diesel::insert_into(family_link_joins::table).values(self).execute(conn).map(drop)
+    }
+
+    /// The family's owners were told about this join at `at`.
+    pub async fn owners_told(membership_uuid: &MembershipId, at: NaiveDateTime, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
-            diesel::insert_into(family_link_joins::table)
-                .values(self)
+            diesel::update(family_link_joins::table.filter(family_link_joins::membership_uuid.eq(membership_uuid)))
+                .set(family_link_joins::owners_told_at.eq(Some(at)))
                 .execute(conn)
-                .map(|_| ())
-                .map_res("Error recording a join with the invite link")
+                .map(drop)
+                .map_res("Error noting that a family's owners were told about a join")
         })
         .await
     }

@@ -1676,8 +1676,16 @@ pub(super) async fn post_attachment_v2(
     let signed_in = cipher.organization_uuid.is_none().then(|| SignedIn::of(&headers.user));
     // Keykeeper: saved with a note that it waits for its file, so a refused
     // or failed upload deletes it, and the daily job deletes it if the file
-    // never comes (keykeeper_attachment_uploads).
-    attachment.save_unfinished(&headers.user.uuid, signed_in.as_ref(), &conn).await?;
+    // never comes (keykeeper_attachment_uploads). Where plans are enforced,
+    // only if the plan still has room for it when it's saved, so files
+    // asked for at once can't both take the last of it.
+    let room = super::keykeeper_plan_limits::attachment_room(&cipher, 0, &conn).await?;
+    if !attachment
+        .save_unfinished_within(&headers.user.uuid, signed_in.as_ref(), room.as_ref().map(|(room, _)| room), &conn)
+        .await?
+    {
+        err!(room.map(|(_, full)| full).unwrap_or_default())
+    }
     notify_attachment_created(&cipher, &headers, &conn, &nt).await;
 
     let url = format!("/ciphers/{}/attachment/{attachment_id}", cipher.uuid);
@@ -1755,7 +1763,11 @@ async fn save_attachment(
     // (keykeeper_stale_saves). A row that can't be saved takes the file with
     // it (keykeeper_attachment_uploads).
     let signed_in = cipher.organization_uuid.is_none().then(|| SignedIn::of(&headers.user));
-    super::keykeeper_attachment_uploads::write_then_save(&attachment, data.data, signed_in.as_ref(), &conn).await?;
+    // Where plans are enforced, saved only if the plan still has room for it
+    // then, so uploads at once can't both take the last of it.
+    let room = super::keykeeper_plan_limits::attachment_room(&cipher, 0, &conn).await?;
+    super::keykeeper_attachment_uploads::write_then_save(&attachment, data.data, signed_in.as_ref(), room, &conn)
+        .await?;
 
     notify_attachment_created(&cipher, headers, &conn, &nt).await;
 

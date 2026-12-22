@@ -182,13 +182,27 @@ impl Provider for Standin {
         plan: PlanName,
         customer: Option<&str>,
         back: &str,
+        attempt: &str,
     ) -> Result<PayPage, Unreachable> {
-        let body = json!({ "whose": Self::whose(whose), "plan": plan.as_str(), "customer": customer, "back": back });
+        let body = json!({
+            "whose": Self::whose(whose),
+            "plan": plan.as_str(),
+            "customer": customer,
+            "back": back,
+            "attempt": attempt,
+        });
         let answer = self.call(Method::POST, &["pay"], Some(body)).await?.ok_or(Unreachable)?;
         Ok(PayPage {
             url: answer["url"].as_str().ok_or(Unreachable)?.to_owned(),
             customer: Self::id(&answer, "customer")?,
+            session: Self::id(&answer, "session").ok(),
+            expires_at: answer["expiresAt"].as_str().and_then(crate::util::parse_date),
         })
+    }
+
+    async fn expire_page(&self, session: &str) -> Result<(), Unreachable> {
+        let body = json!({ "session": session });
+        self.call(Method::POST, &["expire"], Some(body)).await.map(|_| ())
     }
 
     async fn manage_page(&self, customer: &str, back: &str) -> Result<String, Unreachable> {
