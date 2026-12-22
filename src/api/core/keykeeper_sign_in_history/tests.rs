@@ -1051,7 +1051,8 @@ async fn each_token_names_its_session(pool: DbPool) {
     let by_sso = token(&laptop, AuthMethod::Sso);
     assert!(session_goes_on(&by_sso, &conn).await);
     Device::rotate_refresh_tokens_by_user(&ana.uuid, &conn).await.unwrap();
-    let shown = sign_ins(session(&ana, "my-laptop", &conn).await, pool.get().await.unwrap()).await.unwrap().into_inner();
+    let shown =
+        sign_ins(session(&ana, "my-laptop", &conn).await, pool.get().await.unwrap()).await.unwrap().into_inner();
     assert!(!shown["signedIn"].as_array().unwrap().iter().any(|d| d["deviceIdentifier"] == "sso-laptop"));
     assert!(!session_goes_on(&by_sso, &conn).await);
 }
