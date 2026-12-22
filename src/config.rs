@@ -740,13 +740,11 @@ make_config! {
         /// Password iterations |> Number of server-side passwords hashing iterations for the password hash.
         /// The default for new users. If changed, it will be updated during login for existing users.
         password_iterations:    i32,    true,   def,    600_000;
-        /// Allow password hints |> Controls whether users can set or show password hints. This setting applies globally to all users.
-        // Keykeeper: off (DESIGN.md, "No master password hint (D64)"). PassBundle's clients and apps have no hint.
-        password_hints_allowed: bool,   true,   def,    false;
-        /// Show password hint (Know the risks!) |> Controls whether a password hint should be shown directly in the web page
-        /// if SMTP service is not configured and password hints are allowed. Not recommended for publicly-accessible instances
-        /// because this provides unauthenticated access to potentially sensitive data.
-        show_password_hint:     bool,   true,   def,    false;
+        /// Allow password hints (ignored) |> PassBundle keeps no master password hint, whatever this says (DESIGN.md, "No master password hint (D64)").
+        // Keykeeper: kept, unread, so a config.json or environment that names it still loads.
+        password_hints_allowed: bool,   false,  def,    false;
+        /// Show password hint (ignored) |> PassBundle keeps no master password hint, so there's none to show.
+        show_password_hint:     bool,   false,  def,    false;
 
         /// Admin token/Argon2 PHC |> The plain text token or Argon2 PHC string used to authenticate in this very same page. Changing it here will not deauthorize the current session!
         admin_token:            Pass,   true,   option;
@@ -2460,12 +2458,6 @@ mod keykeeper_tests {
                 _config_file_status: ConfigFileStatus::NotFound,
             }),
         }
-    }
-
-    #[test]
-    fn master_password_hints_are_off_unless_the_operator_turns_them_on() {
-        assert!(!config(|_| {}).password_hints_allowed());
-        assert!(config(|b| b.password_hints_allowed = Some(true)).password_hints_allowed());
     }
 
     #[test]

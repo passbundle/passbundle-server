@@ -285,20 +285,16 @@ fn new_account_pair(public: Option<&str>, private: Option<&str>) -> ApiResult<(S
     Ok(pair)
 }
 
-/// Trims whitespace from password hints, and converts blank password hints to `None`.
-fn clean_password_hint(password_hint: Option<&String>) -> Option<String> {
-    match password_hint {
-        None => None,
-        Some(h) => match h.trim() {
-            "" => None,
-            ht => Some(ht.to_owned()),
-        },
-    }
-}
+/// Keykeeper: what's said to a request that sends a master password hint.
+const NO_HINTS: &str = "PassBundle doesn't keep a master password hint. Remove it and try again.";
 
-fn enforce_password_hint_setting(password_hint: Option<&String>) -> EmptyResult {
-    if password_hint.is_some() && !CONFIG.password_hints_allowed() {
-        err!("Password hints have been disabled by the administrator. Remove the hint and try again.");
+/// Keykeeper: a master password hint is never taken (DESIGN.md, "No master
+/// password hint (D64)"), whatever `PASSWORD_HINTS_ALLOWED` says: one that
+/// isn't blank refuses the request before anything is saved. Upstream's
+/// clients send a blank one, which is none.
+fn refuse_password_hint(password_hint: Option<&String>) -> EmptyResult {
+    if password_hint.is_some_and(|h| !h.trim().is_empty()) {
+        err!(NO_HINTS);
     }
     Ok(())
 }
@@ -400,8 +396,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
 
     // Check against the password hint setting here so if it fails, the user
     // can retry without losing their invitation below.
-    let password_hint = clean_password_hint(data.master_password_hint.as_ref());
-    enforce_password_hint_setting(password_hint.as_ref())?;
+    refuse_password_hint(data.master_password_hint.as_ref())?;
 
     let mut user = match SsoUser::find_by_mail(&email, &conn).await {
         Some((user, sso_user)) => {
@@ -460,7 +455,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     set_kdf_data(&mut user, data.kdf())?;
 
     user.set_password(&data.hash(), Some(data.key()), true, None, &conn).await?;
-    user.password_hint = password_hint;
+    user.password_hint = None;
 
     // Add extra fields if present
     if let Some(name) = name {
@@ -538,8 +533,7 @@ pub(super) async fn post_set_password(data: Json<SetPasswordData>, headers: Head
 
     // Check against the password hint setting here so if it fails,
     // the user can retry without losing their invitation below.
-    let password_hint = clean_password_hint(data.master_password_hint.as_ref());
-    enforce_password_hint_setting(password_hint.as_ref())?;
+    refuse_password_hint(data.master_password_hint.as_ref())?;
 
     set_kdf_data(&mut user, &data.kdf)?;
     // Keykeeper: and its hybrid key pair.
@@ -553,7 +547,7 @@ pub(super) async fn post_set_password(data: Json<SetPasswordData>, headers: Head
         &conn,
     )
     .await?;
-    user.password_hint = password_hint;
+    user.password_hint = None;
 
     if let Some(keys) = data.keys {
         user.private_key = Some(keys.encrypted_private_key);
@@ -792,8 +786,8 @@ pub(super) async fn post_password(
 
     let mut user = user;
 
-    user.password_hint = clean_password_hint(data.master_password_hint.as_ref());
-    enforce_password_hint_setting(user.password_hint.as_ref())?;
+    refuse_password_hint(data.master_password_hint.as_ref())?;
+    user.password_hint = None;
 
     user.set_password(
         &new_master_password_hash,
@@ -1636,53 +1630,14 @@ fn revision_date(headers: Headers) -> JsonResult {
     Ok(Json(json!(revision_date)))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PasswordHintData {
-    email: String,
-}
-
-#[post("/accounts/password-hint", data = "<data>")]
-async fn password_hint(data: Json<PasswordHintData>, ip: ClientIp, conn: DbConn) -> EmptyResult {
-    const NO_HINT: &str = "Sorry, you have no password hint...";
-
+#[post("/accounts/password-hint")]
+fn password_hint(ip: ClientIp) -> EmptyResult {
+    // Keykeeper: there are none (DESIGN.md, "No master password hint (D64)"):
+    // the same answer for every address, with nothing read, nothing looked up,
+    // and nothing sent, whatever PASSWORD_HINTS_ALLOWED says. The limit stays,
+    // as on the other requests anyone can make.
     crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
-
-    if !CONFIG.password_hints_allowed() || (!CONFIG.mail_enabled() && !CONFIG.show_password_hint()) {
-        err!("This server is not configured to provide password hints.");
-    }
-
-    let data: PasswordHintData = data.into_inner();
-    let email = &data.email;
-
-    match User::find_by_mail(email, &conn).await {
-        None => {
-            // To prevent user enumeration, act as if the user exists.
-            if CONFIG.mail_enabled() {
-                // There is still a timing side channel here in that the code
-                // paths that send mail take noticeably longer than ones that
-                // don't. Add a randomized sleep to mitigate this somewhat.
-                use rand::{RngExt, rngs::SmallRng};
-                let mut rng: SmallRng = rand::make_rng();
-                let sleep_ms: u64 = rng.random_range(900..=1100);
-                tokio::time::sleep(tokio::time::Duration::from_millis(sleep_ms)).await;
-                Ok(())
-            } else {
-                err!(NO_HINT);
-            }
-        }
-        Some(user) => {
-            let hint: Option<String> = user.password_hint;
-            if CONFIG.mail_enabled() {
-                mail::send_password_hint(email, hint).await?;
-                Ok(())
-            } else if let Some(hint) = hint {
-                err_silent!(format!("Your password hint is: {hint}"));
-            } else {
-                err!(NO_HINT);
-            }
-        }
-    }
+    err!("This server doesn't keep master password hints.")
 }
 
 #[derive(Deserialize)]
@@ -3047,4 +3002,56 @@ mod tests {
         let served = get_public_keys(ann.uuid.clone(), headers(&reader.uuid, &conn).await, conn).await.unwrap();
         assert_eq!(served.into_inner()["keykeeperKemPublicKey"], stand_in::public_key("ann"));
     }
+}
+
+/// Keykeeper: no master password hint (DESIGN.md, "No master password hint
+/// (D64)"): one is never taken, whatever the server's settings say, and the
+/// upgrade clears any kept from before.
+#[cfg(test)]
+mod keykeeper_no_password_hints {
+    use diesel::prelude::*;
+
+    use super::*;
+    use crate::db::{DbPool, schema::users};
+
+    /// The migration that clears them.
+    const VERSION: &str = "2026-12-21-222406";
+
+    #[test]
+    fn a_hint_is_refused_and_a_blank_one_is_none() {
+        for none in [None, Some(String::new()), Some("   ".to_owned())] {
+            assert!(refuse_password_hint(none.as_ref()).is_ok(), "{none:?}");
+        }
+        let refused = refuse_password_hint(Some(&"the blue door".to_owned())).unwrap_err();
+        assert_eq!(refused.message(), NO_HINTS);
+    }
+
+    /// The hint kept for an account, as the database has it.
+    async fn kept(conn: &DbConn, id: UserId) -> Option<String> {
+        conn.run(move |c| {
+            users::table.filter(users::uuid.eq(id)).select(users::password_hint).first::<Option<String>>(c)
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn a_kept_hint_is_cleared_by_the_upgrade(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let user = User::new(&format!("hint-{}@example.test", crate::util::get_uuid()), None);
+        let id = user.uuid.clone();
+        conn.run(move |c| diesel::insert_into(users::table).values(&user).execute(c)).await.unwrap();
+        let hinted = id.clone();
+        conn.run(move |c| {
+            diesel::update(users::table.filter(users::uuid.eq(hinted)))
+                .set(users::password_hint.eq(Some("the blue door")))
+                .execute(c)
+        })
+        .await
+        .unwrap();
+        assert_eq!(kept(&conn, id.clone()).await.as_deref(), Some("the blue door"));
+        conn.migrate_again_from(VERSION).await;
+        assert_eq!(kept(&conn, id).await, None);
+    }
+
+    crate::on_each_database!(a_kept_hint, 2, a_kept_hint_is_cleared_by_the_upgrade);
 }

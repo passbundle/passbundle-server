@@ -153,25 +153,6 @@ fn get_template(template_name: &str, data: &serde_json::Value) -> Result<(String
     Ok((subject, body))
 }
 
-pub async fn send_password_hint(address: &str, hint: Option<String>) -> EmptyResult {
-    let template_name = if hint.is_some() {
-        "email/pw_hint_some"
-    } else {
-        "email/pw_hint_none"
-    };
-
-    let (subject, body_html, body_text) = get_text(
-        template_name,
-        json!({
-            "url": CONFIG.domain(),
-            "img_src": CONFIG._smtp_img_src(),
-            "hint": hint,
-        }),
-    )?;
-
-    send_email(address, &subject, body_html, body_text).await
-}
-
 pub async fn send_delete_account(address: &str, user_id: &UserId) -> EmptyResult {
     let claims = generate_delete_claims(user_id.to_string())?;
     let delete_token = encode_jwt(&claims);
