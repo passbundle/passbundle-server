@@ -3963,6 +3963,7 @@ async fn recover_account(
         err!(format!("Error sending user reset password email: {e:#?}"));
     }
 
+    let new_master_key = new_password.is_some();
     if let Some((new_master_password_hash, new_key)) = new_password {
         user.set_password(&new_master_password_hash, Some(new_key), true, None, &conn).await?;
     }
@@ -3980,7 +3981,14 @@ async fn recover_account(
         }
     }
 
-    user.save_from(&read, &conn).await?;
+    // Keykeeper: a new master password set by an admin puts every one of the
+    // member's legacy contacts who asked for access, or was approved, back to
+    // confirmed in the same transaction (DESIGN.md, "Legacy contacts").
+    if new_master_key {
+        user.save_new_master_key(&read, &conn).await?;
+    } else {
+        user.save_from(&read, &conn).await?;
+    }
     watch.settle(&conn).await?;
     // Keykeeper: a new master password cancels every request to get back in
     // (keykeeper_recovery::password_changed).

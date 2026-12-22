@@ -669,7 +669,9 @@ pub(super) async fn post_set_password(data: Json<SetPasswordData>, headers: Head
         accept_invitations_for_them(&user.uuid, &conn).await?;
     }
 
-    user.save_from(&read, &conn).await?;
+    // Keykeeper: a first master password is a new master key too
+    // (`save_new_master_key`), as every one is.
+    user.save_new_master_key(&read, &conn).await?;
     // Keykeeper: logged once it's saved (keykeeper_stale_saves).
     log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
 
@@ -1540,7 +1542,10 @@ pub(super) async fn post_email(
     user.set_password(&data.new_master_password_hash, Some(data.key), true, None, &conn).await?;
 
     // Keykeeper: a refused change signs nobody out (keykeeper_stale_saves).
-    user.save_from(&read, &conn).await?;
+    // A new email is a new master key: a saved one puts every legacy contact
+    // who asked for access, or was approved, back to confirmed in the same
+    // transaction (DESIGN.md, "Legacy contacts").
+    user.save_new_master_key(&read, &conn).await?;
     // Keykeeper: a new email cancels every request to get back in, and both
     // addresses are told (keykeeper_recovery::email_changed).
     super::keykeeper_recovery::email_changed(&user, &old_email, &conn).await?;
@@ -2999,11 +3004,11 @@ mod tests {
         )
     }
 
-    /// Keykeeper: a new master password, or new KDF settings, put every legacy contact who asked for access, or
-    /// was approved, back to confirmed: another takeover needs another request and its wait (DESIGN.md, "Legacy
-    /// contacts").
+    /// Keykeeper: a new master password, new KDF settings, or a new email (each a new master key) put every
+    /// legacy contact who asked for access, or was approved, back to confirmed: another takeover needs another
+    /// request and its wait. A refused change leaves them as they were (DESIGN.md, "Legacy contacts").
     #[rocket::async_test]
-    async fn a_new_master_password_or_kdf_puts_legacy_contacts_back_to_confirmed() {
+    async fn a_new_master_password_kdf_or_email_puts_legacy_contacts_back_to_confirmed() {
         use crate::db::models::{EmergencyAccessStatus, EmergencyAccessType};
         let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
@@ -3062,6 +3067,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(statuses(&kim).await, vec![confirmed]);
+
+        // A new email, asked for and then made with the master password.
+        let mut ana = account("ana-contacts@example.test", "hash", &conn).await;
+        let read = Credentials::of(&ana);
+        ana.email_new = Some("ana-contacts-new@example.test".to_owned());
+        ana.email_new_token = Some("123456".to_owned());
+        ana.save_from(&read, &conn).await.unwrap();
+        contact(&ana, EmergencyAccessStatus::RecoveryApproved).await;
+        let email_change = |password: &str| -> Json<ChangeEmailData> {
+            Json(
+                serde_json::from_value(json!({
+                    "masterPasswordHash": password,
+                    "newEmail": "ana-contacts-new@example.test",
+                    "key": "2.new-key",
+                    "newMasterPasswordHash": "new",
+                    "token": "123456"
+                }))
+                .unwrap(),
+            )
+        };
+        let refused =
+            post_email(email_change("wrong"), headers(&ana.uuid, &conn).await, pool.get().await.unwrap(), nt).await;
+        assert_eq!(refusal(refused), "Invalid password");
+        assert!(statuses(&ana).await.iter().all(|c| asked(c) && !c.1));
+        post_email(email_change("hash"), headers(&ana.uuid, &conn).await, pool.get().await.unwrap(), nt).await.unwrap();
+        assert_eq!(User::find_by_uuid(&ana.uuid, &conn).await.unwrap().email, "ana-contacts-new@example.test");
+        assert_eq!(statuses(&ana).await, vec![confirmed]);
     }
 
     /// Keykeeper: the operator's invitation makes an account only while the account it keeps the address for is
