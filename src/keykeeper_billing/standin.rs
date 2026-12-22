@@ -172,21 +172,21 @@ struct StandingBody {
     /// stopped being in effect (`plan` names it).
     #[serde(default)]
     ended: Option<String>,
-    /// Keykeeper: what it holds that's over for good without ever having been
-    /// paid, by its ids.
-    #[serde(default, rename = "neverPaid")]
-    never_paid: Vec<String>,
+    /// Keykeeper: what it holds that's over for good (canceled, or a first
+    /// payment that never came), by its ids.
+    #[serde(default, rename = "overForGood")]
+    over_for_good: Vec<String>,
 }
 
 impl StandingBody {
     /// The answer, or Unreachable when it can't be read whole.
     fn answer(self) -> Result<StandingRead, Unreachable> {
-        let never_paid: Vec<String> = self.never_paid.into_iter().filter(|id| plain_id(id)).collect();
+        let over_for_good: Vec<String> = self.over_for_good.into_iter().filter(|id| plain_id(id)).collect();
         let Some(plan) = self.plan else {
             return Ok(StandingRead {
                 answer: None,
                 collectible: self.collectible.unwrap_or(false),
-                never_paid,
+                over_for_good,
             });
         };
         let until = match self.until {
@@ -215,7 +215,7 @@ impl StandingBody {
         Ok(StandingRead {
             answer: Some(answer.failed(self.failed).ended(ended)),
             collectible: self.collectible.unwrap_or(paid),
-            never_paid,
+            over_for_good,
         })
     }
 }

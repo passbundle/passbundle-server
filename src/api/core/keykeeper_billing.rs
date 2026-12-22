@@ -36,8 +36,8 @@ use crate::{
         },
     },
     keykeeper_billing::{
-        Billing, Looked, Provider, back_to_plan, billing, look, look_for_webhook, manage_page, may_look_now, pay_page,
-        retire_page,
+        Billing, Looked, Provider, back_to_plan, billing, look, look_for_webhook, manage_page_for, may_look_now,
+        pay_page,
     },
 };
 
@@ -232,18 +232,11 @@ async fn pay(data: Json<PayData>, headers: Headers, conn: DbConn) -> JsonResult 
     // December 21, 2026). The page to pay holds it to six, counted under the
     // lock every way in takes, from the moment the page is made until the
     // payment is resolved (`pay_page`).
-    let page = pay_page(billing, &whose, plan, &back_to_plan(&whose), &conn).await?;
     // Keykeeper: the provider can be slow, and who pays can change meanwhile
-    // (an owner removed, a pool now covering it). Asked again before the page
-    // is handed over; a page made for someone who no longer may pay is
-    // closed, by its own key, so one another owner asked for since stays.
-    if payable(&headers.user.uuid, &whose, &conn).await.is_err() {
-        if let Some(attempt) = &page.attempt {
-            retire_page(billing, &whose, attempt, &conn).await;
-        }
-        err_code!("Plan not found", Status::NotFound.code)
-    }
-    Ok(Json(json!({ "url": page.url })))
+    // (an owner removed, a pool now covering it). Asked again before anything
+    // is handed over, with the lock still held (`pay_page`).
+    let url = pay_page(billing, &whose, plan, &back_to_plan(&whose), &headers.user.uuid, &conn).await?;
+    Ok(Json(json!({ "url": url })))
 }
 
 /// A page on the provider's site to manage the plan: its card, past
@@ -253,11 +246,10 @@ async fn manage(data: Json<WhoseData>, headers: Headers, conn: DbConn) -> JsonRe
     let data = data.into_inner();
     let whose = whose_plan(&headers.user.uuid, data.organization, data.msp)?;
     let billing = payable(&headers.user.uuid, &whose, &conn).await?;
-    let Some(url) = manage_page(billing, &whose, &back_to_plan(&whose), &conn).await? else {
+    // Keykeeper: asked again, for the same reason as a page to pay.
+    let Some(url) = manage_page_for(billing, &whose, &back_to_plan(&whose), &headers.user.uuid, &conn).await? else {
         err!("Nothing has been paid for this plan yet, so there's nothing to manage.")
     };
-    // Keykeeper: asked again, for the same reason as a page to pay.
-    payable(&headers.user.uuid, &whose, &conn).await?;
     Ok(Json(json!({ "url": url })))
 }
 
