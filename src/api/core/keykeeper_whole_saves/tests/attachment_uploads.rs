@@ -1,8 +1,10 @@
 // Keykeeper: an item's files are never lost or left half made. A file moved
 // into an organization the old way (`/attachment/<id>/share`), a file
-// uploaded in one request (legacy) or two (v2), the daily job that deletes a
-// v2 file's row whose file never came, and links from an item to another
-// organization's shared folder, which the migration of 2026-12-02 deletes.
+// uploaded in one request (legacy) or two (v2), where plans are enforced
+// the plan's storage taken by files that change at once, the daily job that
+// deletes a v2 file's row whose file never came, and links from an item to
+// another organization's shared folder, which the migration of 2026-12-02
+// deletes.
 // Storage is real (the attachments folder), and a stand-in makes any step
 // fail for one item's files (`storage::stand_in`). What each should leave
 // alone is compared as every row of the database, whole. See DESIGN.md,
@@ -26,6 +28,7 @@ use super::{
             storage::stand_in::{self, Answer, Step},
             sweep,
         },
+        keykeeper_plan_limits::ENFORCED_IN_TEST,
     },
     *,
 };
@@ -34,7 +37,10 @@ use crate::{
     api::JsonResult,
     db::{
         keykeeper_schema::attachment_uploads,
-        models::{Collection, CollectionCipher, SESSION_ENDED, keykeeper_folder_permissions::Grid},
+        models::{
+            Billed, Collection, CollectionCipher, Plan, PlanName, PlanOwner, PlanWrite, SESSION_ENDED, SetBy, Standing,
+            keykeeper_folder_permissions::Grid,
+        },
     },
 };
 
@@ -508,6 +514,149 @@ async fn a_v2_upload_whose_row_goes_meanwhile_keeps_nothing(pool: DbPool) {
 }
 
 crate::on_each_database!(a_v2_upload_whose_row_goes_meanwhile, 3, a_v2_upload_whose_row_goes_meanwhile_keeps_nothing);
+
+// ---- The plan's storage, where plans are enforced
+
+const GB: i64 = 1024 * 1024 * 1024;
+const MIB: usize = 1024 * 1024;
+const FULL: &str = "Your 5 GB for attachments is full. Delete some to make room.";
+
+/// Premium for the next month: 5 GB for the person's files.
+async fn premium(who: &User, conn: &DbConn) {
+    let plan = PlanWrite {
+        plan: PlanName::Premium,
+        free_until: None,
+        free_why: None,
+        standing: Standing::Until,
+        until: Some(Utc::now().naive_utc() + TimeDelta::days(30)),
+        renews: false,
+        billed: Billed::ByHand,
+    };
+    Plan::set(&PlanOwner::User(who.uuid.clone()), plan, SetBy::Operator, conn).await.unwrap().expect("they're there");
+}
+
+/// A row with no file, on `item`, that brings what `who` keeps to `kept`
+/// bytes.
+async fn fill_to(who: &UserId, item: &CipherId, kept: i64, conn: &DbConn) {
+    let left = kept - Attachment::size_by_user(who, conn).await;
+    let filler =
+        Attachment::new(crate::crypto::generate_attachment_id(), item.clone(), "old:filler".to_owned(), left, None);
+    filler.save(conn).await.unwrap();
+}
+
+/// Where plans are enforced, the old way to move a file saves its rows only
+/// if the plan has room for the new file then, with the old file's size, as
+/// it's stored then, counted already. Here Mia's other files fill what was
+/// left of her 5 GB while the new file is being written, after the move was
+/// checked: the move is refused with the plan's sentence, the old file and
+/// its row stay as they were, and nothing of the new file is left. A new
+/// file no bigger than the old one fits her full plan. Where plans aren't
+/// enforced, nothing changes: a bigger one is saved.
+async fn a_share_past_the_plans_storage_keeps_the_old_file(pool: DbPool) {
+    const OLD: &[u8] = b"old: the statement, under her key";
+    const SAME: &[u8] = b"new: the statement, under its key";
+    const BIGGER: &[u8] = b"shared: the statement, under the organization's key";
+    assert_eq!(SAME.len(), OLD.len());
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let mia = mia("share-room", &conn).await;
+    let card = mia.card.uuid.clone();
+    let old = upload_legacy(&mia.user, &card, OLD, &pool).await.unwrap();
+    premium(&mia.user, &conn).await;
+
+    let (user, other) = (mia.user.uuid.clone(), mia.note.uuid.clone());
+    stand_in::set(
+        &card,
+        Step::Write,
+        meanwhile(&pool, move |conn| {
+            let (user, other) = (user.clone(), other.clone());
+            async move { fill_to(&user, &other, 5 * GB, &conn).await }
+        }),
+    );
+    let before = rows_of(&card, &conn).await;
+    let refused = ENFORCED_IN_TEST.scope(true, share(&mia.user, &card, &old, BIGGER, &pool)).await;
+    stand_in::clear(&card);
+    assert_eq!(refused, Err(FULL.to_owned()));
+    assert_eq!(rows_of(&card, &conn).await, before, "the old file's row as it was");
+    assert_eq!(files_of(&card), vec![file(&old, OLD)], "the old file as it was, and nothing of the new one");
+    assert_eq!(Attachment::size_by_user(&mia.user.uuid, &conn).await, 5 * GB);
+
+    ENFORCED_IN_TEST.scope(true, share(&mia.user, &card, &old, SAME, &pool)).await.unwrap();
+    let rows = rows_of(&card, &conn).await;
+    assert_eq!(rows.len(), 1);
+    let same = rows[0].0.clone();
+    assert_eq!(files_of(&card), vec![file(&same, SAME)], "no bigger than the old one, it fits");
+
+    share(&mia.user, &card, &same, BIGGER, &pool).await.unwrap();
+    let sizes: Vec<i64> = rows_of(&card, &conn).await.into_iter().map(|row| row.2).collect();
+    assert_eq!(sizes, vec![i64::try_from(BIGGER.len()).unwrap()], "where plans aren't enforced, it's saved");
+    forget_files(&card);
+}
+
+crate::on_each_database!(a_share_past_the_plans_storage, 3, a_share_past_the_plans_storage_keeps_the_old_file);
+
+/// Where plans are enforced, a v2 file bigger than its row was asked for
+/// (by up to 1 MiB, which an upload may be) is saved only if the plan has
+/// room for what it grew by when its upload finishes, with what its row
+/// counts then counted already. Two of Mia's files, asked for with 1 MiB of
+/// her 5 GB left, each come 1 MiB bigger, and the second's whole upload
+/// happens while the first's file is being written, after the first was
+/// checked: the second takes the last MiB, and the first is refused with the
+/// plan's sentence, and its row and its file go, so nothing it asked for is
+/// left counting. Where plans aren't enforced, a file that grew is saved as
+/// it came.
+async fn files_that_grow_at_once_take_the_room_once(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let mia = mia("v2-room", &conn).await;
+    premium(&mia.user, &conn).await;
+    let first = mia.card.uuid.clone();
+    let second = item(1, "letter", &mia.user, None, &conn).await.uuid;
+    fill_to(&mia.user.uuid, &mia.note.uuid, 5 * GB - 3 * i64::try_from(MIB).unwrap(), &conn).await;
+    let a = ENFORCED_IN_TEST.scope(true, ask_for_row(&mia.user, &first, MIB, &pool)).await.unwrap();
+    let b = ENFORCED_IN_TEST.scope(true, ask_for_row(&mia.user, &second, MIB, &pool)).await.unwrap();
+    let grown = vec![7_u8; 2 * MIB];
+
+    let seconds = Arc::new(std::sync::Mutex::new(None));
+    let (user, of, id, bytes, answered) =
+        (mia.user.uuid.clone(), second.clone(), b.clone(), grown.clone(), Arc::clone(&seconds));
+    let others = pool.clone();
+    stand_in::set(
+        &first,
+        Step::Write,
+        meanwhile(&pool, move |conn| {
+            let (user, of, id, bytes) = (user.clone(), of.clone(), id.clone(), bytes.clone());
+            let (answered, pool) = (Arc::clone(&answered), others.clone());
+            async move {
+                let user = User::find_by_uuid(&user, &conn).await.unwrap();
+                drop(conn);
+                let uploaded = upload_v2(&user, &of, &id, &bytes, &pool).await;
+                *answered.lock().unwrap() = Some(uploaded);
+            }
+        }),
+    );
+    let refused = ENFORCED_IN_TEST.scope(true, upload_v2(&mia.user, &first, &a, &grown, &pool)).await;
+    stand_in::clear(&first);
+    assert_eq!(seconds.lock().unwrap().clone(), Some(Ok(())), "the second takes the last MiB");
+    assert_eq!(refused, Err(FULL.to_owned()));
+    let two_mib = i64::try_from(2 * MIB).unwrap();
+    let rows: Vec<(String, i64)> = rows_of(&second, &conn).await.into_iter().map(|row| (row.0, row.2)).collect();
+    assert_eq!(rows, vec![(b.to_string(), two_mib)]);
+    assert_eq!(files_of(&second), vec![file(&b, &grown)]);
+    assert_eq!(rows_of(&first, &conn).await, Vec::new(), "the first's row goes");
+    assert_eq!(files_of(&first), Vec::new(), "and its file");
+    assert!(Attachment::upload_of(&a, &conn).await.unwrap().unwrap().cancelled_at.is_some());
+    assert_eq!(Attachment::size_by_user(&mia.user.uuid, &conn).await, 5 * GB - i64::try_from(MIB).unwrap());
+
+    let c = ask_for_row(&mia.user, &first, MIB, &pool).await.unwrap();
+    upload_v2(&mia.user, &first, &c, &grown, &pool).await.unwrap();
+    let sizes: Vec<i64> = rows_of(&first, &conn).await.into_iter().map(|row| row.2).collect();
+    assert_eq!(sizes, vec![two_mib], "where plans aren't enforced, it's saved as it came");
+    forget_files(&first);
+    forget_files(&second);
+}
+
+crate::on_each_database!(files_that_grow_at_once, 4, files_that_grow_at_once_take_the_room_once);
 
 // ---- The daily job
 

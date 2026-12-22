@@ -648,20 +648,6 @@ impl Attachment {
         )
         .await
     }
-
-    /// The size of a file as it was uploaded: only that column, so the
-    /// attachment's name and key stay as they're stored.
-    pub async fn save_size(&self, conn: &DbConn) -> EmptyResult {
-        let (id, size) = (self.id.clone(), self.file_size);
-        conn.run(move |conn| {
-            diesel::update(attachments::table.filter(attachments::id.eq(id)))
-                .set(attachments::file_size.eq(size))
-                .execute(conn)
-        })
-        .await
-        .map(drop)
-        .map_res("Error updating attachment")
-    }
 }
 
 impl AuthRequest {

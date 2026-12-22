@@ -1186,7 +1186,7 @@ mod checks {
         let stored = Membership::find_by_uuid_and_org(&kit.in_acme.uuid, &kit.acme.uuid, &conn).await.unwrap();
         assert_eq!((stored.reset_password_key, stored.atype), (None, kit.in_acme.atype));
         file.file_size = 11;
-        file.save_size(&conn).await.unwrap();
+        assert!(file.finish_upload(None, &conn).await.unwrap());
         let stored = Attachment::find_by_id(&kit.file.id, &conn).await.unwrap();
         assert_eq!((stored.file_size, stored.akey.as_deref()), (11, Some("new:file-key")));
         // And without the session's check, an item's save needs none.

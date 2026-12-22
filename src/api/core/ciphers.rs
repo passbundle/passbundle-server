@@ -1679,13 +1679,8 @@ pub(super) async fn post_attachment_v2(
     // never comes (keykeeper_attachment_uploads). Where plans are enforced,
     // only if the plan still has room for it when it's saved, so files
     // asked for at once can't both take the last of it.
-    let room = super::keykeeper_plan_limits::attachment_room(&cipher, 0, &conn).await?;
-    if !attachment
-        .save_unfinished_within(&headers.user.uuid, signed_in.as_ref(), room.as_ref().map(|(room, _)| room), &conn)
-        .await?
-    {
-        err!(room.map(|(_, full)| full).unwrap_or_default())
-    }
+    let room = super::keykeeper_plan_limits::attachment_room(&cipher, &conn).await?;
+    attachment.save_unfinished_within(&headers.user.uuid, signed_in.as_ref(), room.as_ref(), &conn).await?;
     notify_attachment_created(&cipher, &headers, &conn, &nt).await;
 
     let url = format!("/ciphers/{}/attachment/{attachment_id}", cipher.uuid);
@@ -1765,7 +1760,7 @@ async fn save_attachment(
     let signed_in = cipher.organization_uuid.is_none().then(|| SignedIn::of(&headers.user));
     // Where plans are enforced, saved only if the plan still has room for it
     // then, so uploads at once can't both take the last of it.
-    let room = super::keykeeper_plan_limits::attachment_room(&cipher, 0, &conn).await?;
+    let room = super::keykeeper_plan_limits::attachment_room(&cipher, &conn).await?;
     super::keykeeper_attachment_uploads::write_then_save(&attachment, data.data, signed_in.as_ref(), room, &conn)
         .await?;
 
@@ -1778,9 +1773,10 @@ async fn save_attachment(
 /// move a file into an organization), in upstream's order: the file's size,
 /// the item, write access, the owner's plan where plans are enforced, the
 /// server's storage limits, and for a v2 file, its size against the one its
-/// row was asked for, saved if it differs within the leeway. `credit` is
-/// room the upload has already: a v2 file's row, which counts as used, or
-/// the file it replaces. Answers the item and the file's size.
+/// row was asked for, taken if it differs within the leeway and saved when
+/// the upload finishes (keykeeper_attachment_uploads). `credit` is room the
+/// upload has already: a v2 file's row, which counts as used, or the file it
+/// replaces. Answers the item and the file's size.
 pub(super) async fn check_upload(
     attachment: Option<&mut Attachment>,
     credit: i64,
@@ -1830,9 +1826,11 @@ pub(super) async fn check_upload(
         if min_size <= size && size <= max_size {
             if size != attachment.file_size {
                 // Update the attachment with the actual file size.
+                // Keykeeper: saved with the upload's end, once the file is
+                // written, and where plans are enforced, a bigger file only
+                // if the plan has room for it then, under the owner's lock
+                // (`finish_upload`, keykeeper_attachment_uploads).
                 attachment.file_size = size;
-                // Keykeeper: only the size, so its name and key stay as they're stored (keykeeper_stale_saves).
-                attachment.save_size(conn).await?;
             }
         } else {
             // Keykeeper: its row goes with the refusal, as with any other
