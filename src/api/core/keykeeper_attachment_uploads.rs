@@ -52,8 +52,10 @@ async fn forget_file(path: &str) {
 /// Only for a file whose upload hasn't finished, from whoever asked for its
 /// row, so a file that's there is never written over and no one else's
 /// request can cancel it. Then every refusal or failure deletes the row and
-/// whatever of the file was written (`cancel`), and the row stops waiting
-/// only once the file is written.
+/// whatever of the file was written (`cancel`), and the row stops waiting,
+/// with the file's size, only once the file is written: where plans are
+/// enforced, a file bigger than its row was asked for only if the plan has
+/// room for it then (`finish_upload`).
 pub(super) async fn upload(
     mut attachment: Attachment,
     cipher_id: &CipherId,
@@ -74,12 +76,13 @@ pub(super) async fn upload(
     let saved = async {
         // Its row counts toward storage already, as the size it was asked for.
         let (cipher, _) = check_upload(Some(&mut attachment), credit, cipher_id, &data, headers, conn).await?;
+        let room = super::keykeeper_plan_limits::attachment_room(&cipher, conn).await?;
         let path = attachment.get_file_path();
         if let Err(e) = storage::write(&path, data.data).await {
             forget_file(&path).await;
             return Err(e);
         }
-        if !attachment.finish_upload(conn).await? {
+        if !attachment.finish_upload(room.as_ref(), conn).await? {
             forget_file(&path).await;
             err!(DELETED_MEANWHILE)
         }
@@ -124,13 +127,13 @@ async fn cancel(attachment: &Attachment, headers: &Headers, conn: &DbConn, nt: &
 
 /// A file in one request (legacy): the file first, then its row. A row that
 /// can't be saved (a session that has ended, a database error, or, where
-/// plans are enforced, no room left once other files were saved meanwhile:
-/// `room`, with its sentence) takes the file with it.
+/// plans are enforced, no room left in `room` once other files were saved
+/// meanwhile) takes the file with it.
 pub(super) async fn write_then_save(
     attachment: &Attachment,
     file: TempFile<'_>,
     signed_in: Option<&SignedIn>,
-    room: Option<(StorageRoom, String)>,
+    room: Option<StorageRoom>,
     conn: &DbConn,
 ) -> EmptyResult {
     let path = attachment.get_file_path();
@@ -138,17 +141,11 @@ pub(super) async fn write_then_save(
         forget_file(&path).await;
         return Err(e);
     }
-    match attachment.save_new_within(signed_in, room.as_ref().map(|(room, _)| room), conn).await {
-        Ok(true) => Ok(()),
-        Ok(false) => {
-            forget_file(&path).await;
-            err!(room.map(|(_, full)| full).unwrap_or_default())
-        }
-        Err(e) => {
-            forget_file(&path).await;
-            Err(e)
-        }
+    if let Err(e) = attachment.save_new_within(signed_in, room.as_ref(), conn).await {
+        forget_file(&path).await;
+        return Err(e);
     }
+    Ok(())
 }
 
 /// The old way to move a file into an organization
@@ -156,11 +153,13 @@ pub(super) async fn write_then_save(
 /// file again, encrypted with the organization's key, in place of the old
 /// one. Every check of the delete and the upload this used to be, in their
 /// order, then the new file, written under its own name, then its row in
-/// place of the old one in one transaction, and only then the old file. A
-/// refusal or a failure at any step before the rows are saved leaves the old
-/// file and its row as they were, and deletes whatever of the new file was
-/// written. If the old file can't be deleted after, the share is saved, and
-/// the old file stays as an extra file no row names.
+/// place of the old one in one transaction (where plans are enforced, a new
+/// file bigger than the old one only if the plan has room for it then), and
+/// only then the old file. A refusal or a failure at any step before the
+/// rows are saved leaves the old file and its row as they were, and deletes
+/// whatever of the new file was written. If the old file can't be deleted
+/// after, the share is saved, and the old file stays as an extra file no row
+/// names.
 pub(super) async fn share(
     cipher_id: CipherId,
     attachment_id: AttachmentId,
@@ -182,8 +181,10 @@ pub(super) async fn share(
         err!("Cipher cannot be deleted by user")
     }
     // The new file takes the old one's place, so the old one's size is room
-    // it has, where plans are enforced and by the server's own limits.
+    // it has, where plans are enforced and by the server's own limits, here
+    // and, by the plan, again when the rows are saved (`room`).
     let (cipher, size) = check_upload(None, old.file_size, &cipher_id, &data, headers, conn).await?;
+    let room = super::keykeeper_plan_limits::attachment_room(&cipher, conn).await?;
     // SAFETY: This value is only stored in the database and is not used to access the file system.
     // As a result, the conditions specified by Rocket [0] are met and this is safe to use.
     // [0]: https://docs.rs/rocket/latest/rocket/fs/struct.FileName.html#-danger-
@@ -202,7 +203,7 @@ pub(super) async fn share(
     // A personal item's new file is from its owner's session, as any new file
     // of it (keykeeper_stale_saves).
     let signed_in = cipher.organization_uuid.is_none().then(|| SignedIn::of(&headers.user));
-    match new.replace(&old.id, signed_in.as_ref(), conn).await {
+    match new.replace(&old.id, signed_in.as_ref(), room.as_ref(), conn).await {
         Ok(true) => {}
         Ok(false) => {
             forget_file(&path).await;

@@ -930,6 +930,25 @@ pub async fn plan_at(
     conn.run(move |conn| plan_now(conn, whose, asker, at, &terms).map_res("Error working out a plan")).await
 }
 
+/// Keykeeper: `what_a_person_gets`, on the connection of a transaction under
+/// way, for a check made again by the write it allows (the room for files,
+/// keykeeper_plan_limits), so a plan that changed since the request looked
+/// is the one it's held to.
+pub fn what_a_person_gets_in(
+    conn: &mut DbConnInner,
+    user: &UserId,
+    at: NaiveDateTime,
+    terms: &Terms,
+) -> Query<PersonGets> {
+    person_gets(conn, user, at, terms)
+}
+
+/// Keykeeper: `plan_at` for nobody, on the connection of a transaction under
+/// way, as `what_a_person_gets_in`.
+pub fn plan_at_in(conn: &mut DbConnInner, whose: &PlanOwner, at: NaiveDateTime, terms: &Terms) -> Query<PlanNow> {
+    plan_now(conn, whose, None, at, terms)
+}
+
 /// Keykeeper: what an organization's plan says about adding someone now, read
 /// in the transaction that counts its people and writes the way in
 /// (keykeeper_family_people, `Limit::plan`), so a plan that changed since the

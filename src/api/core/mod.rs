@@ -66,6 +66,9 @@ pub use events::{event_cleanup_job, log_event, log_user_event, log_user_event_de
 pub use keykeeper_offboarding::destination_may_send;
 // Keykeeper: the daily look for attachments whose file never came.
 pub use keykeeper_attachment_uploads::unfinished_uploads_job;
+// Keykeeper: a plan's room for files, checked again in the transaction that
+// writes a file's row (`StorageRoom`).
+pub(crate) use keykeeper_plan_limits::attachment_fits_now;
 // Keykeeper: the daily reading of MSP clients' seats.
 pub use keykeeper_msp_seats::record_client_seats_job;
 // Keykeeper: the plans' clock: trials, sync notices, and reminders.
