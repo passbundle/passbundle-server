@@ -12,8 +12,9 @@ use diesel::prelude::*;
 use crate::{
     api::EmptyResult,
     db::{
-        DbConn,
-        keykeeper_schema::{known_device_tokens, new_device_checks},
+        DbConn, DbConnInner,
+        keykeeper_schema::{known_device_tokens, new_device_checks, sessions_ended},
+        schema::devices,
     },
     error::MapResult,
 };
@@ -195,5 +196,63 @@ impl KnownDeviceToken {
             })
             .await;
         kept.is_some_and(|hash| crate::crypto::ct_eq(hash, sso_hash(token)))
+    }
+
+    /// Whether any device of the account was ever given a token: it got in
+    /// (through the check, or as the account's first sign-in). Tokens outlast
+    /// the devices "Deauthorize sessions" deletes.
+    pub async fn any(user_uuid: &UserId, conn: &DbConn) -> bool {
+        let user_uuid = user_uuid.clone();
+        conn.run(move |conn| {
+            known_device_tokens::table
+                .filter(known_device_tokens::user_uuid.eq(user_uuid))
+                .count()
+                .get_result::<i64>(conn)
+                .map_or(true, |n| n > 0)
+        })
+        .await
+    }
+}
+
+/// When the account's sessions last ended, every one at once: a new security
+/// stamp (a new master password, a legacy contact's takeover, "Deauthorize
+/// sessions", and the rest that change it). A device not used since has no
+/// session, so it can't approve a new device.
+pub struct SessionsEnded;
+
+impl SessionsEnded {
+    /// Keeps `now` as when the account's sessions ended, in the transaction
+    /// that ends them, if any of its devices had finished a sign-in. So an
+    /// account that never signed in (a new stamp as its invitation is
+    /// accepted) keeps none, and its first sign-in is still its first.
+    pub fn record(user_uuid: &UserId, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<()> {
+        let signed_in = devices::table
+            .filter(devices::user_uuid.eq(user_uuid))
+            .filter(devices::created_at.ne(devices::updated_at))
+            .count()
+            .get_result::<i64>(conn)?
+            > 0;
+        if !signed_in {
+            return Ok(());
+        }
+        diesel::delete(sessions_ended::table.filter(sessions_ended::user_uuid.eq(user_uuid))).execute(conn)?;
+        diesel::insert_into(sessions_ended::table)
+            .values((sessions_ended::user_uuid.eq(user_uuid), sessions_ended::ended_at.eq(now)))
+            .execute(conn)
+            .map(drop)
+    }
+
+    /// When the account's sessions last ended, if they ever did.
+    pub async fn last(user_uuid: &UserId, conn: &DbConn) -> Option<NaiveDateTime> {
+        let user_uuid = user_uuid.clone();
+        conn.run(move |conn| {
+            sessions_ended::table
+                .filter(sessions_ended::user_uuid.eq(user_uuid))
+                .select(sessions_ended::ended_at)
+                .first::<NaiveDateTime>(conn)
+                .optional()
+                .unwrap_or(None)
+        })
+        .await
     }
 }

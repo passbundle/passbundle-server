@@ -694,8 +694,11 @@ impl KeyChange {
 /// push addresses gone, any two-step login setup ended, and any way to link
 /// single sign-on it had going (a linking session, a ticket, a sign-in started
 /// to link). The web vault tabs' reload keys, which are only in memory, go
-/// once it's saved.
+/// once it's saved. When they ended is kept, so no device signed out by it
+/// approves a new device's sign-in until it signs in again
+/// (keykeeper_new_device, `can_approve`).
 pub(crate) fn end_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+    crate::db::models::SessionsEnded::record(user, Utc::now().naive_utc(), conn)?;
     diesel::delete(push_endpoints::table.filter(push_endpoints::user_uuid.eq(user))).execute(conn)?;
     let own_devices: Vec<DeviceId> =
         devices::table.filter(devices::user_uuid.eq(user)).select(devices::uuid).order(devices::uuid).load(conn)?;
