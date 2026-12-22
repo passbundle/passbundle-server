@@ -761,6 +761,10 @@ mod tests {
             Err(Unreachable)
         }
 
+        async fn page_state(&self, _session: &str) -> Result<crate::keykeeper_billing::PageState, Unreachable> {
+            Err(Unreachable)
+        }
+
         async fn manage_page(&self, _customer: &str, _back: &str) -> Result<String, Unreachable> {
             Err(Unreachable)
         }

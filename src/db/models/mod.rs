@@ -71,8 +71,8 @@ pub use self::favorite::Favorite;
 pub use self::folder::{Folder, FolderCipher, FolderId};
 pub use self::group::{CollectionGroup, Group, GroupId, GroupUser};
 pub use self::keykeeper_billing::{
-    BillingCustomer, BillingEvent, Checkout as BillingCheckout, ProviderAnswer, plans_a_provider_set,
-    write_provider_answer,
+    BillingCustomer, BillingDeletion, BillingEvent, Checkout as BillingCheckout, FirstPage, PaidAndEnded,
+    ProviderAnswer, plans_a_provider_set, write_provider_answer,
 };
 pub use self::keykeeper_browser_autofill::{BrowserAutofillMode, OrgBrowserAutofill};
 #[cfg(test)]

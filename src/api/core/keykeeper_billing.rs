@@ -234,10 +234,14 @@ async fn pay(data: Json<PayData>, headers: Headers, conn: DbConn) -> JsonResult 
     // Keykeeper: Families is for six people. A family with more, from its
     // Business trial, makes room first: nobody is removed for it, and it
     // can't buy six places while it keeps seven (decided by the owner,
-    // December 21, 2026).
+    // December 21, 2026). From here until it's paid, or the page can't be,
+    // it's held to six, counted under the lock every way in takes, so a
+    // seventh can't come in while the page is open.
     if plan == PlanName::Families
         && let PlanOwner::Organization(org) = &whose
-        && crate::db::models::Membership::people_counted(org, &conn).await? > CONFIG.plan_families_people()
+        && let crate::db::models::FamilyWithin::Full {
+            ..
+        } = crate::db::models::Membership::reserve_families(org, CONFIG.plan_families_people(), &conn).await?
     {
         err!(TOO_MANY_FOR_FAMILIES)
     }
@@ -284,6 +288,9 @@ async fn look_now(data: Json<WhoseData>, headers: Headers, conn: DbConn) -> Json
     {
         info!("The plan of {whose} was asked about, and the payment provider couldn't be reached.");
     }
+    // Keykeeper: asked again after the provider's wait, as for a page to pay:
+    // someone who no longer manages the plan gets what anyone else gets.
+    payable(asker, &whose, &conn).await?;
     let plan = plan_at(&whose, Some(asker), Utc::now().naive_utc(), &conn).await?;
     Ok(Json(plan.to_json(&Terms::from_config())))
 }
@@ -298,6 +305,8 @@ async fn invoices(organization: Option<String>, msp: Option<String>, headers: He
     payable(asker, &whose, &conn).await?;
     let invoices: Vec<serde_json::Value> =
         PlanInvoice::of(&whose, &conn).await?.iter().map(PlanInvoice::to_json).collect();
+    // Keykeeper: asked again before the history is handed over.
+    payable(asker, &whose, &conn).await?;
     Ok(Json(json!({ "invoices": invoices })))
 }
 

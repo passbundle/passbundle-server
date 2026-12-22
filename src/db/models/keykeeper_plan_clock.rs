@@ -159,7 +159,42 @@ pub async fn start_trial_now(whose: &PlanOwner, conn: &DbConn) -> ApiResult<()> 
         return Ok(());
     }
     let (at, days) = (Utc::now().naive_utc(), CONFIG.plan_trial_days());
-    conn.run(move |conn| start_trial(conn, whose, at, days).map(|_| ()).map_res("Error starting a trial")).await
+    conn.run(move |conn| {
+        start_trial(conn, whose, at, days)?;
+        families_from_the_start(conn, whose)
+    })
+    .await
+    .map_res("Error starting a trial")
+}
+
+/// Keykeeper: an organization made as a family whose trial was written as
+/// Business's in the moment between its making and its being remembered as a
+/// family (by the plans' clock, or a sync that found it with no plan): that
+/// trial is Families' after all, with the same dates, so a family never
+/// starts on Business. Only a trial the server gave that nothing has paid
+/// for or changed.
+fn families_from_the_start(conn: &mut DbConnInner, whose: &PlanOwner) -> Query<()> {
+    let PlanOwner::Organization(org) = whose else {
+        return Ok(());
+    };
+    if !made_as_family(conn, org)? {
+        return Ok(());
+    }
+    writing_plan(conn, whose, |conn| {
+        let Some(row) = find_row(conn, whose)? else {
+            return Ok(());
+        };
+        if row.plan == PlanName::Business.as_str()
+            && row.set_by == SetBy::Server.as_str()
+            && row.free_why.as_deref() == Some(FreeWhy::Trial.as_str())
+            && row.standing() == Standing::None
+        {
+            diesel::update(plans::table.filter(plans::uuid.eq(&row.uuid)))
+                .set((plans::plan.eq(PlanName::Families.as_str()), plans::billed.eq(Billed::Prepaid.as_str())))
+                .execute(conn)?;
+        }
+        Ok(())
+    })
 }
 
 /// An MSP's client its MSP's admins just set to pay directly (DESIGN.md,
@@ -1213,6 +1248,64 @@ mod database_tests {
         assert_eq!(other.limit, None);
     }
 
+    /// A family whose trial was written as Business's in the moment between
+    /// its making and its being remembered as a family (the clock, or a sync
+    /// that found it with no plan) gets Families' all the same, with the same
+    /// dates; a trial anything paid for or changed stays as it is.
+    #[rocket::async_test]
+    async fn a_family_never_starts_on_business_even_when_the_clock_got_there_first() {
+        let conn = DbPool::for_test().await;
+        let rivera = organization("Rivera family", &conn).await;
+        let started = noon();
+        // The clock finds it before it's remembered as a family.
+        clock(started, &conn).await;
+        let first = row_of(&of_org(&rivera), &conn).await.unwrap();
+        assert_eq!(first.plan, "business");
+        crate::db::models::OrgSetup::new(
+            rivera.uuid.clone(),
+            Some(crate::db::models::FAMILY_PRESET.to_owned()),
+            None,
+            false,
+        )
+        .unwrap()
+        .insert(&conn)
+        .await
+        .unwrap();
+        let whose = of_org(&rivera);
+        conn.run(move |conn| families_from_the_start(conn, &whose)).await.unwrap();
+        let row = row_of(&of_org(&rivera), &conn).await.unwrap();
+        assert_eq!(
+            (row.plan.as_str(), row.billed.as_str(), row.free_until, row.free_why.as_deref()),
+            ("families", "prepaid", first.free_until, Some("trial"))
+        );
+
+        // A Business trial the operator gave, for a family, stays.
+        let other = organization("Okafor family", &conn).await;
+        crate::db::models::OrgSetup::new(
+            other.uuid.clone(),
+            Some(crate::db::models::FAMILY_PRESET.to_owned()),
+            None,
+            false,
+        )
+        .unwrap()
+        .insert(&conn)
+        .await
+        .unwrap();
+        let by_hand = PlanWrite {
+            plan: PlanName::Business,
+            free_until: Some(started + days(60)),
+            free_why: Some(FreeWhy::Trial),
+            standing: Standing::None,
+            until: None,
+            renews: false,
+            billed: Billed::ByTheDay,
+        };
+        Plan::set(&of_org(&other), by_hand, SetBy::Operator, &conn).await.unwrap();
+        let whose = of_org(&other);
+        conn.run(move |conn| families_from_the_start(conn, &whose)).await.unwrap();
+        assert_eq!(row_of(&of_org(&other), &conn).await.unwrap().plan, "business");
+    }
+
     #[rocket::async_test]
     async fn a_client_that_leaves_its_msp_gets_30_days_from_that_moment() {
         let conn = DbPool::for_test().await;
@@ -1566,11 +1659,16 @@ mod database_tests {
         // Its date passes with nobody able to ask the provider: nothing.
         assert_eq!(clock(until + days(1)).await, vec![]);
         // The provider says the renewal failed: its email, once.
+        // Read after the date with the same period, and nobody said it
+        // failed: still nothing.
         answer(Some(&year), until + days(1)).await;
+        assert_eq!(clock(until + days(1) + TimeDelta::minutes(30)).await, vec![]);
+        let failed = year.clone().failed(true);
+        answer(Some(&failed), until + days(1)).await;
         assert_eq!(clock(until + days(1) + TimeDelta::hours(1)).await, vec![(Reminder::PaymentFailed, grace_ends)]);
         assert_eq!(clock(until + days(2)).await, vec![]);
         // Three days before the end, once.
-        answer(Some(&year), grace_ends - days(3)).await;
+        answer(Some(&failed), grace_ends - days(3)).await;
         assert_eq!(clock(grace_ends - days(3)).await, vec![(Reminder::GraceThreeDays, grace_ends)]);
         assert_eq!(clock(grace_ends - days(1)).await, vec![]);
         // The provider gives up just after the end, before the clock runs:

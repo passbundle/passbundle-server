@@ -25,7 +25,7 @@ use crate::{
     api::ApiResult,
     db::{
         DbConn, DbConnInner,
-        keykeeper_schema::{msp_clients, msp_memberships, msp_staff, msps, plans},
+        keykeeper_schema::{families_reservations, msp_clients, msp_memberships, msp_staff, msps, plans},
         schema::{organizations, users, users_organizations},
     },
     error::MapResult,
@@ -973,12 +973,32 @@ pub fn adding_to(conn: &mut DbConnInner, org: &OrganizationId, enforced: bool) -
         });
     }
     let terms = Terms::from_config();
-    let plan = plan_now(conn, &PlanOwner::Organization(org.clone()), None, Utc::now().naive_utc(), &terms)?;
+    let now = Utc::now().naive_utc();
+    let plan = plan_now(conn, &PlanOwner::Organization(org.clone()), None, now, &terms)?;
+    // Keykeeper: a page to pay for Families open for it holds it to a
+    // family's limit until it's paid or can't be any more
+    // (`FAMILIES_RESERVED_FOR`), so it can't pay for six with seven.
+    let reserved = families_reservations::table
+        .filter(families_reservations::org_uuid.eq(org))
+        .filter(families_reservations::reserved_at.gt(now - FAMILIES_RESERVED_FOR))
+        .count()
+        .get_result::<i64>(conn)?
+        > 0;
+    let limit = match plan.people_limit() {
+        Some(limit) => Some(limit),
+        None if reserved => Some(terms.families_people),
+        None => None,
+    };
     Ok(Adding {
-        limit: plan.people_limit(),
+        limit,
         ended: plan.state == Some(PlanState::Ended),
     })
 }
+
+/// How long a page to pay for Families holds an organization to a family's
+/// limit (`families_reservations`): the page's day, and the two after it the
+/// billing job looks for a payment made on it late. Paying ends it sooner.
+pub const FAMILIES_RESERVED_FOR: TimeDelta = TimeDelta::days(3);
 
 /// Whether `asker` may manage `whose` plan. See `may_manage`.
 pub async fn may_manage_plan(asker: &UserId, whose: &PlanOwner, conn: &DbConn) -> ApiResult<bool> {

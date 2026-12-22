@@ -22,3 +22,34 @@ CREATE TABLE billing_checkouts (
     looked_at     TIMESTAMP,
     PRIMARY KEY (provider, customer)
 );
+
+-- Keykeeper: a page asked for an owner the provider has no customer for yet:
+-- its idempotency key, kept until the customer and the page are written down,
+-- so a first answer lost on the way back gets the same customer and page when
+-- Pay is pressed again. `whose`: 'user:', 'organization:' or 'msp:' and the id.
+CREATE TABLE billing_first_pages (
+    provider   TEXT      NOT NULL,
+    whose      TEXT      NOT NULL,
+    plan       TEXT      NOT NULL,
+    attempt    TEXT      NOT NULL,
+    created_at TIMESTAMP NOT NULL,
+    PRIMARY KEY (provider, whose)
+);
+
+-- Keykeeper: an account, an organization or an MSP being deleted, noted when
+-- what the provider bills for it is canceled and before anything of it is
+-- removed, so no page to pay opens for it meanwhile. No foreign key: it
+-- outlives what it names. The billing job forgets one a day old.
+CREATE TABLE billing_deletions (
+    whose      TEXT      NOT NULL PRIMARY KEY,
+    started_at TIMESTAMP NOT NULL
+);
+
+-- Keykeeper: an organization whose owner opened a page to pay for Families:
+-- its people are held to a family's limit from then, as if it were paid, until
+-- it's paid or the page can no longer be paid (a day, plus the two the billing
+-- job looks for a late payment), so it can't pay for six with seven.
+CREATE TABLE families_reservations (
+    org_uuid    TEXT      NOT NULL PRIMARY KEY REFERENCES organizations (uuid) ON DELETE CASCADE,
+    reserved_at TIMESTAMP NOT NULL
+);

@@ -765,6 +765,30 @@ table! {
 }
 
 table! {
+    billing_first_pages (provider, whose) {
+        provider -> Text,
+        whose -> Text,
+        plan -> Text,
+        attempt -> Text,
+        created_at -> Timestamp,
+    }
+}
+
+table! {
+    billing_deletions (whose) {
+        whose -> Text,
+        started_at -> Timestamp,
+    }
+}
+
+table! {
+    families_reservations (org_uuid) {
+        org_uuid -> Text,
+        reserved_at -> Timestamp,
+    }
+}
+
+table! {
     billing_checkouts (provider, customer) {
         provider -> Text,
         customer -> Text,

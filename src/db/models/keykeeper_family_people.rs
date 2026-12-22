@@ -23,7 +23,12 @@ use diesel::prelude::*;
 
 use crate::{
     api::ApiResult,
-    db::{DbConn, DbConnInner, keykeeper_schema::revoked_until_accepted, schema::users_organizations, write_locked},
+    db::{
+        DbConn, DbConnInner,
+        keykeeper_schema::{families_reservations, revoked_until_accepted},
+        schema::users_organizations,
+        write_locked,
+    },
     error::MapResult,
 };
 
@@ -298,6 +303,46 @@ impl Membership {
         }
         Ok(within)
     }
+}
+
+impl Membership {
+    /// Keykeeper: before a page to pay for Families opens for `org`, holds it
+    /// to a family's `limit` (`families_reservations`, read by `adding_to`),
+    /// counted under the same lock as every way in: refused, with nothing
+    /// written, while it has more people than that, holds included. Nobody is
+    /// removed for it (decided by the owner, December 21, 2026).
+    pub async fn reserve_families(org: &OrganizationId, limit: i64, conn: &DbConn) -> ApiResult<Within> {
+        let now = chrono::Utc::now().naive_utc();
+        let within = conn
+            .run(move |conn| {
+                write_locked(
+                    conn,
+                    |conn| lock_organization(org, conn),
+                    |conn| {
+                        let held = held!(conn)?;
+                        let everyone = everyone!(conn, org, &held)?;
+                        if everyone > limit {
+                            return Ok(Within::Full {
+                                has: everyone,
+                            });
+                        }
+                        reserve(org, now, conn)?;
+                        Ok(Within::Saved)
+                    },
+                )
+            })
+            .await;
+        within.map_res("Error holding a family's places for its payment")
+    }
+}
+
+/// Writes the hold on `org`'s places for a page to pay for Families, from `at`.
+fn reserve(org: &OrganizationId, at: chrono::NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<()> {
+    diesel::delete(families_reservations::table.filter(families_reservations::org_uuid.eq(org))).execute(conn)?;
+    diesel::insert_into(families_reservations::table)
+        .values((families_reservations::org_uuid.eq(org), families_reservations::reserved_at.eq(at)))
+        .execute(conn)
+        .map(drop)
 }
 
 /// Writes the membership, new or over the row it has, on either database.
@@ -711,5 +756,59 @@ mod tests {
         assert_eq!(ninth.save_within(from_plan, &conn).await.unwrap(), Within::Ended);
         assert_eq!(waiting.hold_within(from_plan, &read, &conn).await.unwrap(), Within::Ended);
         assert_eq!(count(&org, &conn).await, 8);
+    }
+
+    /// A page to pay for Families holds an organization on Business's trial
+    /// to six from the moment it opens, counted under the lock every way in
+    /// takes: it's refused while seven are in (holds included), and once it
+    /// holds, a seventh is refused until the hold is over. Nobody is removed.
+    #[rocket::async_test]
+    async fn a_page_to_pay_for_families_holds_six_places_from_the_start() {
+        use crate::db::models::{Billed, Plan, PlanName, PlanOwner, PlanWrite, SetBy, Standing};
+        let conn = DbPool::for_test().await;
+        let org = family(&conn).await;
+        let business = PlanWrite {
+            plan: PlanName::Business,
+            free_until: Some(chrono::Utc::now().naive_utc() + chrono::TimeDelta::days(20)),
+            free_why: Some(crate::db::models::FreeWhy::Trial),
+            standing: Standing::None,
+            until: None,
+            renews: false,
+            billed: Billed::ByTheDay,
+        };
+        Plan::set(&PlanOwner::Organization(org.uuid.clone()), business, SetBy::Server, &conn).await.unwrap();
+        for n in 1..=5 {
+            already(&format!("member{n}"), &org, MembershipStatus::Confirmed, &conn).await;
+        }
+        let mut held = already("held", &org, MembershipStatus::Confirmed, &conn).await;
+        assert!(held.revoke());
+        held.save(&conn).await.unwrap();
+        RevokedUntilAccepted::hold(&held.uuid, &conn).await.unwrap();
+        assert_eq!(count(&org, &conn).await, 6);
+        let from_plan = Limit::plan(true);
+
+        // On Business's trial: no limit, until the page opens.
+        assert_eq!(Membership::reserve_families(&org.uuid, 6, &conn).await.unwrap(), Within::Saved);
+        let seventh = membership(&person("seventh", &conn).await, &org, MembershipStatus::Invited);
+        assert_eq!(
+            seventh.save_within(from_plan, &conn).await.unwrap(),
+            Within::Full {
+                has: 6
+            }
+        );
+        assert_eq!(count(&org, &conn).await, 6);
+
+        // Seven in before the page: refused, and nobody removed.
+        let crowded = family(&conn).await;
+        for n in 1..=7 {
+            already(&format!("crowded{n}"), &crowded, MembershipStatus::Confirmed, &conn).await;
+        }
+        assert_eq!(
+            Membership::reserve_families(&crowded.uuid, 6, &conn).await.unwrap(),
+            Within::Full {
+                has: 7
+            }
+        );
+        assert_eq!(count(&crowded, &conn).await, 7);
     }
 }

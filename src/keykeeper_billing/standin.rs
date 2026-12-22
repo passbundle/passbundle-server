@@ -15,9 +15,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::{Event, InvoiceLine, PayPage, Provider, Secret, Unreachable, loopback_url, plain_id, signature};
+use super::{Event, InvoiceLine, PageState, PayPage, Provider, Secret, Unreachable, loopback_url, plain_id, signature};
 use crate::{
-    db::models::{Billed, PlanName, PlanOwner, ProviderAnswer, Standing},
+    db::models::{Billed, PaidAndEnded, PlanName, PlanOwner, ProviderAnswer, Standing},
     http_client::get_reqwest_client_builder,
 };
 
@@ -128,6 +128,17 @@ struct StandingBody {
     renews: Option<bool>,
     billed: Option<String>,
     subscription: Option<String>,
+    /// Keykeeper: whether something can still charge the customer; when not
+    /// said, whether something is paid now.
+    #[serde(default)]
+    collectible: Option<bool>,
+    /// Keykeeper: the renewal's payment failed.
+    #[serde(default)]
+    failed: bool,
+    /// Keykeeper: with nothing paid now, the moment a plan that was paid for
+    /// stopped being in effect (`plan` names it).
+    #[serde(default)]
+    ended: Option<String>,
 }
 
 impl StandingBody {
@@ -149,7 +160,16 @@ impl StandingBody {
             self.subscription,
         )
         .ok_or(Unreachable)?;
-        Ok(Some(answer))
+        let plan = answer.plan;
+        let ended = match self.ended {
+            Some(at) => Some(PaidAndEnded {
+                plan,
+                at: crate::util::parse_date(&at).ok_or(Unreachable)?,
+            }),
+            None => None,
+        };
+        let collectible = self.collectible.unwrap_or(answer.collectible);
+        Ok(Some(answer.collectible(collectible).failed(self.failed).ended(ended)))
     }
 }
 
@@ -203,6 +223,17 @@ impl Provider for Standin {
     async fn expire_page(&self, session: &str) -> Result<(), Unreachable> {
         let body = json!({ "session": session });
         self.call(Method::POST, &["expire"], Some(body)).await.map(|_| ())
+    }
+
+    async fn page_state(&self, session: &str) -> Result<PageState, Unreachable> {
+        let body = json!({ "session": session });
+        let answer = self.call(Method::POST, &["page"], Some(body)).await?.ok_or(Unreachable)?;
+        match answer["state"].as_str() {
+            Some("open") => Ok(PageState::Open),
+            Some("complete") => Ok(PageState::Complete),
+            Some("expired") => Ok(PageState::Expired),
+            _ => Err(Unreachable),
+        }
     }
 
     async fn manage_page(&self, customer: &str, back: &str) -> Result<String, Unreachable> {
