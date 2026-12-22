@@ -1773,8 +1773,8 @@ async fn save_attachment(
 /// move a file into an organization), in upstream's order: the file's size,
 /// the item, write access, the owner's plan where plans are enforced, the
 /// server's storage limits, and for a v2 file, its size against the one its
-/// row was asked for, taken if it differs within the leeway and saved when
-/// the upload finishes (keykeeper_attachment_uploads). `credit` is room the
+/// row was asked for, taken if it differs within the leeway and saved before
+/// the file is written (keykeeper_attachment_uploads). `credit` is room the
 /// upload has already: a v2 file's row, which counts as used, or the file it
 /// replaces. Answers the item and the file's size.
 pub(super) async fn check_upload(
@@ -1826,10 +1826,11 @@ pub(super) async fn check_upload(
         if min_size <= size && size <= max_size {
             if size != attachment.file_size {
                 // Update the attachment with the actual file size.
-                // Keykeeper: saved with the upload's end, once the file is
-                // written, and where plans are enforced, a bigger file only
-                // if the plan has room for it then, under the owner's lock
-                // (`finish_upload`, keykeeper_attachment_uploads).
+                // Keykeeper: saved as the upload takes the file to write,
+                // before any of it is written, and where plans are enforced,
+                // a bigger file only if the plan has room for it then, under
+                // the owner's lock (`claim_upload`,
+                // keykeeper_attachment_uploads).
                 attachment.file_size = size;
             }
         } else {

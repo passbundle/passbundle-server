@@ -916,6 +916,7 @@ table! {
         user_uuid -> Text,
         created_at -> Timestamp,
         cancelled_at -> Nullable<Timestamp>,
+        claimed_at -> Nullable<Timestamp>,
     }
 }
 

@@ -834,9 +834,10 @@ mod checks {
         api::UpdateType,
         db::{
             DbPool,
+            keykeeper_schema::attachment_uploads,
             models::{
-                Attachment, Cipher, Credentials, EmergencyAccess, EmergencyAccessStatus, Folder, ItemSave, Membership,
-                Send, SignedIn, User, UserSettings,
+                Attachment, Cipher, Claim, Credentials, EmergencyAccess, EmergencyAccessStatus, Folder, ItemSave,
+                Membership, Send, SignedIn, UnfinishedUpload, User, UserSettings,
             },
             schema::users,
         },
@@ -1171,8 +1172,8 @@ mod checks {
 
     /// A membership's recovery key changes only with its own saves: a
     /// withdrawal clears only it, and an enrollment from a session that
-    /// ended is refused. An uploaded file's size is saved without its name
-    /// and key.
+    /// ended is refused. An uploaded file's size, saved as its upload takes
+    /// it to write, is saved without its name and key.
     async fn a_key_changes_only_with_its_own_save(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let kit = kit("own-saves", &conn).await;
@@ -1186,7 +1187,18 @@ mod checks {
         let stored = Membership::find_by_uuid_and_org(&kit.in_acme.uuid, &kit.acme.uuid, &conn).await.unwrap();
         assert_eq!((stored.reset_password_key, stored.atype), (None, kit.in_acme.atype));
         file.file_size = 11;
-        assert!(file.finish_upload(None, &conn).await.unwrap());
+        let upload = UnfinishedUpload {
+            attachment_id: file.id.clone(),
+            cipher_uuid: file.cipher_uuid.clone(),
+            user_uuid: kit.mia.uuid.clone(),
+            created_at: Utc::now().naive_utc(),
+            cancelled_at: None,
+            claimed_at: None,
+        };
+        conn.run(move |conn| diesel::insert_into(attachment_uploads::table).values(&upload).execute(conn))
+            .await
+            .unwrap();
+        assert_eq!(file.claim_upload(None, &conn).await.unwrap(), Claim::Taken);
         let stored = Attachment::find_by_id(&kit.file.id, &conn).await.unwrap();
         assert_eq!((stored.file_size, stored.akey.as_deref()), (11, Some("new:file-key")));
         // And without the session's check, an item's save needs none.
