@@ -39,7 +39,7 @@ use super::{
         RequestState, StateChange, StateChanged, Strict, WaitChange, WaitHours, Waits, canceled_by_device,
         lock_request,
     },
-    keykeeper_recovery_helpers::{Entry, Halves, HelperRequest, refuse},
+    keykeeper_recovery_helpers::{Entry, Halves, HelperRequest, List, Removed, refuse},
     keykeeper_recovery_sign_ins::{NotMeToken, SignInRecord, end_device, end_not_me_links},
     keykeeper_stale_saves::{ACCOUNT_CHANGED, lock_account, still_signed_in, write_account},
     sso_hash,
@@ -1481,6 +1481,8 @@ pub struct StrictTurnedOn {
     pub ticked: bool,
     /// The requests it canceled.
     pub canceled: Vec<RecoveryRequest>,
+    /// The helper entries it removed, and other people's requests they had approved.
+    pub helpers: Removed,
 }
 
 impl StrictTurnedOn {
@@ -1507,6 +1509,8 @@ pub struct KeyChangeRecovery {
     /// The new signing public key, with the device and the challenge its
     /// `register` signature was over.
     pub signing_key: Option<(String, DeviceId, String)>,
+    /// The helper list re-sealed under the new user key at its stored counter.
+    pub helper_list: Option<List>,
 }
 
 /// What the account itself keeps.
@@ -1537,10 +1541,14 @@ impl AccountRecovery {
         conn: &DbConn,
     ) -> ApiResult<StrictTurnedOn> {
         let (owner, by) = (user.clone(), by.to_owned());
-        RecoveryRequest::account_locked_as(user, signed_in, conn, move |conn| {
+        let turned = RecoveryRequest::account_locked_as(user, signed_in, conn, move |conn| {
             Self::turn_strict_on_locked(&owner, passkey_only, &by, now, conn)
         })
-        .await
+        .await?;
+        if !turned.helpers.is_empty() {
+            crate::api::core::keykeeper_recovery_helpers::notify_strict_turned_on(user, &turned.helpers, conn).await;
+        }
+        Ok(turned)
     }
 
     /// `turn_strict_on`'s writes, in the caller's transaction, which holds the
@@ -1559,6 +1567,7 @@ impl AccountRecovery {
         };
         Self::write_strict(owner, after, conn)?;
         RecoveryCode::remove(owner, conn)?;
+        let helpers = super::keykeeper_recovery_helpers::clear_all_for_user_in(owner, false, false, conn)?;
         let ticked = after.passkey_only && !before.passkey_only;
         if ticked {
             diesel::update(users::table.filter(users::uuid.eq(owner)))
@@ -1575,6 +1584,7 @@ impl AccountRecovery {
             newly: !before.on,
             ticked,
             canceled,
+            helpers,
         })
     }
 
@@ -1732,13 +1742,21 @@ pub fn at_key_change(
     conn: &mut DbConnInner,
 ) -> QueryResult<()> {
     cancel_open(user, CANCELED_BY_KEY_CHANGE, |_| true, now, conn)?;
+    let strict = Strict::read(user, conn)?.on;
     match recovery.code {
-        Some(_) if Strict::read(user, conn)?.on => return Err(NotFound),
+        Some(_) if strict => return Err(NotFound),
         Some(code) => code.write(conn)?,
         None => {
             RecoveryCode::remove(user, conn)?;
         }
     }
+    if let Some(list) = recovery.helper_list {
+        if strict {
+            return Err(NotFound);
+        }
+        list.write_at_key_change(user, conn)?;
+    }
+    super::keykeeper_recovery_helpers::clear_person_halves_at_key_change(user, conn)?;
     match recovery.signing_key {
         Some((key, device, challenge)) => {
             if !RecoveryChallenge::take_in(user, &device, ChallengePurpose::Register, &challenge, now, conn)? {

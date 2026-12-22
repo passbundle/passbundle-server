@@ -3,21 +3,23 @@
 mod grant;
 pub mod requests;
 use super::{
-    MspStaff, SignedIn, UserId, answer,
+    FAMILY_PRESET, MembershipStatus, MembershipType, MspClient, MspStaff, OrgSetup, OrganizationId, PlanOwner,
+    SignedIn, UserId, answer,
     keykeeper_recovery::{AccountRecovery, RecoveryRequest, STRICT_REFUSED, Strict},
     keykeeper_recovery_steps::{cancel_open, lock_open_requests},
     keykeeper_stale_saves::{lock_account, still_signed_in},
+    plan_at,
 };
 use crate::{
-    api::ApiResult,
+    api::{ApiResult, EmptyResult, core::keykeeper_recovery_helpers::seal},
     db::{
         DbConn, DbConnInner,
         keykeeper_schema::{
             keykeeper_account_recovery as account, keykeeper_family_helper_choices, keykeeper_helper_challenges,
             keykeeper_helper_handles, keykeeper_helper_keys, keykeeper_helper_requests, keykeeper_helper_rounds,
-            keykeeper_recovery_helpers,
+            keykeeper_recovery_helpers, msp_clients, org_setups,
         },
-        schema::users,
+        schema::{users, users_organizations},
         write_locked,
     },
     error::MapResult,
@@ -78,7 +80,6 @@ pub struct CheckInChallenge {
 }
 
 #[derive(Clone, Queryable, Insertable, Identifiable, AsChangeset)]
-#[allow(dead_code, reason = "Family owners come next")]
 #[diesel(table_name = keykeeper_family_helper_choices, primary_key(user_uuid, org_uuid), treat_none_as_null = true)]
 pub struct FamilyChoice {
     pub user_uuid: UserId,
@@ -143,10 +144,11 @@ const STAFF: &str = "MSP staff can't name helpers or be helpers.";
 const CHANGED: &str = "This helper changed. Check again.";
 const ROUND: &str = "This comparison has ended. Check again.";
 const COUNTER: &str = "Your helper list changed. Reload, then try again.";
+const NOT_FAMILY_MEMBER: &str = "You aren't a confirmed member of that family.";
 
 // A refusal rolls back the same way as a failed write, even halfway through a list.
 #[derive(Debug)]
-pub(super) struct Refused(String);
+pub(crate) struct Refused(String);
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -159,6 +161,7 @@ pub(super) fn refuse(message: impl Into<String>) -> diesel::result::Error {
 
 enum Scope<'a> {
     Account,
+    Person(&'a UserId),
     Entry(&'a str),
     Device(&'a str),
 }
@@ -177,6 +180,7 @@ async fn change<T: Send + 'static>(
             let user = &session.user;
             let mut people = match scope {
                 Scope::Account => vec![],
+                Scope::Person(other) => vec![other.clone()],
                 Scope::Entry(id) => entries::table.find(id).select(entries::person_uuid).load::<UserId>(conn)?,
                 Scope::Device(device) => entries::table
                     .filter(entries::helper_uuid.eq(user))
@@ -231,13 +235,26 @@ fn device_entries(user: &UserId, device: &str, conn: &mut DbConnInner) -> QueryR
     entries::table.filter(entries::helper_uuid.eq(user)).filter(entries::device_uuid.eq(device)).load(conn)
 }
 
+#[derive(Default)]
 pub struct Removed {
     pub entries: Vec<Entry>,
     pub canceled: Vec<RecoveryRequest>,
 }
 
+impl Removed {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.canceled.is_empty()
+    }
+}
+
 // approved_by names the entry, including when a helper shortened another wait.
 fn invalidate(rows: Vec<Entry>, conn: &mut DbConnInner) -> QueryResult<Removed> {
+    let mut people: Vec<UserId> = rows.iter().map(|r| r.person_uuid.clone()).collect();
+    people.sort_by_key(ToString::to_string);
+    people.dedup();
+    for person in &people {
+        lock_open_requests(person, conn)?;
+    }
     let mut canceled = Vec::new();
     for row in &rows {
         canceled.extend(cancel_open(
@@ -492,6 +509,486 @@ impl Entry {
         })
         .await
     }
+
+    /// Whether the account has any helper entry of its own or helps anyone.
+    pub async fn has_any(user: &UserId, db: &DbConn) -> bool {
+        let user = user.clone();
+        db.run(move |conn| {
+            entries::table
+                .filter(entries::person_uuid.eq(&user).or(entries::helper_uuid.eq(&user)))
+                .count()
+                .get_result::<i64>(conn)
+                .map(|n| n > 0)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Whether an organization is a family, by the same rule as a family's
+    /// invite link (`keykeeper_family_link.rs`): never an MSP's client, and
+    /// either made with the family preset or on the Families plan where plans
+    /// are enforced.
+    pub async fn is_family(org: &OrganizationId, db: &DbConn) -> ApiResult<bool> {
+        if MspClient::find_by_org(org, db).await.is_some() {
+            return Ok(false);
+        }
+        if OrgSetup::made_as_family(org, db).await {
+            return Ok(true);
+        }
+        if !crate::CONFIG.plans_enforced() {
+            return Ok(false);
+        }
+        Ok(plan_at(&PlanOwner::Organization(org.clone()), None, Utc::now().naive_utc(), db).await?.is_family())
+    }
+
+    /// The family's confirmed owners who aren't this confirmed member's family
+    /// helpers there yet and have at least one helper key (D49, M5).
+    pub async fn owner_helpers(
+        user: &UserId,
+        org: &OrganizationId,
+        db: &DbConn,
+    ) -> ApiResult<(bool, Vec<OwnerHelper>)> {
+        if !Self::is_family(org, db).await? {
+            err!(NOT_FAMILY_MEMBER)
+        }
+        let (user, org) = (user.clone(), org.clone());
+        let found = db
+            .run(move |conn| {
+                if !not_msp_client_in(&org, conn)? || !confirmed_member_in(&user, &org, conn)? {
+                    return Err(refuse(NOT_FAMILY_MEMBER));
+                }
+                if opted_out_in(&user, &org, conn)? {
+                    return Ok((true, Vec::new()));
+                }
+                // Each owner device that has no entry yet, so an owner's
+                // "Help from this device too" reaches the member as well.
+                let already: std::collections::HashSet<(UserId, String)> = entries::table
+                    .filter(entries::person_uuid.eq(&user))
+                    .filter(entries::kind.eq("family"))
+                    .filter(entries::org_uuid.eq(org.to_string()))
+                    .select((entries::helper_uuid, entries::device_uuid))
+                    .load::<(Option<UserId>, Option<String>)>(conn)?
+                    .into_iter()
+                    .filter_map(|(helper, device)| Some((helper?, device?)))
+                    .collect();
+                let owners = users_organizations::table
+                    .inner_join(users::table.on(users::uuid.eq(users_organizations::user_uuid)))
+                    .filter(users_organizations::org_uuid.eq(&org))
+                    .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                    .filter(users_organizations::atype.eq(MembershipType::Owner as i32))
+                    .select((users::uuid, users::email, users::name))
+                    .order((users::email, users::uuid))
+                    .load::<(UserId, String, String)>(conn)?;
+                let mut offered = Vec::new();
+                for (id, email, name) in owners {
+                    if id == user || Strict::read(&id, conn)?.on || MspStaff::staff_in(&id, conn) {
+                        continue;
+                    }
+                    let helper_keys: Vec<HelperKey> = keys::table
+                        .filter(keys::helper_uuid.eq(&id))
+                        .order((keys::created_at, keys::device_uuid))
+                        .load::<HelperKey>(conn)?
+                        .into_iter()
+                        .filter(|key| !already.contains(&(id.clone(), key.device_uuid.clone())))
+                        .collect();
+                    if !helper_keys.is_empty() {
+                        offered.push(OwnerHelper {
+                            id,
+                            email,
+                            name,
+                            keys: helper_keys,
+                        });
+                    }
+                }
+                Ok((false, offered))
+            })
+            .await;
+        match found {
+            Err(diesel::result::Error::QueryBuilderError(e)) if e.is::<Refused>() => err!(e.to_string()),
+            other => other.map_res("Couldn't read this family's helpers."),
+        }
+    }
+
+    /// Starts a family entry for one owner's helping device, already accepted
+    /// so it goes straight to 2a's bound comparison, pin, and confirm (D49, H3).
+    pub async fn add_family(
+        session: SignedIn,
+        org: &OrganizationId,
+        helper: &UserId,
+        device: &str,
+        db: &DbConn,
+    ) -> ApiResult<Self> {
+        let on_families_plan = if crate::CONFIG.plans_enforced() {
+            plan_at(&PlanOwner::Organization(org.clone()), None, Utc::now().naive_utc(), db).await?.is_family()
+        } else {
+            false
+        };
+        let (org, helper_id, device) = (org.clone(), helper.clone(), device.to_owned());
+        change(session, Scope::Person(helper), false, db, move |person, conn| {
+            if !family_still_in(&org, on_families_plan, conn)? || !confirmed_member_in(person, &org, conn)? {
+                return Err(refuse(NOT_FAMILY_MEMBER));
+            }
+            if Strict::read(person, conn)?.on {
+                return Err(refuse(STRICT_REFUSED));
+            }
+            if MspStaff::staff_in(person, conn) {
+                return Err(refuse(STAFF));
+            }
+            if *person == helper_id {
+                return Err(refuse("You can't be your own helper."));
+            }
+            if opted_out_in(person, &org, conn)? {
+                return Err(refuse("You turned off helpers for this family."));
+            }
+            if !confirmed_owner_in(&helper_id, &org, conn)? {
+                return Err(refuse("That person isn't an owner of this family."));
+            }
+            if Strict::read(&helper_id, conn)?.on {
+                return Err(refuse(STRICT_REFUSED));
+            }
+            if MspStaff::staff_in(&helper_id, conn) {
+                return Err(refuse(STAFF));
+            }
+            if keys::table.find((&helper_id, &device)).count().get_result::<i64>(conn)? == 0 {
+                return Err(refuse("That device has no helper key."));
+            }
+            if entries::table
+                .filter(entries::person_uuid.eq(person))
+                .filter(entries::kind.eq("family"))
+                .filter(entries::org_uuid.eq(org.to_string()))
+                .filter(entries::helper_uuid.eq(&helper_id))
+                .filter(entries::device_uuid.eq(&device))
+                .count()
+                .get_result::<i64>(conn)?
+                > 0
+            {
+                return Err(refuse("That device is already your helper in this family."));
+            }
+            let mut entry = Self::invitation(person, String::new());
+            entry.kind = "family".into();
+            entry.org_uuid = Some(org.to_string());
+            entry.accept(&helper_id, &device);
+            diesel::insert_into(entries::table).values(&entry).execute(conn)?;
+            Ok(entry)
+        })
+        .await
+    }
+
+    /// Marks entries whose sealed values don't open with the seal key in use
+    /// as needing new halves, with their sealed values cleared, so the person's
+    /// app makes new halves at unlock and requests get M8's refusal meanwhile.
+    pub async fn check_seal_key(key: &seal::Key, db: &DbConn) -> EmptyResult {
+        let rows: Vec<Self> = db
+            .run(|conn| {
+                entries::table
+                    .filter(entries::server_half_sealed.is_not_null().or(entries::approval_key_sealed.is_not_null()))
+                    .load(conn)
+            })
+            .await
+            .map_res("Couldn't check helper seals.")?;
+        let broken = |row: &Self| {
+            let half_ok = row
+                .server_half_sealed
+                .as_deref()
+                .is_some_and(|s| key.open(seal::ValueKind::Half, &row.uuid, &row.person_uuid, s).is_some());
+            let approval_ok = row
+                .approval_key_sealed
+                .as_deref()
+                .is_some_and(|s| key.open(seal::ValueKind::Approval, &row.uuid, &row.person_uuid, s).is_some());
+            !(half_ok && approval_ok)
+        };
+        let mut people: Vec<UserId> = rows.iter().filter(|r| broken(r)).map(|r| r.person_uuid.clone()).collect();
+        if people.is_empty() {
+            return Ok(());
+        }
+        people.sort_by_key(ToString::to_string);
+        people.dedup();
+        for person in people {
+            db.run(move |conn| {
+                write_locked(
+                    conn,
+                    |conn| {
+                        lock_open_requests(&person, conn)?;
+                        lock_account(&person, conn)
+                    },
+                    |conn| {
+                        let current: Vec<Self> = entries::table
+                            .filter(entries::person_uuid.eq(&person))
+                            .filter(
+                                entries::server_half_sealed
+                                    .is_not_null()
+                                    .or(entries::approval_key_sealed.is_not_null()),
+                            )
+                            .load(conn)?;
+                        for row in current {
+                            let half_ok = row.server_half_sealed.as_deref().is_some_and(|s| {
+                                key.open(seal::ValueKind::Half, &row.uuid, &row.person_uuid, s).is_some()
+                            });
+                            let approval_ok = row.approval_key_sealed.as_deref().is_some_and(|s| {
+                                key.open(seal::ValueKind::Approval, &row.uuid, &row.person_uuid, s).is_some()
+                            });
+                            if !(half_ok && approval_ok) {
+                                diesel::delete(keykeeper_helper_challenges::table.find(&row.uuid)).execute(conn)?;
+                                diesel::update(entries::table.find(&row.uuid))
+                                    .set((
+                                        entries::server_half_sealed.eq(None::<String>),
+                                        entries::approval_key_sealed.eq(None::<String>),
+                                        entries::needs_new_halves.eq(true),
+                                    ))
+                                    .execute(conn)?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+            })
+            .await
+            .map_res("Couldn't clear unreadable helper seals.")?;
+        }
+        Ok(())
+    }
+}
+
+pub struct OwnerHelper {
+    pub id: UserId,
+    pub email: String,
+    pub name: String,
+    pub keys: Vec<HelperKey>,
+}
+
+fn not_msp_client_in(org: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<bool> {
+    Ok(msp_clients::table.filter(msp_clients::org_uuid.eq(org)).count().get_result::<i64>(conn)? == 0)
+}
+
+fn family_still_in(org: &OrganizationId, on_families_plan: bool, conn: &mut DbConnInner) -> QueryResult<bool> {
+    if !not_msp_client_in(org, conn)? {
+        return Ok(false);
+    }
+    if on_families_plan {
+        return Ok(true);
+    }
+    let preset = org_setups::table
+        .filter(org_setups::org_uuid.eq(org))
+        .select(org_setups::preset)
+        .first::<Option<String>>(conn)
+        .optional()?
+        .flatten();
+    Ok(preset.as_deref() == Some(FAMILY_PRESET))
+}
+
+fn confirmed_member_in(user: &UserId, org: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<bool> {
+    Ok(users_organizations::table
+        .filter(users_organizations::org_uuid.eq(org))
+        .filter(users_organizations::user_uuid.eq(user))
+        .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+        .count()
+        .get_result::<i64>(conn)?
+        > 0)
+}
+
+fn confirmed_owner_in(user: &UserId, org: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<bool> {
+    Ok(users_organizations::table
+        .filter(users_organizations::org_uuid.eq(org))
+        .filter(users_organizations::user_uuid.eq(user))
+        .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+        .filter(users_organizations::atype.eq(MembershipType::Owner as i32))
+        .count()
+        .get_result::<i64>(conn)?
+        > 0)
+}
+
+fn opted_out_in(user: &UserId, org: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<bool> {
+    Ok(keykeeper_family_helper_choices::table
+        .find((user, org.to_string()))
+        .select(keykeeper_family_helper_choices::opted_out)
+        .first::<bool>(conn)
+        .optional()?
+        .unwrap_or(false))
+}
+
+impl FamilyChoice {
+    /// Turns family owner helpers on or off for a confirmed member of a family.
+    /// Turning them off deletes the family's entries for this member and
+    /// returns whether it newly opted out along with the removed entries.
+    pub async fn set(
+        session: SignedIn,
+        org: &OrganizationId,
+        on: bool,
+        list: Option<List>,
+        db: &DbConn,
+    ) -> ApiResult<(bool, Removed)> {
+        let on_families_plan = if crate::CONFIG.plans_enforced() {
+            plan_at(&PlanOwner::Organization(org.clone()), None, Utc::now().naive_utc(), db).await?.is_family()
+        } else {
+            false
+        };
+        let org = org.clone();
+        change(session, Scope::Account, false, db, move |person, conn| {
+            if !family_still_in(&org, on_families_plan, conn)? || !confirmed_member_in(person, &org, conn)? {
+                return Err(refuse(NOT_FAMILY_MEMBER));
+            }
+            let was_opted_out = opted_out_in(person, &org, conn)?;
+            if let Some(list) = list {
+                list.write(person, conn)?;
+            }
+            if on {
+                diesel::delete(keykeeper_family_helper_choices::table.find((person, org.to_string()))).execute(conn)?;
+                return Ok((false, Removed::default()));
+            }
+            let choice = Self {
+                user_uuid: person.clone(),
+                org_uuid: org.to_string(),
+                opted_out: true,
+            };
+            crate::on_its_database!(
+                conn,
+                diesel::insert_into(keykeeper_family_helper_choices::table)
+                    .values(&choice)
+                    .on_conflict((
+                        keykeeper_family_helper_choices::user_uuid,
+                        keykeeper_family_helper_choices::org_uuid,
+                    ))
+                    .do_update()
+                    .set(keykeeper_family_helper_choices::opted_out.eq(true))
+                    .execute(conn)
+            )?;
+            let rows: Vec<Entry> = entries::table
+                .filter(entries::person_uuid.eq(person))
+                .filter(entries::kind.eq("family"))
+                .filter(entries::org_uuid.eq(org.to_string()))
+                .load(conn)?;
+            for entry in &rows {
+                diesel::delete(entries::table.find(&entry.uuid)).execute(conn)?;
+            }
+            Ok((!was_opted_out, invalidate(rows, conn)?))
+        })
+        .await
+    }
+}
+
+/// An owner who stops being a confirmed owner (demoted or revoked) loses every
+/// member's family entry for them in that family, in the membership's
+/// transaction.
+pub(super) fn end_family_owner_in(
+    org: &OrganizationId,
+    owner: &UserId,
+    conn: &mut DbConnInner,
+) -> QueryResult<Removed> {
+    let rows: Vec<Entry> = entries::table
+        .filter(entries::kind.eq("family"))
+        .filter(entries::org_uuid.eq(org.to_string()))
+        .filter(entries::helper_uuid.eq(owner))
+        .load(conn)?;
+    if rows.is_empty() {
+        return Ok(Removed::default());
+    }
+    for entry in &rows {
+        diesel::delete(entries::table.find(&entry.uuid)).execute(conn)?;
+    }
+    invalidate(rows, conn)
+}
+
+/// A member or owner leaving or removed from a family loses their opt-out and
+/// any family entries there (as the member, and as an owner helping others),
+/// in the removal's transaction.
+pub(super) fn end_family_membership_in(
+    org: &OrganizationId,
+    user: &UserId,
+    conn: &mut DbConnInner,
+) -> QueryResult<Removed> {
+    diesel::delete(keykeeper_family_helper_choices::table.find((user, org.to_string()))).execute(conn)?;
+    let rows: Vec<Entry> = entries::table
+        .filter(entries::kind.eq("family"))
+        .filter(entries::org_uuid.eq(org.to_string()))
+        .filter(entries::person_uuid.eq(user).or(entries::helper_uuid.eq(user)))
+        .load(conn)?;
+    if rows.is_empty() {
+        return Ok(Removed::default());
+    }
+    for entry in &rows {
+        diesel::delete(entries::table.find(&entry.uuid)).execute(conn)?;
+    }
+    invalidate(rows, conn)
+}
+
+/// Every person `helper` helps, for taking open-request locks in order.
+pub(super) fn people_helped_by_in(helper: &UserId, conn: &mut DbConnInner) -> QueryResult<Vec<UserId>> {
+    entries::table.filter(entries::helper_uuid.eq(helper)).select(entries::person_uuid).load(conn)
+}
+
+/// Removes every helper entry both ways for `user` (and `keykeeper_helper_keys`
+/// when `delete_keys` is set), canceling open requests approved by removed
+/// entries. When `invalidate_own` is false, the caller cancels `user`'s own
+/// requests separately (as Strict turning on does).
+pub(super) fn clear_all_for_user_in(
+    user: &UserId,
+    delete_keys: bool,
+    invalidate_own: bool,
+    conn: &mut DbConnInner,
+) -> QueryResult<Removed> {
+    let rows: Vec<Entry> =
+        entries::table.filter(entries::person_uuid.eq(user).or(entries::helper_uuid.eq(user))).load(conn)?;
+    for entry in &rows {
+        diesel::delete(entries::table.find(&entry.uuid)).execute(conn)?;
+    }
+    if delete_keys {
+        diesel::delete(keys::table.filter(keys::helper_uuid.eq(user))).execute(conn)?;
+    }
+    let to_invalidate = if invalidate_own {
+        rows.clone()
+    } else {
+        rows.iter().filter(|r| r.person_uuid != *user).cloned().collect()
+    };
+    let mut removed = invalidate(to_invalidate, conn)?;
+    removed.entries = rows;
+    Ok(removed)
+}
+
+/// Removes every helper entry both ways for `user` in a locked transaction,
+/// before an account is deleted or when joining an MSP's staff.
+pub async fn remove_all_for_user(user: &UserId, delete_keys: bool, db: &DbConn) -> ApiResult<Removed> {
+    let user = user.clone();
+    db.run(move |conn| {
+        let mut people = people_helped_by_in(&user, conn)?;
+        people.push(user.clone());
+        people.sort_by_key(ToString::to_string);
+        people.dedup();
+        write_locked(
+            conn,
+            |conn| {
+                for id in &people {
+                    lock_open_requests(id, conn)?;
+                }
+                lock_account(&user, conn)
+            },
+            |conn| clear_all_for_user_in(&user, delete_keys, true, conn),
+        )
+    })
+    .await
+    .map_res("Couldn't remove helper entries.")
+}
+
+/// Clears every entry's halves, wraps, sealed values, and key wrap for the
+/// person whose user key is changing, and marks each `needs_new_halves` in the
+/// key change's transaction. Entries where the person is someone else's helper
+/// stay untouched.
+pub(super) fn clear_person_halves_at_key_change(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+    let ids: Vec<String> = entries::table.filter(entries::person_uuid.eq(user)).select(entries::uuid).load(conn)?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    diesel::delete(keykeeper_helper_challenges::table.filter(keykeeper_helper_challenges::entry_uuid.eq_any(&ids)))
+        .execute(conn)?;
+    diesel::update(entries::table.filter(entries::person_uuid.eq(user)))
+        .set((
+            entries::helper_half_wrap.eq(None::<String>),
+            entries::server_half_sealed.eq(None::<String>),
+            entries::approval_key_sealed.eq(None::<String>),
+            entries::key_wrap.eq(None::<String>),
+            entries::needs_new_halves.eq(true),
+        ))
+        .execute(conn)
+        .map(drop)
 }
 
 pub struct List {
@@ -518,6 +1015,22 @@ impl List {
                 .execute(conn)
         )?;
         Ok(())
+    }
+
+    /// Re-seals the existing helper list under the new user key at the same
+    /// counter during a key change (the one exception to counter + 1, M8).
+    pub(super) fn write_at_key_change(self, user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+        let stored = AccountRecovery::read(user, conn)?;
+        let Some(stored) = stored.filter(|r| r.helper_list.is_some() && r.helper_list_counter > 0) else {
+            return Err(refuse(COUNTER));
+        };
+        if self.counter != stored.helper_list_counter {
+            return Err(refuse(COUNTER));
+        }
+        diesel::update(account::table.filter(account::user_uuid.eq(user)))
+            .set(account::helper_list.eq(&self.sealed))
+            .execute(conn)
+            .map(drop)
     }
 }
 

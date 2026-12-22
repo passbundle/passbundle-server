@@ -444,6 +444,7 @@ impl User {
         // provider that can't be reached is logged for the operator and never
         // stops the deletion (keykeeper_billing::cancel_at_provider).
         crate::keykeeper_billing::cancel_at_provider(&super::PlanOwner::User(self.uuid.clone()), conn).await;
+        crate::api::core::keykeeper_recovery_helpers::before_account_deleted(self, conn).await?;
 
         super::Send::delete_all_by_user(&self.uuid, conn).await?;
         EmergencyAccess::delete_all_by_user(&self.uuid, conn).await?;

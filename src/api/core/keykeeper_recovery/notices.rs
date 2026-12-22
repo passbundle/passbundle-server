@@ -291,9 +291,10 @@ async fn waiting(headers: Headers, conn: DbConn) -> JsonResult {
         recent.extend(recent_json(request, now - TimeDelta::days(RECENT_DAYS), &conn).await);
     }
     let waits = Waits::of(user, &conn).await?;
-    let email_stopped = !CONFIG.mail_enabled()
+    let email_stopped = !super::sends_email()
         && AccountRecovery::find(user, &conn).await?.is_some_and(|a| a.server_sent_email == Some(true))
-        && email_stopped_for(&requests);
+        && (email_stopped_for(&requests)
+            || crate::db::models::keykeeper_recovery_helpers::Entry::has_any(user, &conn).await);
     Ok(Json(json!({
         "data": open,
         "recent": recent,

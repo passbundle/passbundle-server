@@ -486,10 +486,34 @@ impl MspStaff {
     }
 
     pub async fn insert(&self, conn: &DbConn) -> EmptyResult {
-        conn.run(move |conn| {
-            diesel::insert_into(msp_staff::table).values(self).execute(conn).map_res("Error adding MSP staff")
-        })
-        .await
+        let user = self.user_uuid.clone();
+        let changed = conn
+            .run(move |conn| {
+                let mut people = super::keykeeper_recovery_helpers::people_helped_by_in(&user, conn)?;
+                people.push(user.clone());
+                people.sort_by_key(ToString::to_string);
+                people.dedup();
+                crate::db::write_locked(
+                    conn,
+                    |conn| {
+                        for id in &people {
+                            super::keykeeper_recovery_steps::lock_open_requests(id, conn)?;
+                        }
+                        super::keykeeper_stale_saves::lock_account(&user, conn)
+                    },
+                    |conn| {
+                        diesel::insert_into(msp_staff::table).values(self).execute(conn)?;
+                        super::keykeeper_recovery_helpers::clear_all_for_user_in(&user, true, true, conn)
+                    },
+                )
+            })
+            .await
+            .map_res("Error adding MSP staff")?;
+        if !changed.is_empty() {
+            crate::api::core::keykeeper_recovery_helpers::notify_msp_staff_joined(&self.user_uuid, &changed, conn)
+                .await;
+        }
+        Ok(())
     }
 
     pub async fn set_role(&mut self, role: MspRole, conn: &DbConn) -> EmptyResult {

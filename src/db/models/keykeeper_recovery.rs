@@ -1628,7 +1628,8 @@ pub async fn put_in_profile(profile: &mut Value, user: &UserId, conn: &DbConn) {
     }
     let stopped = !sends
         && account.server_sent_email == Some(true)
-        && RecoveryRequest::find_by_user(user, conn).await.is_ok_and(|requests| email_stopped_for(&requests));
+        && (RecoveryRequest::find_by_user(user, conn).await.is_ok_and(|requests| email_stopped_for(&requests))
+            || super::keykeeper_recovery_helpers::Entry::has_any(user, conn).await);
     profile["keykeeperSigningKey"] = json!(account.signing_key);
     profile["keykeeperMustChangePassword"] = json!(account.must_change_password);
     profile["keykeeperRecoveryCode"] = json!(has_code);

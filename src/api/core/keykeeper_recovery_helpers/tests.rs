@@ -501,4 +501,5 @@ async fn lists(pool: DbPool) {
     assert!(Entry::for_person(&ana.uuid, &db).await.unwrap().is_empty());
     assert!(sent(&ana.email).iter().any(|s| s.contains("stopped helping")));
 }
+mod family;
 mod requests;

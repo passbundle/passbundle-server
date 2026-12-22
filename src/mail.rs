@@ -803,7 +803,6 @@ fn new_device_check_text(
 /// and where, and what to do if it wasn't the person. The words are all here,
 /// so a notice reads the same whichever route sends it (keykeeper_recovery,
 /// keykeeper_sign_in_history, and keykeeper_unlocked_reset).
-#[allow(dead_code, reason = "Helpers, the second part, send the rest (DESIGN.md, \"Two parts\")")]
 #[derive(Clone, Copy, Debug)]
 pub enum RecoveryNotice<'a> {
     HelperCode {
@@ -960,7 +959,6 @@ pub enum RecoveryNotice<'a> {
 }
 
 /// Why a request was canceled.
-#[allow(dead_code, reason = "Helpers, the second part, send the rest (DESIGN.md, \"Two parts\")")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanceledBy<'a> {
     /// From a session on this device.
@@ -981,7 +979,6 @@ pub enum CanceledBy<'a> {
 }
 
 /// One of an account's waits.
-#[allow(dead_code, reason = "Helpers, the second part, send the rest (DESIGN.md, \"Two parts\")")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitName {
     Code,
@@ -1371,7 +1368,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 }
                 RequestKind::StrictOff => (
                     "Strict is off for your PassBundle account",
-                    "Strict is off for your PassBundle account. Nothing comes back by itself: your next unlock offers a new recovery code.".to_owned(),
+                    "Strict is off for your PassBundle account. Nothing comes back by itself: your next unlock offers a new recovery code, and helpers can be named again.".to_owned(),
                 ),
                 RequestKind::PasskeyOnlyOff => (
                     "Only a passkey or security key is off for your PassBundle account",
@@ -1506,7 +1503,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             device,
         } => NoticeWords::new("Your recovery code was turned off")
             .says(format!(
-                "Your PassBundle account's recovery code was turned off on {device}. Without a recovery code, a forgotten master password can only be recovered from a device that still unlocks, or not at all."
+                "Your PassBundle account's recovery code was turned off on {device}. Without a recovery code, a forgotten master password can only be recovered from a device that still unlocks, or with a helper, or not at all."
             ))
             .then(IF_NOT_YOU_CHANGE_PASSWORD),
         RecoveryNotice::CodeStopped => NoticeWords::new("Your recovery code stopped working")
@@ -2208,7 +2205,7 @@ mod tests {
             "It was canceled after that device received your vault's key. Change your encryption key to lock it out.",
             "That wasn't me: sign that device out: ",
             "This wasn't me: cancel it: ",
-            "Without a recovery code, a forgotten master password can only be recovered from a device that still unlocks, or not at all.",
+            "Without a recovery code, a forgotten master password can only be recovered from a device that still unlocks, or with a helper, or not at all.",
             "Your master password was changed on Web vault in Firefox without the old one.",
             "* Device: Web vault in Firefox",
             "12345678",
@@ -2237,10 +2234,9 @@ mod tests {
         ] {
             assert!(all.contains(said), "no notice says {said:?}");
         }
-        // Until helpers ship, nothing offers one where it can't be used.
         let turned_off =
             &texts[notices.iter().position(|n| matches!(n, RecoveryNotice::CodeTurnedOff { .. })).unwrap()];
-        assert!(!turned_off.contains("helper"), "{turned_off}");
+        assert!(turned_off.contains("or with a helper, or not at all."), "{turned_off}");
     }
 
     /// Where a new device's sign-in comes from, in its emails: the place

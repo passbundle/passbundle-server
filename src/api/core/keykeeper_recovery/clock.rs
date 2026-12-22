@@ -204,7 +204,7 @@ async fn finish_strict_off(request: &RecoveryRequest, now: NaiveDateTime, conn: 
 /// recovery code's request past its email goes on.
 async fn without_email(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
     let needs_email = |r: &RecoveryRequest| match r.kind() {
-        Some(RequestKind::SecondStep | RequestKind::Delete) => true,
+        Some(RequestKind::SecondStep | RequestKind::Delete | RequestKind::Helper) => true,
         // Its second step isn't settled while it's still asked for.
         Some(RequestKind::Code) if r.state() == Some(RequestState::SecondStep) => false,
         Some(RequestKind::Code) => r.state() == Some(RequestState::Email) || r.ends_two_step(),

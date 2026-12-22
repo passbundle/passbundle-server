@@ -84,10 +84,10 @@ const ENDED: &str = "This request has ended. Start again.";
 const SECOND_STEP_TOO_OFTEN: &str = "Too many wrong second steps. Try again tomorrow.";
 pub(super) const NO_EMAIL: &str = "This server can't send email, so these ways back aren't available here. Use your recovery code, or ask whoever runs this server to set up email.";
 /// What an account whose request needed email is told once it stops.
-const EMAIL_STOPPED: &str = "This server stopped sending email, so recovering a lost second step is off until it does. Your recovery code still works.";
+const EMAIL_STOPPED: &str = "This server stopped sending email, so helpers and recovering a lost second step are off until it does. Your recovery code still works.";
 /// What the admin page says at the top of every page, and the log at start,
 /// while email isn't set up (R5, M11).
-pub const EMAIL_NOT_SET_UP: &str = "Email isn't set up, so account recovery is limited. Nobody can recover a lost second step, and the recovery code works without its emailed code. Set up email (the SMTP settings) to turn these on.";
+pub const EMAIL_NOT_SET_UP: &str = "Email isn't set up, so account recovery is limited. Nobody can name or ask a helper or recover a lost second step, and the recovery code works without its emailed code. Set up email (the SMTP settings) to turn these on.";
 /// What deleting the last passkey says while Strict's tick is on.
 pub const LAST_KEY_STAYS: &str = "Only a passkey or security key is on, so your last one can't be removed. Turn that off first in Settings, Getting back in, which takes 7 days.";
 /// What signing in with a personal API key says then.
@@ -336,6 +336,8 @@ pub struct KeyChangeData {
     signing_key: Option<String>,
     challenge: Option<String>,
     signature: Option<String>,
+    helper_list: Option<String>,
+    helper_list_counter: Option<i64>,
 }
 
 /// Checks what a key change carries for getting back in, before anything of
@@ -363,9 +365,19 @@ pub async fn key_change(data: &KeyChangeData, headers: &Headers, conn: &DbConn) 
         }
         _ => err!("The new key that confirms recoveries has to come with its challenge and signature."),
     };
+    let helper_list = match (&data.helper_list, data.helper_list_counter) {
+        (None, None) => None,
+        _ if Strict::of(user, conn).await?.on => err!(STRICT_REFUSED),
+        (Some(sealed), Some(counter)) => Some(crate::db::models::keykeeper_recovery_helpers::List {
+            sealed: crate::api::core::keykeeper_recovery_helpers::type_two(sealed.clone())?,
+            counter,
+        }),
+        _ => err!("Your helper list and its counter have to come together."),
+    };
     Ok(KeyChangeRecovery {
         code,
         signing_key,
+        helper_list,
     })
 }
 

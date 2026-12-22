@@ -26,6 +26,9 @@
 // DELETE recovery/helpers/<id> removes all named devices of this helper.
 // Include {helperList,helperListCounter} if already on the list.
 // DELETE helping/<id> stops helping this person on all devices.
+// GET organizations/<id>/owner-helpers -> {optedOut,owners:[{id,email,name,keys}]}.
+// POST recovery/helpers/family/<id> {helperId,deviceId} -> {id}.
+// PUT recovery/helpers/family/<id> {on} (optional helperList,helperListCounter).
 
 // GET helping requests have id, kind, entryId, round, startedAt, endsAt,
 // openedAt, roundEnded, heldBy (thisDevice, another or null), message,
@@ -60,9 +63,9 @@ use crate::{
     db::{
         DbConn,
         models::{
-            SignedIn, User, UserId,
+            Membership, MembershipStatus, MembershipType, Organization, OrganizationId, SignedIn, User, UserId,
             keykeeper_recovery::{thirty_two_bytes, wrap_form},
-            keykeeper_recovery_helpers::{Entry, Halves, HelperKey, List, Message, Removed},
+            keykeeper_recovery_helpers::{Entry, FamilyChoice, Halves, HelperKey, List, Message, Removed},
             keykeeper_recovery_sign_ins::DeviceProof,
         },
     },
@@ -89,6 +92,9 @@ pub fn routes() -> Vec<Route> {
         put_list,
         remove,
         stop,
+        owner_helpers,
+        add_family_helper,
+        put_family_choice,
         requests::details,
         requests::open,
         requests::approve,
@@ -393,7 +399,7 @@ async fn person_compare(
     Entry::compare(actor, &headers.device.uuid.to_string(), id, data.round, message, &conn).await
 }
 
-fn type_two(text: String) -> ApiResult<String> {
+pub(super) fn type_two(text: String) -> ApiResult<String> {
     let mut parts = text.strip_prefix("2.").unwrap_or_default().split('|');
     let mut next = || parts.next().and_then(|s| BASE64.decode(s.as_bytes()).ok()).map(|b| b.len());
     if next() != Some(16)
@@ -567,4 +573,211 @@ async fn stop(id: &str, headers: Headers, method: SignInMethod, conn: DbConn) ->
     .await;
     notices::tell_devices(&headers.user, &conn).await;
     Ok(())
+}
+
+#[get("/keykeeper/organizations/<org_id>/owner-helpers")]
+async fn owner_helpers(org_id: OrganizationId, headers: Headers, method: SignInMethod, conn: DbConn) -> JsonResult {
+    session(&method)?;
+    let (opted_out, owners) = Entry::owner_helpers(&headers.user.uuid, &org_id, &conn).await?;
+    let owners: Vec<Value> = owners
+        .into_iter()
+        .map(|owner| {
+            json!({
+                "id": owner.id,
+                "email": owner.email,
+                "name": owner.name,
+                "keys": owner.keys.iter().map(key_json).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "optedOut": opted_out, "owners": owners })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FamilyHelperData {
+    #[serde(alias = "ownerId")]
+    helper_id: UserId,
+    device_id: String,
+}
+
+#[post("/keykeeper/recovery/helpers/family/<org_id>", data = "<data>")]
+async fn add_family_helper(
+    org_id: OrganizationId,
+    data: Json<FamilyHelperData>,
+    headers: Headers,
+    method: SignInMethod,
+    conn: DbConn,
+) -> JsonResult {
+    let actor = setup(&headers, &method)?;
+    let data = data.into_inner();
+    if data.device_id.trim().is_empty() {
+        err!(INVALID)
+    }
+    let entry = Entry::add_family(actor, &org_id, &data.helper_id, &data.device_id, &conn).await?;
+    if let Some(owner) = User::find_by_uuid(&data.helper_id, &conn).await {
+        notices::tell_devices(&owner, &conn).await;
+    }
+    Ok(Json(json!({ "id": entry.uuid })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FamilyChoiceData {
+    #[serde(alias = "enabled")]
+    on: bool,
+    helper_list: Option<String>,
+    helper_list_counter: Option<i64>,
+}
+
+#[put("/keykeeper/recovery/helpers/family/<org_id>", data = "<data>")]
+async fn put_family_choice(
+    org_id: OrganizationId,
+    data: Json<FamilyChoiceData>,
+    headers: Headers,
+    method: SignInMethod,
+    conn: DbConn,
+) -> EmptyResult {
+    let actor = writer(&headers, &method)?;
+    let data = data.into_inner();
+    let list = match (data.helper_list, data.helper_list_counter) {
+        (None, None) => None,
+        (Some(helper_list), Some(helper_list_counter)) => Some(
+            SealedList {
+                helper_list,
+                helper_list_counter,
+            }
+            .checked()?,
+        ),
+        _ => err!(INVALID),
+    };
+    let (newly_off, changed) = FamilyChoice::set(actor, &org_id, data.on, list, &conn).await?;
+    canceled(&changed, &conn).await;
+    if newly_off {
+        let family_name =
+            Organization::find_by_uuid(&org_id, &conn).await.map_or_else(|| "your family".into(), |o| o.name);
+        let member_name = headers.user.display_name();
+        let message = format!("{member_name} turned off family helpers for {family_name}.");
+        for member in Membership::find_by_org(&org_id, &conn).await {
+            if member.status == MembershipStatus::Confirmed as i32
+                && member.atype == MembershipType::Owner as i32
+                && member.user_uuid != headers.user.uuid
+            {
+                tell_person(&member.user_uuid, &message, &conn).await;
+            }
+        }
+    }
+    notices::tell_devices(&headers.user, &conn).await;
+    Ok(())
+}
+
+async fn notify_both_sides(user_id: &UserId, to_helped: &str, to_helpers: &str, changed: &Removed, conn: &DbConn) {
+    if changed.is_empty() {
+        return;
+    }
+    canceled(changed, conn).await;
+    let mut helped = std::collections::HashSet::new();
+    let mut helpers = std::collections::HashSet::new();
+    let mut invited = std::collections::HashSet::new();
+    for row in &changed.entries {
+        if row.helper_uuid.as_ref() == Some(user_id) && row.person_uuid != *user_id {
+            helped.insert(row.person_uuid.clone());
+        }
+        if row.person_uuid == *user_id {
+            if let Some(helper) = &row.helper_uuid {
+                if helper != user_id {
+                    helpers.insert(helper.clone());
+                }
+            } else if let Some(email) = &row.invited_email {
+                invited.insert(email.clone());
+            }
+        }
+    }
+    for person in helped {
+        tell_person(&person, to_helped, conn).await;
+    }
+    // An owner who stops being one has only the people they helped to tell.
+    if to_helpers.is_empty() {
+        return;
+    }
+    for helper in helpers {
+        tell_person(&helper, to_helpers, conn).await;
+    }
+    for email in invited {
+        notices::send(
+            &email,
+            &RecoveryNotice::HelperChanged {
+                message: to_helpers,
+            },
+        )
+        .await;
+    }
+}
+
+pub(crate) async fn notify_family_owner_ended(
+    owner_id: &UserId,
+    org_id: &OrganizationId,
+    changed: &Removed,
+    conn: &DbConn,
+) {
+    if changed.is_empty() {
+        return;
+    }
+    let owner_name =
+        User::find_by_uuid(owner_id, conn).await.map_or_else(|| "An owner".into(), |u| u.display_name().to_owned());
+    let org_name = Organization::find_by_uuid(org_id, conn).await.map_or_else(|| "your family".into(), |o| o.name);
+    let to_helped =
+        format!("{owner_name} is no longer an owner of {org_name}, so {owner_name} is no longer your helper.");
+    notify_both_sides(owner_id, &to_helped, "", changed, conn).await;
+    if let Some(owner) = User::find_by_uuid(owner_id, conn).await {
+        notices::tell_devices(&owner, conn).await;
+    }
+}
+
+pub(crate) async fn notify_family_membership_ended(
+    user_id: &UserId,
+    org_id: &OrganizationId,
+    changed: &Removed,
+    conn: &DbConn,
+) {
+    if changed.is_empty() {
+        return;
+    }
+    let name =
+        User::find_by_uuid(user_id, conn).await.map_or_else(|| "A member".into(), |u| u.display_name().to_owned());
+    let org_name = Organization::find_by_uuid(org_id, conn).await.map_or_else(|| "your family".into(), |o| o.name);
+    let to_helped = format!("{name} is no longer in {org_name}, so {name} is no longer your helper there.");
+    let to_helpers = format!("{name} is no longer in {org_name}, so you no longer help {name} there.");
+    notify_both_sides(user_id, &to_helped, &to_helpers, changed, conn).await;
+}
+
+pub(crate) async fn before_account_deleted(user: &User, conn: &DbConn) -> EmptyResult {
+    let changed = crate::db::models::keykeeper_recovery_helpers::remove_all_for_user(&user.uuid, true, conn).await?;
+    let name = user.display_name();
+    let to_helped = format!("{name}'s account was deleted, so {name} is no longer your helper.");
+    let to_helpers = format!("{name}'s account was deleted, so you no longer help {name}.");
+    notify_both_sides(&user.uuid, &to_helped, &to_helpers, &changed, conn).await;
+    Ok(())
+}
+
+pub(crate) async fn notify_msp_staff_joined(user_id: &UserId, changed: &Removed, conn: &DbConn) {
+    if changed.is_empty() {
+        return;
+    }
+    let name =
+        User::find_by_uuid(user_id, conn).await.map_or_else(|| "Someone".into(), |u| u.display_name().to_owned());
+    let to_helped = format!("{name} joined an MSP's staff, so {name} is no longer your helper.");
+    let to_helpers = format!("{name} joined an MSP's staff, so you no longer help {name}.");
+    notify_both_sides(user_id, &to_helped, &to_helpers, changed, conn).await;
+}
+
+pub(crate) async fn notify_strict_turned_on(user_id: &UserId, changed: &Removed, conn: &DbConn) {
+    if changed.is_empty() {
+        return;
+    }
+    let name =
+        User::find_by_uuid(user_id, conn).await.map_or_else(|| "Someone".into(), |u| u.display_name().to_owned());
+    let to_helped = format!("{name} turned on Strict, so {name} is no longer your helper.");
+    let to_helpers = format!("{name} turned on Strict, so you no longer help {name}.");
+    notify_both_sides(user_id, &to_helped, &to_helpers, changed, conn).await;
 }

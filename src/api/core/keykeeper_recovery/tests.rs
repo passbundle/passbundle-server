@@ -1019,6 +1019,7 @@ async fn strict_on_and_off(pool: DbPool) {
     let late = KeyChangeRecovery {
         code: RecoveryCode::new(&ana.uuid, &code(1).1, &code(1).2, now),
         signing_key: None,
+        helper_list: None,
     };
     let user = ana.uuid.clone();
     let changed =

@@ -39,8 +39,8 @@ use crate::{
 };
 
 use super::{
-    CollectionId, EmergencyAccess, GroupId, MemberHealth, Membership, MembershipId, MembershipStatus, MspId,
-    OrganizationId, RemovedMember, SignedIn, User, UserId, keykeeper_folder_permissions::Grid,
+    CollectionId, EmergencyAccess, GroupId, MemberHealth, Membership, MembershipId, MembershipStatus, MembershipType,
+    MspId, OrganizationId, RemovedMember, SignedIn, User, UserId, keykeeper_folder_permissions::Grid,
     keykeeper_roles::CustomPermissions, keykeeper_stale_saves::lock_row,
 };
 
@@ -304,6 +304,13 @@ impl Membership {
         also: impl FnOnce(&mut DbConnInner) -> QueryResult<()> + Send,
     ) -> EmptyResult {
         let member = self;
+        let owner_ending = (columns.contains(&MemberColumn::Type)
+            && read.atype == MembershipType::Owner as i32
+            && member.atype != MembershipType::Owner as i32)
+            || (columns.contains(&MemberColumn::Status)
+                && read.atype == MembershipType::Owner as i32
+                && read.status == MembershipStatus::Confirmed as i32
+                && member.status != MembershipStatus::Confirmed as i32);
         let written = conn
             .run(move |conn| {
                 write_locked(
@@ -314,12 +321,30 @@ impl Membership {
                     },
                     |conn| {
                         member.write_from(read, columns, signed_in.is_some(), conn)?;
-                        also(conn)
+                        also(conn)?;
+                        if owner_ending {
+                            super::keykeeper_recovery_helpers::end_family_owner_in(
+                                &member.org_uuid,
+                                &member.user_uuid,
+                                conn,
+                            )
+                        } else {
+                            Ok(super::keykeeper_recovery_helpers::Removed::default())
+                        }
                     },
                 )
             })
             .await;
-        answer(written, MEMBERSHIP_CHANGED, "Error saving a membership")?;
+        let ended = answer(written, MEMBERSHIP_CHANGED, "Error saving a membership")?;
+        if !ended.is_empty() {
+            crate::api::core::keykeeper_recovery_helpers::notify_family_owner_ended(
+                &self.user_uuid,
+                &self.org_uuid,
+                &ended,
+                conn,
+            )
+            .await;
+        }
         // A save that wrote none of the membership's columns (a revoke of
         // someone already revoked, which only ends their hold) moves nothing,
         // as before.
@@ -431,21 +456,36 @@ impl Membership {
     /// holds (a move to another MSP), it's a savepoint in it.
     pub async fn remove(&self, record: Option<RemovalRecord>, conn: &DbConn) -> ApiResult<bool> {
         let member = self;
-        conn.run(move |conn| {
-            write_locked(
+        let (removed, ended) = conn
+            .run(move |conn| {
+                write_locked(
+                    conn,
+                    |conn| lock_for_removal(&member.user_uuid, &member.org_uuid, conn),
+                    |conn| member.delete_whole(record.as_ref(), conn),
+                )
+            })
+            .await
+            .map_res("Error removing user from organization")?;
+        if !ended.is_empty() {
+            crate::api::core::keykeeper_recovery_helpers::notify_family_membership_ended(
+                &self.user_uuid,
+                &self.org_uuid,
+                &ended,
                 conn,
-                |conn| lock_for_removal(&member.user_uuid, &member.org_uuid, conn),
-                |conn| member.delete_whole(record.as_ref(), conn),
             )
-        })
-        .await
-        .map_res("Error removing user from organization")
+            .await;
+        }
+        Ok(removed)
     }
 
     /// `remove`'s writes, past its first locks: the membership's row
     /// (`FOR UPDATE` on PostgreSQL, as a save takes it), and then everything
     /// that goes with it.
-    fn delete_whole(&self, record: Option<&RemovalRecord>, conn: &mut DbConnInner) -> QueryResult<bool> {
+    fn delete_whole(
+        &self,
+        record: Option<&RemovalRecord>,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<(bool, super::keykeeper_recovery_helpers::Removed)> {
         let row = lock_row!(
             conn,
             users_organizations,
@@ -455,7 +495,7 @@ impl Membership {
             MembershipId
         )?;
         if row.is_none() {
-            return Ok(false);
+            return Ok((false, super::keykeeper_recovery_helpers::Removed::default()));
         }
         // Their grants to the organization's shared folders, as they are now
         // (`CollectionUser::delete_all_by_user_and_org`). Our grid's row goes
@@ -486,6 +526,7 @@ impl Membership {
                 .filter(keykeeper_sso_links::user_uuid.eq(&self.user_uuid)),
         )
         .execute(conn)?;
+        let ended = super::keykeeper_recovery_helpers::end_family_membership_in(&self.org_uuid, &self.user_uuid, conn)?;
         // Its custom role, hold, and the MSP's mark go with it (ON DELETE
         // CASCADE).
         diesel::delete(users_organizations::table.filter(users_organizations::uuid.eq(&self.uuid))).execute(conn)?;
@@ -498,7 +539,7 @@ impl Membership {
             }
             None => {}
         }
-        Ok(true)
+        Ok((true, ended))
     }
 
     /// What upstream's delete did besides the rows, once a removal is
