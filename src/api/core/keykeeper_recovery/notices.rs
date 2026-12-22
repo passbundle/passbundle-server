@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     CONFIG,
-    api::{JsonResult, UpdateType, WS_USERS, core::keykeeper_new_device::describe_device},
+    api::{EmptyResult, JsonResult, UpdateType, WS_USERS, core::keykeeper_new_device::describe_device},
     auth::{ClientIp, Headers},
     db::{
         DbConn,
@@ -28,7 +28,7 @@ use crate::{
                 AccountRecovery, CANCELED_BY_EMAIL_CHANGE, CANCELED_BY_EMAIL_LINK, CANCELED_BY_KEY_CHANGE,
                 CANCELED_BY_NO_EMAIL, CANCELED_BY_NOT_ME, CANCELED_BY_PASSWORD_CHANGE, CANCELED_BY_POLICY,
                 CANCELED_BY_SIGN_OUT, ENDED_ONLY_OWNER, POLICY_CANCEL_REFUSED, RecoveryRequest, RequestKind,
-                RequestState, StateChange, StateChanged, Waits,
+                RequestState, StateChange, StateChanged, Waits, email_stopped_for,
             },
             keykeeper_recovery_steps::DeviceOut,
             sso_hash, sso_random,
@@ -53,11 +53,32 @@ const LINK_DOESNT_WORK: &str = "This link doesn't work any more. The request may
 /// Sends a notice to an address, if the server sends email. One that can't be
 /// sent is logged, and stops nothing.
 pub async fn send(address: &str, notice: &RecoveryNotice<'_>) {
+    #[cfg(test)]
+    super::tests::keep_sent(address, notice);
     if CONFIG.mail_enabled()
-        && let Err(e) = mail::send_recovery_notice(address, notice).await
+        && let Err(e) = deliver(address, notice).await
     {
         error!("Error sending a recovery notice: {e:#?}");
     }
+}
+
+/// Hands a notice to the mail service, and says whether it took it. A unit
+/// test keeps what it would send (`tests::keep_sent`; a test's server sends
+/// none through `send`), and says whether its mail works
+/// (`tests::MAIL_WORKS`).
+pub async fn deliver(address: &str, notice: &RecoveryNotice<'_>) -> EmptyResult {
+    #[cfg(test)]
+    {
+        super::tests::keep_sent(address, notice);
+        if let Ok(works) = super::tests::MAIL_WORKS.try_with(|works| *works) {
+            return if works {
+                Ok(())
+            } else {
+                err!("This test's mail doesn't work")
+            };
+        }
+    }
+    mail::send_recovery_notice(address, notice).await
 }
 
 /// Tells the account's open apps to sync, so they ask what's waiting, and
@@ -93,6 +114,47 @@ pub async fn started(user: &User, request: &RecoveryRequest, cancel_token: &str,
         at: &at,
         ends: &ends,
         cancel_token,
+        ends_two_step: request.ends_two_step(),
+    };
+    tell(user, &notice, conn).await;
+}
+
+/// A recovery is about to be saved: the email and every device hear of it
+/// while the person's sessions still exist. Only what's saved gets its
+/// receipt, with the "This wasn't me" link, after (`finished`).
+pub async fn finishing(user: &User, request: &RecoveryRequest, ip: &str, now: NaiveDateTime, conn: &DbConn) {
+    let (Some(kind), device) = (request.kind(), device_of(request)) else {
+        return;
+    };
+    let notice = RecoveryNotice::Finishing {
+        kind,
+        device: device.as_deref().unwrap_or("a device"),
+        ip,
+        at: &now,
+    };
+    tell(user, &notice, conn).await;
+    #[cfg(test)]
+    super::tests::while_finishing(&request.uuid, conn).await;
+}
+
+/// A recovery was saved: its receipt, with its "This wasn't me" link.
+pub async fn finished(
+    user: &User,
+    request: &RecoveryRequest,
+    ip: &str,
+    now: NaiveDateTime,
+    not_me_token: Option<&str>,
+    conn: &DbConn,
+) {
+    let (Some(kind), device) = (request.kind(), device_of(request)) else {
+        return;
+    };
+    let notice = RecoveryNotice::Finished {
+        kind,
+        device: device.as_deref().unwrap_or("a device"),
+        ip,
+        at: &now,
+        not_me_token,
     };
     tell(user, &notice, conn).await;
 }
@@ -197,7 +259,7 @@ async fn waiting(headers: Headers, conn: DbConn) -> JsonResult {
     let user = &headers.user.uuid;
     let requests = RecoveryRequest::find_by_user(user, &conn).await?;
     let policy = if requests.iter().any(|r| r.started_by_policy) {
-        policy_org(user, &conn).await
+        policy_org(user, &conn).await?
     } else {
         None
     };
@@ -213,7 +275,7 @@ async fn waiting(headers: Headers, conn: DbConn) -> JsonResult {
     let waits = Waits::of(user, &conn).await?;
     let email_stopped = !CONFIG.mail_enabled()
         && AccountRecovery::find(user, &conn).await?.is_some_and(|a| a.server_sent_email == Some(true))
-        && requests.iter().any(|r| r.canceled_by.as_deref() == Some(CANCELED_BY_NO_EMAIL));
+        && email_stopped_for(&requests);
     Ok(Json(json!({
         "data": open,
         "recent": recent,

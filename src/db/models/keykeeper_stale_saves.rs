@@ -421,6 +421,35 @@ pub fn check_signed_in(signed_in: &SignedIn, conn: &mut DbConnInner) -> QueryRes
     }
 }
 
+/// `check_signed_in`'s comparison alone, in a transaction that holds the
+/// account's lock already (`lock_account`): the stamp must still be the
+/// session's.
+pub fn still_signed_in(signed_in: &SignedIn, conn: &mut DbConnInner) -> QueryResult<()> {
+    let stamp: Option<String> =
+        users::table.filter(users::uuid.eq(&signed_in.user)).select(users::security_stamp).first(conn).optional()?;
+    if stamp.as_deref() == Some(signed_in.stamp.as_str()) {
+        Ok(())
+    } else {
+        Err(diesel::result::Error::QueryBuilderError(Box::new(SessionEnded)))
+    }
+}
+
+impl User {
+    /// Whether the session, as it signed in (`SignedIn`), is still the
+    /// account's, decided under the account's lock, so a new master password
+    /// or a recovery saved meanwhile is waited for and seen: deleting the
+    /// account at once goes ahead only then.
+    pub async fn check_session(signed_in: &SignedIn, conn: &DbConn) -> EmptyResult {
+        let (signed_in, id) = (signed_in.clone(), signed_in.user.clone());
+        let checked = conn
+            .run(move |conn| {
+                write_locked(conn, |conn| lock_account(&id, conn), |conn| still_signed_in(&signed_in, conn))
+            })
+            .await;
+        answer(checked, "Error checking the session")
+    }
+}
+
 /// A write's answer: an ended session's (401) when `check_signed_in`
 /// refused it, or `failed` for any other error.
 pub fn answer<T>(written: QueryResult<T>, failed: &str) -> ApiResult<T> {

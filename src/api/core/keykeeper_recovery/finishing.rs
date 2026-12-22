@@ -37,7 +37,7 @@ use crate::{
             keykeeper_recovery_steps::{Finish, Finished},
         },
     },
-    mail::{CanceledBy, RecoveryNotice},
+    mail::CanceledBy,
     ratelimit::{self, RecoveryCall},
 };
 
@@ -185,19 +185,11 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
     let sign_in = SignInRecord::new(&user.uuid, &device, SignInHow::Recovery, &ip.ip.to_string(), now);
     let (not_me, not_me_token) = NotMeToken::new(&sign_in, now);
 
-    // The notices first, while the person's sessions still exist; then all of
-    // it is saved, or nothing, checked again under the locks.
-    let words = notices::device_of(&request);
-    if let Some(kind) = request.kind() {
-        let notice = RecoveryNotice::Finished {
-            kind,
-            device: words.as_deref().unwrap_or("a device"),
-            ip: &ip.ip.to_string(),
-            at: &now,
-            not_me_token: Some(&not_me_token),
-        };
-        notices::tell(&user, &notice, conn).await;
-    }
+    // That it's finishing first, while the person's sessions still exist;
+    // then all of it is saved, or nothing, checked again under the locks; and
+    // only what was saved gets its receipt.
+    let from = ip.ip.to_string();
+    notices::finishing(&user, &request, &from, now, conn).await;
     let ends_two_step = request.ends_two_step();
     let uuid = user.uuid.clone();
     let finish = Finish {
@@ -220,6 +212,7 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
     let Some(user) = User::find_by_uuid(&uuid, conn).await else {
         err!(ENDED)
     };
+    notices::finished(&user, &request, &from, now, Some(&not_me_token), conn).await;
     notices::canceled(&user.email, &canceled, CanceledBy::PasswordChange, None).await;
     log_user_event(EventType::UserChangedPassword, &user.uuid, device.atype, &ip.ip, conn).await;
     WS_USERS.send_logout(&user, None, conn).await;

@@ -687,12 +687,17 @@ pub struct RecoveryRequest {
     /// For a reset from a device that still unlocks, the new master
     /// password's values until its wait ends (`NewPassword`, as JSON).
     pub new_password: Option<String>,
-    /// The SHA-256 of its reminder's own link to cancel it: set once the
-    /// reminder is sent, so it goes once.
+    /// The SHA-256 of its reminder's own link to cancel it, kept when the
+    /// reminder is about to be sent (`reminder_reserved_at`), and the time the
+    /// mail service took it (`reminder_sent_at`). A delete is taken only a day
+    /// after that.
     pub reminder_token_hash: Option<String>,
     /// The SHA-256 of the link to cancel it in the notice that it was
-    /// released.
+    /// released; for a delete, which never has that notice, the link of an
+    /// earlier reminder that may have gone out.
     pub released_token_hash: Option<String>,
+    pub reminder_reserved_at: Option<NaiveDateTime>,
+    pub reminder_sent_at: Option<NaiveDateTime>,
 }
 
 /// A new master password waiting with its request (D47.5), as a password
@@ -820,6 +825,8 @@ impl RecoveryRequest {
             new_password: None,
             reminder_token_hash: None,
             released_token_hash: None,
+            reminder_reserved_at: None,
+            reminder_sent_at: None,
         }
     }
 
@@ -1596,14 +1603,22 @@ pub async fn put_in_profile(profile: &mut Value, user: &UserId, conn: &DbConn) {
     }
     let stopped = !sends
         && account.server_sent_email == Some(true)
-        && RecoveryRequest::find_by_user(user, conn)
-            .await
-            .is_ok_and(|requests| requests.iter().any(|r| r.canceled_by.as_deref() == Some(CANCELED_BY_NO_EMAIL)));
+        && RecoveryRequest::find_by_user(user, conn).await.is_ok_and(|requests| email_stopped_for(&requests));
     profile["keykeeperSigningKey"] = json!(account.signing_key);
     profile["keykeeperMustChangePassword"] = json!(account.must_change_password);
     profile["keykeeperRecoveryCode"] = json!(has_code);
     profile["keykeeperStrict"] = json!(account.strict);
     profile["keykeeperEmailStopped"] = json!(stopped);
+}
+
+/// Whether a server that stopped sending email tells the account so (DESIGN.md,
+/// "A server that sends no email"): it had a request that needed email
+/// canceled, or has one going.
+pub fn email_stopped_for(requests: &[RecoveryRequest]) -> bool {
+    requests.iter().any(|r| {
+        r.canceled_by.as_deref() == Some(CANCELED_BY_NO_EMAIL)
+            || matches!(r.state(), Some(RequestState::Email | RequestState::Waiting | RequestState::Released))
+    })
 }
 
 #[cfg(test)]

@@ -39,7 +39,7 @@ use super::{
         RequestState, StateChange, StateChanged, Strict, WaitChange, WaitHours, Waits, lock_request,
     },
     keykeeper_recovery_sign_ins::{NotMeToken, SignInRecord},
-    keykeeper_stale_saves::{ACCOUNT_CHANGED, lock_account, write_account},
+    keykeeper_stale_saves::{ACCOUNT_CHANGED, lock_account, still_signed_in, write_account},
     sso_hash,
 };
 
@@ -64,6 +64,8 @@ pub const SIGN_OUT_LINK_DAYS: i64 = 7;
 pub const ENDED_DAYS: i64 = 90;
 /// How long before a wait's end its reminder goes.
 pub const REMINDER_HOURS: i64 = 24;
+/// How long a reminder that may not have gone out waits to be tried again.
+pub const REMINDER_RETRY_MINUTES: i64 = 60;
 /// How late the job that ends waits has to be for the server to count as
 /// having been down: every wait stood still meanwhile.
 pub const OUTAGE_HOURS: i64 = 2;
@@ -136,12 +138,17 @@ fn lock_last_run(conn: &mut DbConnInner) -> QueryResult<()> {
     }
 }
 
-/// Everyone's requests whose wait was going at `at`, in the caller's
-/// transaction, which on PostgreSQL locks them, in the order of their ids.
+/// Everyone's requests whose wait was going at `at`, and every waiting delete,
+/// in the caller's transaction, which on PostgreSQL locks them, in the order
+/// of their ids.
 fn waits_going_at(at: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<Vec<RecoveryRequest>> {
     let going = keykeeper_recovery_requests::table
         .filter(keykeeper_recovery_requests::state.eq(RequestState::Waiting.as_str()))
-        .filter(keykeeper_recovery_requests::ends_at.gt(at))
+        .filter(
+            keykeeper_recovery_requests::ends_at
+                .gt(at)
+                .or(keykeeper_recovery_requests::kind.eq(RequestKind::Delete.as_str())),
+        )
         .order(keykeeper_recovery_requests::uuid);
     match conn {
         #[cfg(postgresql)]
@@ -354,7 +361,19 @@ impl RecoveryRequest {
         conn: &DbConn,
         step: impl FnOnce(&mut DbConnInner) -> QueryResult<T> + Send,
     ) -> ApiResult<T> {
-        let user = user.clone();
+        Self::account_locked_as(user, None, conn, step).await
+    }
+
+    /// `account_locked`, for a session's change: only while its stamp is still
+    /// the account's, checked under those locks, so one confirmed before a new
+    /// master password or a recovery is refused as an ended session (401).
+    async fn account_locked_as<T: Send + 'static>(
+        user: &UserId,
+        signed_in: Option<&SignedIn>,
+        conn: &DbConn,
+        step: impl FnOnce(&mut DbConnInner) -> QueryResult<T> + Send,
+    ) -> ApiResult<T> {
+        let (user, signed_in) = (user.clone(), signed_in.cloned());
         let done: QueryResult<T> = conn
             .run(move |conn| {
                 write_locked(
@@ -363,14 +382,19 @@ impl RecoveryRequest {
                         lock_open_requests(&user, conn)?;
                         lock_account(&user, conn)
                     },
-                    step,
+                    |conn| {
+                        if let Some(signed_in) = &signed_in {
+                            still_signed_in(signed_in, conn)?;
+                        }
+                        step(conn)
+                    },
                 )
             })
             .await;
         match done {
             Ok(done) => Ok(done),
             Err(NotFound) => err!(ACCOUNT_CHANGED),
-            Err(e) => Err::<T, _>(e).map_res("Error saving what changed for getting back in"),
+            Err(e) => answer(Err(e), "Error saving what changed for getting back in"),
         }
     }
 
@@ -541,20 +565,24 @@ impl RecoveryRequest {
             {
                 return Ok(None);
             }
+            // Its tries go on counting: another code isn't another five tries.
             row.email_code_hash = Some(code_hash);
             row.email_code_expires_at = Some(now + TimeDelta::minutes(EMAIL_CODE_MINUTES));
             row.email_code_sends += 1;
-            row.email_code_tries = 0;
             row.write(conn)?;
             Ok(Some(row))
         });
         Ok(sent.await?.flatten())
     }
 
-    /// The email with the last code couldn't be sent: it isn't counted, and
-    /// no code is good until another is sent.
-    pub async fn email_code_not_sent(id: &str, conn: &DbConn) -> EmptyResult {
-        Self::locked(id, conn, |mut row, conn| {
+    /// The email with the code whose hash is `code_hash` couldn't be sent: it
+    /// isn't counted, and no code is good until another is sent. A code sent
+    /// since stays good.
+    pub async fn email_code_not_sent(id: &str, code_hash: String, conn: &DbConn) -> EmptyResult {
+        Self::locked(id, conn, move |mut row, conn| {
+            if row.email_code_hash.as_ref() != Some(&code_hash) {
+                return Ok(());
+            }
             row.email_code_sends = (row.email_code_sends - 1).max(0);
             row.email_code_hash = None;
             row.write(conn)
@@ -659,6 +687,21 @@ impl RecoveryRequest {
     pub async fn start_now(self, cancel_token_hash: String, now: NaiveDateTime, conn: &DbConn) -> ApiResult<Started> {
         let user = self.user_uuid.clone();
         Self::account_locked(&user, conn, move |conn| self.start_now_locked(cancel_token_hash, now, conn)).await
+    }
+
+    /// `start_now`, from a session: only while it's still the account's.
+    pub async fn start_now_as(
+        self,
+        signed_in: &SignedIn,
+        cancel_token_hash: String,
+        now: NaiveDateTime,
+        conn: &DbConn,
+    ) -> ApiResult<Started> {
+        let user = self.user_uuid.clone();
+        Self::account_locked_as(&user, Some(signed_in), conn, move |conn| {
+            self.start_now_locked(cancel_token_hash, now, conn)
+        })
+        .await
     }
 
     /// `start_now`, for a delete by its emailed link: nothing starts, and
@@ -924,19 +967,22 @@ impl RecoveryRequest {
     /// row's lock, so a Cancel comes either before it, and the account stays,
     /// or after it, and finds it done. The caller deletes the account, which
     /// deletes the request with it; one still there had its deletion fail, and
-    /// is taken again (`unfinished_deletes`). One whose reminder never went
-    /// out (the server was down that whole day, or a backup brought the
-    /// request back) isn't taken: it ends a day from `now` instead, and its
-    /// reminder goes first.
+    /// is taken again (`unfinished_deletes`). One whose reminder the mail
+    /// service hasn't taken a full day before (the server was down, a backup
+    /// brought the request back, or sending failed) isn't taken: it ends a
+    /// day after its reminder goes instead.
     pub async fn take_delete(id: &str, now: NaiveDateTime, conn: &DbConn) -> ApiResult<bool> {
         let taken = Self::locked(id, conn, move |mut row, conn| {
             if row.kind() != Some(RequestKind::Delete) {
                 return Ok(false);
             }
-            if row.state() == Some(RequestState::Waiting) && row.reminder_token_hash.is_none() {
-                row.ends_at = row.ends_at.max(Some(now + TimeDelta::hours(REMINDER_HOURS)));
-                row.write(conn)?;
-                return Ok(false);
+            if row.state() == Some(RequestState::Waiting) {
+                let after = row.reminder_sent_at.map(|sent| sent + TimeDelta::hours(REMINDER_HOURS));
+                if after.is_none_or(|after| after > now) {
+                    row.ends_at = row.ends_at.max(Some(after.unwrap_or(now + TimeDelta::hours(REMINDER_HOURS))));
+                    row.write(conn)?;
+                    return Ok(false);
+                }
             }
             let StateChanged::Changed(row) = row.change_locked(StateChange::Release, now, conn)? else {
                 return Ok(false);
@@ -1089,15 +1135,16 @@ impl RecoveryRequest {
 
 /// What the scheduled job looks for.
 impl RecoveryRequest {
-    /// The scheduled job runs at `now`, and that's kept. If it's hours late,
-    /// by when `next_run` says it was due after its last run (the server was
-    /// down, or a backup from then was restored), nobody could see or cancel
-    /// a request meanwhile, so every wait that was going then ends as much
-    /// later as it stood still. A delete also gets a day and a reminder of its
-    /// own again, since a restored one may be one the person canceled. All in
-    /// one transaction, so an outage counts once. Gives back how many waits
-    /// it moved.
-    pub async fn job_runs(
+    /// The server checks its clock at `now`, from the scheduled job and before
+    /// anything that ends a wait, and keeps when. If it's hours late, by when
+    /// `next_run` says the job was due after the last check (the server was
+    /// down, or a backup from then was restored), nobody could see or cancel a
+    /// request meanwhile, so every wait that was going then ends as much later
+    /// as it stood still. Every waiting delete, one that was due then too,
+    /// also gets a reminder of its own again and a day after it, since a
+    /// restored one may be one the person canceled. All in one transaction,
+    /// so an outage counts once. Gives back how many requests it moved.
+    pub async fn catch_up(
         now: NaiveDateTime,
         next_run: impl Fn(NaiveDateTime) -> Option<NaiveDateTime> + Send + 'static,
         conn: &DbConn,
@@ -1124,12 +1171,18 @@ impl RecoveryRequest {
                 };
                 let going = waits_going_at(stopped, conn)?;
                 for mut row in going.clone() {
-                    let from = row.started_at.map_or(stopped, |started| started.max(stopped));
-                    row.ends_at = row.ends_at.map(|end| end + (now - from).max(TimeDelta::zero()));
-                    if row.kind() == Some(RequestKind::Delete) && row.reminder_token_hash.is_some() {
-                        // The reminder that went keeps its link, in the place
-                        // of the notice a delete never has.
-                        row.released_token_hash = row.reminder_token_hash.take();
+                    let delete = row.kind() == Some(RequestKind::Delete);
+                    if row.ends_at.is_some_and(|end| end > stopped) {
+                        let from = row.started_at.map_or(stopped, |started| started.max(stopped));
+                        row.ends_at = row.ends_at.map(|end| end + (now - from).max(TimeDelta::zero()));
+                    } else if !delete {
+                        continue;
+                    }
+                    if delete {
+                        if let Some(earlier) = row.reminder_token_hash.take() {
+                            row.keep_spare_link(earlier);
+                        }
+                        (row.reminder_reserved_at, row.reminder_sent_at) = (None, None);
                         row.ends_at = row.ends_at.max(Some(now + TimeDelta::hours(REMINDER_HOURS)));
                     }
                     row.write(conn)?;
@@ -1173,7 +1226,8 @@ impl RecoveryRequest {
     }
 
     /// Waiting requests that end within 24 hours of `now`, waited 2 days or
-    /// more, and haven't had their reminder.
+    /// more, and whose reminder the mail service hasn't taken: none was sent,
+    /// or the last try was an hour ago and nothing says it went.
     pub async fn to_remind(now: NaiveDateTime, conn: &DbConn) -> ApiResult<Vec<Self>> {
         let soon = conn
             .run(move |conn| {
@@ -1181,7 +1235,13 @@ impl RecoveryRequest {
                     .filter(keykeeper_recovery_requests::state.eq(RequestState::Waiting.as_str()))
                     .filter(keykeeper_recovery_requests::ends_at.gt(now))
                     .filter(keykeeper_recovery_requests::ends_at.le(now + TimeDelta::hours(REMINDER_HOURS)))
-                    .filter(keykeeper_recovery_requests::reminder_token_hash.is_null())
+                    .filter(keykeeper_recovery_requests::reminder_sent_at.is_null())
+                    .filter(
+                        keykeeper_recovery_requests::reminder_reserved_at
+                            .is_null()
+                            .or(keykeeper_recovery_requests::reminder_reserved_at
+                                .le(now - TimeDelta::minutes(REMINDER_RETRY_MINUTES))),
+                    )
                     .load::<Self>(conn)
             })
             .await
@@ -1190,34 +1250,75 @@ impl RecoveryRequest {
         Ok(soon.into_iter().filter(|r| r.started_at.zip(r.ends_at).is_some_and(|(s, e)| e - s >= two_days)).collect())
     }
 
-    /// Marks its reminder sent, with its link's hash, under its row's lock.
-    /// None if it was marked or the request ended meanwhile, so it goes once.
-    pub async fn mark_reminded(id: &str, token_hash: String, conn: &DbConn) -> ApiResult<Option<Self>> {
-        let marked = Self::locked(id, conn, move |mut row, conn| {
-            if row.state() != Some(RequestState::Waiting) || row.reminder_token_hash.is_some() {
+    /// Keeps that its reminder is about to go at `now`, with its link's hash,
+    /// under its row's lock, so two servers don't both send it. None if the
+    /// mail service took one already, one is on its way, or the request ended.
+    /// A link from a try that may have gone out keeps working.
+    pub async fn reserve_reminder(
+        id: &str,
+        token_hash: String,
+        now: NaiveDateTime,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Self>> {
+        let reserved = Self::locked(id, conn, move |mut row, conn| {
+            let recent =
+                row.reminder_reserved_at.is_some_and(|at| at > now - TimeDelta::minutes(REMINDER_RETRY_MINUTES));
+            if row.state() != Some(RequestState::Waiting) || row.reminder_sent_at.is_some() || recent {
                 return Ok(None);
             }
+            if let Some(earlier) = row.reminder_token_hash.take() {
+                row.keep_spare_link(earlier);
+            }
             row.reminder_token_hash = Some(token_hash);
+            row.reminder_reserved_at = Some(now);
             row.write(conn)?;
             Ok(Some(row))
         });
-        Ok(marked.await?.flatten())
+        Ok(reserved.await?.flatten())
     }
 
-    /// The reminder with the link whose hash is `token_hash` couldn't be
-    /// sent. A delete never comes without one, so it's tried again an hour
-    /// later, and the account stays at least a day after the one that goes
-    /// out. Every other kind goes on as it was.
-    pub async fn reminder_not_sent(id: &str, token_hash: String, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+    /// The link of a reminder that may have gone out, in the place of the
+    /// released notice's, which a waiting request doesn't have yet: it cancels
+    /// the request too. Only one is kept.
+    fn keep_spare_link(&mut self, hash: String) {
+        if self.released_at.is_none() {
+            self.released_token_hash = Some(hash);
+        }
+    }
+
+    /// The mail service took the reminder with the link whose hash is
+    /// `token_hash` at `at`. A delete ends no sooner than a day after.
+    pub async fn reminder_accepted(id: &str, token_hash: String, at: NaiveDateTime, conn: &DbConn) -> EmptyResult {
         Self::locked(id, conn, move |mut row, conn| {
-            if row.kind() != Some(RequestKind::Delete)
-                || row.state() != Some(RequestState::Waiting)
+            if row.state() != Some(RequestState::Waiting)
+                || row.reminder_sent_at.is_some()
                 || row.reminder_token_hash.as_ref() != Some(&token_hash)
             {
                 return Ok(());
             }
+            row.reminder_sent_at = Some(at);
+            if row.kind() == Some(RequestKind::Delete) {
+                row.ends_at = row.ends_at.max(Some(at + TimeDelta::hours(REMINDER_HOURS)));
+            }
+            row.write(conn)
+        })
+        .await
+        .map(drop)
+    }
+
+    /// The reminder with the link whose hash is `token_hash` couldn't be
+    /// sent: it's tried again an hour later. A delete stays at least a day
+    /// after the try that goes out.
+    pub async fn reminder_not_sent(id: &str, token_hash: String, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        Self::locked(id, conn, move |mut row, conn| {
+            if row.state() != Some(RequestState::Waiting) || row.reminder_token_hash.as_ref() != Some(&token_hash) {
+                return Ok(());
+            }
             row.reminder_token_hash = None;
-            row.ends_at = row.ends_at.max(Some(now + TimeDelta::hours(REMINDER_HOURS + 1)));
+            if row.kind() == Some(RequestKind::Delete) {
+                let retry = now + TimeDelta::minutes(REMINDER_RETRY_MINUTES);
+                row.ends_at = row.ends_at.max(Some(retry + TimeDelta::hours(REMINDER_HOURS)));
+            }
             row.write(conn)
         })
         .await
@@ -1299,6 +1400,13 @@ pub struct StrictTurnedOn {
     pub canceled: Vec<RecoveryRequest>,
 }
 
+impl StrictTurnedOn {
+    /// What it canceled after its device was given the vault's key.
+    pub fn after_release(&self) -> Vec<RecoveryRequest> {
+        self.canceled.iter().filter(|request| request.released_at.is_some()).cloned().collect()
+    }
+}
+
 /// Why a change to what an account keeps wasn't made.
 #[derive(Debug, PartialEq, Eq)]
 pub enum NotMade {
@@ -1332,8 +1440,21 @@ impl AccountRecovery {
         now: NaiveDateTime,
         conn: &DbConn,
     ) -> ApiResult<StrictTurnedOn> {
+        Self::turn_strict_on_as(user, None, passkey_only, by, now, conn).await
+    }
+
+    /// `turn_strict_on`, from a session (`signed_in`), which has to still be
+    /// the account's; or with none, an organization's policy or a sign-up.
+    pub async fn turn_strict_on_as(
+        user: &UserId,
+        signed_in: Option<&SignedIn>,
+        passkey_only: bool,
+        by: &str,
+        now: NaiveDateTime,
+        conn: &DbConn,
+    ) -> ApiResult<StrictTurnedOn> {
         let (owner, by) = (user.clone(), by.to_owned());
-        RecoveryRequest::account_locked(user, conn, move |conn| {
+        RecoveryRequest::account_locked_as(user, signed_in, conn, move |conn| {
             Self::turn_strict_on_locked(&owner, passkey_only, &by, now, conn)
         })
         .await
@@ -1477,32 +1598,37 @@ impl RecoveryCode {
 }
 
 impl Waits {
-    /// Sets the account's waits at `now`, each that's given, under the
-    /// account's lock, so two changes at once can't undo each other. What
-    /// each did: the recovery code's, and a lost second step's.
+    /// Sets the account's waits at `now`, each that's given, from a session
+    /// that's still the account's, under the account's lock, so two changes
+    /// at once can't undo each other. What each did: the recovery code's, and
+    /// a lost second step's.
     pub async fn change(
-        user: &UserId,
+        signed_in: &SignedIn,
         code: Option<WaitHours>,
         second_step: Option<WaitHours>,
         now: NaiveDateTime,
         conn: &DbConn,
     ) -> ApiResult<(WaitChange, WaitChange)> {
-        let user = user.clone();
-        conn.run(move |conn| {
-            write_locked(
-                conn,
-                |conn| lock_account(&user, conn),
-                |conn| {
-                    let mut waits = Self::read(&user, conn)?;
-                    let code = code.map_or(WaitChange::Unchanged, |to| waits.code.set(to, now));
-                    let second_step = second_step.map_or(WaitChange::Unchanged, |to| waits.second_step.set(to, now));
-                    waits.write(&user, conn)?;
-                    Ok((code, second_step))
-                },
-            )
-        })
-        .await
-        .map_res("Error saving the account's waits")
+        let signed_in = signed_in.clone();
+        let user = signed_in.user.clone();
+        let changed = conn
+            .run(move |conn| {
+                write_locked(
+                    conn,
+                    |conn| lock_account(&user, conn),
+                    |conn| {
+                        still_signed_in(&signed_in, conn)?;
+                        let mut waits = Self::read(&user, conn)?;
+                        let code = code.map_or(WaitChange::Unchanged, |to| waits.code.set(to, now));
+                        let second_step =
+                            second_step.map_or(WaitChange::Unchanged, |to| waits.second_step.set(to, now));
+                        waits.write(&user, conn)?;
+                        Ok((code, second_step))
+                    },
+                )
+            })
+            .await;
+        answer(changed, "Error saving the account's waits")
     }
 }
 

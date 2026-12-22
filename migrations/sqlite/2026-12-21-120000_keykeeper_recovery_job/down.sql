@@ -1,1 +1,3 @@
+ALTER TABLE keykeeper_recovery_requests DROP COLUMN reminder_sent_at;
+ALTER TABLE keykeeper_recovery_requests DROP COLUMN reminder_reserved_at;
 DROP TABLE keykeeper_recovery_job;

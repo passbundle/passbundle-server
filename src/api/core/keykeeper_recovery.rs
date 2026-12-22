@@ -33,7 +33,7 @@ use serde_json::Value;
 pub(in crate::api::core) use self::settings::check_strict_policy;
 pub use self::{
     clock::recovery_job,
-    deleting::{delete_link_followed, deleting, send_delete_link},
+    deleting::{LINK_ENDED, delete_link_followed, deleting, send_delete_link},
     grants::{GrantFields, code_grant, lost_second_step},
     settings::apply_strict_policies,
 };
@@ -48,7 +48,7 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Credentials, Device, DeviceId, TwoFactor, TwoFactorType, User, UserId,
+            Credentials, Device, DeviceId, SignedIn, TwoFactor, TwoFactorType, User, UserId,
             keykeeper_recovery::{
                 AccountRecovery, CANCELED_BY_KEY_CHANGE, RecoveryCode, RecoveryRequest, RequestKind, RequestState,
                 Strict,
@@ -403,7 +403,7 @@ async fn start_turning_off(user: &User, kind: RequestKind, headers: &Headers, co
     let token = sso_random();
     let ip = headers.ip.ip.to_string();
     let request = RecoveryRequest::new(&user.uuid, kind, RequestState::Email, Some(&headers.device), &ip, now);
-    match request.start_now(sso_hash(&token), now, conn).await? {
+    match request.start_now_as(&SignedIn::of(&headers.user), sso_hash(&token), now, conn).await? {
         Started::Waiting(request) => notices::started(user, &request, &token, conn).await,
         Started::TooMany => {}
         Started::Strict | Started::Gone => err!("That isn't on."),

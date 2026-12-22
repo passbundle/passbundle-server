@@ -918,6 +918,8 @@ table! {
         new_password -> Nullable<Text>,
         reminder_token_hash -> Nullable<Text>,
         released_token_hash -> Nullable<Text>,
+        reminder_reserved_at -> Nullable<Timestamp>,
+        reminder_sent_at -> Nullable<Timestamp>,
     }
 }
 

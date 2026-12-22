@@ -814,7 +814,8 @@ pub enum RecoveryNotice<'a> {
         ip: &'a str,
         at: &'a NaiveDateTime,
     },
-    /// A request's wait started, with its link to cancel it.
+    /// A request's wait started, with its link to cancel it. With
+    /// `ends_two_step`, it turns two-step login off when it finishes.
     Started {
         kind: RequestKind,
         device: &'a str,
@@ -822,6 +823,7 @@ pub enum RecoveryNotice<'a> {
         at: &'a NaiveDateTime,
         ends: &'a NaiveDateTime,
         cancel_token: &'a str,
+        ends_two_step: bool,
     },
     /// 24 hours before the end of a wait of 2 days or more.
     Reminder {
@@ -829,6 +831,7 @@ pub enum RecoveryNotice<'a> {
         device: Option<&'a str>,
         ends: &'a NaiveDateTime,
         cancel_token: &'a str,
+        ends_two_step: bool,
     },
     /// Its device came back after the wait and was given what it recovers.
     Released {
@@ -845,7 +848,16 @@ pub enum RecoveryNotice<'a> {
         ip: &'a str,
         at: &'a NaiveDateTime,
     },
-    /// Finished, with the "This wasn't me" link of the sign-in it ended in.
+    /// About to be saved: sent while the person's sessions still exist, before
+    /// anything is saved, so it says only that it's finishing.
+    Finishing {
+        kind: RequestKind,
+        device: &'a str,
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+    },
+    /// Finished, once it's saved, with the "This wasn't me" link of the
+    /// sign-in it ended in.
     Finished {
         kind: RequestKind,
         device: &'a str,
@@ -1040,6 +1052,17 @@ impl NoticeWords {
 }
 
 const CANCEL_IT: &str = "This wasn't me: cancel it";
+
+/// What a request that ends with two-step login off adds to its notices.
+fn two_step_off(words: NoticeWords, ends_two_step: bool) -> NoticeWords {
+    if ends_two_step {
+        words.says(
+            "When it finishes, two-step login is turned off for your account, and your second step has to be set up again.",
+        )
+    } else {
+        words
+    }
+}
 const OTHER_DEVICES_CANCEL: &str = "Any of your signed-in devices can cancel it too.";
 const IF_NOT_YOU_CHANGE_PASSWORD: &str = "If this wasn't you, change your master password in the web vault now.";
 
@@ -1085,6 +1108,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             at,
             ends,
             cancel_token,
+            ends_two_step,
         } => {
             let end = recovery_date(ends);
             let (subject, what) = match kind {
@@ -1132,13 +1156,14 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             } else {
                 words
             };
-            words.then(OTHER_DEVICES_CANCEL)
+            two_step_off(words, ends_two_step).then(OTHER_DEVICES_CANCEL)
         }
         RecoveryNotice::Reminder {
             kind,
             device,
             ends,
             cancel_token,
+            ends_two_step,
         } => {
             let end = recovery_date(ends);
             let (subject, what, label) = match kind {
@@ -1196,7 +1221,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             } else {
                 words
             };
-            words.link(label, "recovery-cancel", cancel_token).then(OTHER_DEVICES_CANCEL)
+            two_step_off(words, ends_two_step).link(label, "recovery-cancel", cancel_token).then(OTHER_DEVICES_CANCEL)
         }
         RecoveryNotice::Released {
             kind,
@@ -1230,6 +1255,30 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             ))
             .seen_from(Some(device), ip, at)
             .then("Make a new recovery code in Settings, Getting back in."),
+        RecoveryNotice::Finishing {
+            kind,
+            device,
+            ip,
+            at,
+        } => {
+            let what = match kind {
+                RequestKind::SecondStep => format!(
+                    "{device} is signing in to your PassBundle account with your master password after losing its second step: two-step login is being turned off, and your other devices will be signed out."
+                ),
+                RequestKind::PinReset => format!(
+                    "A new master password set on {device} without the old one is being saved, and your other devices will be signed out."
+                ),
+                _ => format!(
+                    "{device} is finishing getting back into your PassBundle account: it's setting a new master password, and your other devices will be signed out."
+                ),
+            };
+            NoticeWords::new("Someone is finishing getting back into your PassBundle account")
+                .says(what)
+                .seen_from(Some(device), ip, at)
+                .then(
+                    "If this wasn't you, cancel it now from a signed-in device. We'll email you again once it's done, with a link if it wasn't you.",
+                )
+        }
         RecoveryNotice::Finished {
             kind,
             device,
@@ -1917,12 +1966,20 @@ mod tests {
                 at: &at,
                 ends: &ends,
                 cancel_token: "cancel-token",
+                ends_two_step: kind == RequestKind::Code,
             });
             notices.push(RecoveryNotice::Reminder {
                 kind,
                 device: Some(device),
                 ends: &ends,
                 cancel_token: "cancel-token",
+                ends_two_step: kind == RequestKind::Code,
+            });
+            notices.push(RecoveryNotice::Finishing {
+                kind,
+                device,
+                ip,
+                at: &at,
             });
             notices.push(RecoveryNotice::Released {
                 kind,

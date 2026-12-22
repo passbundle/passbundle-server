@@ -236,7 +236,7 @@ pub async fn enforce_2fa_policy_for_org(
     conn: &DbConn,
 ) -> EmptyResult {
     let org = Organization::find_by_uuid(org_id, conn).await.unwrap();
-    for member in Membership::find_confirmed_by_org(org_id, conn).await {
+    for member in Membership::find_confirmed_by_org(org_id, conn).await? {
         // Don't enforce the policy for Admins and Owners.
         // Keykeeper: but do for an MSP's staff, except its owners (see above).
         if !exempt_from_two_step_policy(&member, conn).await

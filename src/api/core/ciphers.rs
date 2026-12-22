@@ -166,10 +166,10 @@ async fn sync(data: SyncData, headers: Headers, client_version: Option<ClientVer
         Send::find_by_user(&headers.user.uuid, &conn).await.iter().map(Send::to_json).collect();
 
     let policies_json: Vec<Value> =
-        OrgPolicy::find_confirmed_by_user(&headers.user.uuid, &conn).await.iter().map(OrgPolicy::to_json).collect();
+        OrgPolicy::find_confirmed_by_user(&headers.user.uuid, &conn).await?.iter().map(OrgPolicy::to_json).collect();
 
     let policies_new_json: Vec<Value> = OrgPolicy::find_accepted_and_confirmed_by_user(&headers.user.uuid, &conn)
-        .await
+        .await?
         .iter()
         .map(OrgPolicy::to_json)
         .collect();

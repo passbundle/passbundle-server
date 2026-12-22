@@ -822,8 +822,8 @@ async fn policies_emergency_access(emer_id: EmergencyAccessId, headers: Headers,
         err!("Grantor user not found.")
     };
 
-    let policies = OrgPolicy::find_confirmed_by_user(&grantor_user.uuid, &conn);
-    let policies_json: Vec<Value> = policies.await.iter().map(OrgPolicy::to_json).collect();
+    let policies = OrgPolicy::find_confirmed_by_user(&grantor_user.uuid, &conn).await?;
+    let policies_json: Vec<Value> = policies.iter().map(OrgPolicy::to_json).collect();
 
     Ok(Json(json!({
         "data": policies_json,

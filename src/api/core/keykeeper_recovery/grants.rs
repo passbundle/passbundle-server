@@ -202,7 +202,8 @@ async fn send_code(
     };
     if let Err(e) = mail::send_recovery_notice(&user.email, &notice).await {
         error!("Error sending a recovery request's code by email: {e:#?}");
-        RecoveryRequest::email_code_not_sent(&request.uuid, conn).await?;
+        // Only this code: one sent since stays good.
+        RecoveryRequest::email_code_not_sent(&request.uuid, sso_hash(code), conn).await?;
         err!("The email with your code couldn't be sent. Try again in a few minutes.")
     }
     Ok(())
@@ -281,12 +282,13 @@ async fn wait_started(
 }
 
 /// A request waiting for its code by email goes on: with the code, its wait
-/// starts; without one, another code is sent.
+/// starts; without one, another code is sent, counted as every one is.
 async fn go_on_with_email(
     user: &User,
     request: &RecoveryRequest,
     fields: &GrantFields<'_>,
     token: &str,
+    ip: &ClientIp,
     strict: &'static str,
     conn: &DbConn,
 ) -> JsonResult {
@@ -296,6 +298,7 @@ async fn go_on_with_email(
     }
     let now = Utc::now().naive_utc();
     let Some(code) = fields.email_code.map(str::trim).filter(|code| !code.is_empty()) else {
+        ratelimit::check_limit_recovery_email(&user.uuid, &ip.ip)?;
         let code = crypto::generate_email_token(EMAIL_CODE_DIGITS);
         let Some(request) = RecoveryRequest::another_email_code(&request.uuid, sso_hash(&code), now, conn).await?
         else {
@@ -510,7 +513,7 @@ async fn go_on_with_code(
         err!(ENDED)
     };
     match request.state() {
-        Some(RequestState::Email) => go_on_with_email(&user, &request, fields, token, NOT_RIGHT, conn).await,
+        Some(RequestState::Email) => go_on_with_email(&user, &request, fields, token, ip, NOT_RIGHT, conn).await,
         Some(RequestState::Waiting | RequestState::Released) => {
             let Some(proof) = fields.proof else {
                 err!("keykeeperRecoveryProof cannot be blank")
@@ -527,6 +530,12 @@ async fn go_on_with_code(
 /// key.
 async fn release(user: &User, request: &RecoveryRequest, proof: &str, ip: &ClientIp, conn: &DbConn) -> JsonResult {
     let now = Utc::now().naive_utc();
+    // Time the server wasn't checking doesn't count.
+    super::clock::catch_up(now, conn).await?;
+    let Some(request) = RecoveryRequest::find(&request.uuid, conn).await? else {
+        err!(ENDED)
+    };
+    let request = &request;
     if request.ends_at.is_some_and(|end| end <= now) {
         may_still_skip(request, conn).await?;
     }
@@ -623,7 +632,7 @@ pub async fn lost_second_step(
         err!(ENDED)
     }
     if request.state() == Some(RequestState::Email) {
-        return go_on_with_email(user, &request, fields, token, STRICT_REFUSED, conn).await.map(|_| None);
+        return go_on_with_email(user, &request, fields, token, ip, STRICT_REFUSED, conn).await.map(|_| None);
     }
     finish_second_step(&request, user, device, ip, conn).await.map(Some)
 }
@@ -639,6 +648,7 @@ async fn finish_second_step(
     conn: &DbConn,
 ) -> ApiResult<String> {
     let now = Utc::now().naive_utc();
+    super::clock::catch_up(now, conn).await?;
     refuse_unless_done(RecoveryRequest::may_finish(&request.uuid, now, conn).await?)?;
     // It rests on email (R5), and on no rule covering them, one that came
     // since the request started included (R2).
@@ -646,16 +656,10 @@ async fn finish_second_step(
         err!(EMAIL_STOPPED)
     }
     no_rule_covers(&user.uuid, conn).await?;
-    let words = notices::device_of(request);
-    let notice = RecoveryNotice::Finished {
-        kind: RequestKind::SecondStep,
-        device: words.as_deref().unwrap_or("a device"),
-        ip: &ip.ip.to_string(),
-        at: &now,
-        not_me_token: None,
-    };
-    notices::tell(user, &notice, conn).await;
+    let from = ip.ip.to_string();
+    notices::finishing(user, request, &from, now, conn).await;
     refuse_unless_done(RecoveryRequest::finish_second_step(&user.uuid, &request.uuid, now, conn).await?)?;
+    notices::finished(user, request, &from, now, None, conn).await;
 
     crate::api::core::forget_reload_keys(&user.uuid);
     log_user_event(EventType::UserRecovered2fa, &user.uuid, device.atype, &ip.ip, conn).await;
