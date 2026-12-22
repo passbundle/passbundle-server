@@ -439,6 +439,10 @@ impl RecoveryRequest {
             // and resets from before end too, then this one's is kept.
             write_account(&user, &read, conn)?;
             end_other_ways_in(&owner, conn)?;
+            // Keykeeper: a new master key, as every one does, puts every
+            // legacy contact who asked or was approved back to confirmed
+            // (DESIGN.md, "Legacy contacts").
+            super::EmergencyAccess::back_to_confirmed(&owner, now, conn)?;
             AccountRecovery::password_was_changed(&owner, conn)?;
             row.cancel_token_hash = Some(not_me_hash);
             row.write(conn)?;
