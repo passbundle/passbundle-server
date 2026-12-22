@@ -409,7 +409,8 @@ impl FirstPage {
     }
 
     /// The first page for `whose` is written down with its customer: its key
-    /// is done with.
+    /// is done with (`BillingCustomer::record_with_page` does it with the page).
+    #[cfg(test)]
     pub async fn done(provider: &str, whose: &PlanOwner, conn: &DbConn) -> ApiResult<()> {
         let key = owner_key(whose);
         conn.run(move |conn| {
@@ -444,7 +445,8 @@ impl FirstPage {
 pub struct BillingDeletion;
 
 impl BillingDeletion {
-    /// `whose` is being deleted, from `at`.
+    /// `whose` is being deleted, from `at` (`begin` does it with its note).
+    #[cfg(test)]
     pub async fn mark(whose: &PlanOwner, at: NaiveDateTime, conn: &DbConn) -> ApiResult<()> {
         let key = owner_key(whose);
         conn.run(move |conn| {
@@ -603,7 +605,9 @@ impl BillingCustomer {
 
     /// Records that `customer` pays for `whose` plan. False when either is
     /// taken already: the customer pays for another plan, or the plan has
-    /// another customer.
+    /// another customer. (A page's first payment writes it with its page:
+    /// `record_with_page`.)
+    #[cfg(test)]
     pub async fn record(
         provider: &str,
         customer: &str,

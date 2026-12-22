@@ -410,7 +410,7 @@ impl Organization {
             })
             .await;
         match inserted {
-            Ok(_) => Ok(()),
+            Ok(()) => Ok(()),
             Err(diesel::result::Error::DatabaseError(diesel::result::DatabaseErrorKind::UniqueViolation, _)) => {
                 err!(ORGANIZATION_ID_TAKEN)
             }

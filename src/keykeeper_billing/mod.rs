@@ -852,90 +852,87 @@ pub async fn pay_page(
         PlanOwner::Organization(org) if plan == PlanName::Families => Some(org.clone()),
         _ => None,
     };
-    let attempt = match &known {
-        Some(customer) => {
-            let mut attempt = None;
-            if let Some(open) = BillingCheckout::of(billing.name, customer, conn).await?
-                && open.payer_gone_at.is_none()
-                && now < open.expires_at
-            {
-                match (&open.url, &open.session) {
-                    // The same plan's page: handed out again only while the
-                    // provider says it can still take its payment. One paid
-                    // (and refunded since) or expired is done with.
-                    (Some(url), Some(session)) if open.plan == plan.as_str() => {
-                        match billing.provider().page_state(session).await {
-                            Ok(PageState::Open) => return Ok(url.clone()),
-                            Ok(PageState::Complete | PageState::Expired) => {
-                                BillingCheckout::close_attempt(billing.name, customer, &open.attempt, conn).await?;
-                                release_families_hold(whose, &open, conn).await;
-                            }
-                            Err(Unreachable) => err!(PROVIDER_UNREACHABLE),
+    let attempt = if let Some(customer) = &known {
+        let mut attempt = None;
+        if let Some(open) = BillingCheckout::of(billing.name, customer, conn).await?
+            && open.payer_gone_at.is_none()
+            && now < open.expires_at
+        {
+            match (&open.url, &open.session) {
+                // The same plan's page: handed out again only while the
+                // provider says it can still take its payment. One paid
+                // (and refunded since) or expired is done with.
+                (Some(url), Some(session)) if open.plan == plan.as_str() => {
+                    match billing.provider().page_state(session).await {
+                        Ok(PageState::Open) => return Ok(url.clone()),
+                        Ok(PageState::Complete | PageState::Expired) => {
+                            BillingCheckout::close_attempt(billing.name, customer, &open.attempt, conn).await?;
+                            release_families_hold(whose, &open, conn).await;
                         }
-                    }
-                    (Some(url), None) if open.plan == plan.as_str() => return Ok(url.clone()),
-                    // Asked for before, and the answer never came: the same key.
-                    (None, _) if open.plan == plan.as_str() => attempt = Some(open.attempt.clone()),
-                    // Another plan's page, open: closed first, never just
-                    // forgotten. One whose answer never came is asked for again
-                    // with its own key, which gets the same page, to close it.
-                    (_, session) => {
-                        let session = match session {
-                            Some(session) => Some(session.clone()),
-                            None => match PlanName::parse(&open.plan) {
-                                Some(old) => billing
-                                    .provider()
-                                    .pay_page(whose, old, Some(customer), back, &open.attempt)
-                                    .await
-                                    .ok()
-                                    .and_then(|page| page.session),
-                                None => None,
-                            },
-                        };
-                        let Some(session) = session else {
-                            err!(PROVIDER_UNREACHABLE)
-                        };
-                        if billing.provider().expire_page(&session).await.is_err()
-                            && billing.provider().page_state(&session).await != Ok(PageState::Expired)
-                        {
-                            err!(PROVIDER_UNREACHABLE)
-                        }
-                        release_families_hold(whose, &open, conn).await;
+                        Err(Unreachable) => err!(PROVIDER_UNREACHABLE),
                     }
                 }
+                (Some(url), None) if open.plan == plan.as_str() => return Ok(url.clone()),
+                // Asked for before, and the answer never came: the same key.
+                (None, _) if open.plan == plan.as_str() => attempt = Some(open.attempt.clone()),
+                // Another plan's page, open: closed first, never just
+                // forgotten. One whose answer never came is asked for again
+                // with its own key, which gets the same page, to close it.
+                (_, session) => {
+                    let session = match session {
+                        Some(session) => Some(session.clone()),
+                        None => match PlanName::parse(&open.plan) {
+                            Some(old) => billing
+                                .provider()
+                                .pay_page(whose, old, Some(customer), back, &open.attempt)
+                                .await
+                                .ok()
+                                .and_then(|page| page.session),
+                            None => None,
+                        },
+                    };
+                    let Some(session) = session else {
+                        err!(PROVIDER_UNREACHABLE)
+                    };
+                    if billing.provider().expire_page(&session).await.is_err()
+                        && billing.provider().page_state(&session).await != Ok(PageState::Expired)
+                    {
+                        err!(PROVIDER_UNREACHABLE)
+                    }
+                    release_families_hold(whose, &open, conn).await;
+                }
             }
-            // A first page whose customer was made but whose page was never
-            // written down: the same key, so the same page.
-            let attempt = match attempt {
-                Some(attempt) => attempt,
-                None => FirstPage::fresh(billing.name, whose, plan.as_str(), now, FIRST_PAGE_KEY_FOR, conn)
-                    .await?
-                    .unwrap_or_else(crate::util::get_uuid),
-            };
-            hold_families(families.as_ref(), &attempt, conn).await?;
-            let asking = BillingCheckout {
-                provider: billing.name.to_owned(),
-                customer: customer.clone(),
-                plan: plan.as_str().to_owned(),
-                attempt: attempt.clone(),
-                session: None,
-                url: None,
-                created_at: now,
-                expires_at: now + PAGE_OPEN_FOR,
-                payer_gone_at: None,
-                looked_at: None,
-            };
-            BillingCheckout::write(asking, conn).await?;
-            attempt
         }
+        // A first page whose customer was made but whose page was never
+        // written down: the same key, so the same page.
+        let attempt = match attempt {
+            Some(attempt) => attempt,
+            None => FirstPage::fresh(billing.name, whose, plan.as_str(), now, FIRST_PAGE_KEY_FOR, conn)
+                .await?
+                .unwrap_or_else(crate::util::get_uuid),
+        };
+        hold_families(families.as_ref(), &attempt, conn).await?;
+        let asking = BillingCheckout {
+            provider: billing.name.to_owned(),
+            customer: customer.clone(),
+            plan: plan.as_str().to_owned(),
+            attempt: attempt.clone(),
+            session: None,
+            url: None,
+            created_at: now,
+            expires_at: now + PAGE_OPEN_FOR,
+            payer_gone_at: None,
+            looked_at: None,
+        };
+        BillingCheckout::write(asking, conn).await?;
+        attempt
+    } else {
         // Keykeeper: no customer yet: the key is the owner's, written down
         // before the provider is asked, so a first answer lost on the way back
         // gets the same customer and the same page.
-        None => {
-            let attempt = FirstPage::attempt(billing.name, whose, plan.as_str(), now, FIRST_PAGE_KEY_FOR, conn).await?;
-            hold_families(families.as_ref(), &attempt, conn).await?;
-            attempt
-        }
+        let attempt = FirstPage::attempt(billing.name, whose, plan.as_str(), now, FIRST_PAGE_KEY_FOR, conn).await?;
+        hold_families(families.as_ref(), &attempt, conn).await?;
+        attempt
     };
     let asked = billing.provider().pay_page(whose, plan, known.as_deref(), back, &attempt).await;
     let usable = asked.as_ref().is_ok_and(|page| {
@@ -986,10 +983,10 @@ async fn hold_families(org: Option<&OrganizationId>, attempt: &str, conn: &DbCon
     let Some(org) = org else {
         return Ok(());
     };
-    match Membership::reserve_families(org, CONFIG.plan_families_people(), attempt, conn).await? {
-        FamilyWithin::Saved => Ok(()),
-        _ => err!(TOO_MANY_FOR_FAMILIES),
+    if Membership::reserve_families(org, CONFIG.plan_families_people(), attempt, conn).await? != FamilyWithin::Saved {
+        err!(TOO_MANY_FOR_FAMILIES)
     }
+    Ok(())
 }
 
 /// Keykeeper: the page `open` is done with and nothing was paid on it: if it
@@ -1591,7 +1588,7 @@ mod tests {
             may_manage,
             through_organization: false,
             shared_items_open: true,
-            families_pending: false,
+            families_pending_since: None,
         }
         .to_json(&terms)
     }

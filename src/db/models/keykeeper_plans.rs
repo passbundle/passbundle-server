@@ -550,9 +550,10 @@ pub struct PlanNow {
     /// (`owners_only_at`), for someone who isn't one of them. True when
     /// nobody is asking.
     pub shared_items_open: bool,
-    /// Keykeeper: an organization only: a payment for Families is under way,
-    /// so it's held to a family's limit meanwhile, and its Plan page says why.
-    pub families_pending: bool,
+    /// Keykeeper: an organization only: since when a payment for Families is
+    /// under way, so it's held to a family's limit meanwhile, and its Plan
+    /// page says why. None when there's none.
+    pub families_pending_since: Option<NaiveDateTime>,
 }
 
 impl PlanNow {
@@ -808,9 +809,13 @@ fn plan_now(
         Some(asker) => may_manage(conn, asker, whose)?,
         None => false,
     };
-    let families_pending = match whose {
-        PlanOwner::Organization(org) => families_pending(conn, org)?,
-        _ => false,
+    let families_pending_since = match whose {
+        PlanOwner::Organization(org) => families_reservations::table
+            .filter(families_reservations::org_uuid.eq(org))
+            .select(families_reservations::reserved_at)
+            .first::<NaiveDateTime>(conn)
+            .optional()?,
+        _ => None,
     };
     let shared_items_open = match (whose, asker) {
         (PlanOwner::Organization(org), Some(asker)) if owners_only_at(row.as_ref(), at, terms) => {
@@ -827,7 +832,7 @@ fn plan_now(
         may_manage,
         through_organization: false,
         shared_items_open,
-        families_pending,
+        families_pending_since,
     })
 }
 
@@ -1075,7 +1080,7 @@ impl PlanNow {
             "coveredBy": self.covered_by.as_ref().map(|(id, name)| json!({ "id": id, "name": name })),
             "canManage": self.may_manage,
             "canPay": self.can_pay(terms),
-            "familiesPending": self.families_pending,
+            "familiesPending": self.families_pending_since.is_some(),
             "ownersOnlyFrom": owners_only.map(|date| format_date(&date)),
             "sharedItemsOpen": self.shared_items_open,
         })
@@ -2990,7 +2995,7 @@ mod tests {
             may_manage,
             through_organization: false,
             shared_items_open: true,
-            families_pending: false,
+            families_pending_since: None,
         }
     }
 
@@ -3038,6 +3043,7 @@ mod tests {
                 "coveredBy": null,
                 "canManage": true,
                 "canPay": false,
+                "familiesPending": false,
                 "ownersOnlyFrom": null,
                 "sharedItemsOpen": true,
             })
@@ -3077,6 +3083,7 @@ mod tests {
                 "coveredBy": null,
                 "canManage": true,
                 "canPay": false,
+                "familiesPending": false,
                 // 30 days after grace ends, if it isn't paid for.
                 "ownersOnlyFrom": format_date(&(until + TimeDelta::days(14 + 30))),
                 "sharedItemsOpen": true,
@@ -3101,6 +3108,7 @@ mod tests {
                 "coveredBy": null,
                 "canManage": false,
                 "canPay": false,
+                "familiesPending": false,
                 "ownersOnlyFrom": null,
                 "sharedItemsOpen": true,
             })
