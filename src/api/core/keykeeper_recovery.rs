@@ -1,153 +1,437 @@
 // Keykeeper: getting back into a personal account, its first part (DESIGN.md,
 // "Getting back into a personal account", in the meta repo): the recovery
-// code's grant and finishing it, a lost second step, the code and the waits
-// in Settings, the notices and Cancel, and the emailed delete's wait. What
-// the server keeps is src/db/models/keykeeper_recovery.rs.
+// code's grant and finishing it, a lost second step, the code, the waits, and
+// Strict in Settings, the notices and Cancel, the emailed delete's wait, the
+// user key's signing key, and the second step's check-up. What the server
+// keeps is src/db/models/keykeeper_recovery.rs, and the steps that change
+// several things at once are keykeeper_recovery_steps.rs beside it.
 //
-// Its routes come in the next wave (DESIGN.md, "Build order", W2-1). Until
-// then it registers none, and the hooks below, called where the design puts
-// them (identity.rs, accounts.rs, keykeeper_whole_saves.rs), change nothing:
-// every request is answered as it was. The one that acts already is
-// `device_signed_out`, which the routes that sign a device out call.
+// This file has what they share, and the hooks the rest of the server calls:
+// identity.rs, accounts.rs, two_factor, emergency_access.rs, and
+// organizations.rs. Sign-in history and resets from a device that still
+// unlocks are keykeeper_sign_in_history.rs and keykeeper_unlocked_reset.rs.
+//
+// With Strict on (D54), each way back is refused where it starts, where its
+// wait starts and ends, and where it finishes: the last three read it in the
+// transaction that changes the request, under its row's lock.
 
-use std::net::IpAddr;
+pub(super) mod clock;
+mod deleting;
+// The sign-in history and resets from a device that still unlocks use these
+// three too.
+pub(super) mod finishing;
+mod grants;
+pub(super) mod notices;
+mod settings;
+pub(super) mod signing;
+#[cfg(test)]
+pub(super) mod tests;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
+use num_traits::FromPrimitive;
 use rocket::Route;
 use serde_json::Value;
 
+pub(in crate::api::core) use self::settings::check_strict_policy;
+pub use self::{
+    clock::recovery_job,
+    deleting::{LINK_ENDED, delete_link_followed, deleting, send_delete_link},
+    grants::{GrantFields, code_grant, lost_second_step},
+    settings::apply_strict_policies,
+};
+pub use crate::db::models::keykeeper_recovery::{CANCELED_BY_EMAIL_CHANGE, CANCELED_BY_PASSWORD_CHANGE};
 use crate::{
-    api::{ApiResult, EmptyResult, JsonResult},
+    CONFIG,
+    api::{
+        ApiResult, EmptyResult, WS_USERS,
+        core::{keykeeper_new_device::describe_device, two_factor::is_twofactor_provider_usable},
+    },
+    auth::Headers,
     db::{
         DbConn,
         models::{
-            Device, DeviceId, User, UserId,
-            keykeeper_recovery::{CANCELED_BY_SIGN_OUT, RecoveryRequest},
+            Credentials, Device, DeviceId, SignedIn, TwoFactor, TwoFactorType, User, UserId,
+            keykeeper_recovery::{
+                AccountRecovery, CANCELED_BY_KEY_CHANGE, RecoveryCode, RecoveryRequest, RequestKind, RequestState,
+                Strict,
+            },
+            keykeeper_recovery_steps::{DeviceOut, ENDED_DAYS, Ended, KeyChangeRecovery, Started},
+            sso_hash, sso_random,
         },
     },
+    mail::{CanceledBy, RecoveryNotice},
+    util::format_date,
 };
 
 pub fn routes() -> Vec<Route> {
-    Vec::new()
+    let mut routes = grants::routes();
+    routes.append(&mut finishing::routes());
+    routes.append(&mut notices::routes());
+    routes.append(&mut settings::routes());
+    routes.append(&mut signing::routes());
+    routes
 }
 
-/// What the token endpoint takes for getting back in (DESIGN.md, "Using it",
-/// "A lost second step"), as identity.rs reads its form.
-#[allow(dead_code, reason = "Read once the grants are built (DESIGN.md, \"Build order\", W2-1)")]
-pub struct GrantFields<'a> {
-    pub username: Option<&'a str>,
-    pub device_identifier: Option<&'a DeviceId>,
-    pub device_type: Option<&'a str>,
-    pub device_name: Option<&'a str>,
-    pub two_factor_provider: Option<i32>,
-    pub two_factor_token: Option<&'a str>,
-    /// `keykeeperRecoveryProof`: the recovery code's proof, in standard
-    /// base64.
-    pub proof: Option<&'a str>,
-    /// `keykeeperRecoveryId`, `keykeeperRecoveryToken`: the request, and the
-    /// asking device's token for it.
-    pub request_id: Option<&'a str>,
-    pub request_token: Option<&'a str>,
-    /// `keykeeperRecoveryEmailCode`: its code by email.
-    pub email_code: Option<&'a str>,
-    /// `keykeeperLostSecondStep`: "start" begins a lost second step's
-    /// request.
-    pub lost_second_step: Option<&'a str>,
+/// The one answer to a recovery code that isn't right, an account without
+/// one, an account set to Strict, and an email with no account.
+const NOT_RIGHT: &str = "That recovery code isn't right.";
+const NO_SIGNING_KEY: &str = "This account can't be recovered with its code yet. It needs one unlock with its master password in an up-to-date PassBundle app first.";
+pub(super) const STRICT_REFUSED: &str = "This account is set to Strict, so this way back is off.";
+const NO_CODE_UNDER_STRICT: &str = "This account is set to Strict, so it has no recovery code.";
+const NOT_A_CODE: &str = "That isn't a recovery code this server can keep. Update the app, then try again.";
+const CANCELED: &str = "This was canceled from one of your devices or your email.";
+const ENDED: &str = "This request has ended. Start again.";
+const SECOND_STEP_TOO_OFTEN: &str = "Too many wrong second steps. Try again tomorrow.";
+const NO_EMAIL: &str = "This server can't send email, so these ways back aren't available here. Use your recovery code, or ask whoever runs this server to set up email.";
+/// What an account whose request needed email is told once it stops.
+const EMAIL_STOPPED: &str = "This server stopped sending email, so recovering a lost second step is off until it does. Your recovery code still works.";
+/// What the admin page says at the top of every page, and the log at start,
+/// while email isn't set up (R5, M11).
+pub const EMAIL_NOT_SET_UP: &str = "Email isn't set up, so account recovery is limited. Nobody can recover a lost second step, and the recovery code works without its emailed code. Set up email (the SMTP settings) to turn these on.";
+/// What deleting the last passkey says while Strict's tick is on.
+pub const LAST_KEY_STAYS: &str = "Only a passkey or security key is on, so your last one can't be removed. Turn that off first in Settings, Getting back in, which takes 7 days.";
+/// What signing in with a personal API key says then.
+const NO_API_KEY: &str = "This account takes only a passkey or security key, so its API key can't sign in.";
+/// What "Make a new recovery code" under two-step login says then.
+pub const NO_TWO_STEP_CODE: &str = "Only a passkey or security key is on, so there's no two-step recovery code.";
+
+/// Whether this server sends email, which some ways back rest on (R5). A unit
+/// test's sends none, unless the test says it does.
+fn sends_email() -> bool {
+    #[cfg(test)]
+    if let Ok(sends) = tests::SENDS_EMAIL.try_with(|sends| *sends) {
+        return sends;
+    }
+    CONFIG.mail_enabled()
 }
 
-/// `grant_type=keykeeper_recovery_code` (DESIGN.md, "Using it"). Not built
-/// yet: answered as any grant the server doesn't know.
-#[allow(clippy::unused_async, reason = "A hook the next wave fills in (W2-1)")]
-pub async fn code_grant(_fields: &GrantFields<'_>, _ip: &IpAddr, _conn: &DbConn) -> JsonResult {
-    err!("Invalid type", "keykeeper_recovery_code")
+// ---------------------------------------------------------------------------
+// Second steps.
+
+/// An account's two-step methods, as the ways back count them (H-D).
+pub struct SecondSteps {
+    /// Each method that's on and this server can use: its provider and what
+    /// it keeps.
+    usable: Vec<(i32, String)>,
+    /// Those that count here: an authenticator app, and a security key or
+    /// passkey with a key left. Not email codes, YubiKey OTP, or anyone's
+    /// Duo, which a taken mailbox or a SIM swap may pass.
+    pub counting: Vec<(i32, String)>,
+    on: bool,
 }
 
-/// The password grant with a lost second step (DESIGN.md, "A lost second
-/// step"), once the master password has checked out and before two-step
-/// login is asked. True when the sign-in goes on without the second step: its
-/// request was released after its wait. Not built yet: never, so two-step
-/// login is asked as before.
-#[allow(clippy::unused_async, reason = "A hook the next wave fills in (W2-1)")]
-pub async fn lost_second_step(
-    _fields: &GrantFields<'_>,
-    _user: &User,
-    _device: &Device,
-    _ip: &IpAddr,
-    _conn: &DbConn,
-) -> ApiResult<bool> {
-    Ok(false)
+impl SecondSteps {
+    /// Whether the account has no two-step login at all.
+    pub fn none(&self) -> bool {
+        !self.on
+    }
+
+    /// The methods the check-up can check by themselves.
+    pub fn checkable(&self) -> Vec<i32> {
+        let kinds =
+            [TwoFactorType::Authenticator as i32, TwoFactorType::Webauthn as i32, TwoFactorType::YubiKey as i32];
+        self.usable.iter().map(|(provider, _)| *provider).filter(|provider| kinds.contains(provider)).collect()
+    }
+
+    pub fn data_of(&self, provider: i32) -> Option<&str> {
+        self.usable.iter().find(|(p, _)| *p == provider).map(|(_, data)| data.as_str())
+    }
+}
+
+pub async fn second_steps(user: &UserId, conn: &DbConn) -> SecondSteps {
+    let methods: Vec<TwoFactor> =
+        TwoFactor::find_by_user(user, conn).await.into_iter().filter(|method| method.enabled).collect();
+    let on = !methods.is_empty();
+    let has_keys = |data: &str| serde_json::from_str::<Vec<Value>>(data).is_ok_and(|keys| !keys.is_empty());
+    let usable: Vec<(i32, String)> = methods
+        .into_iter()
+        .filter(|method| match TwoFactorType::from_i32(method.atype) {
+            Some(TwoFactorType::Webauthn) => {
+                is_twofactor_provider_usable(&TwoFactorType::Webauthn, None) && has_keys(&method.data)
+            }
+            Some(provider) => is_twofactor_provider_usable(&provider, Some(&method.data)),
+            None => false,
+        })
+        .map(|method| (method.atype, method.data))
+        .collect();
+    let counts = [TwoFactorType::Authenticator as i32, TwoFactorType::Webauthn as i32];
+    SecondSteps {
+        counting: usable.iter().filter(|(provider, _)| counts.contains(provider)).cloned().collect(),
+        usable,
+        on,
+    }
+}
+
+/// Whether two-step login takes only a passkey or security key (D54's tick),
+/// for an account that has one. Without any (an organization's admin reset
+/// the account's two-step login), there's nothing it could take, and the
+/// person sets a method up again as anyone does.
+pub async fn passkey_only(user: &UserId, conn: &DbConn) -> ApiResult<bool> {
+    let webauthn = TwoFactorType::Webauthn as i32;
+    Ok(Strict::of(user, conn).await?.passkey_only
+        && TwoFactor::find_by_user(user, conn).await.iter().any(|method| {
+            method.enabled
+                && method.atype == webauthn
+                && serde_json::from_str::<Vec<Value>>(&method.data).is_ok_and(|keys| !keys.is_empty())
+        }))
+}
+
+/// A personal API key signs in without the second step, so with Strict's tick
+/// for only a passkey or security key it doesn't sign in at all.
+pub async fn check_api_key(user: &User, conn: &DbConn) -> EmptyResult {
+    if Strict::of(&user.uuid, conn).await?.passkey_only {
+        err!(NO_API_KEY)
+    }
+    Ok(())
+}
+
+/// A second step was set up: its check-up comes a week later, if nothing has
+/// used it since.
+pub async fn second_step_set_up(user: &UserId, conn: &DbConn) {
+    if let Err(e) = AccountRecovery::second_step_set_up(user, Utc::now().naive_utc(), conn).await {
+        error!("{e:#?}");
+    }
 }
 
 /// A second step worked at a sign-in, with `provider`: the check-up keeps
-/// when it last did (DESIGN.md, "Two-step login at sign-up"). Not kept yet.
-#[allow(clippy::unused_async, reason = "A hook the next wave fills in (W2-1)")]
-pub async fn second_step_worked(_user: &UserId, _provider: i32, _conn: &DbConn) {}
+/// when it last did (DESIGN.md, "Two-step login at sign-up"). A remembered
+/// device or the two-step recovery code isn't the second step working.
+pub async fn second_step_worked(user: &UserId, provider: i32, conn: &DbConn) {
+    if [TwoFactorType::Remember as i32, TwoFactorType::RecoveryCode as i32].contains(&provider) {
+        return;
+    }
+    if let Err(e) = AccountRecovery::second_step_worked(user, Utc::now().naive_utc(), conn).await {
+        error!("{e:#?}");
+    }
+}
 
-/// What a sign-in's answer carries for getting back in: the account's
-/// latest finished recovery, so a device whose session it ended can say so
-/// at its next sign-in. Nothing yet.
-#[allow(clippy::unused_async, reason = "A hook the next wave fills in (W2-1)")]
-pub async fn put_in_sign_in(_answer: &mut Value, _user: &User, _conn: &DbConn) {}
+// ---------------------------------------------------------------------------
+// Hooks.
 
-/// A personal account was made: its recovery code, which sign-up carries
-/// (DESIGN.md, "What the server stores and answers", Sign-up), or Strict
-/// chosen instead (D54). Not kept yet.
-#[allow(clippy::unused_async, reason = "A hook the next wave fills in (W2-1)")]
-pub async fn signed_up(_user: &User, _conn: &DbConn) -> EmptyResult {
+/// What a sign-in's answer carries for getting back in: the account's latest
+/// finished recovery (`KeykeeperRecovered`), so a device whose session it
+/// ended can say "Your account was recovered on <device> at <time>.".
+pub async fn put_in_sign_in(answer: &mut Value, user: &User, conn: &DbConn) {
+    let since = Utc::now().naive_utc() - TimeDelta::days(ENDED_DAYS);
+    let requests = match RecoveryRequest::find_by_user(&user.uuid, conn).await {
+        Ok(requests) => requests,
+        Err(e) => {
+            error!("Error reading the latest recovery of {}: {e:#?}", user.uuid);
+            return;
+        }
+    };
+    let recoveries = [RequestKind::Code, RequestKind::SecondStep, RequestKind::Helper, RequestKind::PinReset];
+    let latest = requests
+        .iter()
+        .filter(|r| r.state() == Some(RequestState::Done) && r.kind().is_some_and(|kind| recoveries.contains(&kind)))
+        .filter_map(|r| r.finished_at.filter(|at| *at > since).map(|at| (at, r)))
+        .max_by_key(|(at, _)| *at);
+    if let Some((at, request)) = latest {
+        answer["KeykeeperRecovered"] = json!({
+            "Id": request.uuid,
+            "Kind": request.kind,
+            "Device": notices::device_of(request),
+            "DeviceIdentifier": request.device_uuid,
+            "At": format_date(&at),
+        });
+    }
+}
+
+/// What a personal sign-up carries (DESIGN.md, "What the server stores and
+/// answers", Sign-up): its recovery code's proof hash and wrap, or Strict
+/// chosen instead (D54). Neither, until the clients that make them have
+/// shipped (W4-1).
+pub enum SignUp {
+    Code {
+        proof_hash: String,
+        wrap: String,
+    },
+    Strict,
+    Neither,
+}
+
+impl SignUp {
+    /// Checked before the sign-up spends anything, its invitation included.
+    pub fn check(proof_hash: Option<&str>, wrap: Option<&str>, strict: bool) -> ApiResult<Self> {
+        match (proof_hash, wrap, strict) {
+            (None, None, true) => Ok(Self::Strict),
+            (_, _, true) => err!(NO_CODE_UNDER_STRICT),
+            (None, None, false) => Ok(Self::Neither),
+            (Some(proof_hash), Some(wrap), false) => {
+                let nobody = UserId::from(String::new());
+                if RecoveryCode::new(&nobody, proof_hash, wrap, Utc::now().naive_utc()).is_none() {
+                    err!(NOT_A_CODE)
+                }
+                Ok(Self::Code {
+                    proof_hash: proof_hash.to_owned(),
+                    wrap: wrap.to_owned(),
+                })
+            }
+            _ => err!(NOT_A_CODE),
+        }
+    }
+}
+
+/// Makes a personal account (`User::save_from`), with what its sign-up
+/// carried, in one transaction: someone whose sign-up went through has the
+/// recovery code they wrote down, or is set to Strict, and one that didn't
+/// left no account behind.
+pub async fn sign_up(user: &mut User, read: &Credentials, recovery: SignUp, conn: &DbConn) -> EmptyResult {
+    let now = Utc::now().naive_utc();
+    let code = match &recovery {
+        SignUp::Neither | SignUp::Strict => None,
+        SignUp::Code {
+            proof_hash,
+            wrap,
+        } => {
+            let code = RecoveryCode::new(&user.uuid, proof_hash, wrap, now);
+            if code.is_none() {
+                err!(NOT_A_CODE)
+            }
+            code
+        }
+    };
+    user.save_with(read, true, conn, move |user, conn| match (recovery, code) {
+        (SignUp::Strict, _) => {
+            AccountRecovery::turn_strict_on_locked(&user.uuid, false, "sign-up", now, conn).map(drop)
+        }
+        (_, Some(code)) => code.write(conn),
+        _ => Ok(()),
+    })
+    .await
+}
+
+/// The account's master password was changed, and the requests it canceled
+/// in the same transaction (L3, `User::save_canceling`) are told.
+pub async fn password_changed(user: &User, canceled: &[RecoveryRequest]) {
+    notices::canceled(&user.email, canceled, CanceledBy::PasswordChange, None).await;
+}
+
+/// The account's KDF settings were changed from `device`, with the master
+/// password typed for it, which cancels every request as a new one does
+/// (`User::save_canceling`): whoever did it doesn't need a way back in.
+pub async fn kdf_changed(user: &User, device: &Device, canceled: &[RecoveryRequest]) {
+    let device = describe_device(device.atype, &device.name);
+    notices::canceled(&user.email, canceled, CanceledBy::Device(&device), None).await;
+}
+
+/// The account's email was changed from `old_email`, and both addresses are
+/// told of the requests it canceled in the same transaction.
+pub async fn email_changed(user: &User, old_email: &str, canceled: &[RecoveryRequest]) {
+    for address in [old_email, &user.email] {
+        notices::canceled(address, canceled, CanceledBy::EmailChange, None).await;
+    }
+}
+
+/// What a key change carries for getting back in (DESIGN.md, "A key change
+/// makes a new code" and "The user key's signing key"), under
+/// `keykeeperRecovery`: the new code's proof hash and wrap under the new user
+/// key, and the new signing public key with its `register` signature over a
+/// challenge this device asked for.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KeyChangeData {
+    recovery_code_proof_hash: Option<String>,
+    recovery_code_wrap: Option<String>,
+    signing_key: Option<String>,
+    challenge: Option<String>,
+    signature: Option<String>,
+}
+
+/// Checks what a key change carries for getting back in, before anything of
+/// it is saved. Without a new code or a new signing key, the account's old
+/// ones go in the same transaction, until W4-1 refuses such a change.
+pub async fn key_change(data: &KeyChangeData, headers: &Headers, conn: &DbConn) -> ApiResult<KeyChangeRecovery> {
+    let user = &headers.user.uuid;
+    let code = match (&data.recovery_code_proof_hash, &data.recovery_code_wrap) {
+        (None, None) => None,
+        _ if Strict::of(user, conn).await?.on => err!(NO_CODE_UNDER_STRICT),
+        (Some(proof_hash), Some(wrap)) => {
+            let code = RecoveryCode::new(user, proof_hash, wrap, Utc::now().naive_utc());
+            if code.is_none() {
+                err!(NOT_A_CODE)
+            }
+            code
+        }
+        _ => err!(NOT_A_CODE),
+    };
+    let signing_key = match (&data.signing_key, &data.challenge, &data.signature) {
+        (None, None, None) => None,
+        (Some(key), Some(challenge), Some(signature)) => {
+            let key = signing::registered_key(user, key, challenge, signature)?;
+            Some((key, headers.device.uuid.clone(), challenge.clone()))
+        }
+        _ => err!("The new key that confirms recoveries has to come with its challenge and signature."),
+    };
+    Ok(KeyChangeRecovery {
+        code,
+        signing_key,
+    })
+}
+
+/// What's told once a key change is saved, read before it.
+pub struct KeyChangeNotices {
+    open: Vec<String>,
+    code_stops: bool,
+}
+
+impl KeyChangeNotices {
+    pub async fn before(user: &User, recovery: &KeyChangeRecovery, conn: &DbConn) -> ApiResult<Self> {
+        let open = RecoveryRequest::find_by_user(&user.uuid, conn).await?;
+        Ok(Self {
+            open: open.into_iter().filter(|r| r.state().is_some_and(RequestState::is_open)).map(|r| r.uuid).collect(),
+            code_stops: recovery.code.is_none() && RecoveryCode::find(&user.uuid, conn).await?.is_some(),
+        })
+    }
+
+    pub async fn send(self, user: &User, conn: &DbConn) {
+        for id in &self.open {
+            if let Ok(Some(request)) = RecoveryRequest::find(id, conn).await
+                && request.canceled_by.as_deref() == Some(CANCELED_BY_KEY_CHANGE)
+            {
+                notices::canceled(&user.email, &[request], CanceledBy::KeyChange, None).await;
+            }
+        }
+        if self.code_stops {
+            notices::send(&user.email, &RecoveryNotice::CodeStopped).await;
+        }
+    }
+}
+
+/// Starts turning Strict, or its passkey tick, off from this session. One
+/// already on its way stays as it is.
+async fn start_turning_off(user: &User, kind: RequestKind, headers: &Headers, conn: &DbConn) -> EmptyResult {
+    let now = Utc::now().naive_utc();
+    let token = sso_random();
+    let ip = headers.ip.ip.to_string();
+    let request = RecoveryRequest::new(&user.uuid, kind, RequestState::Email, Some(&headers.device), &ip, now);
+    match request.start_now_as(&SignedIn::of(&headers.user), sso_hash(&token), now, conn).await? {
+        Started::Waiting(request) => notices::started(user, &request, &token, conn).await,
+        Started::TooMany => {}
+        Started::Strict | Started::Gone => err!("That isn't on."),
+    }
     Ok(())
-}
-
-/// The account's master password was changed: every request is canceled,
-/// waiting or released, their recovery sessions end, and the person is told
-/// (L3). Not yet.
-#[allow(clippy::unused_async, reason = "A hook the next wave fills in (W2-1)")]
-pub async fn password_changed(_user: &User, _conn: &DbConn) -> EmptyResult {
-    Ok(())
-}
-
-/// The account's email was changed from `old_email`: every request is
-/// canceled, their recovery sessions end, and both addresses are told. Not
-/// yet.
-#[allow(clippy::unused_async, reason = "A hook the next wave fills in (W2-1)")]
-pub async fn email_changed(_user: &User, _old_email: &str, _conn: &DbConn) -> EmptyResult {
-    Ok(())
-}
-
-/// The account is about to be deleted from a signed-in session, which typed
-/// its master password for it or (`with_master_password` false) gave an
-/// emailed one-time code (R6: only the master password will do). Its
-/// recovery rows go with it. Nothing refused yet.
-#[allow(clippy::unused_async, reason = "A hook the next wave fills in (W2-1)")]
-pub async fn deleting(_user: &User, _with_master_password: bool, _conn: &DbConn) -> EmptyResult {
-    Ok(())
-}
-
-/// Someone asked for the emailed delete link: false when the account has had
-/// 3 today (R6), or is set to Strict, which gets an email saying it can't be
-/// deleted from a link instead (D54), and no link is sent. The answer is the
-/// same either way, so it never says whether an account exists. Not yet: the
-/// link is sent, as before.
-#[allow(clippy::unused_async, reason = "A hook the next wave fills in (W2-1)")]
-pub async fn delete_link_may_send(_user: &User, _conn: &DbConn) -> bool {
-    true
-}
-
-/// The emailed delete link was followed, from `ip` (R6): true when it starts
-/// a request that waits 7 days instead of deleting now. Not yet: the account
-/// is deleted at once, as before.
-#[allow(clippy::unused_async, reason = "A hook the next wave fills in (W2-1)")]
-pub async fn delete_link_followed(_user: &User, _ip: &IpAddr, _conn: &DbConn) -> ApiResult<bool> {
-    Ok(false)
 }
 
 /// A device of the account was signed out: from the sign-in history's "Sign
-/// out this device" (which a device uses to sign itself out too), or the
-/// cancel email's "That wasn't me: sign that device out". Every request it
-/// started that hasn't ended is canceled, under each one's row lock; a reset
-/// from a device that still unlocks is saved at its end only while its
-/// device's session is alive. Gives back the requests it canceled, for their
-/// notices.
-#[allow(dead_code, reason = "Called by the routes that sign a device out (DESIGN.md, \"Build order\", W2-1, W2-2)")]
-pub async fn device_signed_out(user: &UserId, device: &DeviceId, conn: &DbConn) -> ApiResult<Vec<RecoveryRequest>> {
-    RecoveryRequest::cancel_started_by(user, device, CANCELED_BY_SIGN_OUT, Utc::now().naive_utc(), conn).await
+/// out this device" (which a device uses to sign itself out too). It goes,
+/// with its session, and every request it started that hasn't ended is
+/// canceled and told (M1); a reset from a device that still unlocks is saved
+/// at its end only while its device's session is alive.
+pub async fn sign_device_out(user: &User, device: &DeviceId, conn: &DbConn) -> EmptyResult {
+    let now = Utc::now().naive_utc();
+    let ended = match RecoveryRequest::sign_device_out(&user.uuid, device, None, now, conn).await? {
+        DeviceOut::SignedOut(ended) => ended,
+        DeviceOut::ProvedItself | DeviceOut::Strict | DeviceOut::LinkUsed => Ended::default(),
+    };
+    crate::api::core::forget_reload_keys(&user.uuid);
+    notices::canceled(&user.email, &ended.canceled, CanceledBy::SignOut, None).await;
+    // Every open app of the account syncs, the one signed out among them, which
+    // is refused and signs itself out, so a lost phone that's still unlocked
+    // stops showing the vault.
+    notices::tell_devices(user, conn).await;
+    // Then the open connections of the devices signed out close, once they've
+    // heard it: nothing more reaches them.
+    WS_USERS.close_devices(&user.uuid, &ended.devices);
+    Ok(())
 }

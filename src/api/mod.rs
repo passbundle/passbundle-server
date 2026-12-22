@@ -23,6 +23,8 @@ pub use crate::api::{
     core::purge_trashed_ciphers,
     // Keykeeper: the daily reading of MSP clients' seats.
     core::record_client_seats_job,
+    // Keykeeper: requests to get back into an account, as their waits end.
+    core::recovery_job,
     core::routes as core_routes,
     core::two_factor::send_incomplete_2fa_notifications,
     // Keykeeper: the daily look for attachments whose file never came.
@@ -121,6 +123,10 @@ async fn master_password_policy(user: &User, conn: &DbConn) -> Value {
             conn,
         )
         .await
+        // Keykeeper: logged, not a panic; the server checks a new master
+        // password against the policy where it's set.
+        .inspect_err(|e| error!("{e:#?}"))
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|p| serde_json::from_str(&p.data).ok())
         .collect();

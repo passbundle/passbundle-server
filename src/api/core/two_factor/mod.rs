@@ -7,7 +7,10 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{EmptyResult, JsonResult, PasswordOrOtpData, core::log_event},
+    api::{
+        EmptyResult, JsonResult, PasswordOrOtpData,
+        core::{keykeeper_recovery, log_event},
+    },
     auth::Headers,
     crypto,
     db::{
@@ -60,6 +63,8 @@ pub fn is_twofactor_provider_usable(provider_type: &TwoFactorType, provider_data
         | TwoFactorType::EmailVerificationChallenge
         | TwoFactorType::WebauthnRegisterChallenge
         | TwoFactorType::WebauthnLoginChallenge
+        | TwoFactorType::WebauthnCheckUpChallenge
+        | TwoFactorType::WebauthnWithoutCurrentChallenge
         | TwoFactorType::ProtectedActions => false,
     }
 }
@@ -112,6 +117,11 @@ async fn get_recover(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
+    // Keykeeper: none with Strict's tick for only a passkey or security key
+    // (DESIGN.md, "Strict: no way back").
+    if keykeeper_recovery::passkey_only(&user.uuid, &conn).await? {
+        err!(keykeeper_recovery::NO_TWO_STEP_CODE)
+    }
     data.validate(&user, true, &conn).await?;
 
     let made = new_recovery_code();
@@ -145,7 +155,11 @@ pub fn new_recovery_code() -> NewRecoveryCode {
 /// account that has none). Keykeeper: returns the code when this request
 /// made it, for its answer (`show_recovery_code`), the one time it's shown.
 async fn generate_recover_code(user: &mut User, conn: &DbConn) -> Option<String> {
-    if user.totp_recover.is_some() {
+    // Keykeeper: a second step was set up, so its check-up counts from now
+    // (keykeeper_recovery::second_step_set_up); and with Strict's tick for
+    // only a passkey or security key there's no code.
+    keykeeper_recovery::second_step_set_up(&user.uuid, conn).await;
+    if user.totp_recover.is_some() || keykeeper_recovery::passkey_only(&user.uuid, conn).await.unwrap_or(true) {
         return None;
     }
     let made = new_recovery_code();
@@ -223,7 +237,7 @@ pub async fn enforce_2fa_policy_for_org(
     conn: &DbConn,
 ) -> EmptyResult {
     let org = Organization::find_by_uuid(org_id, conn).await.unwrap();
-    for member in Membership::find_confirmed_by_org(org_id, conn).await {
+    for member in Membership::find_confirmed_by_org(org_id, conn).await? {
         // Don't enforce the policy for Admins and Owners.
         // Keykeeper: but do for an MSP's staff, except its owners (see above).
         if !exempt_from_two_step_policy(&member, conn).await
@@ -379,6 +393,45 @@ mod tests {
     }
 
     crate::on_each_database!(first_method_code, 2, the_first_method_makes_a_code_and_shows_it_once);
+
+    /// With Strict's tick for only a passkey or security key there's no
+    /// two-step recovery code: turning a method on makes none, and "Make a new
+    /// recovery code" is refused, with the master password too.
+    async fn no_recovery_code_under_stricts_tick(pool: DbPool) {
+        use crate::{
+            auth::ClientIp,
+            db::models::{Device, DeviceId, TwoFactorType, keykeeper_recovery::AccountRecovery},
+        };
+
+        let conn = pool.get().await.unwrap();
+        let mut user = User::new("no-code@example.test", None);
+        user.password_iterations = 1_000;
+        user.set_password("cGFzc3dvcmQ=", None, false, None, &conn).await.unwrap();
+        user.save(&conn).await.unwrap();
+        let key = webauthn::TestKey::new();
+        TwoFactor::new(user.uuid.clone(), TwoFactorType::Webauthn, key.kept()).save(&conn).await.unwrap();
+        let now = Utc::now().naive_utc();
+        AccountRecovery::turn_strict_on(&user.uuid, true, "laptop", now, &conn).await.unwrap();
+
+        assert_eq!(generate_recover_code(&mut user, &conn).await, None);
+        let id = user.uuid.clone();
+        let headers = Headers {
+            host: "http://localhost".to_owned(),
+            device: Device::new(DeviceId::from("laptop".to_owned()), user.uuid.clone(), "firefox".to_owned(), 10),
+            user,
+            ip: ClientIp {
+                ip: "203.0.113.7".parse().unwrap(),
+            },
+        };
+        drop(conn);
+        let data = serde_json::from_value(json!({ "masterPasswordHash": "cGFzc3dvcmQ=" })).unwrap();
+        let refused = get_recover(Json(data), headers, pool.get().await.unwrap()).await;
+        assert_eq!(refused.expect_err("refused").message(), keykeeper_recovery::NO_TWO_STEP_CODE);
+        let conn = pool.get().await.unwrap();
+        assert_eq!(User::find_by_uuid(&id, &conn).await.unwrap().totp_recover, None);
+    }
+
+    crate::on_each_database!(no_code_under_the_tick, 1, no_recovery_code_under_stricts_tick);
 
     /// The migration of 2026-12-15 clears codes kept in the clear from before,
     /// which match nothing now, and leaves hashes and accounts without one.

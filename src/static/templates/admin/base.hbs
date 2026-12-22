@@ -116,6 +116,12 @@
         </div>
     </nav>
 
+    {{#if email_not_set_up}}
+    <div class="container-xxl">
+        <div class="alert alert-warning" role="alert" id="email-not-set-up">{{email_not_set_up}}</div>
+    </div>
+    {{/if}}
+
     {{> (lookup this "page_content") }}
 
     <!-- This script needs to be at the bottom, else it will fail! -->
