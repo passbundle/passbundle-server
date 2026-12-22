@@ -188,7 +188,7 @@ async fn member_health(org_id: OrganizationId, headers: Headers, conn: DbConn) -
 /// there, one waiting to be confirmed, and one the client revoked or removed
 /// see nothing of it. Anyone who isn't the MSP's staff gets "not found", as
 /// for the rest of the MSP's API, whether the MSP exists or not.
-async fn msp_clients_seen(msp_id: &MspId, user: &UserId, conn: &DbConn) -> ApiResult<Vec<OrganizationId>> {
+pub(super) async fn msp_clients_seen(msp_id: &MspId, user: &UserId, conn: &DbConn) -> ApiResult<Vec<OrganizationId>> {
     let staff = super::keykeeper_msp::staff_member(msp_id, user, conn).await?;
     let reach = staff.reach(conn).await;
     let mut seen = Vec::new();

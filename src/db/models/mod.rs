@@ -15,6 +15,7 @@ mod keykeeper_billing;
 mod keykeeper_browser_autofill;
 mod keykeeper_cipher_versions;
 mod keykeeper_event_streaming;
+mod keykeeper_extension_inventory;
 mod keykeeper_family_link;
 mod keykeeper_family_people;
 pub mod keykeeper_folder_permissions;
@@ -87,6 +88,16 @@ pub use self::keykeeper_event_streaming::{
     Added as DestinationAdded, EVENT_EXTRAS, EventDelivery, EventDestination, Kind as EventKind, MAX_DESTINATIONS,
     MAX_SCOPES_PER_PERSON, Secrets as EventSecrets, Settings as EventSettings, WAKE, describe as describe_event,
     destination_target, member_as_target, save_with_extras,
+};
+// Keykeeper: the browser extensions on people's computers
+// (`src/api/core/keykeeper_extension_inventory.rs`).
+#[cfg(test)]
+pub use self::keykeeper_extension_inventory::{
+    Accepted as ExtensionAccepted, ExtensionAlert, MOST_ALERTS as MOST_EXTENSION_ALERTS,
+};
+pub use self::keykeeper_extension_inventory::{
+    Actor as ExtensionActor, ExtensionReport, Inventory as ExtensionInventory, OrgExtensionInventory,
+    Reporter as ExtensionReporter, Switched as ExtensionSwitched,
 };
 // Keykeeper: a family's invite link (`src/api/core/keykeeper_family_link.rs`).
 pub use self::keykeeper_family_link::{
