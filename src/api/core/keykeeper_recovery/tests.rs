@@ -72,7 +72,7 @@ pub fn keep_sent(address: &str, notice: &RecoveryNotice<'_>) {
 }
 
 /// The notices sent to `address`, each as its kind and fields.
-fn sent(address: &str) -> Vec<String> {
+pub(in crate::api::core) fn sent(address: &str) -> Vec<String> {
     SENT.lock().unwrap().iter().filter(|(to, _)| to == address).map(|(_, notice)| notice.clone()).collect()
 }
 

@@ -122,6 +122,7 @@ pub async fn initialize_keys() -> Result<(), Error> {
         crate::storage::file_name(&secret_path).ok_or_else(|| IoError::other("Server secret path missing filename"))?;
     let secret_operator = CONFIG.opendal_operator_for_path_type(&PathType::ServerSecret).map_err(IoError::other)?;
     let secret = crate::keykeeper_server_secret::load_or_create(&secret_operator, &secret_file, &secret_path).await?;
+    crate::api::core::keykeeper_recovery_helpers::seal::init(secret.as_slice())?;
     let (enc, dec) = jwt_keys(secret.as_slice());
     if JWT_ENCODING_KEY.set(enc).is_err() {
         err!("JWT_ENCODING_KEY must only be initialized once")

@@ -806,6 +806,16 @@ fn new_device_check_text(
 #[allow(dead_code, reason = "Helpers, the second part, send the rest (DESIGN.md, \"Two parts\")")]
 #[derive(Clone, Copy, Debug)]
 pub enum RecoveryNotice<'a> {
+    HelperInvitation {
+        person: &'a str,
+        entry: &'a str,
+    },
+    HelperKeyAdded {
+        device: &'a str,
+    },
+    HelperChanged {
+        message: &'a str,
+    },
     /// A request's code by email: 8 digits, good for 10 minutes.
     EmailCode {
         kind: RequestKind,
@@ -943,6 +953,7 @@ pub enum CanceledBy<'a> {
     /// From a session on this device.
     Device(&'a str),
     EmailLink,
+    HelperChange,
     KeyChange,
     /// The recovery code it used was replaced or turned off.
     NewCode,
@@ -1068,6 +1079,13 @@ const IF_NOT_YOU_CHANGE_PASSWORD: &str = "If this wasn't you, change your master
 
 fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
     match *notice {
+        RecoveryNotice::HelperInvitation { person, entry } => NoticeWords::new("An invitation to help someone get back into PassBundle")
+            .says(format!("{person} wants you as a helper. If {person} is ever locked out of PassBundle, you'd approve getting back in from your own device when {person} asks, and you'd never see {person}'s passwords. You'll need the PassBundle app or browser extension: helping happens only there, and PassBundle shows the number you read to {person} only there, never on a web page."))
+            .link("Create a PassBundle account", "signup", entry)
+            .then("When you're added as a helper, PassBundle shows the number you read out only in its app and extension."),
+        RecoveryNotice::HelperKeyAdded { device } => NoticeWords::new("A helper key was added")
+            .says(format!("A helper key was added for {device}. If that wasn't you, remove it.")),
+        RecoveryNotice::HelperChanged { message } => NoticeWords::new("A change to your PassBundle helpers").says(message),
         RecoveryNotice::EmailCode {
             kind,
             code,
@@ -1363,6 +1381,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             let why = match by {
                 CanceledBy::Device(device) => format!("It was canceled from {device}."),
                 CanceledBy::EmailLink => "It was canceled with the link in our email.".to_owned(),
+                CanceledBy::HelperChange => "It was canceled because the helper who approved it can no longer help from that device.".to_owned(),
                 CanceledBy::KeyChange => "It was canceled because your encryption key was changed.".to_owned(),
                 CanceledBy::NewCode => {
                     "It was canceled because the recovery code it used was replaced or turned off.".to_owned()
@@ -1927,6 +1946,26 @@ mod tests {
         ] {
             assert_eq!(wait_in_words(hours), words);
         }
+    }
+
+    #[test]
+    fn keykeeper_recovery_helpers_mail() {
+        let invite = RecoveryNotice::HelperInvitation {
+            person: "Ana",
+            entry: "entry",
+        };
+        let (_, html, text) = recovery_notice_text(&invite, &location_fields).unwrap();
+        for body in [html, text] {
+            assert!(body.contains("Ana wants you as a helper."));
+            assert!(body.contains("never on a web page."));
+            assert!(body.contains("/#/signup?t=entry"));
+        }
+        let added = RecoveryNotice::HelperKeyAdded {
+            device: "Pixel",
+        };
+        let (_, html, text) = recovery_notice_text(&added, &location_fields).unwrap();
+        assert!(html.contains("A helper key was added for Pixel."));
+        assert!(text.contains("A helper key was added for Pixel. If that wasn't you, remove it."));
     }
 
     /// The notices of getting back in (DESIGN.md, "Notices and Cancel"):

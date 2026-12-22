@@ -567,14 +567,16 @@ impl MspStaff {
     /// DESIGN.md, "MSP staff and account recovery". A database error counts
     /// as staff, so the check fails closed.
     pub async fn is_staff_anywhere(user_uuid: &UserId, conn: &DbConn) -> bool {
-        conn.run(move |conn| {
-            msp_staff::table
-                .filter(msp_staff::user_uuid.eq(user_uuid))
-                .count()
-                .get_result::<i64>(conn)
-                .map_or(true, |n| n > 0)
-        })
-        .await
+        conn.run(move |conn| Self::staff_in(user_uuid, conn)).await
+    }
+
+    /// The same check inside a transaction that saves a helper.
+    pub(super) fn staff_in(user_uuid: &UserId, conn: &mut crate::db::DbConnInner) -> bool {
+        msp_staff::table
+            .filter(msp_staff::user_uuid.eq(user_uuid))
+            .count()
+            .get_result::<i64>(conn)
+            .map_or(true, |n| n > 0)
     }
 }
 

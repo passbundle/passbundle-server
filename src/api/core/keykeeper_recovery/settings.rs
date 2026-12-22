@@ -52,7 +52,8 @@ pub fn routes() -> Vec<Route> {
     routes![get_settings, put_waits, post_code, delete_code, put_strict, strict_off, check_up_due, check_up]
 }
 
-const PROVE_IT: &str = "Sign in with your master password or single sign-on to change how you get back in.";
+pub(in crate::api::core) const PROVE_IT: &str =
+    "Sign in with your master password or single sign-on to change how you get back in.";
 const MASTER_PASSWORD_SESSION: &str = "Sign in with your master password to change this.";
 
 /// A wait as Settings shows it: in effect, and a lower one on its way.
@@ -266,6 +267,7 @@ async fn settings_json(user: &User, conn: &DbConn) -> ApiResult<Value> {
     let code = RecoveryCode::find(&user.uuid, conn).await?;
     let waits = Waits::of(&user.uuid, conn).await?;
     let strict = Strict::of(&user.uuid, conn).await?;
+    let account = AccountRecovery::find(&user.uuid, conn).await?.unwrap_or_else(|| AccountRecovery::new(&user.uuid));
     let requests = RecoveryRequest::find_by_user(&user.uuid, conn).await?;
     let off = |kind: RequestKind| {
         requests
@@ -292,6 +294,8 @@ async fn settings_json(user: &User, conn: &DbConn) -> ApiResult<Value> {
             "policy": policy,
             "organization": organization,
         },
+        "helperList": account.helper_list,
+        "helperListCounter": account.helper_list_counter,
         "sendsEmail": CONFIG.mail_enabled(),
         "object": "keykeeperRecovery",
     }))
@@ -299,7 +303,7 @@ async fn settings_json(user: &User, conn: &DbConn) -> ApiResult<Value> {
 
 /// A change takes the master password typed for it, from a session whose
 /// person proved who they are to start it.
-pub(super) fn confirm(user: &User, signed_in: &SignInMethod, master_password_hash: &str) -> EmptyResult {
+pub(in crate::api::core) fn confirm(user: &User, signed_in: &SignInMethod, master_password_hash: &str) -> EmptyResult {
     if !signed_in.proved_who_they_are() {
         err!(PROVE_IT)
     }
@@ -312,7 +316,7 @@ pub(super) fn confirm(user: &User, signed_in: &SignInMethod, master_password_has
 /// Keeps that this session's device showed `kind` (`DeviceProof`): the
 /// cancel email's "sign that device out" takes it as it takes a sign-in's
 /// (M2).
-async fn shown(headers: &Headers, kind: &'static str, conn: &DbConn) {
+pub(in crate::api::core) async fn shown(headers: &Headers, kind: &'static str, conn: &DbConn) {
     DeviceProof::record(&headers.user.uuid, &headers.device.uuid, kind, Utc::now().naive_utc(), conn).await;
 }
 

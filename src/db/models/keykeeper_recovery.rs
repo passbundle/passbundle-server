@@ -39,6 +39,8 @@ use crate::{
 
 use super::{Device, DeviceId, UserId, sso_hash, sso_random};
 
+pub(crate) const STRICT_REFUSED: &str = "This account is set to Strict, so this way back is off.";
+
 /// The waits are whole hours, from none to 90 days ("Waits").
 pub const MAX_WAIT_HOURS: i32 = 90 * 24;
 /// The recovery code's wait every account starts with: 3 days.
@@ -1447,6 +1449,8 @@ pub struct AccountRecovery {
     pub server_sent_email: Option<bool>,
     /// When the second step was last set up, for its check-up.
     pub second_step_set_up_at: Option<NaiveDateTime>,
+    pub helper_list: Option<String>,
+    pub helper_list_counter: i64,
 }
 
 /// Writes only these columns of the account's own row, made if it has none,
@@ -1481,6 +1485,8 @@ impl AccountRecovery {
             second_step_worked_at: None,
             server_sent_email: None,
             second_step_set_up_at: None,
+            helper_list: None,
+            helper_list_counter: 0,
         }
     }
 

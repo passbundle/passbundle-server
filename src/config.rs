@@ -539,6 +539,8 @@ make_config! {
         rsa_key_filename:       String, false,  auto,   |c| storage::join_path(&c.data_folder, "rsa_key");
         /// Server secret file |> PassBundle: the file with the server's secret, 32 random bytes as one line of base64, from which it derives the key that signs its tokens and the keys that seal the secrets organizations give it (DESIGN.md, "The server's secret"). Made on the first start, beside the RSA key unless set. Keep it with rsa_key.pem and apart from the database's backups; servers that share a database share this file too
         server_secret_filename: String, false,  auto,   |c| storage::join_path(&storage::parent(&c.rsa_key_filename).unwrap_or_else(|| c.data_folder.clone()), "server_secret.key");
+        /// Recovery helpers' seal key |> A separate file outside DATA_FOLDER and its backups, readable only by this server's user. Keep a copy offline apart from those backups. Leave unset to turn helpers off.
+        recovery_seal_key_file: String, false, option;
         /// Web vault folder
         web_vault_folder:       String, false,  def,    "web-vault/".to_owned();
         /// IP location database |> PassBundle: an IP-to-location database file on this server's disk, in the MaxMind DB format (DB-IP's free IP to City Lite or IP to Country Lite), for showing roughly where a sign-in comes from. Without the file, no location is shown. Nothing is ever sent to another service. Replace it by moving a new file into place (tools/update-ip-location.sh).

@@ -210,6 +210,7 @@ async fn canceled_by_json(request: &RecoveryRequest, conn: &DbConn) -> Value {
         return Value::Null;
     };
     let cause = [
+        crate::db::models::keykeeper_recovery_helpers::CANCELED_BY_HELPER_CHANGE,
         CANCELED_BY_EMAIL_LINK,
         CANCELED_BY_SIGN_OUT,
         CANCELED_BY_KEY_CHANGE,
