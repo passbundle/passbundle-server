@@ -21,14 +21,14 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         keykeeper_schema::{family_link_join_notices, family_link_joins, family_links, legacy_contact_suggestions},
-        schema::collections,
+        schema::{collections, users, users_organizations},
         write_locked,
     },
     error::MapResult,
 };
 
 use super::{
-    CollectionId, MembershipId, OrganizationId, UserId,
+    BeforeSending, CollectionId, MembershipId, MembershipStatus, MembershipType, OrganizationId, UserId,
     keykeeper_folder_permissions::{Grid, write_user_grant},
     keykeeper_stale_saves::lock_row,
 };
@@ -233,33 +233,66 @@ impl FamilyLinkJoin {
         diesel::insert_into(family_link_joins::table).values(&record).execute(conn).map(drop)
     }
 
-    /// The join is done, at `at`: trying again changes nothing.
-    pub async fn complete(membership_uuid: &MembershipId, at: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+    /// The join is done, at `at`, once each of the family's confirmed owners
+    /// (not the person who joined) has been told about it, or at once where
+    /// the server sends no email (`mail`): trying again then changes nothing.
+    /// Decided under the join's lock with the owners as they are then, never
+    /// a list a try read before: a try that stalled doesn't finish a join an
+    /// owner made since hasn't heard about, and an owner demoted meanwhile
+    /// isn't waited for.
+    pub async fn complete_once_told(
+        membership_uuid: &MembershipId,
+        mail: bool,
+        at: NaiveDateTime,
+        conn: &DbConn,
+    ) -> EmptyResult {
         conn.run(move |conn| {
-            diesel::update(
-                family_link_joins::table
-                    .filter(family_link_joins::membership_uuid.eq(membership_uuid))
-                    .filter(family_link_joins::completed_at.is_null()),
+            write_locked(
+                conn,
+                |_| Ok(()),
+                |conn| {
+                    let Some(org) = lock_row!(
+                        conn,
+                        family_link_joins,
+                        family_link_joins::membership_uuid,
+                        membership_uuid,
+                        family_link_joins::org_uuid,
+                        OrganizationId
+                    )?
+                    else {
+                        return Ok(());
+                    };
+                    if mail && !every_owner_told(conn, membership_uuid, &org)? {
+                        return Ok(());
+                    }
+                    diesel::update(
+                        family_link_joins::table
+                            .filter(family_link_joins::membership_uuid.eq(membership_uuid))
+                            .filter(family_link_joins::completed_at.is_null()),
+                    )
+                    .set(family_link_joins::completed_at.eq(Some(at)))
+                    .execute(conn)
+                    .map(drop)
+                },
             )
-            .set(family_link_joins::completed_at.eq(Some(at)))
-            .execute(conn)
-            .map(drop)
-            .map_res("Error noting that a join with a family's link is done")
         })
         .await
+        .map_res("Error noting that a join with a family's link is done")
     }
 
     /// Takes the email to `owner` about this join for this try to send, at
-    /// `now`, and answers whether it's this try's: the first time, or when a
-    /// try that took it never said it went and has had NOTICE_CLAIM_FOR.
-    /// Never once it went, and never while another try is sending it. Tries
-    /// of one join take its emails one at a time, holding its record's row.
+    /// `now`: the first time, or when a try that took it never said it went
+    /// and has had NOTICE_CLAIM_FOR. Never once it went, and never while
+    /// another try is sending it. Tries of one join take its emails one at a
+    /// time, holding its record's row. The answer is this try's hold on it,
+    /// marked with `now`, which says whether it's still this try's when it
+    /// comes to send it (`NoticeClaim::check`).
     pub async fn claim_notice(
         membership_uuid: &MembershipId,
         owner: &UserId,
         now: NaiveDateTime,
         conn: &DbConn,
-    ) -> ApiResult<bool> {
+    ) -> ApiResult<Option<NoticeClaim>> {
         conn.run(move |conn| {
             write_locked(
                 conn,
@@ -274,7 +307,7 @@ impl FamilyLinkJoin {
                         MembershipId
                     )?;
                     if join.is_none() {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     let notice = family_link_join_notices::table
                         .filter(family_link_join_notices::membership_uuid.eq(membership_uuid))
@@ -283,80 +316,38 @@ impl FamilyLinkJoin {
                         .select((family_link_join_notices::claimed_at, family_link_join_notices::sent_at))
                         .first::<(NaiveDateTime, Option<NaiveDateTime>)>(conn)
                         .optional()?;
-                    match taken {
-                        None => diesel::insert_into(family_link_join_notices::table)
-                            .values((
-                                family_link_join_notices::membership_uuid.eq(membership_uuid),
-                                family_link_join_notices::owner_uuid.eq(owner),
-                                family_link_join_notices::claimed_at.eq(now),
-                            ))
-                            .execute(conn)
-                            .map(|_| true),
-                        // Taken by a try that stopped before it was sent.
-                        Some((claimed, None)) if claimed <= now - NOTICE_CLAIM_FOR => diesel::update(notice)
-                            .set(family_link_join_notices::claimed_at.eq(now))
-                            .execute(conn)
-                            .map(|_| true),
+                    let ours = match taken {
+                        None => {
+                            diesel::insert_into(family_link_join_notices::table)
+                                .values((
+                                    family_link_join_notices::membership_uuid.eq(membership_uuid),
+                                    family_link_join_notices::owner_uuid.eq(owner),
+                                    family_link_join_notices::claimed_at.eq(now),
+                                ))
+                                .execute(conn)?;
+                            true
+                        }
+                        // Taken by a try that stopped before it was sent, or
+                        // stalled: taken over, with this try's moment.
+                        Some((claimed, None)) if claimed <= now - NOTICE_CLAIM_FOR => {
+                            diesel::update(notice.filter(family_link_join_notices::sent_at.is_null()))
+                                .set(family_link_join_notices::claimed_at.eq(now))
+                                .execute(conn)?;
+                            true
+                        }
                         // Sent, or being sent by another try.
-                        Some(_) => Ok(false),
-                    }
+                        Some(_) => false,
+                    };
+                    Ok(ours.then(|| NoticeClaim {
+                        membership_uuid: membership_uuid.clone(),
+                        owner: owner.clone(),
+                        taken_at: now,
+                    }))
                 },
             )
         })
         .await
         .map_res("Error taking an owner's email about a join")
-    }
-
-    /// The email to `owner` about this join went, at `at`: it never goes to
-    /// them again.
-    pub async fn notice_sent(
-        membership_uuid: &MembershipId,
-        owner: &UserId,
-        at: NaiveDateTime,
-        conn: &DbConn,
-    ) -> EmptyResult {
-        conn.run(move |conn| {
-            diesel::update(
-                family_link_join_notices::table
-                    .filter(family_link_join_notices::membership_uuid.eq(membership_uuid))
-                    .filter(family_link_join_notices::owner_uuid.eq(owner)),
-            )
-            .set(family_link_join_notices::sent_at.eq(Some(at)))
-            .execute(conn)
-            .map(drop)
-            .map_res("Error noting an owner's email about a join as sent")
-        })
-        .await
-    }
-
-    /// The email to `owner` about this join didn't go: the person's next try
-    /// takes it again.
-    pub async fn notice_failed(membership_uuid: &MembershipId, owner: &UserId, conn: &DbConn) -> EmptyResult {
-        conn.run(move |conn| {
-            diesel::delete(
-                family_link_join_notices::table
-                    .filter(family_link_join_notices::membership_uuid.eq(membership_uuid))
-                    .filter(family_link_join_notices::owner_uuid.eq(owner))
-                    .filter(family_link_join_notices::sent_at.is_null()),
-            )
-            .execute(conn)
-            .map(drop)
-            .map_res("Error letting an owner's email about a join go")
-        })
-        .await
-    }
-
-    /// The owners whose email about this join went.
-    pub async fn owners_told(membership_uuid: &MembershipId, conn: &DbConn) -> Vec<UserId> {
-        conn.run(move |conn| {
-            family_link_join_notices::table
-                .filter(family_link_join_notices::membership_uuid.eq(membership_uuid))
-                .filter(family_link_join_notices::sent_at.is_not_null())
-                .select(family_link_join_notices::owner_uuid)
-                .load::<UserId>(conn)
-                .unwrap_or_default()
-        })
-        .await
     }
 
     pub async fn find(membership_uuid: &MembershipId, conn: &DbConn) -> Option<Self> {
@@ -377,6 +368,146 @@ impl FamilyLinkJoin {
                 .order(family_link_joins::joined_at.desc())
                 .load::<Self>(conn)
                 .unwrap_or_default()
+        })
+        .await
+    }
+}
+
+/// Whether each of the family's confirmed owners, other than the person who
+/// joined, has been told about the join (`family_link_join_notices`).
+fn every_owner_told(conn: &mut DbConnInner, membership_uuid: &MembershipId, org: &OrganizationId) -> QueryResult<bool> {
+    let joiner = users_organizations::table
+        .filter(users_organizations::uuid.eq(membership_uuid))
+        .select(users_organizations::user_uuid)
+        .first::<UserId>(conn)
+        .optional()?;
+    let owners = users_organizations::table
+        .filter(users_organizations::org_uuid.eq(org))
+        .filter(users_organizations::atype.eq(MembershipType::Owner as i32))
+        .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+        .select(users_organizations::user_uuid)
+        .load::<UserId>(conn)?;
+    let told = family_link_join_notices::table
+        .filter(family_link_join_notices::membership_uuid.eq(membership_uuid))
+        .filter(family_link_join_notices::sent_at.is_not_null())
+        .select(family_link_join_notices::owner_uuid)
+        .load::<UserId>(conn)?;
+    Ok(owners.iter().filter(|owner| Some(*owner) != joiner.as_ref()).all(|owner| told.contains(owner)))
+}
+
+/// One try's hold on the email to one of a family's owners about a join with
+/// its link (`FamilyLinkJoin::claim_notice`): whose join, which owner, and
+/// when this try took it. That moment says whether the email is still this
+/// try's: a try that stalled past NOTICE_CLAIM_FOR may have been taken over
+/// by another, whose moment is later, and then what this one does to the
+/// email (noting it sent, or letting it go) changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeClaim {
+    pub membership_uuid: MembershipId,
+    pub owner: UserId,
+    pub taken_at: NaiveDateTime,
+}
+
+impl NoticeClaim {
+    /// The same each time this email goes to this owner: the join and the
+    /// owner, hashed so the message says nothing of them. It's the email's
+    /// Message-ID, so a mail app shows one that went twice (a try that sent
+    /// it and stopped before noting it, or one taken over while it was
+    /// sending) as the one message.
+    pub fn delivery_id(&self) -> String {
+        let key = format!("{}|{}", self.membership_uuid, self.owner);
+        format!("family-link-join.{}", crate::crypto::sha256_hex(key.as_bytes()))
+    }
+
+    /// Looks again at the email just before it goes, as a plan's reminder is
+    /// (`ReminderSend::check`): whether this try still holds it (not sent,
+    /// and not taken over since), and whether its owner is still one of the
+    /// family's confirmed owners, with their address now. An owner demoted
+    /// or removed, an address changed, or a try that stalled while another
+    /// took it over, between taking it and sending it, sends nothing to the
+    /// old.
+    pub async fn check(&self, conn: &DbConn) -> ApiResult<BeforeSending> {
+        let claim = self.clone();
+        conn.run(move |conn| {
+            conn.transaction(|conn| claim.check_in(conn))
+                .map_res("Error looking again at an owner's email about a join")
+        })
+        .await
+    }
+
+    fn check_in(&self, conn: &mut DbConnInner) -> QueryResult<BeforeSending> {
+        let ours = family_link_join_notices::table
+            .filter(family_link_join_notices::membership_uuid.eq(&self.membership_uuid))
+            .filter(family_link_join_notices::owner_uuid.eq(&self.owner))
+            .filter(family_link_join_notices::sent_at.is_null())
+            .filter(family_link_join_notices::claimed_at.eq(self.taken_at))
+            .count()
+            .get_result::<i64>(conn)?
+            > 0;
+        if !ours {
+            return Ok(BeforeSending::NotOurs);
+        }
+        let Some(org) = family_link_joins::table
+            .filter(family_link_joins::membership_uuid.eq(&self.membership_uuid))
+            .select(family_link_joins::org_uuid)
+            .first::<OrganizationId>(conn)
+            .optional()?
+        else {
+            return Ok(BeforeSending::NotOurs);
+        };
+        let still_an_owner = users_organizations::table
+            .filter(users_organizations::org_uuid.eq(&org))
+            .filter(users_organizations::user_uuid.eq(&self.owner))
+            .filter(users_organizations::atype.eq(MembershipType::Owner as i32))
+            .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+            .count()
+            .get_result::<i64>(conn)?
+            > 0;
+        if !still_an_owner {
+            return Ok(BeforeSending::LetGo);
+        }
+        let address =
+            users::table.filter(users::uuid.eq(&self.owner)).select(users::email).first::<String>(conn).optional()?;
+        Ok(address.map_or(BeforeSending::LetGo, BeforeSending::Send))
+    }
+
+    /// The email went, at `at`: it never goes to this owner again. Only while
+    /// this try still holds it: one another try took over is that try's to
+    /// send and note, with the same Message-ID.
+    pub async fn sent(&self, at: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        let claim = self.clone();
+        conn.run(move |conn| {
+            diesel::update(
+                family_link_join_notices::table
+                    .filter(family_link_join_notices::membership_uuid.eq(&claim.membership_uuid))
+                    .filter(family_link_join_notices::owner_uuid.eq(&claim.owner))
+                    .filter(family_link_join_notices::sent_at.is_null())
+                    .filter(family_link_join_notices::claimed_at.eq(claim.taken_at)),
+            )
+            .set(family_link_join_notices::sent_at.eq(Some(at)))
+            .execute(conn)
+            .map(drop)
+            .map_res("Error noting an owner's email about a join as sent")
+        })
+        .await
+    }
+
+    /// The email didn't go, or isn't this owner's any more: the person's next
+    /// try takes it again, while they're still an owner. Only while this try
+    /// still holds it: one another try took over is that try's.
+    pub async fn release(&self, conn: &DbConn) -> EmptyResult {
+        let claim = self.clone();
+        conn.run(move |conn| {
+            diesel::delete(
+                family_link_join_notices::table
+                    .filter(family_link_join_notices::membership_uuid.eq(&claim.membership_uuid))
+                    .filter(family_link_join_notices::owner_uuid.eq(&claim.owner))
+                    .filter(family_link_join_notices::sent_at.is_null())
+                    .filter(family_link_join_notices::claimed_at.eq(claim.taken_at)),
+            )
+            .execute(conn)
+            .map(drop)
+            .map_res("Error letting an owner's email about a join go")
         })
         .await
     }

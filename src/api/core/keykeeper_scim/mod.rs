@@ -46,9 +46,10 @@ use crate::{
     db::{
         DbConn,
         models::{
-            CollectionUser, EventType, Group, GroupId, GroupUser, Invitation, JoinSeal, MemberColumn, Membership,
-            MembershipId, MembershipStatus, OrgPolicy, Organization, OrganizationId, RevokedUntilAccepted, ScimGroup,
-            ScimPerson, ScimToken, ScimUser, SealKind, User, invite_hours, looks_like_scim_token, remove_group_member,
+            CollectionUser, EventType, Group, GroupId, GroupUser, Invitation, JoinSeal, MEMBERSHIP_CHANGED,
+            MemberColumn, MemberRead, Membership, MembershipId, MembershipStatus, OrgPolicy, Organization,
+            OrganizationId, RevokedUntilAccepted, ScimGroup, ScimPerson, ScimToken, ScimUser, SealKind, User,
+            invite_hours, looks_like_scim_token, remove_group_member,
         },
     },
     mail,
@@ -794,7 +795,17 @@ async fn invite(caller: &ScimCaller, email: &str, conn: &DbConn) -> Result<Membe
     };
     let mut member = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
     member.status = status;
-    member.save(conn).await?;
+    // Keykeeper: counted against a family's people limit under the same lock
+    // as every other way in, with the plan read there and a page to pay for
+    // Families that's open, which holds a Business trial to six
+    // (keykeeper_plan_limits, `save_counted`). Refused, only what this made
+    // goes: the account, while nothing else uses it, with its invitation.
+    if let Err(e) = crate::api::core::keykeeper_plan_limits::save_counted(&member, conn).await {
+        if created.is_some() {
+            User::delete_if_unused_placeholder(&user.uuid, conn).await?;
+        }
+        return Err(counted(e));
+    }
     // Joined at once without email, so not by them (two-step login for admins).
     if status == MembershipStatus::Accepted as i32 {
         crate::api::core::keykeeper_two_step::accepted_without_them(vec![member.uuid.clone()], conn).await?;
@@ -802,16 +813,21 @@ async fn invite(caller: &ScimCaller, email: &str, conn: &DbConn) -> Result<Membe
     // No seal: an earlier one for this address never vouches for this.
     JoinSeal::set(&org.uuid, email, SealKind::Invite, None, conn).await?;
     if CONFIG.mail_enabled() {
+        // Keykeeper: the invitation as this made it, so its cleanup below
+        // never removes it once it's changed (keykeeper_stale_memberships).
+        let made = MemberRead::of(&member, conn).await?;
         let hours = invite_hours(&org.uuid, conn).await;
         let member_health = crate::db::models::OrgMemberHealth::enabled(&org.uuid, conn).await?;
         if let Err(e) =
             mail::send_invite(&user, org.uuid.clone(), member.uuid.clone(), &org.name, None, hours, member_health).await
         {
             error!("Couldn't send a provisioning invitation: {e:?}");
+            // Keykeeper: this invitation's place, only while it's still the
+            // pending invitation this made, then the account it made only
+            // while nothing else uses it, as the Members page's invite does.
+            member.remove_unchanged(&made, conn).await?;
             if created.is_some() {
-                user.delete(conn).await?;
-            } else {
-                member.delete(conn).await?;
+                User::delete_if_unused_placeholder(&user.uuid, conn).await?;
             }
             return Err(ScimError::new(
                 Status::InternalServerError,
@@ -893,7 +909,7 @@ async fn create_user(caller: &ScimCaller, body: Value, conn: &DbConn) -> ScimRes
     if fields.active == Some(false) {
         // Keykeeper: only the status, of the membership it just added
         // (keykeeper_stale_memberships).
-        let read = crate::db::models::MemberRead::of(&member, conn).await?;
+        let read = MemberRead::of(&member, conn).await?;
         member.revoke();
         member.save_from(&read, &[MemberColumn::Status], conn).await?;
         scim.turned_off = true;
@@ -966,7 +982,7 @@ async fn update_user(caller: &ScimCaller, mut person: ScimPerson, fields: UserFi
     }
     check_user_name_slot(org, &fields.user_name, Some(&person.member.uuid), conn).await?;
     // Keykeeper: as this read it, for its save (keykeeper_stale_memberships).
-    let read = crate::db::models::MemberRead::of(&person.member, conn).await?;
+    let read = MemberRead::of(&person.member, conn).await?;
     let active_now = person.member.status > MembershipStatus::Revoked as i32;
     let active = fields.active.unwrap_or(active_now);
     // Keykeeper: someone revoked until they accept their role (two-step login
@@ -1006,13 +1022,14 @@ async fn update_user(caller: &ScimCaller, mut person: ScimPerson, fields: UserFi
                     return Err(ScimError::new(Status::Conflict, None, e.message().to_owned()));
                 }
                 // Keykeeper: the status and the end of the hold in one save,
-                // compared with what this read (keykeeper_stale_memberships).
-                person
-                    .member
-                    .save_from_with(&read, &[MemberColumn::Status], None, conn, |c| {
-                        RevokedUntilAccepted::end_in(&id, c)
-                    })
-                    .await?;
+                // compared with what this read (keykeeper_stale_memberships),
+                // and counted against a family's people limit under the same
+                // lock as every other way in, as `invite` is.
+                crate::api::core::keykeeper_plan_limits::save_counted_from(&person.member, &read, conn, |c| {
+                    RevokedUntilAccepted::end_in(&id, c)
+                })
+                .await
+                .map_err(counted)?;
                 watch.settle(conn).await?;
                 log_scim_event(EventType::OrganizationUserRestored, &person.member.uuid, org, &caller.ip, conn).await;
             }
@@ -1261,6 +1278,18 @@ fn string_field(resource: &Value, name: &str) -> Result<Option<String>, ScimErro
         Some(Value::String(s)) if s.len() <= MAX_NAME => Ok(Some(s.clone())),
         Some(_) => Err(ScimError::bad("invalidValue", format!("{name} is a string of at most 256 characters"))),
     }
+}
+
+/// Keykeeper: what a counted write (keykeeper_plan_limits, `save_counted`)
+/// refused: a family with no room, or a plan that ended, told to the
+/// directory with the plan's sentence (400: sent again as it is, it's refused
+/// again). A database failure, or a membership that changed while this was
+/// saved, is the failure the directory tries again.
+fn counted(e: crate::error::Error) -> ScimError {
+    if std::error::Error::source(&e).is_none() && e.message() != MEMBERSHIP_CHANGED {
+        return ScimError::new(Status::BadRequest, None, e.message().to_owned());
+    }
+    e.into()
 }
 
 /// Keykeeper: nothing new is added to an organization whose plan has ended:
