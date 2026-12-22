@@ -1621,6 +1621,11 @@ async fn remove_organization_msp(org_id: OrganizationId, headers: Headers, conn:
         err_code!("Only the organization's own owners can remove its MSP", rocket::http::Status::Forbidden.code)
     }
     let (summary, removed) = detach_msp(&org_id, client, &headers, "client_removed_msp", &conn).await?;
+    // Keykeeper: a client that saw its people's browser extensions only as
+    // the MSP's client doesn't now, and what they sent goes, as switching it
+    // off does (keykeeper_extension_inventory). A move to another MSP keeps
+    // it on, so only here.
+    crate::db::models::OrgExtensionInventory::forget_unless_on(&org_id, &conn).await?;
     // Keykeeper: each removal is saved by now.
     for user in &removed {
         User::update_uuid_revision(user, &conn).await;

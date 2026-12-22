@@ -122,7 +122,7 @@ async fn own_health_seen_by(headers: Headers, conn: DbConn) -> JsonResult {
 }
 
 /// Whether someone is a confirmed owner or admin of the organization.
-pub(super) async fn owner_or_admin(org_id: &OrganizationId, user: &UserId, conn: &DbConn) -> bool {
+async fn owner_or_admin(org_id: &OrganizationId, user: &UserId, conn: &DbConn) -> bool {
     Membership::find_by_user_and_org(user, org_id, conn).await.is_some_and(|m| {
         m.status == MembershipStatus::Confirmed as i32
             && (m.atype == MembershipType::Owner as i32 || m.atype == MembershipType::Admin as i32)

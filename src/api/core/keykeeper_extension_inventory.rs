@@ -11,12 +11,13 @@
 // own setting: on by default for a business and an MSP's client, off for one
 // made the upstream way). A member's apps ask first which of their
 // organizations see their computers (`seen-by`), and send only while one
-// does; the server keeps a report only then, and deletes the reports once no
-// organization sees them (ExtensionReport::forget_unless_seen).
+// does. A report is kept for exactly the organizations that saw it when it
+// came, and shown only while the same ones see the person: when that
+// changes, it goes, and the apps send a fresh one (the model's
+// `forget_out_of_scope_in`).
 
 use std::{
     collections::{HashMap, HashSet},
-    net::IpAddr,
     num::NonZeroU32,
     sync::{
         LazyLock,
@@ -25,16 +26,12 @@ use std::{
     time::Duration,
 };
 
+use chrono::NaiveDateTime;
 use governor::{Quota, RateLimiter, clock::DefaultClock, state::keyed::DashMapStateStore};
 use rocket::{Route, http::Status, serde::json::Json};
 use serde_json::{Value, json};
 
-use super::{
-    keykeeper_member_health::{msp_clients_seen, owner_or_admin},
-    keykeeper_msp::Audit,
-    keykeeper_script_access::is_token_admin,
-    log_event,
-};
+use super::keykeeper_member_health::msp_clients_seen;
 use crate::{
     CONFIG,
     api::{ApiResult, JsonResult},
@@ -42,9 +39,8 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Event, EventType, ExtensionAlert, ExtensionInventory, ExtensionReport, Membership, Msp, MspClient, MspId,
-            OrgExtensionInventory, Organization, OrganizationId, User, UserId, extension_alert_words,
-            msp_memberships_among,
+            ExtensionActor, ExtensionInventory, ExtensionReport, ExtensionReporter, ExtensionSwitched, MspId,
+            OrgExtensionInventory, OrganizationId, User, UserId,
         },
     },
     util::format_date,
@@ -57,10 +53,6 @@ pub fn routes() -> Vec<Route> {
 /// Our desktop app's device types: Windows, macOS, and Linux. Only it reads
 /// a computer's browsers.
 const DESKTOP: [i32; 3] = [6, 7, 8];
-
-/// The most new alerts one report makes in one organization; the rest come
-/// with the next report.
-pub const MOST_ALERTS: usize = 20;
 
 type Limiter<K> = RateLimiter<K, DashMapStateStore<K>, DefaultClock>;
 
@@ -85,26 +77,26 @@ fn report_allowed(user: &UserId) -> bool {
     LIMITER.check_key(user).is_ok()
 }
 
-/// The organizations that see someone's computers, by id and name.
-async fn seen_by_json(orgs: &[OrganizationId], conn: &DbConn) -> Vec<Value> {
-    let mut seen = Vec::new();
-    for org_id in orgs {
-        if let Some(org) = Organization::find_by_uuid(org_id, conn).await {
-            seen.push(json!({ "id": org.uuid, "name": org.name }));
-        }
-    }
-    seen.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    seen
+/// The organizations that see someone's computers, by id and name, sorted by
+/// name.
+async fn seen_by_json(orgs: Vec<OrganizationId>, conn: &DbConn) -> ApiResult<Vec<Value>> {
+    Ok(OrgExtensionInventory::names(orgs, conn)
+        .await?
+        .into_iter()
+        .map(|(id, name)| json!({ "id": id, "name": name }))
+        .collect())
 }
 
 /// A member's desktop app reports the browser extensions on the computer it
 /// runs on: each profile's (another profile only as "another profile"),
-/// checked field by field, kept for this account and device only while an
-/// organization the person has joined sees it. Otherwise it's ignored (200,
-/// `kept: false`), and anything kept from before is deleted: a report can
-/// cross a switch turning off, which isn't something the person can fix.
-/// Each organization that sees it gets an alert for each flagged extension
-/// new to this computer (`alert_new`).
+/// checked field by field, whether the read was complete, and its count of
+/// reads on this computer. It's kept for this account and device for the
+/// organizations that see the person now, unless a newer read from here is
+/// kept already (`newer`, its count). With none, it's ignored (200,
+/// `kept: false`), and anything kept from before goes: a report can cross a
+/// switch turning off, which isn't something the person can fix. Each
+/// organization that sees it records the flagged extensions new to this
+/// computer, and makes events for up to 20 waiting (`alerts`, how many).
 #[put("/keykeeper/extension-inventory", data = "<data>")]
 async fn put_inventory(data: Json<Value>, headers: Headers, conn: DbConn) -> JsonResult {
     if !DESKTOP.contains(&headers.device.atype) {
@@ -117,63 +109,20 @@ async fn put_inventory(data: Json<Value>, headers: Headers, conn: DbConn) -> Jso
         Ok(inventory) => inventory,
         Err(why) => err!(why),
     };
-    let seen = ExtensionReport::seen_by(&headers.user.uuid, &conn).await?;
-    if seen.is_empty() {
-        ExtensionReport::delete_for_user(&headers.user.uuid, &conn).await?;
-        return Ok(Json(json!({ "object": "keykeeperExtensionInventory", "kept": false, "seenBy": [], "alerts": 0 })));
-    }
-    ExtensionReport::save(&headers.user.uuid, &headers.device.uuid, headers.device.atype, &inventory, &conn).await?;
-    let mut alerts = 0;
-    for org_id in &seen {
-        alerts += alert_new(org_id, &inventory, &headers, &conn).await?;
-    }
+    let reporter = ExtensionReporter {
+        user: headers.user.uuid.clone(),
+        device: headers.device.uuid.clone(),
+        device_type: headers.device.atype,
+        ip: headers.ip.ip.to_string(),
+    };
+    let accepted = ExtensionReport::accept(&reporter, &inventory, CONFIG.org_events_enabled(), &conn).await?;
     Ok(Json(json!({
         "object": "keykeeperExtensionInventory",
-        "kept": true,
-        "seenBy": seen_by_json(&seen, &conn).await,
-        "alerts": alerts,
+        "kept": accepted.kept,
+        "newer": accepted.newer,
+        "seenBy": seen_by_json(accepted.seen_by, &conn).await?,
+        "alerts": accepted.alerts,
     })))
-}
-
-/// An event in the organization's log for each flagged extension it wasn't
-/// alerted about on this computer before, at most MOST_ALERTS a report:
-/// about the member, by them and their device, with the computer, the
-/// extension, and its flags in words. An extension is one alert per
-/// computer, whichever profile, browser, or account it's in, and even if it's
-/// removed and comes back. Answers how many it made.
-async fn alert_new(
-    org_id: &OrganizationId,
-    inventory: &ExtensionInventory,
-    headers: &Headers,
-    conn: &DbConn,
-) -> ApiResult<usize> {
-    if !CONFIG.org_events_enabled() {
-        return Ok(0);
-    }
-    let Some(member) = Membership::find_by_user_and_org(&headers.user.uuid, org_id, conn).await else {
-        return Ok(0);
-    };
-    let device = &headers.device.uuid;
-    let mut done = ExtensionAlert::already(org_id, device, conn).await?;
-    let mut made = 0;
-    for (profile, extension) in inventory.flagged() {
-        if made >= MOST_ALERTS {
-            break;
-        }
-        if !done.insert(extension.id.clone()) || !ExtensionAlert::record(org_id, device, &extension.id, conn).await? {
-            continue;
-        }
-        let mut event = Event::new(EventType::KeykeeperExtensionFlagged as i32, None);
-        event.org_uuid = Some(org_id.clone());
-        event.org_user_uuid = Some(member.uuid.clone());
-        event.act_user_uuid = Some(headers.user.uuid.clone());
-        event.device_type = Some(headers.device.atype);
-        event.ip_address = Some(headers.ip.ip.to_string());
-        event.keykeeper_detail = Some(extension_alert_words(profile, extension, inventory.computer.as_deref()));
-        event.save(conn).await.unwrap_or(());
-        made += 1;
-    }
-    Ok(made)
 }
 
 /// For the person: the organizations whose owners and admins see the
@@ -182,49 +131,52 @@ async fn alert_new(
 #[get("/keykeeper/extension-inventory/seen-by")]
 async fn seen_by(headers: Headers, conn: DbConn) -> JsonResult {
     let seen = ExtensionReport::seen_by(&headers.user.uuid, &conn).await?;
-    let data = seen_by_json(&seen, &conn).await;
+    let data = seen_by_json(seen, &conn).await?;
     Ok(Json(json!({ "object": "list", "data": data, "continuationToken": null })))
 }
 
-/// The organization's own confirmed members, not an MSP's people: whose
-/// computers it sees.
-async fn own_members(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Vec<Membership>> {
-    let confirmed = Membership::find_confirmed_by_org(org_id, conn).await;
-    let from_msp = msp_memberships_among(confirmed.iter().map(|m| m.uuid.clone()).collect(), conn).await?;
-    Ok(confirmed.into_iter().filter(|m| !from_msp.contains(&m.uuid)).collect())
-}
-
-/// Each computer of the organization's own members that reported, with its
-/// person, newest report first within each person, people by email.
-async fn computer_rows(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Vec<Value>> {
-    let members = own_members(org_id, conn).await?;
-    let by_user: HashMap<UserId, &Membership> = members.iter().map(|m| (m.user_uuid.clone(), m)).collect();
-    let mut reports = ExtensionReport::find_by_users(by_user.keys().cloned().collect(), conn).await?;
+/// Each report the organization sees (`ExtensionReport::visible_to`), with its
+/// person: one row per person and computer, so a shared computer has a dated
+/// row for each person who reported from it. People by email, then newest
+/// first. None when it has the inventory off.
+async fn computer_rows(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Option<Vec<Value>>> {
+    let Some(reports) = ExtensionReport::visible_to(org_id, conn).await? else {
+        return Ok(None);
+    };
     let mut people: HashMap<UserId, (String, Option<String>)> = HashMap::new();
-    for user_id in by_user.keys() {
-        if let Some(user) = User::find_by_uuid(user_id, conn).await {
-            people.insert(user_id.clone(), (user.email, Some(user.name).filter(|n| !n.is_empty())));
+    for (_, report) in &reports {
+        if people.contains_key(&report.user_uuid) {
+            continue;
+        }
+        if let Some(user) = User::find_by_uuid(&report.user_uuid, conn).await {
+            people.insert(report.user_uuid.clone(), (user.email, Some(user.name).filter(|n| !n.is_empty())));
         }
     }
-    let email = |r: &ExtensionReport| people.get(&r.user_uuid).map(|p| p.0.clone()).unwrap_or_default();
-    reports.sort_by(|a, b| email(a).cmp(&email(b)).then(b.reported_at.cmp(&a.reported_at)));
-    Ok(reports
+    // Each row with what it's sorted by: the person's email, then newest first.
+    let mut rows: Vec<(String, NaiveDateTime, Value)> = reports
         .iter()
-        .filter_map(|r| {
-            let member = by_user.get(&r.user_uuid)?;
+        .filter_map(|(member, r)| {
             let (email, name) = people.get(&r.user_uuid)?;
-            Some(json!({
-                "memberId": member.uuid,
+            let profiles = r.profiles();
+            let row = json!({
+                "memberId": member,
                 "email": email,
                 "name": name,
                 "deviceId": r.device_uuid,
                 "deviceType": r.device_type,
                 "computer": r.computer,
                 "reportedAt": format_date(&r.reported_at),
-                "profiles": r.profiles(),
-            }))
+                // A read that left something out, or one kept that can't be
+                // read now, is incomplete: never "no extensions".
+                "complete": r.complete && profiles.is_some(),
+                "completeAt": r.complete_at.as_ref().map(format_date),
+                "profiles": profiles.unwrap_or_default(),
+            });
+            Some((email.clone(), r.reported_at, row))
         })
-        .collect())
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    Ok(Some(rows.into_iter().map(|(_, _, row)| row).collect()))
 }
 
 /// For an organization's owners and admins: the browser extensions on its
@@ -236,36 +188,40 @@ async fn computer_rows(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Vec<
 /// off and where to turn it on.
 #[get("/keykeeper/organizations/<org_id>/extension-inventory")]
 async fn org_inventory(org_id: OrganizationId, headers: Headers, conn: DbConn) -> JsonResult {
-    if !owner_or_admin(&org_id, &headers.user.uuid, &conn).await {
+    if !OrgExtensionInventory::sees(&org_id, &headers.user.uuid, &conn).await? {
         err_code!("Organization not found", Status::NotFound.code)
     }
-    if !OrgExtensionInventory::enabled(&org_id, &conn).await? {
+    let Some(computers) = computer_rows(&org_id, &conn).await? else {
         return Ok(Json(json!({ "object": "keykeeperExtensionInventory", "on": false, "computers": [] })));
-    }
-    let computers = computer_rows(&org_id, &conn).await?;
+    };
     Ok(Json(json!({ "object": "keykeeperExtensionInventory", "on": true, "computers": computers })))
 }
 
 /// One client in the MSP console: whether it sees its people's browser
-/// extensions and, only then, how many computers report, how many different
+/// extensions and, only then, how many computers report (a shared computer
+/// once), how many of those last sent an incomplete read, how many different
 /// extensions have a flag, how many are other password managers, and on how
 /// many computers there's one.
 async fn client_summary(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Value> {
-    if !OrgExtensionInventory::enabled(org_id, conn).await? {
+    let Some(reports) = ExtensionReport::visible_to(org_id, conn).await? else {
         return Ok(json!({
-            "organizationId": org_id, "on": false, "computers": 0, "flagged": 0,
+            "organizationId": org_id, "on": false, "computers": 0, "incomplete": 0, "flagged": 0,
             "passwordManagers": 0, "computersWithPasswordManagers": 0,
         }));
-    }
-    let members = own_members(org_id, conn).await?;
-    let reports = ExtensionReport::find_by_users(members.into_iter().map(|m| m.user_uuid).collect(), conn).await?;
+    };
     let mut computers = HashSet::new();
+    let mut incomplete = HashSet::new();
     let mut flagged = HashSet::new();
     let mut managers = HashSet::new();
     let mut with_managers = HashSet::new();
-    for report in &reports {
-        computers.insert(report.device_uuid.to_string());
-        for profile in report.profiles() {
+    for (_, report) in &reports {
+        let device = report.device_uuid.to_string();
+        computers.insert(device.clone());
+        let profiles = report.profiles();
+        if !report.complete || profiles.is_none() {
+            incomplete.insert(device.clone());
+        }
+        for profile in profiles.unwrap_or_default() {
             for extension in profile["extensions"].as_array().into_iter().flatten() {
                 let (Some(id), Some(flags)) = (extension["id"].as_str(), extension["flags"].as_array()) else {
                     continue;
@@ -275,7 +231,7 @@ async fn client_summary(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Val
                 }
                 if flags.iter().any(|f| f == "passwordManager") {
                     managers.insert(id.to_owned());
-                    with_managers.insert(report.device_uuid.to_string());
+                    with_managers.insert(device.clone());
                 }
             }
         }
@@ -284,6 +240,7 @@ async fn client_summary(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Val
         "organizationId": org_id,
         "on": true,
         "computers": computers.len(),
+        "incomplete": incomplete.len(),
         "flagged": flagged.len(),
         "passwordManagers": managers.len(),
         "computersWithPasswordManagers": with_managers.len(),
@@ -304,42 +261,8 @@ async fn msp_inventory(msp_id: MspId, headers: Headers, conn: DbConn) -> JsonRes
     Ok(Json(json!({ "object": "list", "data": data, "continuationToken": null })))
 }
 
-/// Turns an organization's "Browser extensions on computers" on or off, if
-/// that's a change, with an event in its log. Off, it deletes the reports of
-/// its members that no other organization sees.
-pub async fn set_org_extension_inventory(
-    org_id: &OrganizationId,
-    enabled: bool,
-    actor: &UserId,
-    device_type: i32,
-    ip: &IpAddr,
-    conn: &DbConn,
-) -> ApiResult<bool> {
-    if OrgExtensionInventory::enabled(org_id, conn).await? == enabled {
-        return Ok(false);
-    }
-    OrgExtensionInventory::set(org_id, enabled, conn).await?;
-    if !enabled {
-        for member in Membership::find_by_org(org_id, conn).await {
-            ExtensionReport::forget_unless_seen(&member.user_uuid, conn).await?;
-        }
-    }
-    let event = if enabled {
-        EventType::KeykeeperExtensionInventoryOn
-    } else {
-        EventType::KeykeeperExtensionInventoryOff
-    };
-    log_event(event, org_id, org_id, actor, device_type, ip, conn).await;
-    Ok(true)
-}
-
 async fn setting_view(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Value> {
-    let msp = match MspClient::find_by_org(org_id, conn).await {
-        Some(client) => {
-            Msp::find_by_uuid(&client.msp_uuid, conn).await.map(|m| json!({ "id": m.uuid, "name": m.name }))
-        }
-        None => None,
-    };
+    let msp = OrgExtensionInventory::msp_of(org_id, conn).await?.map(|(id, name)| json!({ "id": id, "name": name }));
     Ok(json!({
         "enabled": OrgExtensionInventory::enabled(org_id, conn).await?,
         "msp": msp,
@@ -351,7 +274,7 @@ async fn setting_view(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Value
 /// it. Anyone else gets "not found": upstream's web vault signs out on 403.
 #[get("/keykeeper/organizations/<org_id>/extension-inventory-setting")]
 async fn get_setting(org_id: OrganizationId, headers: Headers, conn: DbConn) -> JsonResult {
-    if !is_token_admin(&org_id, &headers.user.uuid, &conn).await {
+    if !OrgExtensionInventory::may_switch(&org_id, &headers.user.uuid, &conn).await? {
         err_code!("Organization not found", Status::NotFound.code)
     }
     Ok(Json(setting_view(&org_id, &conn).await?))
@@ -363,40 +286,48 @@ struct SettingData {
     enabled: bool,
 }
 
-/// Turns "Browser extensions on computers" on or off. For an MSP's client,
-/// the change goes in the MSP's activity log too.
+/// Turns "Browser extensions on computers" on or off, with an event in the
+/// organization's log and, for an MSP's client, an entry in the MSP's
+/// activity log, all in one transaction with the cleanup of its people's
+/// reports (`OrgExtensionInventory::switch`). Who may is decided inside it.
 #[put("/keykeeper/organizations/<org_id>/extension-inventory-setting", data = "<data>")]
 async fn put_setting(org_id: OrganizationId, headers: Headers, data: Json<SettingData>, conn: DbConn) -> JsonResult {
-    if !is_token_admin(&org_id, &headers.user.uuid, &conn).await {
-        err_code!("Organization not found", Status::NotFound.code)
-    }
+    let actor = ExtensionActor {
+        user: headers.user.uuid.clone(),
+        email: headers.user.email.clone(),
+        device_type: headers.device.atype,
+        ip: headers.ip.ip.to_string(),
+    };
     let enabled = data.into_inner().enabled;
-    let changed =
-        set_org_extension_inventory(&org_id, enabled, &headers.user.uuid, headers.device.atype, &headers.ip.ip, &conn)
-            .await?;
-    if changed && let Some(client) = MspClient::find_by_org(&org_id, &conn).await {
-        let name = Organization::find_by_uuid(&org_id, &conn).await.map(|o| o.name).unwrap_or_default();
-        Audit::by("client_extension_inventory_set", &headers)
-            .org(&org_id, &name)
-            .detail(if enabled {
-                "on"
-            } else {
-                "off"
-            })
-            .record(&client.msp_uuid, &conn)
-            .await?;
+    match OrgExtensionInventory::switch(&org_id, enabled, &actor, CONFIG.org_events_enabled(), &conn).await? {
+        ExtensionSwitched::NotAllowed => err_code!("Organization not found", Status::NotFound.code),
+        ExtensionSwitched::Unchanged | ExtensionSwitched::Changed => Ok(Json(setting_view(&org_id, &conn).await?)),
     }
-    Ok(Json(setting_view(&org_id, &conn).await?))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::time::Duration;
 
-    use crate::db::{
-        DbPool,
-        models::{DeviceId, MembershipStatus, MembershipType, MspMembership, OrgSetup},
+    use diesel::{connection::SimpleConnection, prelude::*};
+
+    use super::*;
+    use crate::{
+        auth::ClientIp,
+        db::{
+            DbPool,
+            keykeeper_schema::{keykeeper_extension_reports, msp_events},
+            models::{
+                Device, DeviceId, EventType, ExtensionAccepted, ExtensionAlert, MOST_EXTENSION_ALERTS, Membership,
+                MembershipId, MembershipStatus, MembershipType, Msp, MspClient, MspMembership, MspRole, MspStaff,
+                OrgSetup, Organization,
+            },
+            schema::event,
+        },
     };
+
+    /// How long another request holds its transaction before it commits.
+    const ANOTHER_SAVE: Duration = Duration::from_millis(300);
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
@@ -407,6 +338,12 @@ mod tests {
     async fn organization(name: &str, conn: &DbConn) -> Organization {
         let org = Organization::new(name.to_owned(), "billing@example.test", None, None);
         org.save(conn).await.unwrap();
+        org
+    }
+
+    async fn business(name: &str, conn: &DbConn) -> Organization {
+        let org = organization(name, conn).await;
+        OrgSetup::new(org.uuid.clone(), Some("business".to_owned()), None, false).unwrap().insert(conn).await.unwrap();
         org
     }
 
@@ -424,14 +361,18 @@ mod tests {
         member
     }
 
+    async fn member(user: &User, org: &Organization, conn: &DbConn) -> Membership {
+        join(user, org, MembershipType::User, MembershipStatus::Confirmed, conn).await
+    }
+
     /// A client of the MSP, as keykeeper_member_health's tests make one.
-    async fn msp_client(name: &str, msp: &Msp, conn: &DbConn) -> Organization {
+    async fn msp_client(name: &str, msp: &Msp, preset: Option<&str>, conn: &DbConn) -> Organization {
         let org = organization(name, conn).await;
         MspClient {
             org_uuid: org.uuid.clone(),
             msp_uuid: msp.uuid.clone(),
             created_at: chrono::Utc::now().naive_utc(),
-            preset: None,
+            preset: preset.map(str::to_owned),
             enrollment_token: None,
             enrollment_token_created_at: None,
             everyone_collection: None,
@@ -448,17 +389,48 @@ mod tests {
         org
     }
 
-    async fn turn(org: &Organization, on: bool, actor: &User, conn: &DbConn) -> bool {
-        let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        set_org_extension_inventory(&org.uuid, on, &actor.uuid, 0, &ip, conn).await.unwrap()
+    fn actor(user: &User) -> ExtensionActor {
+        ExtensionActor {
+            user: user.uuid.clone(),
+            email: user.email.clone(),
+            device_type: 9,
+            ip: "127.0.0.1".to_owned(),
+        }
     }
 
-    fn inventory(extensions: Value) -> ExtensionInventory {
+    async fn turn(org: &Organization, on: bool, by: &User, conn: &DbConn) -> ExtensionSwitched {
+        OrgExtensionInventory::switch(&org.uuid, on, &actor(by), true, conn).await.unwrap()
+    }
+
+    fn device(n: u8) -> DeviceId {
+        DeviceId::from(format!("3a1b5c7d-0000-4000-8000-0000000000{n:02x}"))
+    }
+
+    fn from(user: &User, n: u8) -> ExtensionReporter {
+        ExtensionReporter {
+            user: user.uuid.clone(),
+            device: device(n),
+            device_type: 6,
+            ip: "198.51.100.7".to_owned(),
+        }
+    }
+
+    fn inventory(extensions: Value, revision: i64) -> ExtensionInventory {
+        read(extensions, revision, true)
+    }
+
+    fn read(extensions: Value, revision: i64, complete: bool) -> ExtensionInventory {
         ExtensionInventory::from_json(&json!({
             "computer": "DESKTOP-7Q2",
+            "complete": complete,
+            "revision": revision,
             "profiles": [{ "browser": "chrome", "work": true, "name": "Work", "extensions": extensions }],
         }))
         .unwrap()
+    }
+
+    async fn send(user: &User, n: u8, extensions: Value, revision: i64, conn: &DbConn) -> ExtensionAccepted {
+        ExtensionReport::accept(&from(user, n), &inventory(extensions, revision), true, conn).await.unwrap()
     }
 
     fn lastpass() -> Value {
@@ -469,8 +441,58 @@ mod tests {
         })
     }
 
+    /// A sideloaded extension of its own, `n`.
+    fn sideloaded(n: usize) -> Value {
+        json!({
+            "id": format!("sideloaded{n:03}"), "name": format!("Helper {n}"), "version": "1.0",
+            "source": "sideloaded", "enabled": true, "permissions": [], "hosts": [], "flags": ["sideloaded"],
+        })
+    }
+
     async fn reported(user: &User, conn: &DbConn) -> usize {
         ExtensionReport::find_by_users(vec![user.uuid.clone()], conn).await.unwrap().len()
+    }
+
+    /// The people whose reports the organization's page shows.
+    async fn shown(org: &Organization, conn: &DbConn) -> Vec<String> {
+        computer_rows(&org.uuid, conn)
+            .await
+            .unwrap()
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r["email"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    async fn events(org: &Organization, kind: EventType, conn: &DbConn) -> Vec<Option<String>> {
+        let (org, kind) = (org.uuid.clone(), kind as i32);
+        conn.run(move |c| {
+            event::table
+                .filter(event::org_uuid.eq(org))
+                .filter(event::event_type.eq(kind))
+                .select(event::keykeeper_detail)
+                .load::<Option<String>>(c)
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn msp_entries(org: &Organization, conn: &DbConn) -> Vec<Option<String>> {
+        let org = org.uuid.clone();
+        conn.run(move |c| {
+            msp_events::table
+                .filter(msp_events::org_uuid.eq(org))
+                .filter(msp_events::event.eq("client_extension_inventory_set"))
+                .select(msp_events::detail)
+                .load::<Option<String>>(c)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// SQL run as is, to make a read or a write fail (SQLite).
+    async fn sql(statements: &'static str, conn: &DbConn) {
+        conn.run(move |c| crate::on_its_database!(c, c.batch_execute(statements))).await.unwrap();
     }
 
     #[rocket::async_test]
@@ -478,13 +500,8 @@ mod tests {
         let conn = DbPool::for_test().await;
         let family = organization("Family", &conn).await;
         assert!(!OrgExtensionInventory::enabled(&family.uuid, &conn).await.unwrap());
-        let business = organization("Contoso", &conn).await;
-        OrgSetup::new(business.uuid.clone(), Some("business".to_owned()), None, false)
-            .unwrap()
-            .insert(&conn)
-            .await
-            .unwrap();
-        assert!(OrgExtensionInventory::enabled(&business.uuid, &conn).await.unwrap());
+        let contoso = business("Contoso", &conn).await;
+        assert!(OrgExtensionInventory::enabled(&contoso.uuid, &conn).await.unwrap());
         let made_as_family = organization("Rivera Family", &conn).await;
         OrgSetup::new(made_as_family.uuid.clone(), Some("family".to_owned()), None, false)
             .unwrap()
@@ -494,38 +511,60 @@ mod tests {
         assert!(!OrgExtensionInventory::enabled(&made_as_family.uuid, &conn).await.unwrap());
         let msp = Msp::new("Northwind IT".to_owned());
         msp.insert(&conn).await.unwrap();
-        let client = msp_client("Fabrikam", &msp, &conn).await;
-        assert!(OrgExtensionInventory::enabled(&client.uuid, &conn).await.unwrap());
+        let fabrikam = msp_client("Fabrikam", &msp, None, &conn).await;
+        assert!(OrgExtensionInventory::enabled(&fabrikam.uuid, &conn).await.unwrap());
 
         // Its own setting wins over the default, either way, and saving what's
         // already there isn't a change.
         let owner = person("owner", &conn).await;
-        assert!(!turn(&business, true, &owner, &conn).await);
-        assert!(turn(&business, false, &owner, &conn).await);
-        assert!(!OrgExtensionInventory::enabled(&business.uuid, &conn).await.unwrap());
-        assert!(turn(&family, true, &owner, &conn).await);
+        for org in [&family, &contoso] {
+            join(&owner, org, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        }
+        assert_eq!(turn(&contoso, true, &owner, &conn).await, ExtensionSwitched::Unchanged);
+        assert_eq!(turn(&contoso, false, &owner, &conn).await, ExtensionSwitched::Changed);
+        assert!(!OrgExtensionInventory::enabled(&contoso.uuid, &conn).await.unwrap());
+        assert_eq!(turn(&family, true, &owner, &conn).await, ExtensionSwitched::Changed);
         assert!(OrgExtensionInventory::enabled(&family.uuid, &conn).await.unwrap());
+        assert_eq!(events(&contoso, EventType::KeykeeperExtensionInventoryOff, &conn).await.len(), 1);
+
+        // Only its owners and admins, and its MSP's admins, turn it: not a
+        // member, one who's only invited, or the MSP's technician.
+        let ana = person("ana", &conn).await;
+        member(&ana, &fabrikam, &conn).await;
+        let invited = person("invited", &conn).await;
+        join(&invited, &fabrikam, MembershipType::Admin, MembershipStatus::Invited, &conn).await;
+        let (tech, boss) = (person("tech", &conn).await, person("boss", &conn).await);
+        for (who, role) in [(&tech, MspRole::Technician), (&boss, MspRole::Admin)] {
+            let theirs = join(who, &fabrikam, MembershipType::Admin, MembershipStatus::Confirmed, &conn).await;
+            MspMembership::new(theirs.uuid.clone(), msp.uuid.clone()).insert(&conn).await.unwrap();
+            MspStaff::new(msp.uuid.clone(), who.uuid.clone(), role).insert(&conn).await.unwrap();
+        }
+        for who in [&ana, &invited, &tech] {
+            assert_eq!(turn(&fabrikam, false, who, &conn).await, ExtensionSwitched::NotAllowed);
+            assert!(!OrgExtensionInventory::may_switch(&fabrikam.uuid, &who.uuid, &conn).await.unwrap());
+        }
+        assert!(OrgExtensionInventory::enabled(&fabrikam.uuid, &conn).await.unwrap());
+        assert_eq!(turn(&fabrikam, false, &boss, &conn).await, ExtensionSwitched::Changed);
+        assert_eq!(msp_entries(&fabrikam, &conn).await, [Some("off".to_owned())]);
     }
 
     #[rocket::async_test]
     async fn only_a_confirmed_members_own_organizations_with_it_on_see_their_computers() {
         let conn = DbPool::for_test().await;
-        let owner = person("owner", &conn).await;
         let ana = person("ana", &conn).await;
         let family = organization("Family", &conn).await;
-        let contoso = organization("Contoso", &conn).await;
-        join(&ana, &family, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
-        join(&ana, &contoso, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
+        let contoso = business("Contoso", &conn).await;
+        member(&ana, &family, &conn).await;
         assert!(ExtensionReport::seen_by(&ana.uuid, &conn).await.unwrap().is_empty());
-        turn(&contoso, true, &owner, &conn).await;
+        member(&ana, &contoso, &conn).await;
         assert_eq!(ExtensionReport::seen_by(&ana.uuid, &conn).await.unwrap(), vec![contoso.uuid.clone()]);
 
         // Invited, accepted, or revoked: not yet, or no longer.
         let ben = person("ben", &conn).await;
         for status in [MembershipStatus::Invited, MembershipStatus::Accepted, MembershipStatus::Revoked] {
-            let member = join(&ben, &contoso, MembershipType::User, status, &conn).await;
+            let joined = join(&ben, &contoso, MembershipType::User, status, &conn).await;
             assert!(ExtensionReport::seen_by(&ben.uuid, &conn).await.unwrap().is_empty());
-            member.delete(&conn).await.unwrap();
+            joined.delete(&conn).await.unwrap();
         }
 
         // An MSP's person in a client: the client never sees their computers.
@@ -535,81 +574,182 @@ mod tests {
         msp.insert(&conn).await.unwrap();
         MspMembership::new(through_msp.uuid.clone(), msp.uuid.clone()).insert(&conn).await.unwrap();
         assert!(ExtensionReport::seen_by(&tech.uuid, &conn).await.unwrap().is_empty());
+        let ignored = send(&tech, 9, json!([lastpass()]), 1, &conn).await;
+        assert!(!ignored.kept && ignored.seen_by.is_empty() && ignored.alerts == 0);
+        assert_eq!(reported(&tech, &conn).await, 0);
     }
 
+    /// A read replaces this computer's last one only if it's newer: one that
+    /// took longer on the way is kept out, and the answer says which read
+    /// the server has.
     #[rocket::async_test]
-    async fn a_report_replaces_the_last_from_its_computer_and_goes_when_nobody_sees_it() {
+    async fn only_a_newer_read_replaces_the_last() {
+        let conn = DbPool::for_test().await;
+        let ana = person("ana", &conn).await;
+        let contoso = business("Contoso", &conn).await;
+        member(&ana, &contoso, &conn).await;
+        let first = send(&ana, 1, json!([lastpass()]), 5, &conn).await;
+        assert!(first.kept && first.newer.is_none());
+        let late = send(&ana, 1, json!([]), 4, &conn).await;
+        assert_eq!((late.kept, late.newer), (true, Some(5)));
+        let same = send(&ana, 1, json!([]), 5, &conn).await;
+        assert_eq!(same.newer, Some(5));
+        let kept = ExtensionReport::find_by_users(vec![ana.uuid.clone()], &conn).await.unwrap();
+        assert_eq!((kept.len(), kept[0].revision), (1, 5));
+        assert_eq!(kept[0].profiles().unwrap()[0]["extensions"][0]["id"], json!("hdokiejnpimakedhajhdlcegeplioahd"));
+        let next = send(&ana, 1, json!([]), 6, &conn).await;
+        assert!(next.newer.is_none());
+        let kept = ExtensionReport::find_by_users(vec![ana.uuid.clone()], &conn).await.unwrap();
+        assert_eq!((kept[0].revision, kept[0].profiles().unwrap()[0]["extensions"].clone()), (6, json!([])));
+        // Another computer of hers has a count of its own.
+        assert!(send(&ana, 2, json!([]), 1, &conn).await.newer.is_none());
+        assert_eq!(reported(&ana, &conn).await, 2);
+    }
+
+    /// When the organizations that see someone change, what was read for the
+    /// ones before is shown to nobody and goes, and their apps send a fresh
+    /// one: a new viewer never sees what was read before it could see, and
+    /// one that stops seeing takes the read made with it along.
+    #[rocket::async_test]
+    async fn a_new_viewer_never_inherits_an_older_read() {
         let conn = DbPool::for_test().await;
         let owner = person("owner", &conn).await;
         let ana = person("ana", &conn).await;
-        let contoso = organization("Contoso", &conn).await;
-        let fabrikam = organization("Fabrikam", &conn).await;
-        for org in [&contoso, &fabrikam] {
-            join(&ana, org, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
-            turn(org, true, &owner, &conn).await;
+        let acme = business("Acme", &conn).await;
+        let baker = organization("Baker", &conn).await;
+        for org in [&acme, &baker] {
+            join(&owner, org, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+            member(&ana, org, &conn).await;
         }
-        let laptop = DeviceId::from("3a1b5c7d-0000-4000-8000-0000000000a1".to_owned());
-        let desktop = DeviceId::from("3a1b5c7d-0000-4000-8000-0000000000a2".to_owned());
-        ExtensionReport::save(&ana.uuid, &laptop, 6, &inventory(json!([lastpass()])), &conn).await.unwrap();
-        ExtensionReport::save(&ana.uuid, &laptop, 6, &inventory(json!([])), &conn).await.unwrap();
-        ExtensionReport::save(&ana.uuid, &desktop, 8, &inventory(json!([lastpass()])), &conn).await.unwrap();
-        let kept = ExtensionReport::find_by_users(vec![ana.uuid.clone()], &conn).await.unwrap();
-        assert_eq!(kept.len(), 2);
-        let on_laptop = kept.iter().find(|r| r.device_uuid == laptop).unwrap();
-        assert_eq!(on_laptop.profiles()[0]["extensions"], json!([]));
-        assert_eq!(on_laptop.computer.as_deref(), Some("DESKTOP-7Q2"));
+        // Her laptop reports while only Acme sees it.
+        assert!(send(&ana, 1, json!([lastpass()]), 1, &conn).await.kept);
+        assert_eq!(shown(&acme, &conn).await, ["ana@example.test"]);
 
-        // Fabrikam still sees them; then nobody does.
-        turn(&contoso, false, &owner, &conn).await;
-        assert_eq!(reported(&ana, &conn).await, 2);
-        turn(&fabrikam, false, &owner, &conn).await;
+        // Baker turns it on; then Acme turns it off. The laptop is offline:
+        // Baker sees nothing of the read made for Acme, and it's gone.
+        turn(&baker, true, &owner, &conn).await;
+        assert!(shown(&baker, &conn).await.is_empty());
+        assert!(shown(&acme, &conn).await.is_empty());
+        turn(&acme, false, &owner, &conn).await;
+        assert!(shown(&baker, &conn).await.is_empty());
         assert_eq!(reported(&ana, &conn).await, 0);
 
-        // Leaving or being revoked from the last one that sees them deletes
-        // them too, from the same places as Members' own passwords.
-        turn(&contoso, true, &owner, &conn).await;
-        ExtensionReport::save(&ana.uuid, &laptop, 6, &inventory(json!([lastpass()])), &conn).await.unwrap();
-        let mut in_contoso = Membership::find_by_user_and_org(&ana.uuid, &contoso.uuid, &conn).await.unwrap();
-        assert!(in_contoso.revoke());
-        in_contoso.save(&conn).await.unwrap();
+        // It syncs again: a fresh read, for Baker.
+        let fresh = send(&ana, 1, json!([lastpass()]), 2, &conn).await;
+        assert_eq!(fresh.seen_by, [baker.uuid.clone()]);
+        assert_eq!(shown(&baker, &conn).await, ["ana@example.test"]);
+
+        // Joining another organization that sees it, without a switch: the
+        // read made for Baker alone is shown to neither until the next one.
+        let carver = business("Carver", &conn).await;
+        member(&ana, &carver, &conn).await;
+        assert!(shown(&carver, &conn).await.is_empty());
+        assert!(shown(&baker, &conn).await.is_empty());
+        send(&ana, 1, json!([lastpass()]), 3, &conn).await;
+        assert_eq!(shown(&carver, &conn).await, ["ana@example.test"]);
+        assert_eq!(shown(&baker, &conn).await, ["ana@example.test"]);
+
+        // Leaving one, or being revoked there, takes the read along.
+        let mut in_carver = Membership::find_by_user_and_org(&ana.uuid, &carver.uuid, &conn).await.unwrap();
+        assert!(in_carver.revoke());
+        in_carver.save(&conn).await.unwrap();
+        assert_eq!(reported(&ana, &conn).await, 0);
+        send(&ana, 1, json!([lastpass()]), 4, &conn).await;
+        Membership::find_by_user_and_org(&ana.uuid, &baker.uuid, &conn).await.unwrap().delete(&conn).await.unwrap();
         assert_eq!(reported(&ana, &conn).await, 0);
     }
 
     #[rocket::async_test]
-    async fn an_alert_is_recorded_once_per_extension_per_computer() {
+    async fn an_alert_is_made_once_per_extension_per_computer() {
         let conn = DbPool::for_test().await;
-        let contoso = organization("Contoso", &conn).await;
-        let fabrikam = organization("Fabrikam", &conn).await;
-        let laptop = DeviceId::from("3a1b5c7d-0000-4000-8000-0000000000a1".to_owned());
-        let desktop = DeviceId::from("3a1b5c7d-0000-4000-8000-0000000000a2".to_owned());
-        let lastpass = "hdokiejnpimakedhajhdlcegeplioahd";
-        assert!(ExtensionAlert::record(&contoso.uuid, &laptop, lastpass, &conn).await.unwrap());
-        assert!(!ExtensionAlert::record(&contoso.uuid, &laptop, lastpass, &conn).await.unwrap());
-        // Another computer, and another organization, each get their own.
-        assert!(ExtensionAlert::record(&contoso.uuid, &desktop, lastpass, &conn).await.unwrap());
-        assert!(ExtensionAlert::record(&fabrikam.uuid, &laptop, lastpass, &conn).await.unwrap());
+        let ana = person("ana", &conn).await;
+        let contoso = business("Contoso", &conn).await;
+        let fabrikam = business("Fabrikam", &conn).await;
+        let in_contoso = member(&ana, &contoso, &conn).await;
+        member(&ana, &fabrikam, &conn).await;
+        assert_eq!(send(&ana, 1, json!([lastpass()]), 1, &conn).await.alerts, 2);
+        // Again, or after it's gone and back: nothing new.
+        assert_eq!(send(&ana, 1, json!([]), 2, &conn).await.alerts, 0);
+        assert_eq!(send(&ana, 1, json!([lastpass()]), 3, &conn).await.alerts, 0);
+        // Another computer gets its own.
+        assert_eq!(send(&ana, 2, json!([lastpass()]), 1, &conn).await.alerts, 2);
+        let made = events(&contoso, EventType::KeykeeperExtensionFlagged, &conn).await;
+        assert_eq!(made.len(), 2);
         assert_eq!(
-            ExtensionAlert::already(&contoso.uuid, &laptop, &conn).await.unwrap(),
-            HashSet::from([lastpass.to_owned()])
+            made[0].as_deref(),
+            Some(
+                "LastPass 4.150.0 (hdokiejnpimakedhajhdlcegeplioahd) in Chrome on DESKTOP-7Q2: another password \
+                 manager, access to all sites"
+            )
         );
-        assert!(ExtensionAlert::already(&fabrikam.uuid, &desktop, &conn).await.unwrap().is_empty());
+        let (org, member_id) = (contoso.uuid.clone(), in_contoso.uuid.clone());
+        let about: Vec<(Option<MembershipId>, Option<UserId>, Option<i32>)> = conn
+            .run(move |c| {
+                event::table
+                    .filter(event::org_uuid.eq(org))
+                    .filter(event::event_type.eq(EventType::KeykeeperExtensionFlagged as i32))
+                    .select((event::org_user_uuid, event::act_user_uuid, event::device_type))
+                    .load(c)
+            })
+            .await
+            .unwrap();
+        assert!(about.iter().all(|a| *a == (Some(member_id.clone()), Some(ana.uuid.clone()), Some(6))), "{about:?}");
+        assert!(ExtensionAlert::of(&contoso.uuid, &conn).await.iter().all(|a| a.alerted_at.is_some()));
     }
 
+    /// A report makes at most 20 events in each organization that sees it.
+    /// The rest wait and go out once, with that organization's next report,
+    /// as they were seen, even if the extension was removed in between.
     #[rocket::async_test]
-    async fn a_clients_summary_counts_its_own_peoples_computers_only() {
+    async fn twenty_alerts_a_report_and_the_rest_with_the_next() {
+        let conn = DbPool::for_test().await;
+        let ana = person("ana", &conn).await;
+        let (acme, baker) = (business("Acme", &conn).await, business("Baker", &conn).await);
+        for org in [&acme, &baker] {
+            member(&ana, org, &conn).await;
+        }
+        let flagged: Vec<Value> = (0..=MOST_EXTENSION_ALERTS).map(sideloaded).collect();
+        assert_eq!(send(&ana, 1, json!(flagged), 1, &conn).await.alerts, 2 * MOST_EXTENSION_ALERTS);
+        for org in [&acme, &baker] {
+            assert_eq!(events(org, EventType::KeykeeperExtensionFlagged, &conn).await.len(), MOST_EXTENSION_ALERTS);
+        }
+        let waiting: Vec<String> = ExtensionAlert::of(&acme.uuid, &conn)
+            .await
+            .into_iter()
+            .filter(|a| a.alerted_at.is_none())
+            .map(|a| a.extension_id)
+            .collect();
+        assert_eq!(waiting.len(), 1);
+
+        // It's removed before the next report, which makes the waiting one's
+        // event, as it was seen, once.
+        let rest: Vec<Value> = flagged.into_iter().filter(|e| e["id"] != json!(waiting[0])).collect();
+        assert_eq!(send(&ana, 1, json!(rest), 2, &conn).await.alerts, 2);
+        for org in [&acme, &baker] {
+            let made = events(org, EventType::KeykeeperExtensionFlagged, &conn).await;
+            assert_eq!(made.len(), MOST_EXTENSION_ALERTS + 1);
+            assert_eq!(made.iter().filter(|d| d.as_deref().unwrap_or_default().contains(&waiting[0])).count(), 1);
+        }
+        assert_eq!(send(&ana, 1, json!([]), 3, &conn).await.alerts, 0);
+    }
+
+    /// A shared computer is one computer, with a dated report for each person
+    /// who reported from it; an MSP's person's computer is never the
+    /// client's.
+    #[rocket::async_test]
+    async fn a_clients_summary_counts_its_own_peoples_computers_once_each() {
         let conn = DbPool::for_test().await;
         let msp = Msp::new("Northwind IT".to_owned());
         msp.insert(&conn).await.unwrap();
-        let contoso = msp_client("Contoso", &msp, &conn).await;
+        let contoso = msp_client("Contoso", &msp, None, &conn).await;
         let ana = person("ana", &conn).await;
-        join(&ana, &contoso, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
+        member(&ana, &contoso, &conn).await;
         let bo = person("bo", &conn).await;
-        join(&bo, &contoso, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
+        member(&bo, &contoso, &conn).await;
         let tech = person("tech", &conn).await;
         let theirs = join(&tech, &contoso, MembershipType::Admin, MembershipStatus::Confirmed, &conn).await;
         MspMembership::new(theirs.uuid.clone(), msp.uuid.clone()).insert(&conn).await.unwrap();
 
-        let device = |n: u8| DeviceId::from(format!("3a1b5c7d-0000-4000-8000-0000000000{n:02x}"));
         let cookies = json!({
             "id": "abcdefghijklmnopabcdefghijklmnop", "name": "Cookie Jar", "version": "1.0",
             "source": "sideloaded", "enabled": false, "permissions": ["cookies"], "hosts": [],
@@ -619,30 +759,487 @@ mod tests {
             "id": "ddkjiahejlhfcafbddmgiahcphecmpfh", "name": "uBlock Origin Lite", "version": "2025.1.1",
             "source": "store", "enabled": true, "permissions": [], "hosts": [], "flags": [],
         });
-        ExtensionReport::save(&ana.uuid, &device(1), 6, &inventory(json!([lastpass(), plain])), &conn).await.unwrap();
-        ExtensionReport::save(&bo.uuid, &device(2), 7, &inventory(json!([cookies])), &conn).await.unwrap();
+        send(&ana, 1, json!([lastpass(), plain]), 1, &conn).await;
+        // Bo's computer's read was cut short.
+        ExtensionReport::accept(&from(&bo, 2), &read(json!([cookies]), 1, false), true, &conn).await.unwrap();
         // Ana and Bo share a computer too.
-        ExtensionReport::save(&bo.uuid, &device(1), 6, &inventory(json!([lastpass()])), &conn).await.unwrap();
+        send(&bo, 1, json!([lastpass()]), 1, &conn).await;
         // The MSP's own person's computer is never the client's.
-        ExtensionReport::save(&tech.uuid, &device(3), 6, &inventory(json!([lastpass()])), &conn).await.unwrap();
+        assert!(!send(&tech, 3, json!([lastpass()]), 1, &conn).await.kept);
 
         assert_eq!(
             client_summary(&contoso.uuid, &conn).await.unwrap(),
             json!({
-                "organizationId": contoso.uuid, "on": true, "computers": 2, "flagged": 2,
+                "organizationId": contoso.uuid, "on": true, "computers": 2, "incomplete": 1, "flagged": 2,
                 "passwordManagers": 1, "computersWithPasswordManagers": 1,
             })
         );
-        let rows = computer_rows(&contoso.uuid, &conn).await.unwrap();
+        let rows = computer_rows(&contoso.uuid, &conn).await.unwrap().unwrap();
         assert_eq!(rows.len(), 3);
+        let shared: Vec<&Value> = rows.iter().filter(|r| r["deviceId"] == json!(device(1))).collect();
+        assert_eq!(shared.len(), 2);
         assert!(rows.iter().all(|r| r["email"] != json!("tech@example.test")), "{rows:?}");
         for row in &rows {
             let mut keys: Vec<&str> = row.as_object().unwrap().keys().map(String::as_str).collect();
             keys.sort_unstable();
             assert_eq!(
                 keys,
-                ["computer", "deviceId", "deviceType", "email", "memberId", "name", "profiles", "reportedAt"]
+                [
+                    "complete",
+                    "completeAt",
+                    "computer",
+                    "deviceId",
+                    "deviceType",
+                    "email",
+                    "memberId",
+                    "name",
+                    "profiles",
+                    "reportedAt"
+                ]
             );
         }
     }
+
+    /// "No extensions" only after a complete read: an incomplete one keeps
+    /// the time of the last complete read, and a kept report that can't be
+    /// read is incomplete too.
+    #[rocket::async_test]
+    async fn an_incomplete_read_keeps_the_last_complete_time() {
+        let conn = DbPool::for_test().await;
+        let ana = person("ana", &conn).await;
+        let contoso = business("Contoso", &conn).await;
+        member(&ana, &contoso, &conn).await;
+        let row = async || computer_rows(&contoso.uuid, &conn).await.unwrap().unwrap()[0].clone();
+        send(&ana, 1, json!([lastpass()]), 1, &conn).await;
+        let whole = row().await;
+        assert_eq!(whole["complete"], json!(true));
+        assert_eq!(whole["completeAt"], whole["reportedAt"]);
+
+        ExtensionReport::accept(&from(&ana, 1), &read(json!([]), 2, false), true, &conn).await.unwrap();
+        let cut = row().await;
+        assert_eq!(cut["complete"], json!(false));
+        assert_eq!(cut["completeAt"], whole["completeAt"]);
+        assert_eq!(cut["profiles"][0]["extensions"], json!([]));
+
+        let user = ana.uuid.clone();
+        conn.run(move |c| {
+            diesel::update(keykeeper_extension_reports::table.filter(keykeeper_extension_reports::user_uuid.eq(user)))
+                .set((
+                    keykeeper_extension_reports::report.eq("not a report"),
+                    keykeeper_extension_reports::complete.eq(true),
+                ))
+                .execute(c)
+        })
+        .await
+        .unwrap();
+        let unreadable = row().await;
+        assert_eq!((unreadable["complete"].clone(), unreadable["profiles"].clone()), (json!(false), json!([])));
+        assert_eq!(client_summary(&contoso.uuid, &conn).await.unwrap()["incomplete"], json!(1));
+
+        send(&ana, 1, json!([]), 3, &conn).await;
+        let again = row().await;
+        assert_eq!(again["complete"], json!(true));
+        assert_eq!(again["completeAt"], again["reportedAt"]);
+    }
+
+    /// An MSP's person with an organization of their own: the client never
+    /// counts them, not even as they leave it, and their own organization
+    /// keeps seeing their computer.
+    #[rocket::async_test]
+    async fn an_msps_person_is_never_the_clients_own_even_as_they_leave() {
+        let conn = DbPool::for_test().await;
+        let msp = Msp::new("Northwind IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+        let client = msp_client("Contoso", &msp, None, &conn).await;
+        let own = business("Tech's Own", &conn).await;
+        let tech = person("tech", &conn).await;
+        member(&tech, &own, &conn).await;
+        let theirs = join(&tech, &client, MembershipType::Admin, MembershipStatus::Confirmed, &conn).await;
+        MspMembership::new(theirs.uuid.clone(), msp.uuid.clone()).insert(&conn).await.unwrap();
+        assert_eq!(send(&tech, 1, json!([lastpass()]), 1, &conn).await.seen_by, [own.uuid.clone()]);
+        let check = async || {
+            assert!(shown(&client, &conn).await.is_empty());
+            assert_eq!(client_summary(&client.uuid, &conn).await.unwrap()["computers"], json!(0));
+            assert_eq!(ExtensionReport::seen_by(&tech.uuid, &conn).await.unwrap(), [own.uuid.clone()]);
+            assert_eq!(shown(&own, &conn).await, ["tech@example.test"]);
+        };
+        check().await;
+        theirs.delete(&conn).await.unwrap();
+        check().await;
+    }
+
+    /// A read that fails is an error: never an empty list, nobody, or a
+    /// direct admin. Nothing changes, and what's kept stays.
+    #[rocket::async_test]
+    async fn a_failed_read_is_an_error_and_changes_nothing() {
+        let conn = DbPool::for_test().await;
+        let msp = Msp::new("Northwind IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+        let client = msp_client("Contoso", &msp, None, &conn).await;
+        let boss = person("boss", &conn).await;
+        let theirs = join(&boss, &client, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        MspMembership::new(theirs.uuid.clone(), msp.uuid.clone()).insert(&conn).await.unwrap();
+        MspStaff::new(msp.uuid.clone(), boss.uuid.clone(), MspRole::Admin).insert(&conn).await.unwrap();
+        let ana = person("ana", &conn).await;
+        member(&ana, &client, &conn).await;
+        // Bo's only viewer is a business, on by its preset.
+        let bo = person("bo", &conn).await;
+        let own = business("Bo's", &conn).await;
+        member(&bo, &own, &conn).await;
+        send(&ana, 1, json!([lastpass()]), 1, &conn).await;
+        send(&bo, 2, json!([lastpass()]), 1, &conn).await;
+
+        // The MSP admin's role can't be read: no yes and no change.
+        sql("ALTER TABLE msp_staff RENAME TO msp_staff_away", &conn).await;
+        assert!(OrgExtensionInventory::may_switch(&client.uuid, &boss.uuid, &conn).await.is_err());
+        assert!(OrgExtensionInventory::switch(&client.uuid, false, &actor(&boss), true, &conn).await.is_err());
+        sql("ALTER TABLE msp_staff_away RENAME TO msp_staff", &conn).await;
+        assert!(OrgExtensionInventory::enabled(&client.uuid, &conn).await.unwrap());
+
+        // Which memberships are an MSP's can't be read: no page, no summary,
+        // nobody seeing, and the reports stay.
+        sql("ALTER TABLE msp_memberships RENAME TO msp_memberships_away", &conn).await;
+        assert!(computer_rows(&client.uuid, &conn).await.is_err());
+        assert!(client_summary(&client.uuid, &conn).await.is_err());
+        assert!(ExtensionReport::seen_by(&ana.uuid, &conn).await.is_err());
+        assert!(ExtensionReport::accept(&from(&ana, 1), &inventory(json!([]), 2), true, &conn).await.is_err());
+        assert!(ExtensionReport::forget_out_of_scope(&ana.uuid, &conn).await.is_err());
+        sql("ALTER TABLE msp_memberships_away RENAME TO msp_memberships", &conn).await;
+
+        // Bo's organization's preset can't be read: it isn't "off", and his
+        // report stays.
+        sql("ALTER TABLE org_setups RENAME TO org_setups_away", &conn).await;
+        assert!(OrgExtensionInventory::enabled(&own.uuid, &conn).await.is_err());
+        assert!(ExtensionReport::accept(&from(&bo, 2), &inventory(json!([]), 2), true, &conn).await.is_err());
+        assert!(ExtensionReport::forget_out_of_scope(&bo.uuid, &conn).await.is_err());
+        sql("ALTER TABLE org_setups_away RENAME TO org_setups", &conn).await;
+
+        for (who, org) in [(&ana, &client), (&bo, &own)] {
+            let kept = ExtensionReport::find_by_users(vec![who.uuid.clone()], &conn).await.unwrap();
+            assert_eq!((kept.len(), kept[0].revision), (1, 1));
+            assert_eq!(shown(org, &conn).await.len(), 1);
+        }
+    }
+
+    async fn headers(user: &User, conn: &DbConn) -> Headers {
+        Headers {
+            host: "https://127.0.0.1".to_owned(),
+            device: Device::new(
+                DeviceId::from(format!("device-{}", user.uuid)),
+                user.uuid.clone(),
+                "test".to_owned(),
+                9,
+            ),
+            user: User::find_by_uuid(&user.uuid, conn).await.unwrap(),
+            ip: ClientIp {
+                ip: "127.0.0.1".parse().unwrap(),
+            },
+        }
+    }
+
+    /// Its owner removes the MSP, as the route does.
+    async fn remove_msp(org: &Organization, owner: &User, conn: &DbConn) {
+        let client = MspClient::find_by_org(&org.uuid, conn).await.unwrap();
+        let h = headers(owner, conn).await;
+        super::super::keykeeper_msp::detach_msp(&org.uuid, client, &h, "client_removed_msp", conn).await.unwrap();
+        OrgExtensionInventory::forget_unless_on(&org.uuid, conn).await.unwrap();
+    }
+
+    /// A client that saw its people's browser extensions only as its MSP's
+    /// client stops when it removes the MSP, and what they sent goes: turned
+    /// back on, it starts empty. With its own setting on, or the Business
+    /// preset, it still sees them.
+    #[rocket::async_test]
+    async fn removing_the_msp_turns_off_what_only_it_turned_on() {
+        let conn = DbPool::for_test().await;
+        let msp = Msp::new("Northwind IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+        let owner = person("owner", &conn).await;
+        let other = business("Other", &conn).await;
+        let mut n = 0;
+        // (preset, its own setting on, the person seen by another too, still on after)
+        for (preset, set_on, elsewhere, stays) in [
+            (None, false, false, false),
+            (None, false, true, false),
+            (None, true, false, true),
+            (Some("business"), false, false, true),
+        ] {
+            n += 1;
+            let client = msp_client(&format!("Client {n}"), &msp, preset, &conn).await;
+            join(&owner, &client, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+            let ana = person(&format!("ana{n}"), &conn).await;
+            member(&ana, &client, &conn).await;
+            if elsewhere {
+                member(&ana, &other, &conn).await;
+            }
+            if set_on {
+                turn(&client, false, &owner, &conn).await;
+                turn(&client, true, &owner, &conn).await;
+            }
+            assert!(send(&ana, n, json!([lastpass()]), 1, &conn).await.kept);
+            remove_msp(&client, &owner, &conn).await;
+            assert_eq!(OrgExtensionInventory::enabled(&client.uuid, &conn).await.unwrap(), stays, "{n}");
+            if stays {
+                assert_eq!(shown(&client, &conn).await.len(), 1, "{n}");
+            } else {
+                // What was read for it goes, even where another still sees
+                // her: that one gets a fresh read.
+                assert_eq!(reported(&ana, &conn).await, 0, "{n}");
+                assert_eq!(turn(&client, true, &owner, &conn).await, ExtensionSwitched::Changed);
+                assert!(shown(&client, &conn).await.is_empty(), "{n}");
+            }
+        }
+    }
+
+    /// An alert's mark and its event are written together: an event that
+    /// can't be written leaves no mark, so the next report makes it.
+    #[rocket::async_test]
+    async fn an_alert_whose_event_fails_is_made_by_the_next_report() {
+        let conn = DbPool::for_test().await;
+        let ana = person("ana", &conn).await;
+        let contoso = business("Contoso", &conn).await;
+        member(&ana, &contoso, &conn).await;
+        sql("CREATE TRIGGER no_events BEFORE INSERT ON event BEGIN SELECT RAISE(ABORT, 'no events'); END;", &conn)
+            .await;
+        assert!(
+            ExtensionReport::accept(&from(&ana, 1), &inventory(json!([lastpass()]), 1), true, &conn).await.is_err()
+        );
+        assert!(ExtensionAlert::of(&contoso.uuid, &conn).await.is_empty());
+        assert_eq!(reported(&ana, &conn).await, 0);
+        sql("DROP TRIGGER no_events;", &conn).await;
+        assert_eq!(send(&ana, 1, json!([lastpass()]), 1, &conn).await.alerts, 1);
+        assert_eq!(send(&ana, 1, json!([lastpass()]), 2, &conn).await.alerts, 0);
+        assert_eq!(ExtensionAlert::of(&contoso.uuid, &conn).await.len(), 1);
+        assert_eq!(events(&contoso, EventType::KeykeeperExtensionFlagged, &conn).await.len(), 1);
+    }
+
+    /// A switch writes its setting, the cleanup of its people's reports, its
+    /// event, and its MSP's entry together: one that fails at any of them
+    /// changes nothing, and trying again does all of it, once.
+    #[rocket::async_test]
+    async fn a_switch_that_fails_partway_changes_nothing_and_a_retry_does_it_all() {
+        let conn = DbPool::for_test().await;
+        let msp = Msp::new("Northwind IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+        let client = msp_client("Contoso", &msp, None, &conn).await;
+        let owner = person("owner", &conn).await;
+        join(&owner, &client, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        let (ana, bo) = (person("ana", &conn).await, person("bo", &conn).await);
+        for (n, who) in [(1, &ana), (2, &bo)] {
+            member(who, &client, &conn).await;
+            send(who, n, json!([]), 1, &conn).await;
+        }
+        let failures: [(&'static str, &'static str); 3] = [
+            (
+                "CREATE TRIGGER fail_here BEFORE DELETE ON keykeeper_extension_reports WHEN OLD.device_uuid = \
+                 '3a1b5c7d-0000-4000-8000-000000000002' BEGIN SELECT RAISE(ABORT, 'second'); END;",
+                "DROP TRIGGER fail_here;",
+            ),
+            (
+                "CREATE TRIGGER fail_here BEFORE INSERT ON event BEGIN SELECT RAISE(ABORT, 'event'); END;",
+                "DROP TRIGGER fail_here;",
+            ),
+            (
+                "CREATE TRIGGER fail_here BEFORE INSERT ON msp_events BEGIN SELECT RAISE(ABORT, 'msp'); END;",
+                "DROP TRIGGER fail_here;",
+            ),
+        ];
+        for (fail, fixed) in failures {
+            sql(fail, &conn).await;
+            assert!(OrgExtensionInventory::switch(&client.uuid, false, &actor(&owner), true, &conn).await.is_err());
+            sql(fixed, &conn).await;
+            assert!(OrgExtensionInventory::enabled(&client.uuid, &conn).await.unwrap());
+            assert_eq!(reported(&ana, &conn).await + reported(&bo, &conn).await, 2);
+            assert!(events(&client, EventType::KeykeeperExtensionInventoryOff, &conn).await.is_empty());
+            assert!(msp_entries(&client, &conn).await.is_empty());
+        }
+        for answer in [ExtensionSwitched::Changed, ExtensionSwitched::Unchanged] {
+            assert_eq!(turn(&client, false, &owner, &conn).await, answer);
+            assert!(!OrgExtensionInventory::enabled(&client.uuid, &conn).await.unwrap());
+            assert_eq!(reported(&ana, &conn).await + reported(&bo, &conn).await, 0);
+            assert_eq!(events(&client, EventType::KeykeeperExtensionInventoryOff, &conn).await.len(), 1);
+            assert_eq!(msp_entries(&client, &conn).await, [Some("off".to_owned())]);
+        }
+    }
+
+    /// The people, organizations, and reports most of the tests at once use.
+    struct Scene {
+        owner: User,
+        ana: User,
+        acme: Organization,
+    }
+
+    async fn scene(conn: &DbConn) -> Scene {
+        let owner = person("owner", conn).await;
+        let ana = person("ana", conn).await;
+        let msp = Msp::new("Northwind IT".to_owned());
+        msp.insert(conn).await.unwrap();
+        let acme = msp_client("Acme", &msp, None, conn).await;
+        join(&owner, &acme, MembershipType::Owner, MembershipStatus::Confirmed, conn).await;
+        member(&ana, &acme, conn).await;
+        Scene {
+            owner,
+            ana,
+            acme,
+        }
+    }
+
+    /// Two owners turn it off at the same moment: one does, once, and the
+    /// other finds it done.
+    async fn two_switches_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let s = scene(&conn).await;
+        let other = pool.get().await.unwrap();
+        let (first, second) = (actor(&s.owner), actor(&s.owner));
+        let (one, two) = tokio::join!(
+            OrgExtensionInventory::switch(&s.acme.uuid, false, &first, true, &conn),
+            OrgExtensionInventory::switch(&s.acme.uuid, false, &second, true, &other),
+        );
+        let mut answers = [one.unwrap(), two.unwrap()];
+        answers.sort_by_key(|a| *a == ExtensionSwitched::Unchanged);
+        assert_eq!(answers, [ExtensionSwitched::Changed, ExtensionSwitched::Unchanged]);
+        assert_eq!(events(&s.acme, EventType::KeykeeperExtensionInventoryOff, &conn).await.len(), 1);
+        assert_eq!(msp_entries(&s.acme, &conn).await.len(), 1);
+    }
+
+    /// The same report twice at once: one mark and one event, counted by the
+    /// one that made it.
+    async fn the_same_report_twice_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let s = scene(&conn).await;
+        let other = pool.get().await.unwrap();
+        let (reporter, report) = (from(&s.ana, 1), inventory(json!([lastpass()]), 1));
+        let (one, two) = tokio::join!(
+            ExtensionReport::accept(&reporter, &report, true, &conn),
+            ExtensionReport::accept(&reporter, &report, true, &other),
+        );
+        assert_eq!(one.unwrap().alerts + two.unwrap().alerts, 1);
+        assert_eq!(ExtensionAlert::of(&s.acme.uuid, &conn).await.len(), 1);
+        assert_eq!(events(&s.acme, EventType::KeykeeperExtensionFlagged, &conn).await.len(), 1);
+    }
+
+    /// A report and a switch turning the organization off, each paused in
+    /// its transaction while the other comes: whichever is first, nothing is
+    /// kept after, and no alert is made after the switch.
+    async fn a_report_and_a_switch_off_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let s = scene(&conn).await;
+
+        // The switch first.
+        let other = pool.another_request().await;
+        OrgExtensionInventory::switch(&s.acme.uuid, false, &actor(&s.owner), true, &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let late = ExtensionReport::accept(&from(&s.ana, 1), &inventory(json!([lastpass()]), 1), true, &conn).await;
+        committed.await.unwrap();
+        let late = late.unwrap();
+        assert!(!late.kept && late.alerts == 0 && late.seen_by.is_empty(), "{late:?}");
+        assert_eq!(reported(&s.ana, &conn).await, 0);
+        assert!(ExtensionAlert::of(&s.acme.uuid, &conn).await.is_empty());
+
+        // The report first.
+        turn(&s.acme, true, &s.owner, &conn).await;
+        let other = pool.another_request().await;
+        ExtensionReport::accept(&from(&s.ana, 1), &inventory(json!([lastpass()]), 2), true, &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let switched = OrgExtensionInventory::switch(&s.acme.uuid, false, &actor(&s.owner), true, &conn).await;
+        committed.await.unwrap();
+        assert_eq!(switched.unwrap(), ExtensionSwitched::Changed);
+        assert_eq!(reported(&s.ana, &conn).await, 0);
+    }
+
+    /// A report and the person's removal, each paused while the other
+    /// comes: whichever is first, nothing is kept after.
+    async fn a_report_and_a_removal_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let s = scene(&conn).await;
+
+        // The report first.
+        let other = pool.another_request().await;
+        ExtensionReport::accept(&from(&s.ana, 1), &inventory(json!([]), 1), true, &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let membership = Membership::find_by_user_and_org(&s.ana.uuid, &s.acme.uuid, &conn).await.unwrap();
+        let removed = membership.delete(&conn).await;
+        committed.await.unwrap();
+        removed.unwrap();
+        assert_eq!(reported(&s.ana, &conn).await, 0);
+
+        // The removal first.
+        let joined = member(&s.ana, &s.acme, &conn).await;
+        let other = pool.another_request().await;
+        assert!(joined.remove(None, &other).await.unwrap());
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let late = ExtensionReport::accept(&from(&s.ana, 1), &inventory(json!([]), 2), true, &conn).await;
+        committed.await.unwrap();
+        assert!(!late.unwrap().kept);
+        assert_eq!(reported(&s.ana, &conn).await, 0);
+    }
+
+    /// A report and the person's revocation: the report first, then the
+    /// revocation takes it along.
+    async fn a_report_and_a_revocation_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let s = scene(&conn).await;
+        let other = pool.another_request().await;
+        ExtensionReport::accept(&from(&s.ana, 1), &inventory(json!([]), 1), true, &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let mut membership = Membership::find_by_user_and_org(&s.ana.uuid, &s.acme.uuid, &conn).await.unwrap();
+        assert!(membership.revoke());
+        let revoked = membership.save(&conn).await;
+        committed.await.unwrap();
+        revoked.unwrap();
+        assert_eq!(reported(&s.ana, &conn).await, 0);
+    }
+
+    /// The organization turns it on while a report from another of her
+    /// computers waits: the report is kept for it, and the other computer's
+    /// report, sent after, is kept beside it.
+    async fn a_report_and_a_switch_on_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let s = scene(&conn).await;
+        turn(&s.acme, false, &s.owner, &conn).await;
+        assert!(!send(&s.ana, 1, json!([]), 1, &conn).await.kept);
+        let other = pool.another_request().await;
+        OrgExtensionInventory::switch(&s.acme.uuid, true, &actor(&s.owner), true, &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let waited = ExtensionReport::accept(&from(&s.ana, 2), &inventory(json!([]), 1), true, &conn).await;
+        committed.await.unwrap();
+        assert!(waited.unwrap().kept);
+        assert!(send(&s.ana, 1, json!([]), 2, &conn).await.kept);
+        assert_eq!(reported(&s.ana, &conn).await, 2);
+    }
+
+    /// An older read paused before it's saved while a newer one from the same
+    /// computer is: the newer one stays, with its time; and the other way
+    /// round, the newer one replaces the older.
+    async fn an_older_read_never_replaces_a_newer_one(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let s = scene(&conn).await;
+        let other = pool.another_request().await;
+        ExtensionReport::accept(&from(&s.ana, 1), &inventory(json!([lastpass()]), 2), true, &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let older = ExtensionReport::accept(&from(&s.ana, 1), &inventory(json!([]), 1), true, &conn).await;
+        committed.await.unwrap();
+        assert_eq!(older.unwrap().newer, Some(2));
+        let kept = ExtensionReport::find_by_users(vec![s.ana.uuid.clone()], &conn).await.unwrap();
+        assert_eq!(kept[0].revision, 2);
+        let reported_at = kept[0].reported_at;
+
+        let other = pool.another_request().await;
+        ExtensionReport::accept(&from(&s.ana, 1), &inventory(json!([]), 3), true, &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let newer = ExtensionReport::accept(&from(&s.ana, 1), &inventory(json!([]), 4), true, &conn).await;
+        committed.await.unwrap();
+        assert!(newer.unwrap().newer.is_none());
+        let kept = ExtensionReport::find_by_users(vec![s.ana.uuid.clone()], &conn).await.unwrap();
+        assert_eq!(kept[0].revision, 4);
+        assert!(kept[0].reported_at >= reported_at);
+    }
+
+    crate::on_each_database!(switches_at_once, 2, two_switches_at_once);
+    crate::on_each_database!(reports_at_once, 2, the_same_report_twice_at_once);
+    crate::on_each_database!(report_and_switch_off, 2, a_report_and_a_switch_off_at_once);
+    crate::on_each_database!(report_and_removal, 2, a_report_and_a_removal_at_once);
+    crate::on_each_database!(report_and_revocation, 2, a_report_and_a_revocation_at_once);
+    crate::on_each_database!(report_and_switch_on, 2, a_report_and_a_switch_on_at_once);
+    crate::on_each_database!(older_and_newer_reads, 2, an_older_read_never_replaces_a_newer_one);
 }

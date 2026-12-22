@@ -724,6 +724,10 @@ table! {
         computer -> Nullable<Text>,
         report -> Text,
         reported_at -> Timestamp,
+        revision -> BigInt,
+        audience -> Text,
+        complete -> Bool,
+        complete_at -> Nullable<Timestamp>,
     }
 }
 
@@ -733,6 +737,12 @@ table! {
         device_uuid -> Text,
         extension_id -> Text,
         created_at -> Timestamp,
+        alerted_at -> Nullable<Timestamp>,
+        member_uuid -> Text,
+        user_uuid -> Text,
+        device_type -> Integer,
+        ip_address -> Text,
+        detail -> Text,
     }
 }
 

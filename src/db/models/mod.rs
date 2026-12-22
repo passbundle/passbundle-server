@@ -87,9 +87,13 @@ pub use self::keykeeper_event_streaming::{
 };
 // Keykeeper: the browser extensions on people's computers
 // (`src/api/core/keykeeper_extension_inventory.rs`).
+#[cfg(test)]
 pub use self::keykeeper_extension_inventory::{
-    ExtensionAlert, ExtensionReport, Inventory as ExtensionInventory, OrgExtensionInventory,
-    alert_words as extension_alert_words,
+    Accepted as ExtensionAccepted, ExtensionAlert, MOST_ALERTS as MOST_EXTENSION_ALERTS,
+};
+pub use self::keykeeper_extension_inventory::{
+    Actor as ExtensionActor, ExtensionReport, Inventory as ExtensionInventory, OrgExtensionInventory,
+    Reporter as ExtensionReporter, Switched as ExtensionSwitched,
 };
 // Keykeeper: a family's invite link (`src/api/core/keykeeper_family_link.rs`).
 pub use self::keykeeper_family_link::{

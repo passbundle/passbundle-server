@@ -279,6 +279,13 @@ impl Membership {
                 }
             };
         }
+        // Keykeeper: a revocation, a confirmation, or a restore changes who
+        // sees the member's computers, so the browser extensions sent for
+        // the organizations that saw them before go in the same transaction
+        // (keykeeper_extension_inventory).
+        if columns.contains(&MemberColumn::Status) {
+            super::keykeeper_extension_inventory::forget_out_of_scope_of(&self.user_uuid, conn)?;
+        }
         Ok(())
     }
 
@@ -498,6 +505,10 @@ impl Membership {
             }
             None => {}
         }
+        // Keykeeper: the browser extensions sent for the organizations that
+        // saw their computers with this one go with it, in this transaction
+        // (keykeeper_extension_inventory).
+        super::keykeeper_extension_inventory::forget_out_of_scope_of(&self.user_uuid, conn)?;
         Ok(true)
     }
 
