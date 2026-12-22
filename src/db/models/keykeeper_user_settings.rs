@@ -19,13 +19,22 @@ pub const MAX_SETTINGS: usize = 16 * 1024;
 
 /// Encrypted with a symmetric key as upstream does: `2.<iv>|<data>|<mac>`.
 pub fn valid_settings(data: &str) -> bool {
+    encrypted_within(data, MAX_SETTINGS)
+}
+
+/// Encrypted with a symmetric key as upstream does (`2.<iv>|<data>|<mac>`),
+/// and at most `max` characters: what the server keeps of something under an
+/// account's key that it can't read (these settings, and when items were last
+/// used, keykeeper_last_used).
+pub fn encrypted_within(data: &str, max: usize) -> bool {
+    if data.len() > max {
+        return false;
+    }
     let Some(parts) = data.strip_prefix("2.") else {
         return false;
     };
     let parts: Vec<&str> = parts.split('|').collect();
-    data.len() <= MAX_SETTINGS
-        && parts.len() == 3
-        && parts.iter().all(|p| !p.is_empty() && data_encoding::BASE64.decode(p.as_bytes()).is_ok())
+    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && data_encoding::BASE64.decode(p.as_bytes()).is_ok())
 }
 
 #[derive(Identifiable, Queryable, Insertable)]

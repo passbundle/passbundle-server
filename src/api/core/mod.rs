@@ -17,6 +17,7 @@ mod keykeeper_everyone;
 mod keykeeper_family_link;
 mod keykeeper_folder_looks;
 mod keykeeper_joining;
+mod keykeeper_last_used;
 mod keykeeper_member_health;
 mod keykeeper_msp;
 mod keykeeper_msp_activity;
@@ -110,6 +111,7 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut organizations::routes());
     routes.append(&mut keykeeper_cipher_history::routes());
     routes.append(&mut keykeeper_joining::routes());
+    routes.append(&mut keykeeper_last_used::routes());
     routes.append(&mut keykeeper_member_health::routes());
     routes.append(&mut keykeeper_event_streaming::routes());
     routes.append(&mut keykeeper_folder_looks::routes());

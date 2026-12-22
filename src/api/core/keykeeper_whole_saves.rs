@@ -26,9 +26,9 @@ use crate::{
         keykeeper_schema::{push_endpoints, two_step_setup_sessions},
         models::{
             Attachment, AttachmentId, Cipher, CipherId, CipherVersion, Collection, CollectionId, Device, DeviceId,
-            EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, Folder, FolderId, History, Membership,
-            MembershipId, OrganizationId, Send, SendId, SignedIn, User, UserId, UserSettings, check_signed_in,
-            keykeeper_recovery, lock_own_items,
+            EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, Folder, FolderId, History, LastUsedDays,
+            Membership, MembershipId, OrganizationId, Send, SendId, SignedIn, User, UserId, UserSettings,
+            check_signed_in, keykeeper_recovery, lock_own_items,
         },
         schema::{
             archives, attachments, ciphers, ciphers_collections, collections, devices, emergency_access, favorites,
@@ -677,9 +677,12 @@ impl KeyChange {
 
         // What nothing can open with the new key: the synced settings, which
         // the next app to save them writes anew (keykeeper_user_settings),
-        // and the past versions of its own items (keykeeper_cipher_versions).
-        // Organizations' items keep theirs.
+        // when its items were last used, which the next app to sync writes
+        // anew from its own copy (keykeeper_last_used), and the past versions
+        // of its own items (keykeeper_cipher_versions). Organizations' items
+        // keep theirs.
         UserSettings::forget(&user.uuid, conn)?;
+        LastUsedDays::forget(&user.uuid, conn)?;
         CipherVersion::forget_own(&user.uuid, conn)?;
         Ok(user)
     }
@@ -1190,6 +1193,9 @@ mod tests {
     async fn a_good_key_change_saves_everything(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mia = mia("good", &conn).await;
+        // Here rather than in `mia`: its table is newer than the migrations
+        // other tests run again, which make it anew, empty.
+        LastUsedDays::save(&mia.user.uuid, None, "old:last-used", &conn).await.unwrap();
         let before = conn.every_row().await;
         let stamp = User::find_by_uuid(&mia.user.uuid, &conn).await.unwrap().security_stamp;
         assert_eq!(change_key(&mia, mia.key_change("new"), &pool).await, Ok(()));
@@ -1207,6 +1213,7 @@ mod tests {
                 "folders",
                 "folders_ciphers",
                 "keykeeper_cipher_versions",
+                "keykeeper_last_used",
                 "keykeeper_user_settings",
                 "push_endpoints",
                 "sends",
@@ -1281,7 +1288,7 @@ mod tests {
         let laptop = Device::find_by_user(&user.uuid, &conn).await.pop().unwrap();
         assert_ne!(laptop.refresh_token, "old:refresh-token");
         assert_eq!(laptop.twofactor_remember, None);
-        for table in ["push_endpoints", "two_step_setup_sessions", "keykeeper_user_settings"] {
+        for table in ["push_endpoints", "two_step_setup_sessions", "keykeeper_user_settings", "keykeeper_last_used"] {
             assert!(after[table].is_empty(), "{table}");
         }
     }
@@ -1472,6 +1479,9 @@ mod tests {
     async fn a_database_error_at_any_step_undoes_a_key_change(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mia = mia("failed", &conn).await;
+        // Here rather than in `mia`: its table is newer than the migrations
+        // other tests run again, which make it anew, empty.
+        LastUsedDays::save(&mia.user.uuid, None, "old:last-used", &conn).await.unwrap();
         let before = conn.every_row().await;
         let last_item = format!("NEW.uuid = '{}'", mia.card.uuid);
         let last_archived = format!("NEW.cipher_uuid = '{}'", mia.card.uuid);
@@ -1493,6 +1503,7 @@ mod tests {
             ("UPDATE ON devices", "1 = 1"),
             ("DELETE ON two_step_setup_sessions", "1 = 1"),
             ("DELETE ON keykeeper_user_settings", "1 = 1"),
+            ("DELETE ON keykeeper_last_used", "1 = 1"),
             ("DELETE ON keykeeper_cipher_versions", "1 = 1"),
         ] {
             let undo = fail(event, when, &conn).await;
