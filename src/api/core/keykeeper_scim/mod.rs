@@ -38,7 +38,10 @@ use self::{
     filter::{ENTERPRISE_USER_SCHEMA, Filter, GROUP_SCHEMA, USER_SCHEMA, get_key},
     patch::{Kind, Refusal, as_bool, without_nulls},
 };
-use super::events::log_scim_event;
+use super::{
+    events::log_scim_event,
+    keykeeper_plan_limits::{Needs, save_counted, save_counted_from},
+};
 use crate::{
     CONFIG,
     api::{Notify, UpdateType},
@@ -798,9 +801,12 @@ async fn invite(caller: &ScimCaller, email: &str, conn: &DbConn) -> Result<Membe
     // Keykeeper: counted against a family's people limit under the same lock
     // as every other way in, with the plan read there and a page to pay for
     // Families that's open, which holds a Business trial to six
-    // (keykeeper_plan_limits, `save_counted`). Refused, only what this made
-    // goes: the account, while nothing else uses it, with its invitation.
-    if let Err(e) = crate::api::core::keykeeper_plan_limits::save_counted(&member, conn).await {
+    // (keykeeper_plan_limits, `save_counted`). That same read refuses a plan
+    // without provisioning, so one paid for as Families after this request's
+    // own check adds nobody (`Needs::CompanyFeatures`). Refused, only what
+    // this made goes: the account, while nothing else uses it, with its
+    // invitation, and no email is sent.
+    if let Err(e) = save_counted(&member, Needs::CompanyFeatures, conn).await {
         if created.is_some() {
             User::delete_if_unused_placeholder(&user.uuid, conn).await?;
         }
@@ -1011,8 +1017,15 @@ async fn update_user(caller: &ScimCaller, mut person: ScimPerson, fields: UserFi
             // Keykeeper: a role they never accepted, where it requires
             // two-step login, comes back only when they accept it; its hold
             // only while they're still as this read them, so an owner's
-            // revoke meanwhile stands.
-            if !crate::api::core::keykeeper_two_step::restore_waits_for_them(&person.member, &read, conn).await? {
+            // revoke meanwhile stands, and only while the plan read with its
+            // count still has provisioning (`Needs::CompanyFeatures`).
+            let waits = crate::api::core::keykeeper_two_step::restore_waits_for_them(
+                &person.member,
+                &read,
+                Needs::CompanyFeatures,
+                conn,
+            );
+            if !waits.await.map_err(counted)? {
                 // Restored, they may come under two-step login for admins.
                 let watch = crate::api::core::keykeeper_two_step::Watch::user(&person.member.user_uuid, conn).await?;
                 person.member.restore();
@@ -1024,8 +1037,10 @@ async fn update_user(caller: &ScimCaller, mut person: ScimPerson, fields: UserFi
                 // Keykeeper: the status and the end of the hold in one save,
                 // compared with what this read (keykeeper_stale_memberships),
                 // and counted against a family's people limit under the same
-                // lock as every other way in, as `invite` is.
-                crate::api::core::keykeeper_plan_limits::save_counted_from(&person.member, &read, conn, |c| {
+                // lock as every other way in, as `invite` is, with the plan
+                // read there still giving provisioning: one paid for as
+                // Families since the check above leaves them revoked.
+                save_counted_from(&person.member, &read, Needs::CompanyFeatures, conn, |c| {
                     RevokedUntilAccepted::end_in(&id, c)
                 })
                 .await
@@ -1281,10 +1296,11 @@ fn string_field(resource: &Value, name: &str) -> Result<Option<String>, ScimErro
 }
 
 /// Keykeeper: what a counted write (keykeeper_plan_limits, `save_counted`)
-/// refused: a family with no room, or a plan that ended, told to the
-/// directory with the plan's sentence (400: sent again as it is, it's refused
-/// again). A database failure, or a membership that changed while this was
-/// saved, is the failure the directory tries again.
+/// refused: a family with no room, a plan that ended, or one without
+/// provisioning, told to the directory with the plan's sentence (400: sent
+/// again as it is, it's refused again). A database failure, or a membership
+/// that changed while this was saved, is the failure the directory tries
+/// again.
 fn counted(e: crate::error::Error) -> ScimError {
     if std::error::Error::source(&e).is_none() && e.message() != MEMBERSHIP_CHANGED {
         return ScimError::new(Status::BadRequest, None, e.message().to_owned());
@@ -1297,7 +1313,9 @@ fn counted(e: crate::error::Error) -> ScimError {
 /// happens when payment stops"). The directory still turns people off,
 /// removes them, and changes who's in a group. Nor to a family, whose plan
 /// has no provisioning (company features), for a token made before it was
-/// one.
+/// one. The writes that add or restore someone ask both again, with their
+/// count (`Needs::CompanyFeatures`), so a plan that changes after this check
+/// refuses them the same way.
 async fn refuse_if_ended(org: &OrganizationId, conn: &DbConn) -> Result<(), ScimError> {
     if crate::api::core::keykeeper_plan_limits::organization_has_ended(org, conn).await? {
         return Err(ScimError::new(
@@ -1614,6 +1632,10 @@ fn schemas(base: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        api::core::keykeeper_plan_limits::{BUSINESS_PLAN, ENFORCED_IN_TEST},
+        db::DbPool,
+    };
 
     fn attrs(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
@@ -1754,4 +1776,151 @@ mod tests {
         assert!(resource_types("b").iter().any(|t| t["id"] == "User"));
         assert!(schemas("b").iter().any(|s| s["id"] == USER_SCHEMA));
     }
+
+    async fn account(name: &str, conn: &DbConn) -> User {
+        let mut user = User::new(&format!("{name}@example.test"), None);
+        user.save(conn).await.unwrap();
+        user
+    }
+
+    /// An organization on Business's trial with `people` confirmed.
+    async fn on_a_business_trial(people: u32, conn: &DbConn) -> Organization {
+        use crate::db::models::{Billed, FreeWhy, Plan, PlanName, PlanOwner, PlanWrite, SetBy, Standing};
+        let org = Organization::new("Rivera Co".to_owned(), "owner@example.test", None, None);
+        org.save(conn).await.unwrap();
+        let trial = PlanWrite {
+            plan: PlanName::Business,
+            free_until: Some(Utc::now().naive_utc() + chrono::TimeDelta::days(20)),
+            free_why: Some(FreeWhy::Trial),
+            standing: Standing::None,
+            until: None,
+            renews: false,
+            billed: Billed::ByTheDay,
+        };
+        Plan::set(&PlanOwner::Organization(org.uuid.clone()), trial, SetBy::Server, conn).await.unwrap();
+        for n in 1..=people {
+            let mut member = Membership::new(account(&format!("member{n}"), conn).await.uuid, org.uuid.clone(), None);
+            member.status = MembershipStatus::Confirmed as i32;
+            member.save(conn).await.unwrap();
+        }
+        org
+    }
+
+    /// The payment for Families commits, as the provider's word writes it.
+    async fn paid_for_as_families(org: &OrganizationId, conn: &DbConn) {
+        use crate::db::models::{Billed, Plan, PlanName, PlanOwner, PlanWrite, SetBy, Standing};
+        let families = PlanWrite {
+            plan: PlanName::Families,
+            free_until: None,
+            free_why: None,
+            standing: Standing::Until,
+            until: Some(Utc::now().naive_utc() + chrono::TimeDelta::days(365)),
+            renews: true,
+            billed: Billed::Prepaid,
+        };
+        Plan::set(&PlanOwner::Organization(org.clone()), families, SetBy::Provider, conn).await.unwrap();
+    }
+
+    /// Someone the directory turned off.
+    async fn turned_off(name: &str, org: &OrganizationId, conn: &DbConn) -> Membership {
+        let mut member = Membership::new(account(name, conn).await.uuid, org.clone(), None);
+        member.status = MembershipStatus::Confirmed as i32;
+        assert!(member.revoke());
+        member.save(conn).await.unwrap();
+        member
+    }
+
+    /// What the directory is told.
+    fn told(e: &ScimError) -> (Status, Option<&'static str>, &str) {
+        (e.status, e.scim_type, &e.detail)
+    }
+
+    /// What the directory's own check of the plan tells it when the plan
+    /// doesn't include provisioning (`refuse_if_ended`).
+    const NOT_IN_PLAN: (Status, Option<&str>, &str) = (Status::BadRequest, None, BUSINESS_PLAN);
+
+    /// The directory adds someone to an organization on Business's trial
+    /// with five people: its check of the plan passes, then the payment for
+    /// Families commits before it writes. Six fits a family, but a family has
+    /// no provisioning: the directory is told so, as its check would have
+    /// told it, and nothing is left behind: no membership, no account, and no
+    /// invitation (nor an email, which is sent only once it's written). An
+    /// owner's invitation needs no company feature, and takes the sixth
+    /// place as before.
+    async fn the_directory_adds_nobody_once_paid_for_as_families(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = on_a_business_trial(5, &conn).await;
+        let id = org.uuid.clone();
+        let caller = ScimCaller {
+            org,
+            ip: IpAddr::from([127, 0, 0, 1]),
+            base: "https://vault.example.test/scim/v2".to_owned(),
+        };
+        paid_for_as_families(&id, &conn).await;
+
+        let email = "sixth@example.test";
+        let Err(refused) = ENFORCED_IN_TEST.scope(true, invite(&caller, email, &conn)).await else {
+            panic!("the directory added someone to a family");
+        };
+        assert_eq!(told(&refused), NOT_IN_PLAN);
+        assert!(Membership::find_by_email_and_org(email, &id, &conn).await.is_none(), "no membership");
+        assert!(User::find_by_mail(email, &conn).await.is_none(), "no account");
+        assert!(Invitation::find_by_mail(email, &conn).await.is_none(), "no invitation");
+        assert_eq!(Membership::people_counted(&id, &conn).await.unwrap(), 5);
+
+        let invited = Membership::new(account("invited", &conn).await.uuid, id.clone(), None);
+        ENFORCED_IN_TEST.scope(true, save_counted(&invited, Needs::Place, &conn)).await.unwrap();
+        assert_eq!(Membership::people_counted(&id, &conn).await.unwrap(), 6);
+    }
+
+    crate::on_each_database!(adds_after_families, 1, the_directory_adds_nobody_once_paid_for_as_families);
+
+    /// The same for the directory turning people back on, at five: its check
+    /// of the plan passes, then the payment for Families commits before it
+    /// writes. Refused as its check would refuse it, they stay revoked, and
+    /// one whose restore waits for them to accept their role (two-step login
+    /// required of everyone) holds no place. An owner's or admin's restore
+    /// needs no company feature, and brings them back, six fitting a family.
+    async fn the_directory_turns_nobody_back_on_once_paid_for_as_families(pool: DbPool) {
+        use crate::{
+            api::core::keykeeper_two_step::restore_waits_for_them,
+            db::models::{OrgAdminTwoStep, TwoStepScope, UnacceptedMembership},
+        };
+        let conn = pool.get().await.unwrap();
+        let org = on_a_business_trial(5, &conn).await.uuid;
+        let off = turned_off("off", &org, &conn).await;
+        let waiting = turned_off("waiting", &org, &conn).await;
+        UnacceptedMembership::mark(vec![waiting.uuid.clone()], &conn).await.unwrap();
+        OrgAdminTwoStep::set(&org, TwoStepScope::Everyone, &conn).await.unwrap();
+        paid_for_as_families(&org, &conn).await;
+
+        // As `update_user` turns them back on, past its check.
+        let read = MemberRead::of(&off, &conn).await.unwrap();
+        let mut back = Membership::find_by_uuid(&off.uuid, &conn).await.unwrap();
+        assert!(back.restore());
+        let id = back.uuid.clone();
+        let restored =
+            save_counted_from(&back, &read, Needs::CompanyFeatures, &conn, |c| RevokedUntilAccepted::end_in(&id, c));
+        let refused = ENFORCED_IN_TEST.scope(true, restored).await.map_err(counted).unwrap_err();
+        assert_eq!(told(&refused), NOT_IN_PLAN);
+        assert_eq!(Membership::find_by_uuid(&off.uuid, &conn).await.unwrap().status, off.status, "still revoked");
+
+        let waiting_read = MemberRead::of(&waiting, &conn).await.unwrap();
+        let waits = restore_waits_for_them(&waiting, &waiting_read, Needs::CompanyFeatures, &conn);
+        let refused = ENFORCED_IN_TEST.scope(true, waits).await.map_err(counted).unwrap_err();
+        assert_eq!(told(&refused), NOT_IN_PLAN);
+        assert!(!RevokedUntilAccepted::is(&waiting.uuid, &conn).await, "no place held");
+        assert_eq!(Membership::find_by_uuid(&waiting.uuid, &conn).await.unwrap().status, waiting.status);
+        assert_eq!(Membership::people_counted(&org, &conn).await.unwrap(), 5);
+
+        let restored = save_counted_from(&back, &read, Needs::Place, &conn, |c| RevokedUntilAccepted::end_in(&id, c));
+        ENFORCED_IN_TEST.scope(true, restored).await.unwrap();
+        assert_eq!(
+            Membership::find_by_uuid(&off.uuid, &conn).await.unwrap().status,
+            MembershipStatus::Confirmed as i32
+        );
+        assert_eq!(Membership::people_counted(&org, &conn).await.unwrap(), 6);
+    }
+
+    crate::on_each_database!(turns_on_after_families, 1, the_directory_turns_nobody_back_on_once_paid_for_as_families);
 }

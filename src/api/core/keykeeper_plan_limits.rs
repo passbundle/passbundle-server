@@ -11,7 +11,8 @@
 // purge its items, or read them for a script, ask `shared_items_closed`.
 // And a family's two limits: its people, counted at every way in
 // (`refuse_if_family_full`, `save_counted`), and the company features it
-// doesn't have (`refuse_company_feature`).
+// doesn't have (`refuse_company_feature`, and for the directory's ways in,
+// again with the count, `Needs::CompanyFeatures`).
 //
 // Only adding is checked. Downloading and deleting never look at a plan, so
 // nothing here is called from those routes: a file attached while a plan was
@@ -179,14 +180,16 @@ struct Caps {
     organization_kb: Option<i64>,
 }
 
-/// Whether plans are enforced for files (PLANS_ENFORCED).
+/// Whether plans are enforced for files and for the counted writes
+/// (PLANS_ENFORCED).
 #[cfg(not(test))]
 fn enforced() -> bool {
     CONFIG.plans_enforced()
 }
 
 /// The servers that tests run on don't enforce plans, so a test of the
-/// upload routes says they are for what it runs (`ENFORCED_IN_TEST`).
+/// upload routes, or of a counted write, says they are for what it runs
+/// (`ENFORCED_IN_TEST`).
 #[cfg(test)]
 fn enforced() -> bool {
     ENFORCED_IN_TEST.try_with(|enforced| *enforced).unwrap_or_else(|_| CONFIG.plans_enforced())
@@ -194,8 +197,8 @@ fn enforced() -> bool {
 
 #[cfg(test)]
 tokio::task_local! {
-    /// Plans enforced for files, in what a test runs with
-    /// `ENFORCED_IN_TEST.scope(true, ...)`, and in nothing else at once.
+    /// Plans enforced for files and the counted writes, in what a test runs
+    /// with `ENFORCED_IN_TEST.scope(true, ...)`, and in nothing else at once.
     pub(super) static ENFORCED_IN_TEST: bool;
 }
 
@@ -471,18 +474,41 @@ pub async fn refuse_if_family_full(org: &OrganizationId, adding: i64, conn: &DbC
     Ok(())
 }
 
+/// What a counted write needs of the plan it reads with its count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Needs {
+    /// A place, in a plan that hasn't ended: an invitation, a join, an owner's
+    /// or admin's restore.
+    Place,
+    /// A place, and the company features too: the directory's adds and
+    /// restores, since provisioning is one of them. A plan paid for as
+    /// Families while the directory's request waited refuses it with the
+    /// sentence the directory's own check gives (`BUSINESS_PLAN`).
+    CompanyFeatures,
+}
+
+impl Needs {
+    /// The limit a counted write is held to, where plans are enforced.
+    const fn limit(self) -> FamilyLimit {
+        match self {
+            Self::Place => FamilyLimit::plan(true),
+            Self::CompanyFeatures => FamilyLimit::company_feature(true),
+        }
+    }
+}
+
 /// Saves a membership on a way into an organization: invited, or restored.
 /// Where plans are enforced, the plan is read, the people counted, and the
 /// membership written in one locked transaction (`Membership::save_within`,
 /// `FamilyLimit::plan`), so invitations at once can't both take a family's
 /// last place, and one that waited while the plan was paid for as Families,
-/// or ended, is held to that plan. Wherever plans aren't enforced it's
-/// `save`, as it always was.
-pub async fn save_counted(member: &Membership, conn: &DbConn) -> EmptyResult {
-    if !CONFIG.plans_enforced() {
+/// or ended, is held to that plan, and to what it `needs` of it. Wherever
+/// plans aren't enforced it's `save`, as it always was.
+pub async fn save_counted(member: &Membership, needs: Needs, conn: &DbConn) -> EmptyResult {
+    if !enforced() {
         return member.save(conn).await;
     }
-    within(member.save_within(FamilyLimit::plan(true), conn).await?)
+    within(member.save_within(needs.limit(), conn).await?)
 }
 
 /// `save_counted`, for a restore of a membership its request read as `read`:
@@ -491,32 +517,35 @@ pub async fn save_counted(member: &Membership, conn: &DbConn) -> EmptyResult {
 pub async fn save_counted_from(
     member: &Membership,
     read: &MemberRead,
+    needs: Needs,
     conn: &DbConn,
     also: impl FnOnce(&mut DbConnInner) -> QueryResult<()> + Send,
 ) -> EmptyResult {
-    if !CONFIG.plans_enforced() {
+    if !enforced() {
         return member.save_from_with(read, &[MemberColumn::Status], None, conn, also).await;
     }
-    within(member.save_within_from(FamilyLimit::plan(true), read, conn, also).await?)
+    within(member.save_within_from(needs.limit(), read, conn, also).await?)
 }
 
 /// Holds a revoked member's place until they accept their role, for a restore
 /// that waits for them (keykeeper_two_step, `restore_waits_for_them`) and read
 /// their membership as `read`: counted under the same lock as every other way
-/// in (`Membership::hold_within`), and only while what decides the member's
-/// access is still `read`, so an owner's revoke meanwhile isn't undone. Where
-/// plans aren't enforced, compared the same way, with nothing counted.
-pub async fn hold_counted(member: &Membership, read: &MemberRead, conn: &DbConn) -> EmptyResult {
-    if !CONFIG.plans_enforced() {
+/// in (`Membership::hold_within`), held to what the restore `needs` of the
+/// plan, and only while what decides the member's access is still `read`, so
+/// an owner's revoke meanwhile isn't undone. Where plans aren't enforced,
+/// compared the same way, with nothing counted.
+pub async fn hold_counted(member: &Membership, read: &MemberRead, needs: Needs, conn: &DbConn) -> EmptyResult {
+    if !enforced() {
         let id = member.uuid.clone();
         return member.save_from_with(read, &[], None, conn, |c| RevokedUntilAccepted::hold_in(&id, c)).await;
     }
-    within(member.hold_within(FamilyLimit::plan(true), read, conn).await?)
+    within(member.hold_within(needs.limit(), read, conn).await?)
 }
 
 /// A counted write's answer, as the route's: a family's sentence when it was
-/// full, with the plan's figure (every Families plan covers the same), and
-/// the ended plan's.
+/// full, with the plan's figure (every Families plan covers the same), the
+/// ended plan's, and the Business plan's for a company feature a family
+/// doesn't have.
 pub(super) fn within(within: FamilyWithin) -> EmptyResult {
     match within {
         FamilyWithin::Saved => Ok(()),
@@ -529,6 +558,7 @@ pub(super) fn within(within: FamilyWithin) -> EmptyResult {
             pending: true,
         } => err!(families_pending(CONFIG.plan_families_people(), has)),
         FamilyWithin::Ended => err!(ORGANIZATION_ENDED),
+        FamilyWithin::NoCompanyFeatures => err!(BUSINESS_PLAN),
     }
 }
 

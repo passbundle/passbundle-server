@@ -9,7 +9,9 @@ use crate::{
     api::admin::FAKE_ADMIN_UUID,
     api::{
         ApiResult, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType,
-        core::{CipherSyncData, CipherSyncType, accept_org_invite, log_event, two_factor},
+        core::{
+            CipherSyncData, CipherSyncType, accept_org_invite, keykeeper_plan_limits::Needs, log_event, two_factor,
+        },
     },
     auth::{
         AdminHeaders, ClientIp, Headers, ManagerHeaders, ManagerHeadersLoose, OrgMemberHeaders, OwnerHeaders,
@@ -1501,7 +1503,7 @@ async fn send_invite(
         new_member.status = member_status;
         // Keykeeper: a family's people are counted as each one is added, so
         // invitations at once can't take one place twice.
-        if let Err(e) = super::keykeeper_plan_limits::save_counted(&new_member, &conn).await {
+        if let Err(e) = super::keykeeper_plan_limits::save_counted(&new_member, Needs::Place, &conn).await {
             // Keykeeper: only this invitation's own work goes, and the account
             // it made only while nobody else uses it (an invitation to it
             // elsewhere may have come meanwhile).
@@ -3344,7 +3346,7 @@ pub(super) async fn restore_member_impl(
             // the hold ends with the status, in one save compared with what
             // this read (keykeeper_stale_memberships).
             let id = member.uuid.clone();
-            super::keykeeper_plan_limits::save_counted_from(&member, &read, conn, |c| {
+            super::keykeeper_plan_limits::save_counted_from(&member, &read, Needs::Place, conn, |c| {
                 RevokedUntilAccepted::end_in(&id, c)
             })
             .await?;

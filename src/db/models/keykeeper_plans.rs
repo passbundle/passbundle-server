@@ -983,17 +983,21 @@ pub struct Adding {
     /// The limit is a family's only because a payment for Families is under
     /// way (`families_reservations`), for the sentence that says why.
     pub pending: bool,
+    /// The plan gives the company features (`PlanNow::company_features`), so
+    /// the directory may add and restore people.
+    pub company_features: bool,
 }
 
 /// `Adding` for `org` now, on a server that enforces plans or not
-/// (PLANS_ENFORCED). Where they aren't: no limit, never ended, with nothing
-/// looked up.
+/// (PLANS_ENFORCED). Where they aren't: no limit, never ended, the company
+/// features, with nothing looked up.
 pub fn adding_to(conn: &mut DbConnInner, org: &OrganizationId, enforced: bool) -> Query<Adding> {
     if !enforced {
         return Ok(Adding {
             limit: None,
             ended: false,
             pending: false,
+            company_features: true,
         });
     }
     let terms = Terms::from_config();
@@ -1013,6 +1017,7 @@ pub fn adding_to(conn: &mut DbConnInner, org: &OrganizationId, enforced: bool) -
         limit,
         ended: plan.state == Some(PlanState::Ended),
         pending: pending && plan.people_limit().is_none(),
+        company_features: plan.company_features(),
     })
 }
 
