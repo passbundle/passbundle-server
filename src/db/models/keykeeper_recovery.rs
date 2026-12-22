@@ -10,11 +10,9 @@
 // Nothing here opens a vault: the code's wrap is under a key made from words
 // the server never sees, and every token is kept only as its SHA-256. See
 // DESIGN.md, "Getting back into a personal account", in the meta repo, whose
-// vectors are copied in src/keykeeper_recovery/vectors/.
-#![allow(
-    dead_code,
-    reason = "The routes that use most of this come in the next wave (DESIGN.md, \"Build order\", W2-1 and W2-2)"
-)]
+// vectors are copied in src/keykeeper_recovery/vectors/. The steps that change
+// several of these in one transaction are keykeeper_recovery_steps.rs.
+#![allow(dead_code, reason = "Helpers, the second part, use the rest (DESIGN.md, \"Two parts\")")]
 
 use std::cmp::Ordering;
 
@@ -66,8 +64,22 @@ pub const CHALLENGE_MINUTES: i64 = 5;
 pub const MAX_SECOND_STEP_MISSES_PER_REQUEST: i32 = 5;
 pub const MAX_SECOND_STEP_MISSES_PER_DAY: i32 = 10;
 
-/// Who or what canceled a request, besides a session's device identifier
-/// (`RecoveryRequest::canceled_by`).
+/// How long after it's set up the second step's check-up comes, if nothing
+/// has used it since.
+pub const CHECK_UP_DAYS: i64 = 7;
+
+/// What a request canceled from a session keeps before the device's
+/// identifier (`canceled_by_device`), so no device identifier is ever taken
+/// for one of the causes below, the policy's included.
+const CANCELED_BY_DEVICE: &str = "device:";
+
+/// What a request canceled from `device`'s session keeps as who canceled it.
+pub fn canceled_by_device(device: &DeviceId) -> String {
+    format!("{CANCELED_BY_DEVICE}{device}")
+}
+
+/// Who or what canceled a request, besides a session's device
+/// (`RecoveryRequest::canceled_by`, `canceled_by_device`).
 pub const CANCELED_BY_EMAIL_LINK: &str = "email";
 pub const CANCELED_BY_SIGN_OUT: &str = "sign-out";
 pub const CANCELED_BY_KEY_CHANGE: &str = "key-change";
@@ -78,6 +90,9 @@ pub const CANCELED_BY_NO_EMAIL: &str = "no-email";
 /// An organization's policy, the only thing that cancels a request it
 /// started (`RecoveryRequest::started_by_policy`).
 pub const CANCELED_BY_POLICY: &str = "policy";
+/// Ended because the account's only owner of an organization can't be deleted
+/// (`RequestState::Expired`).
+pub const ENDED_ONLY_OWNER: &str = "only-owner";
 /// What a member is told when they try to cancel a request their
 /// organization's policy started.
 pub const POLICY_CANCEL_REFUSED: &str =
@@ -248,37 +263,41 @@ impl Waits {
         }
     }
 
+    /// The account's waits, or the defaults if it never changed them, in the
+    /// caller's transaction.
+    pub fn read(user: &UserId, conn: &mut DbConnInner) -> QueryResult<Self> {
+        let row = keykeeper_recovery_settings::table
+            .filter(keykeeper_recovery_settings::user_uuid.eq(user))
+            .first::<SettingsRow>(conn)
+            .optional()?;
+        Ok(row.as_ref().map_or_else(Self::default, SettingsRow::waits))
+    }
+
     /// The account's waits, or the defaults if it never changed them.
     pub async fn of(user: &UserId, conn: &DbConn) -> ApiResult<Self> {
         let user = user.clone();
-        let row = conn
-            .run(move |conn| {
-                keykeeper_recovery_settings::table
-                    .filter(keykeeper_recovery_settings::user_uuid.eq(user))
-                    .first::<SettingsRow>(conn)
-                    .optional()
-            })
-            .await
-            .map_res("Error reading the account's waits")?;
-        Ok(row.as_ref().map_or_else(Self::default, SettingsRow::waits))
+        conn.run(move |conn| Self::read(&user, conn)).await.map_res("Error reading the account's waits")
+    }
+
+    /// Writes them as the account's waits, in the caller's transaction.
+    pub fn write(&self, user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+        let row = SettingsRow::of(user, self);
+        crate::on_its_database!(
+            conn,
+            diesel::insert_into(keykeeper_recovery_settings::table)
+                .values(&row)
+                .on_conflict(keykeeper_recovery_settings::user_uuid)
+                .do_update()
+                .set(&row)
+                .execute(conn)
+        )
+        .map(drop)
     }
 
     /// Saves them as the account's waits, in one statement.
     pub async fn save(&self, user: &UserId, conn: &DbConn) -> EmptyResult {
-        let row = SettingsRow::of(user, self);
-        conn.run(move |conn| {
-            crate::on_its_database!(
-                conn,
-                diesel::insert_into(keykeeper_recovery_settings::table)
-                    .values(&row)
-                    .on_conflict(keykeeper_recovery_settings::user_uuid)
-                    .do_update()
-                    .set(&row)
-                    .execute(conn)
-            )
-        })
-        .await
-        .map_res("Error saving the account's waits")
+        let (waits, user) = (*self, user.clone());
+        conn.run(move |conn| waits.write(&user, conn)).await.map_res("Error saving the account's waits")
     }
 }
 
@@ -386,47 +405,59 @@ impl RecoveryCode {
         })
     }
 
+    /// A code nothing matches, for an account that has none or an email with
+    /// no account, so the answer takes the same work (DESIGN.md, "Using it").
+    pub fn nobodys(now: NaiveDateTime) -> Self {
+        Self {
+            user_uuid: UserId::from(String::new()),
+            proof_hash: new_challenge(),
+            wrap: String::new(),
+            created_at: now,
+        }
+    }
+
+    /// The account's code, if it has one, in the caller's transaction.
+    pub fn read(user: &UserId, conn: &mut DbConnInner) -> QueryResult<Option<Self>> {
+        keykeeper_recovery_codes::table
+            .filter(keykeeper_recovery_codes::user_uuid.eq(user))
+            .first::<Self>(conn)
+            .optional()
+    }
+
     /// The account's code, if it has one.
     pub async fn find(user: &UserId, conn: &DbConn) -> ApiResult<Option<Self>> {
         let user = user.clone();
-        conn.run(move |conn| {
-            keykeeper_recovery_codes::table
-                .filter(keykeeper_recovery_codes::user_uuid.eq(user))
-                .first::<Self>(conn)
-                .optional()
-        })
-        .await
-        .map_res("Error reading the recovery code")
+        conn.run(move |conn| Self::read(&user, conn)).await.map_res("Error reading the recovery code")
+    }
+
+    /// Writes it as the account's code, in place of the one it had, in the
+    /// caller's transaction.
+    pub fn write(&self, conn: &mut DbConnInner) -> QueryResult<()> {
+        crate::on_its_database!(
+            conn,
+            diesel::insert_into(keykeeper_recovery_codes::table)
+                .values(self)
+                .on_conflict(keykeeper_recovery_codes::user_uuid)
+                .do_update()
+                .set(self)
+                .execute(conn)
+        )
+        .map(drop)
     }
 
     /// Saves it as the account's code, in place of the one it had: the old
     /// one stops working.
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
         let row = self.clone();
-        conn.run(move |conn| {
-            crate::on_its_database!(
-                conn,
-                diesel::insert_into(keykeeper_recovery_codes::table)
-                    .values(&row)
-                    .on_conflict(keykeeper_recovery_codes::user_uuid)
-                    .do_update()
-                    .set(&row)
-                    .execute(conn)
-            )
-        })
-        .await
-        .map_res("Error saving the recovery code")
+        conn.run(move |conn| row.write(conn)).await.map_res("Error saving the recovery code")
     }
 
-    /// Turns the account's code off: its wrap and its proof's hash go.
-    pub async fn delete(user: &UserId, conn: &DbConn) -> EmptyResult {
-        let user = user.clone();
-        conn.run(move |conn| {
-            diesel::delete(keykeeper_recovery_codes::table.filter(keykeeper_recovery_codes::user_uuid.eq(user)))
-                .execute(conn)
-        })
-        .await
-        .map_res("Error turning off the recovery code")
+    /// Turns the account's code off, in the caller's transaction: its wrap
+    /// and its proof's hash go. Whether there was one.
+    pub fn remove(user: &UserId, conn: &mut DbConnInner) -> QueryResult<bool> {
+        diesel::delete(keykeeper_recovery_codes::table.filter(keykeeper_recovery_codes::user_uuid.eq(user)))
+            .execute(conn)
+            .map(|removed| removed > 0)
     }
 }
 
@@ -525,6 +556,14 @@ impl RequestState {
         matches!(self, Self::Email | Self::SecondStep | Self::Waiting | Self::Released)
     }
 }
+
+/// The states `RequestState::is_open` counts, as they're kept.
+pub(super) const OPEN_STATES: [&str; 4] = [
+    RequestState::Email.as_str(),
+    RequestState::SecondStep.as_str(),
+    RequestState::Waiting.as_str(),
+    RequestState::Released.as_str(),
+];
 
 /// A request's second step (H-D, M4): which one that counts on recovery
 /// paths was passed, or why there's none.
@@ -655,6 +694,17 @@ pub struct RecoveryRequest {
     /// For a reset from a device that still unlocks, the new master
     /// password's values until its wait ends (`NewPassword`, as JSON).
     pub new_password: Option<String>,
+    /// The SHA-256 of its reminder's own link to cancel it, kept when the
+    /// reminder is about to be sent (`reminder_reserved_at`), and the time the
+    /// mail service took it (`reminder_sent_at`). A delete is taken only a day
+    /// after that.
+    pub reminder_token_hash: Option<String>,
+    /// The SHA-256 of the link to cancel it in the notice that it was
+    /// released; for a delete, which never has that notice, the link of an
+    /// earlier reminder that may have gone out.
+    pub released_token_hash: Option<String>,
+    pub reminder_reserved_at: Option<NaiveDateTime>,
+    pub reminder_sent_at: Option<NaiveDateTime>,
 }
 
 /// A new master password waiting with its request (D47.5), as a password
@@ -718,7 +768,7 @@ pub enum StateChanged {
 /// change of its state, so Release and Cancel go one at a time and whichever
 /// comes second sees the other's result (M3). On SQLite the transaction holds
 /// the write lock already.
-fn lock_request(id: &str, conn: &mut DbConnInner) -> QueryResult<()> {
+pub(super) fn lock_request(id: &str, conn: &mut DbConnInner) -> QueryResult<()> {
     #[cfg(not(postgresql))]
     let _ = id;
     match conn {
@@ -780,6 +830,10 @@ impl RecoveryRequest {
             finished_at: None,
             cancel_token_hash: None,
             new_password: None,
+            reminder_token_hash: None,
+            released_token_hash: None,
+            reminder_reserved_at: None,
+            reminder_sent_at: None,
         }
     }
 
@@ -834,8 +888,13 @@ impl RecoveryRequest {
         self.started_by_policy && by != CANCELED_BY_POLICY
     }
 
+    /// The device whose session canceled it, if one did.
+    pub fn canceling_device(&self) -> Option<DeviceId> {
+        self.canceled_by.as_deref()?.strip_prefix(CANCELED_BY_DEVICE).map(|device| DeviceId::from(device.to_owned()))
+    }
+
     /// The change on this copy, if its state allows it.
-    fn apply(&mut self, change: StateChange, now: NaiveDateTime) -> bool {
+    pub(super) fn apply(&mut self, change: StateChange, now: NaiveDateTime) -> bool {
         let (Some(kind), Some(state)) = (self.kind(), self.state()) else {
             return false;
         };
@@ -872,6 +931,10 @@ impl RecoveryRequest {
                 }
                 self.canceled_at = Some(now);
                 self.canceled_by = Some(by);
+                // Its first email's link is over. A Cancel from a device puts
+                // that device's sign-out link in its place (`cancel_from`),
+                // and nothing else may (M2).
+                self.cancel_token_hash = None;
                 RequestState::Canceled
             }
             StateChange::Finish => {
@@ -905,42 +968,64 @@ impl RecoveryRequest {
             write_locked(
                 conn,
                 |conn| lock_request(&id, conn),
-                |conn| {
-                    let Some(mut row) = keykeeper_recovery_requests::table
-                        .filter(keykeeper_recovery_requests::uuid.eq(&id))
-                        .first::<Self>(conn)
-                        .optional()?
-                    else {
-                        return Ok(StateChanged::Gone);
-                    };
-                    let way_back = row.kind().is_none_or(RequestKind::is_way_back);
-                    if way_back
-                        && !matches!(change, StateChange::Cancel { .. })
-                        && Strict::read(&row.user_uuid, conn)?.on
-                    {
-                        return Ok(StateChanged::Strict(row));
-                    }
-                    if let StateChange::Cancel {
-                        by,
-                    } = &change
-                        && row.cancel_refused(by)
-                    {
-                        return Ok(StateChanged::ByPolicy(row));
-                    }
-                    if !row.apply(change, now) {
-                        return Ok(StateChanged::Refused(row));
-                    }
-                    diesel::update(
-                        keykeeper_recovery_requests::table.filter(keykeeper_recovery_requests::uuid.eq(&id)),
-                    )
-                    .set(&row)
-                    .execute(conn)?;
-                    Ok(StateChanged::Changed(row))
+                |conn| match Self::read(&id, conn)? {
+                    Some(row) => row.change_locked(change, now, conn),
+                    None => Ok(StateChanged::Gone),
                 },
             )
         })
         .await
         .map_res("Error changing a recovery request")
+    }
+
+    /// `change_state`'s work, in the caller's transaction, which holds the
+    /// row's lock and read this copy under it. A Cancel, and a finish, end
+    /// the request's recovery sessions with it, and a Cancel throws away what
+    /// the request kept for its end.
+    pub(super) fn change_locked(
+        mut self,
+        change: StateChange,
+        now: NaiveDateTime,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<StateChanged> {
+        let way_back = self.kind().is_none_or(RequestKind::is_way_back);
+        if way_back && !matches!(change, StateChange::Cancel { .. }) && Strict::read(&self.user_uuid, conn)?.on {
+            return Ok(StateChanged::Strict(self));
+        }
+        if let StateChange::Cancel {
+            by,
+        } = &change
+            && self.cancel_refused(by)
+        {
+            return Ok(StateChanged::ByPolicy(self));
+        }
+        let ends = matches!(change, StateChange::Cancel { .. } | StateChange::Finish);
+        if !self.apply(change, now) {
+            return Ok(StateChanged::Refused(self));
+        }
+        if ends {
+            self.new_password = None;
+            RecoverySession::remove_all(&self.uuid, conn)?;
+        }
+        self.write(conn)?;
+        Ok(StateChanged::Changed(self))
+    }
+
+    /// The request, in the caller's transaction.
+    pub(super) fn read(id: &str, conn: &mut DbConnInner) -> QueryResult<Option<Self>> {
+        keykeeper_recovery_requests::table
+            .filter(keykeeper_recovery_requests::uuid.eq(id))
+            .first::<Self>(conn)
+            .optional()
+    }
+
+    /// Writes this copy over its row, whose lock the caller's transaction
+    /// holds.
+    pub(super) fn write(&self, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::update(keykeeper_recovery_requests::table.filter(keykeeper_recovery_requests::uuid.eq(&self.uuid)))
+            .set(self)
+            .execute(conn)
+            .map(drop)
     }
 
     pub async fn insert(&self, conn: &DbConn) -> EmptyResult {
@@ -953,14 +1038,7 @@ impl RecoveryRequest {
     /// A request by its id.
     pub async fn find(id: &str, conn: &DbConn) -> ApiResult<Option<Self>> {
         let id = id.to_owned();
-        conn.run(move |conn| {
-            keykeeper_recovery_requests::table
-                .filter(keykeeper_recovery_requests::uuid.eq(id))
-                .first::<Self>(conn)
-                .optional()
-        })
-        .await
-        .map_res("Error reading a recovery request")
+        conn.run(move |conn| Self::read(&id, conn)).await.map_res("Error reading a recovery request")
     }
 
     /// Every request of the account's, newest first.
@@ -988,17 +1066,12 @@ impl RecoveryRequest {
         conn: &DbConn,
     ) -> ApiResult<Vec<Self>> {
         let (user, device) = (user.clone(), device.clone());
-        let open: Vec<&'static str> =
-            [RequestState::Email, RequestState::SecondStep, RequestState::Waiting, RequestState::Released]
-                .into_iter()
-                .map(RequestState::as_str)
-                .collect();
         let ids: Vec<String> = conn
             .run(move |conn| {
                 keykeeper_recovery_requests::table
                     .filter(keykeeper_recovery_requests::user_uuid.eq(user))
                     .filter(keykeeper_recovery_requests::device_uuid.eq(&device))
-                    .filter(keykeeper_recovery_requests::state.eq_any(open))
+                    .filter(keykeeper_recovery_requests::state.eq_any(OPEN_STATES))
                     .select(keykeeper_recovery_requests::uuid)
                     .load::<String>(conn)
             })
@@ -1071,17 +1144,38 @@ impl RecoverySession {
         .map_res("Error reading a recovery session")
     }
 
-    /// Ends every session of a request.
-    pub async fn end_all(request: &str, conn: &DbConn) -> EmptyResult {
-        let request = request.to_owned();
-        conn.run(move |conn| {
-            diesel::delete(
-                keykeeper_recovery_sessions::table.filter(keykeeper_recovery_sessions::request_uuid.eq(request)),
-            )
+    /// Writes it, in the caller's transaction.
+    pub(super) fn write(&self, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::insert_into(keykeeper_recovery_sessions::table).values(self).execute(conn).map(drop)
+    }
+
+    /// Whether the session is still there, good at `now`, and this request's,
+    /// in the caller's transaction.
+    pub(super) fn is_live(&self, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<bool> {
+        keykeeper_recovery_sessions::table
+            .filter(keykeeper_recovery_sessions::token_hash.eq(&self.token_hash))
+            .filter(keykeeper_recovery_sessions::request_uuid.eq(&self.request_uuid))
+            .filter(keykeeper_recovery_sessions::expires_at.gt(now))
+            .count()
+            .get_result::<i64>(conn)
+            .map(|live| live == 1)
+    }
+
+    /// Ends every session of a request, in the caller's transaction.
+    pub(super) fn remove_all(request: &str, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::delete(keykeeper_recovery_sessions::table.filter(keykeeper_recovery_sessions::request_uuid.eq(request)))
             .execute(conn)
+            .map(drop)
+    }
+
+    /// Deletes everyone's sessions that ran out before `now`.
+    pub async fn delete_expired(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::delete(keykeeper_recovery_sessions::table.filter(keykeeper_recovery_sessions::expires_at.le(now)))
+                .execute(conn)
         })
         .await
-        .map_res("Error ending recovery sessions")
+        .map_res("Error cleaning up recovery sessions")
     }
 }
 
@@ -1148,21 +1242,51 @@ impl RecoveryChallenge {
         conn: &DbConn,
     ) -> ApiResult<bool> {
         let (user, device, challenge) = (user.clone(), device.clone(), challenge.to_owned());
-        let taken: usize = conn
-            .run(move |conn| {
+        conn.run(move |conn| Self::take_in(&user, &device, purpose, &challenge, now, conn))
+            .await
+            .map_res("Error taking a challenge")
+    }
+
+    /// `take`, in the caller's transaction: rolled back with it, so a refused
+    /// request spends no challenge.
+    pub(super) fn take_in(
+        user: &UserId,
+        device: &DeviceId,
+        purpose: ChallengePurpose,
+        challenge: &str,
+        now: NaiveDateTime,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<bool> {
+        diesel::delete(
+            keykeeper_recovery_challenges::table
+                .filter(keykeeper_recovery_challenges::challenge.eq(challenge))
+                .filter(keykeeper_recovery_challenges::user_uuid.eq(user))
+                .filter(keykeeper_recovery_challenges::device_uuid.eq(device))
+                .filter(keykeeper_recovery_challenges::purpose.eq(purpose.as_str()))
+                .filter(keykeeper_recovery_challenges::expires_at.gt(now)),
+        )
+        .execute(conn)
+        .map(|taken| taken == 1)
+    }
+
+    /// Saves it in place of any other this device has for the same purpose,
+    /// so a device that asks again and again keeps one.
+    pub async fn replace(&self, conn: &DbConn) -> EmptyResult {
+        let row = self.clone();
+        conn.run(move |conn| {
+            conn.transaction(|conn| {
                 diesel::delete(
                     keykeeper_recovery_challenges::table
-                        .filter(keykeeper_recovery_challenges::challenge.eq(challenge))
-                        .filter(keykeeper_recovery_challenges::user_uuid.eq(user))
-                        .filter(keykeeper_recovery_challenges::device_uuid.eq(device))
-                        .filter(keykeeper_recovery_challenges::purpose.eq(purpose.as_str()))
-                        .filter(keykeeper_recovery_challenges::expires_at.gt(now)),
+                        .filter(keykeeper_recovery_challenges::user_uuid.eq(&row.user_uuid))
+                        .filter(keykeeper_recovery_challenges::device_uuid.eq(&row.device_uuid))
+                        .filter(keykeeper_recovery_challenges::purpose.eq(&row.purpose)),
                 )
-                .execute(conn)
+                .execute(conn)?;
+                diesel::insert_into(keykeeper_recovery_challenges::table).values(&row).execute(conn)
             })
-            .await
-            .map_res("Error taking a challenge")?;
-        Ok(taken == 1)
+        })
+        .await
+        .map_res("Error saving a challenge")
     }
 
     /// Deletes everyone's challenges that ran out before `now`.
@@ -1189,49 +1313,84 @@ impl RecoveryAttempts {
 
     /// The account's wrong second steps on `now`'s day.
     pub async fn misses_on(user: &UserId, now: NaiveDateTime, conn: &DbConn) -> ApiResult<i32> {
-        let (user, day) = (user.clone(), Self::day(now));
-        let misses = conn
-            .run(move |conn| {
-                keykeeper_recovery_attempts::table
-                    .filter(keykeeper_recovery_attempts::user_uuid.eq(user))
-                    .filter(keykeeper_recovery_attempts::day.eq(day))
-                    .select(keykeeper_recovery_attempts::second_step_misses)
-                    .first::<i32>(conn)
-                    .optional()
-            })
-            .await
-            .map_res("Error reading wrong second steps")?;
+        let user = user.clone();
+        conn.run(move |conn| Self::read(&user, now, conn)).await.map_res("Error reading wrong second steps")
+    }
+
+    /// The same, in the caller's transaction.
+    pub(super) fn read(user: &UserId, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<i32> {
+        let misses = keykeeper_recovery_attempts::table
+            .filter(keykeeper_recovery_attempts::user_uuid.eq(user))
+            .filter(keykeeper_recovery_attempts::day.eq(Self::day(now)))
+            .select(keykeeper_recovery_attempts::second_step_misses)
+            .first::<i32>(conn)
+            .optional()?;
         Ok(misses.unwrap_or(0))
     }
 
     /// Counts one more wrong second step on `now`'s day, in one statement,
-    /// and gives back the day's count.
-    pub async fn count_miss(user: &UserId, now: NaiveDateTime, conn: &DbConn) -> ApiResult<i32> {
-        let (user, day) = (user.clone(), Self::day(now));
+    /// and gives back the day's count, in the caller's transaction.
+    pub(super) fn add(user: &UserId, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<i32> {
+        let day = Self::day(now);
+        crate::on_its_database!(conn, {
+            diesel::insert_into(keykeeper_recovery_attempts::table)
+                .values((
+                    keykeeper_recovery_attempts::user_uuid.eq(user),
+                    keykeeper_recovery_attempts::day.eq(&day),
+                    keykeeper_recovery_attempts::second_step_misses.eq(1),
+                ))
+                .on_conflict((keykeeper_recovery_attempts::user_uuid, keykeeper_recovery_attempts::day))
+                .do_update()
+                .set(
+                    keykeeper_recovery_attempts::second_step_misses
+                        .eq(keykeeper_recovery_attempts::second_step_misses + 1),
+                )
+                .execute(conn)?;
+            keykeeper_recovery_attempts::table
+                .filter(keykeeper_recovery_attempts::user_uuid.eq(user))
+                .filter(keykeeper_recovery_attempts::day.eq(&day))
+                .select(keykeeper_recovery_attempts::second_step_misses)
+                .first::<i32>(conn)
+        })
+    }
+
+    /// Takes one off `now`'s day again: the second step that was counted
+    /// before it was checked was right.
+    pub(super) fn take_back(user: &UserId, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::update(
+            keykeeper_recovery_attempts::table
+                .filter(keykeeper_recovery_attempts::user_uuid.eq(user))
+                .filter(keykeeper_recovery_attempts::day.eq(Self::day(now)))
+                .filter(keykeeper_recovery_attempts::second_step_misses.gt(0)),
+        )
+        .set(keykeeper_recovery_attempts::second_step_misses.eq(keykeeper_recovery_attempts::second_step_misses - 1))
+        .execute(conn)
+        .map(drop)
+    }
+
+    /// Uses up `now`'s day: the account's next request waits for the next one
+    /// (M3). The caller counted one on it (`add`), so its row is there.
+    pub(super) fn use_up(user: &UserId, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::update(
+            keykeeper_recovery_attempts::table
+                .filter(keykeeper_recovery_attempts::user_uuid.eq(user))
+                .filter(keykeeper_recovery_attempts::day.eq(Self::day(now)))
+                .filter(keykeeper_recovery_attempts::second_step_misses.lt(MAX_SECOND_STEP_MISSES_PER_DAY)),
+        )
+        .set(keykeeper_recovery_attempts::second_step_misses.eq(MAX_SECOND_STEP_MISSES_PER_DAY))
+        .execute(conn)
+        .map(drop)
+    }
+
+    /// Deletes everyone's counts from days before `now`'s.
+    pub async fn delete_older(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        let day = Self::day(now);
         conn.run(move |conn| {
-            crate::on_its_database!(conn, {
-                diesel::insert_into(keykeeper_recovery_attempts::table)
-                    .values((
-                        keykeeper_recovery_attempts::user_uuid.eq(&user),
-                        keykeeper_recovery_attempts::day.eq(&day),
-                        keykeeper_recovery_attempts::second_step_misses.eq(1),
-                    ))
-                    .on_conflict((keykeeper_recovery_attempts::user_uuid, keykeeper_recovery_attempts::day))
-                    .do_update()
-                    .set(
-                        keykeeper_recovery_attempts::second_step_misses
-                            .eq(keykeeper_recovery_attempts::second_step_misses + 1),
-                    )
-                    .execute(conn)?;
-                keykeeper_recovery_attempts::table
-                    .filter(keykeeper_recovery_attempts::user_uuid.eq(&user))
-                    .filter(keykeeper_recovery_attempts::day.eq(&day))
-                    .select(keykeeper_recovery_attempts::second_step_misses)
-                    .first::<i32>(conn)
-            })
+            diesel::delete(keykeeper_recovery_attempts::table.filter(keykeeper_recovery_attempts::day.lt(day)))
+                .execute(conn)
         })
         .await
-        .map_res("Error counting a wrong second step")
+        .map_res("Error cleaning up wrong second steps")
     }
 }
 
@@ -1286,6 +1445,29 @@ pub struct AccountRecovery {
     pub must_change_password: bool,
     pub second_step_worked_at: Option<NaiveDateTime>,
     pub server_sent_email: Option<bool>,
+    /// When the second step was last set up, for its check-up.
+    pub second_step_set_up_at: Option<NaiveDateTime>,
+}
+
+/// Writes only these columns of the account's own row, made if it has none,
+/// so two requests that each change something else never undo each other.
+macro_rules! write_account_columns {
+    ($conn:expr, $user:expr, $($column:ident = $value:expr),+) => {{
+        let conn = $conn;
+        crate::on_its_database!(
+            conn,
+            diesel::insert_into(keykeeper_account_recovery::table)
+                .values((
+                    keykeeper_account_recovery::user_uuid.eq($user),
+                    $(keykeeper_account_recovery::$column.eq($value)),+
+                ))
+                .on_conflict(keykeeper_account_recovery::user_uuid)
+                .do_update()
+                .set(($(keykeeper_account_recovery::$column.eq($value),)+))
+                .execute(conn)
+        )
+        .map(drop)
+    }};
 }
 
 impl AccountRecovery {
@@ -1298,20 +1480,97 @@ impl AccountRecovery {
             must_change_password: false,
             second_step_worked_at: None,
             server_sent_email: None,
+            second_step_set_up_at: None,
         }
+    }
+
+    /// The account's row, if it has one, in the caller's transaction.
+    pub(super) fn read(user: &UserId, conn: &mut DbConnInner) -> QueryResult<Option<Self>> {
+        keykeeper_account_recovery::table
+            .filter(keykeeper_account_recovery::user_uuid.eq(user))
+            .first::<Self>(conn)
+            .optional()
     }
 
     /// The account's row, if it has one.
     pub async fn find(user: &UserId, conn: &DbConn) -> ApiResult<Option<Self>> {
         let user = user.clone();
+        conn.run(move |conn| Self::read(&user, conn)).await.map_res("Error reading the account's recovery settings")
+    }
+
+    /// Sets Strict and its passkey tick (D54), in the caller's transaction.
+    pub(super) fn write_strict(user: &UserId, strict: Strict, conn: &mut DbConnInner) -> QueryResult<()> {
+        write_account_columns!(conn, user, strict = strict.on, strict_passkey_only = strict.passkey_only)
+    }
+
+    /// Keeps the user key's signing public key, in the caller's transaction.
+    pub(super) fn write_signing_key(user: &UserId, key: &str, conn: &mut DbConnInner) -> QueryResult<()> {
+        write_account_columns!(conn, user, signing_key = Some(key))
+    }
+
+    /// Forgets the user key's signing public key, in the caller's
+    /// transaction. An account with no row has none to forget.
+    pub(super) fn forget_signing_key(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::update(keykeeper_account_recovery::table.filter(keykeeper_account_recovery::user_uuid.eq(user)))
+            .set(keykeeper_account_recovery::signing_key.eq(None::<String>))
+            .execute(conn)
+            .map(drop)
+    }
+
+    /// A new master password was set, so the next unlock needn't ask for one,
+    /// in the caller's transaction. An account with no row has nothing to
+    /// clear.
+    pub(super) fn password_was_changed(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::update(keykeeper_account_recovery::table.filter(keykeeper_account_recovery::user_uuid.eq(user)))
+            .set(keykeeper_account_recovery::must_change_password.eq(false))
+            .execute(conn)
+            .map(drop)
+    }
+
+    /// "This wasn't me": the next unlock on any device asks for a new master
+    /// password (`keykeeperMustChangePassword`), until one is set
+    /// (`password_was_changed`), in the caller's transaction.
+    pub(super) fn must_change_password(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+        write_account_columns!(conn, user, must_change_password = true)
+    }
+
+    /// A second step was set up at `now`: the check-up a week later counts
+    /// from then, and from no use yet (`second_step_due`).
+    pub async fn second_step_set_up(user: &UserId, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        let user = user.clone();
         conn.run(move |conn| {
-            keykeeper_account_recovery::table
-                .filter(keykeeper_account_recovery::user_uuid.eq(user))
-                .first::<Self>(conn)
-                .optional()
+            write_account_columns!(
+                conn,
+                &user,
+                second_step_set_up_at = Some(now),
+                second_step_worked_at = None::<NaiveDateTime>
+            )
         })
         .await
-        .map_res("Error reading the account's recovery settings")
+        .map_res("Error keeping when the second step was set up")
+    }
+
+    /// The account's second step worked at `now`, at a sign-in or a check-up.
+    pub async fn second_step_worked(user: &UserId, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        let user = user.clone();
+        conn.run(move |conn| write_account_columns!(conn, &user, second_step_worked_at = Some(now)))
+            .await
+            .map_res("Error keeping when the second step worked")
+    }
+
+    /// Whether the server sent email when the account last used it.
+    pub async fn server_sent_email(user: &UserId, sent: bool, conn: &DbConn) -> EmptyResult {
+        let user = user.clone();
+        conn.run(move |conn| write_account_columns!(conn, &user, server_sent_email = Some(sent)))
+            .await
+            .map_res("Error keeping whether the server sends email")
+    }
+
+    /// Whether the second step's check-up is due at `now`: a week after it
+    /// was set up, if nothing has used it since.
+    pub fn second_step_due(&self, now: NaiveDateTime) -> bool {
+        self.second_step_worked_at.is_none()
+            && self.second_step_set_up_at.is_some_and(|at| at + TimeDelta::days(CHECK_UP_DAYS) <= now)
     }
 
     /// Saves it as the account's row, in one statement.
@@ -1333,21 +1592,52 @@ impl AccountRecovery {
     }
 }
 
-/// What the sync and the profile carry for getting back in: the stored
-/// signing public key (`keykeeperSigningKey`), which each unlock with the
-/// master password compares with the one it derives, and "must change
-/// master password" (`keykeeperMustChangePassword`). Nothing yet: the next
-/// wave puts them in (DESIGN.md, "Build order", W2-1).
-#[allow(clippy::unused_async, reason = "A hook the next wave fills in; it reads the account's row then")]
-pub async fn put_in_profile(_profile: &mut Value, _user: &UserId, _conn: &DbConn) {}
+/// What the sync and the profile carry for getting back in, for each unlock:
+/// the stored signing public key (`keykeeperSigningKey`), which an unlock
+/// with the master password compares with the one it derives; "must change
+/// master password" (`keykeeperMustChangePassword`); whether the account has
+/// a recovery code and is set to Strict, so an unlock can offer a code; and
+/// whether the server stopped sending email with a request of the account's
+/// waiting (`keykeeperEmailStopped`), which each device shows once.
+pub async fn put_in_profile(profile: &mut Value, user: &UserId, conn: &DbConn) {
+    let read = async {
+        let account = AccountRecovery::find(user, conn).await?;
+        let has_code = RecoveryCode::find(user, conn).await?.is_some();
+        ApiResult::Ok((account, has_code))
+    };
+    let (account, has_code) = match read.await {
+        Ok((account, has_code)) => (account.unwrap_or_else(|| AccountRecovery::new(user)), has_code),
+        Err(e) => {
+            error!("Error reading what getting back in needs for {user}: {e:#?}");
+            return;
+        }
+    };
+    let sends = crate::CONFIG.mail_enabled();
+    if sends && account.server_sent_email != Some(true) {
+        // Kept while the server sends email and left as it is once it stops,
+        // so every device of the account hears of it, not only the first.
+        if let Err(e) = AccountRecovery::server_sent_email(user, true, conn).await {
+            error!("{e:#?}");
+        }
+    }
+    let stopped = !sends
+        && account.server_sent_email == Some(true)
+        && RecoveryRequest::find_by_user(user, conn).await.is_ok_and(|requests| email_stopped_for(&requests));
+    profile["keykeeperSigningKey"] = json!(account.signing_key);
+    profile["keykeeperMustChangePassword"] = json!(account.must_change_password);
+    profile["keykeeperRecoveryCode"] = json!(has_code);
+    profile["keykeeperStrict"] = json!(account.strict);
+    profile["keykeeperEmailStopped"] = json!(stopped);
+}
 
-/// A key change's part, in the key change's own transaction under the
-/// account's lock (`KeyChange::write`, keykeeper_whole_saves.rs): every
-/// request canceled, the new code saved in place of the old one, and the new
-/// signing key in place of the old (DESIGN.md, "At a key change"). Nothing
-/// yet: the next wave does it (W2-1).
-pub fn at_key_change(_user: &UserId, _conn: &mut DbConnInner) -> QueryResult<()> {
-    Ok(())
+/// Whether a server that stopped sending email tells the account so (DESIGN.md,
+/// "A server that sends no email"): it had a request that needed email
+/// canceled, or has one going.
+pub fn email_stopped_for(requests: &[RecoveryRequest]) -> bool {
+    requests.iter().any(|r| {
+        r.canceled_by.as_deref() == Some(CANCELED_BY_NO_EMAIL)
+            || matches!(r.state(), Some(RequestState::Email | RequestState::Waiting | RequestState::Released))
+    })
 }
 
 #[cfg(test)]

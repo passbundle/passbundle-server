@@ -1458,7 +1458,8 @@ async fn target_json(event: &Event, conn: &DbConn) -> Option<Value> {
     if let Some(policy) = &event.policy_uuid {
         let mut target = json!({ "type": "policy", "id": policy });
         if let Some(org) = &event.org_uuid
-            && let Some(p) = OrgPolicy::find_by_org(org, conn).await.into_iter().find(|p| &p.uuid == policy)
+            && let Some(p) =
+                OrgPolicy::find_by_org(org, conn).await.unwrap_or_default().into_iter().find(|p| &p.uuid == policy)
         {
             target["policyType"] = json!(p.atype);
         }

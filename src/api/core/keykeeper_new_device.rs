@@ -30,7 +30,10 @@ use crate::{
     auth::{ClientIp, Headers},
     db::{
         DbConn,
-        models::{Device, DeviceType, EventType, KnownDeviceToken, NewDeviceCheck, User, sso_hash},
+        models::{
+            Device, DeviceId, DeviceType, EventType, KnownDeviceToken, NewDeviceCheck, SessionsEnded, User, UserId,
+            keykeeper_recovery_sign_ins::DeviceSession, sso_hash,
+        },
     },
     mail,
     util::format_date,
@@ -98,8 +101,9 @@ pub async fn check_sign_in(s: SignIn<'_>, conn: &DbConn) -> ApiResult<Option<Str
     }
 
     let devices = Device::find_by_user(user, conn).await;
-    // The account's first sign-in: no device has ever finished one.
-    if !devices.iter().any(|d| !d.is_new()) {
+    let ended = SessionsEnded::last(user, conn).await;
+    // The account's first sign-in: it has never finished one.
+    if !has_signed_in(user, &devices, ended, conn).await {
         return Ok(Some(KnownDeviceToken::issue(user, &device.uuid, now, conn).await));
     }
 
@@ -142,7 +146,7 @@ pub async fn check_sign_in(s: SignIn<'_>, conn: &DbConn) -> ApiResult<Option<Str
         None => None,
     };
 
-    let approvers = devices.iter().any(|d| d.uuid != device.uuid && can_approve(d, now));
+    let approvers = live_approvers(user, &device.uuid, now, conn).await;
     let covered = !keykeeper_two_step::requirements(user, conn).await?.is_empty();
 
     let mut check = if let Some(check) = open {
@@ -300,10 +304,22 @@ fn is_code(otp: &str) -> bool {
     otp.len() == usize::from(CODE_DIGITS) && otp.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Whether the account has ever finished a sign-in: a device of its has, or
+/// was given a device token, or its sessions were ended while one had. Only
+/// an account that never has skips the check. "Deauthorize sessions" deletes
+/// every device, as upstream's does, so devices alone would make the next
+/// sign-in, from anywhere, look like the account's first.
+async fn has_signed_in(user: &UserId, devices: &[Device], ended: Option<NaiveDateTime>, conn: &DbConn) -> bool {
+    devices.iter().any(|d| !d.is_new()) || ended.is_some() || KnownDeviceToken::any(user, conn).await
+}
+
 /// Whether a device can approve: a kind with the prompt (the web vault, the
 /// extension, the desktop and phone apps; not the CLI or the SDK), that has
-/// finished a sign-in, and was used recently enough that its session lasts.
-pub fn can_approve(device: &Device, now: NaiveDateTime) -> bool {
+/// finished a sign-in, was used recently enough that its session lasts, and
+/// has signed in since the account's sessions last ended (`ended`): one signed
+/// out by a new master password, a legacy contact's takeover, or "Deauthorize
+/// sessions" has no session to approve from.
+pub fn can_approve(device: &Device, ended: Option<NaiveDateTime>, now: NaiveDateTime) -> bool {
     let phone = matches!(device.atype, 0 | 1 | 15);
     let kind = matches!(device.atype, 0..=20 | 26);
     let days = if phone {
@@ -311,7 +327,9 @@ pub fn can_approve(device: &Device, now: NaiveDateTime) -> bool {
     } else {
         APPROVER_DAYS
     };
-    kind && !device.is_new() && device.updated_at >= now - TimeDelta::days(days)
+    kind && !device.is_new()
+        && device.updated_at >= now - TimeDelta::days(days)
+        && ended.is_none_or(|ended| device.updated_at > ended)
 }
 
 /// The device in words, from its kind, never from what the device calls
@@ -483,10 +501,21 @@ async fn own_check(data: &CheckToken, now: NaiveDateTime, conn: &DbConn) -> ApiR
 }
 
 async fn approvers_for(check: &NewDeviceCheck, now: NaiveDateTime, conn: &DbConn) -> bool {
-    Device::find_by_user(&check.user_uuid, conn)
+    live_approvers(&check.user_uuid, &check.device_uuid, now, conn).await
+}
+
+/// Whether another of the account's devices can approve `device`'s sign-in:
+/// one signed in now, with a sign-in's session (`DeviceSession`), not only a
+/// device the account had. One whose session ended (it was signed out, or the
+/// account's sessions ended) can't hear of it, so it doesn't count. That
+/// decides for approvers what when the account's sessions last ended
+/// (`SessionsEnded`) did: ending them ends every device's session, so none
+/// from before is live, and one signed in since has a session of its own.
+/// `SessionsEnded` still says whether the account has signed in before.
+async fn live_approvers(user: &UserId, device: &DeviceId, now: NaiveDateTime, conn: &DbConn) -> bool {
+    DeviceSession::signed_in(user, now, conn)
         .await
-        .iter()
-        .any(|d| d.uuid != check.device_uuid && can_approve(d, now))
+        .is_ok_and(|live| live.iter().any(|d| d.uuid != *device && can_approve(d, None, now)))
 }
 
 /// The new device asks how its check stands, every few seconds.
@@ -738,7 +767,7 @@ async fn deny_check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::models::{DeviceId, UserId};
+    use crate::db::models::DeviceId;
 
     fn device(atype: i32, finished: bool, days_ago: i64, now: NaiveDateTime) -> Device {
         let mut d = Device::new(DeviceId::from("d".to_owned()), UserId::from("u".to_owned()), "name".into(), atype);
@@ -844,19 +873,169 @@ mod tests {
         let now = Utc::now().naive_utc();
         // The web vault, the extension, the apps; finished, and recent.
         for atype in [9, 10, 12, 17, 2, 3, 20, 6, 7, 8, 0, 1] {
-            assert!(can_approve(&device(atype, true, 1, now), now), "{atype}");
+            assert!(can_approve(&device(atype, true, 1, now), None, now), "{atype}");
         }
         // Not the CLI, the SDK, or a server.
         for atype in [21, 22, 23, 24, 25] {
-            assert!(!can_approve(&device(atype, true, 1, now), now), "{atype}");
+            assert!(!can_approve(&device(atype, true, 1, now), None, now), "{atype}");
         }
         // Not one that never finished a sign-in.
-        assert!(!can_approve(&device(9, false, 0, now), now));
+        assert!(!can_approve(&device(9, false, 0, now), None, now));
         // Unused for 30 days (90 for a phone): its session has ended.
-        assert!(can_approve(&device(9, true, 29, now), now));
-        assert!(!can_approve(&device(9, true, 31, now), now));
-        assert!(can_approve(&device(0, true, 89, now), now));
-        assert!(!can_approve(&device(0, true, 91, now), now));
+        assert!(can_approve(&device(9, true, 29, now), None, now));
+        assert!(!can_approve(&device(9, true, 31, now), None, now));
+        assert!(can_approve(&device(0, true, 89, now), None, now));
+        assert!(!can_approve(&device(0, true, 91, now), None, now));
+    }
+
+    #[test]
+    fn a_device_signed_out_since_it_was_used_cant_approve() {
+        let now = Utc::now().naive_utc();
+        let laptop = device(9, true, 1, now);
+        let phone = device(0, true, 1, now);
+        // The account's sessions ended an hour ago (a new master password, a
+        // legacy contact's takeover, "Deauthorize sessions"): neither has
+        // signed in since.
+        let ended = Some(now - TimeDelta::hours(1));
+        assert!(!can_approve(&laptop, ended, now));
+        assert!(!can_approve(&phone, ended, now));
+        // Ended before they were last used: they signed in again since.
+        let before = Some(now - TimeDelta::days(2));
+        assert!(can_approve(&laptop, before, now));
+        assert!(can_approve(&phone, before, now));
+        // Signing in again after it ended makes it one that can.
+        let mut again = laptop;
+        again.updated_at = now - TimeDelta::minutes(5);
+        assert!(can_approve(&again, ended, now));
+    }
+
+    /// The account's devices and whether it has ever signed in, read back.
+    async fn signed_in(user: &UserId, conn: &DbConn) -> bool {
+        let devices = Device::find_by_user(user, conn).await;
+        has_signed_in(user, &devices, SessionsEnded::last(user, conn).await, conn).await
+    }
+
+    /// A device of the account that finished a sign-in a day ago.
+    async fn finished(user: &User, id: &str, conn: &DbConn) -> Device {
+        let now = Utc::now().naive_utc();
+        let mut d = Device::new(DeviceId::from(id.to_owned()), user.uuid.clone(), "chrome".into(), 9);
+        d.created_at = now - TimeDelta::days(2);
+        d.updated_at = now - TimeDelta::days(1);
+        d.save(false, conn).await.unwrap();
+        d
+    }
+
+    crate::on_each_database!(deauthorized, 1, after_deauthorize_sessions_a_sign_in_isnt_the_accounts_first);
+    async fn after_deauthorize_sessions_a_sign_in_isnt_the_accounts_first(pool: crate::db::DbPool) {
+        let conn = pool.get().await.unwrap();
+        let mut sofia = User::new("sofia@example.test", None);
+        sofia.create(&conn).await.unwrap();
+        assert!(!signed_in(&sofia.uuid, &conn).await, "a new account");
+        // A sign-in held by the check makes a device that hasn't finished one.
+        let mut held = Device::new(DeviceId::from("held".to_owned()), sofia.uuid.clone(), "chrome".into(), 9);
+        held.save(false, &conn).await.unwrap();
+        assert!(!signed_in(&sofia.uuid, &conn).await, "only a held device");
+
+        // Her first sign-in, on her laptop, which gets its device token.
+        let laptop = finished(&sofia, "laptop", &conn).await;
+        KnownDeviceToken::issue(&sofia.uuid, &laptop.uuid, Utc::now().naive_utc(), &conn).await;
+        assert!(signed_in(&sofia.uuid, &conn).await);
+
+        // "Deauthorize sessions" (accounts.rs, post_sstamp): every session
+        // ends, and every device is deleted.
+        sofia.end_sessions_now(&conn).await.unwrap();
+        Device::delete_all_by_user(&sofia.uuid, &conn).await.unwrap();
+        assert!(Device::find_by_user(&sofia.uuid, &conn).await.is_empty());
+        assert!(signed_in(&sofia.uuid, &conn).await, "she has signed in before");
+    }
+
+    crate::on_each_database!(
+        two_step_only,
+        1,
+        an_account_that_signed_in_only_with_two_step_login_isnt_new_after_deauthorize_sessions
+    );
+    async fn an_account_that_signed_in_only_with_two_step_login_isnt_new_after_deauthorize_sessions(
+        pool: crate::db::DbPool,
+    ) {
+        let conn = pool.get().await.unwrap();
+        let mut dan = User::new("dan@example.test", None);
+        dan.create(&conn).await.unwrap();
+        // Signed in with two-step login, so no device token; then two-step
+        // login off, and "Deauthorize sessions".
+        finished(&dan, "laptop", &conn).await;
+        dan.end_sessions_now(&conn).await.unwrap();
+        Device::delete_all_by_user(&dan.uuid, &conn).await.unwrap();
+        assert!(!KnownDeviceToken::any(&dan.uuid, &conn).await);
+        assert!(signed_in(&dan.uuid, &conn).await, "his sessions were ended while he had some");
+    }
+
+    crate::on_each_database!(
+        stamp_before_sign_in,
+        1,
+        a_new_stamp_before_any_sign_in_leaves_the_first_sign_in_the_first
+    );
+    async fn a_new_stamp_before_any_sign_in_leaves_the_first_sign_in_the_first(pool: crate::db::DbPool) {
+        let conn = pool.get().await.unwrap();
+        let mut maria = User::new("maria@example.test", None);
+        maria.create(&conn).await.unwrap();
+        // Her invitation is accepted with a new stamp, before she has signed
+        // in anywhere; a sign-in held by the check doesn't count either.
+        let mut held = Device::new(DeviceId::from("held".to_owned()), maria.uuid.clone(), "chrome".into(), 9);
+        held.save(false, &conn).await.unwrap();
+        maria.end_sessions_now(&conn).await.unwrap();
+        assert_eq!(SessionsEnded::last(&maria.uuid, &conn).await, None);
+        assert!(!signed_in(&maria.uuid, &conn).await);
+    }
+
+    crate::on_each_database!(
+        signed_out_device,
+        1,
+        a_device_signed_out_by_a_new_stamp_approves_again_only_once_signed_in_again
+    );
+    async fn a_device_signed_out_by_a_new_stamp_approves_again_only_once_signed_in_again(pool: crate::db::DbPool) {
+        let conn = pool.get().await.unwrap();
+        let mut dan = User::new("dan@example.test", None);
+        dan.create(&conn).await.unwrap();
+        let laptop = finished(&dan, "laptop", &conn).await;
+        let now = Utc::now().naive_utc();
+        assert_eq!(SessionsEnded::last(&dan.uuid, &conn).await, None);
+        assert!(approves(&laptop, &conn).await);
+
+        // A legacy contact's takeover (a new master password), or any new
+        // stamp, ends every session.
+        dan.end_sessions_now(&conn).await.unwrap();
+        let ended = SessionsEnded::last(&dan.uuid, &conn).await;
+        assert!(ended.is_some_and(|e| e >= now));
+        assert!(!approves(&laptop, &conn).await, "signed out");
+
+        // He signs in on it again.
+        let mut again = Device::find_by_uuid_and_user(&laptop.uuid, &dan.uuid, &conn).await.unwrap();
+        again.updated_at = ended.unwrap() + TimeDelta::seconds(1);
+        again.save(false, &conn).await.unwrap();
+        assert!(approves(&laptop, &conn).await, "signed in again");
+    }
+
+    crate::on_each_database!(last_device_out, 1, signing_out_the_last_device_isnt_a_fresh_start);
+    /// Signing out the account's only device, from another browser's history
+    /// or an email's link, doesn't make its next sign-in look like its first,
+    /// which would skip this check.
+    async fn signing_out_the_last_device_isnt_a_fresh_start(pool: crate::db::DbPool) {
+        use crate::db::models::keykeeper_recovery::RecoveryRequest;
+        let conn = pool.get().await.unwrap();
+        let mut ana = User::new("ana@example.test", None);
+        ana.create(&conn).await.unwrap();
+        let laptop = finished(&ana, "laptop", &conn).await;
+        KnownDeviceToken::issue(&ana.uuid, &laptop.uuid, Utc::now().naive_utc(), &conn).await;
+        RecoveryRequest::sign_device_out(&ana.uuid, &laptop.uuid, None, Utc::now().naive_utc(), &conn).await.unwrap();
+        assert!(Device::find_by_user(&ana.uuid, &conn).await.is_empty());
+        assert!(!KnownDeviceToken::any(&ana.uuid, &conn).await);
+        assert!(signed_in(&ana.uuid, &conn).await, "she has signed in before");
+    }
+
+    /// Whether the device, as now kept, can approve a new device's sign-in.
+    async fn approves(device: &Device, conn: &DbConn) -> bool {
+        let kept = Device::find_by_uuid_and_user(&device.uuid, &device.user_uuid, conn).await.unwrap();
+        can_approve(&kept, SessionsEnded::last(&device.user_uuid, conn).await, Utc::now().naive_utc())
     }
 
     #[test]

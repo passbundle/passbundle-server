@@ -137,10 +137,8 @@ pub async fn validate_totp_code(
         err!("Invalid TOTP secret")
     };
 
-    let mut twofactor = match TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Authenticator, conn).await {
-        Some(tf) => tf,
-        _ => TwoFactor::new(user_id.clone(), TwoFactorType::Authenticator, secret.to_owned()),
-    };
+    let kept = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Authenticator, conn).await;
+    let last_used = kept.as_ref().map_or(0, |tf| tf.last_used);
 
     // The amount of steps back and forward in time
     // Also check if we need to disable time drifted TOTP codes.
@@ -160,7 +158,12 @@ pub async fn validate_totp_code(
         let generated = totp_custom::<Sha1>(30, 6, &decoded_secret, time);
 
         // Check the given code equals the generated and if the time_step is larger then the one last used.
-        if generated == totp_code && time_step > twofactor.last_used {
+        // Keykeeper: a time step is used in one change that compares it with the last one again, so of
+        // two sign-ins sent at once with one code, one gets in (DESIGN.md, "Login limits", in the meta repo).
+        if generated == totp_code
+            && time_step > last_used
+            && (kept.is_none() || TwoFactor::use_time_step(user_id, time_step, conn).await?)
+        {
             // If the step does not equals 0 the time is drifted either server or client side.
             if step != 0 {
                 warn!("TOTP Time drift detected. The step offset is {step}");
@@ -168,10 +171,13 @@ pub async fn validate_totp_code(
 
             // Save the last used time step so only totp time steps higher then this one are allowed.
             // This will also save a newly created twofactor if the code is correct.
-            twofactor.last_used = time_step;
-            twofactor.save(conn).await?;
+            if kept.is_none() {
+                let mut twofactor = TwoFactor::new(user_id.clone(), TwoFactorType::Authenticator, secret.to_owned());
+                twofactor.last_used = time_step;
+                twofactor.save(conn).await?;
+            }
             return Ok(());
-        } else if generated == totp_code && time_step <= twofactor.last_used {
+        } else if generated == totp_code {
             warn!("This TOTP or a TOTP code within {steps} steps back or forward has already been used!");
             err!(
                 format!("Invalid TOTP code! Server time: {} IP: {}", current_time.format("%F %T UTC"), ip.ip),
@@ -220,4 +226,42 @@ async fn disable_authenticator(data: Json<DisableAuthenticatorData>, headers: He
     watch.settle(&conn).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::db::{DbPool, models::User};
+
+    const SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+
+    /// Keykeeper: two sign-ins with one code at the same moment. The second
+    /// has read the account before the first saves that the code is used, and
+    /// is refused all the same.
+    async fn one_code_gets_one_sign_in_in(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let mut user = User::new("one-code@example.test", None);
+        user.create(&conn).await.unwrap();
+        TwoFactor::new(user.uuid.clone(), TwoFactorType::Authenticator, SECRET.to_owned()).save(&conn).await.unwrap();
+        let ip = ClientIp {
+            ip: "203.0.113.7".parse().unwrap(),
+        };
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+        let code = totp_lite::totp_custom::<totp_lite::Sha1>(30, 6, &BASE32.decode(SECRET.as_bytes()).unwrap(), now);
+
+        let other = pool.another_request().await;
+        validate_totp_code_str(&user.uuid, &code, SECRET, &ip, &other).await.unwrap();
+        let committed = other.commit_after(Duration::from_millis(400));
+        let second = validate_totp_code_str(&user.uuid, &code, SECRET, &ip, &conn).await;
+        committed.await.unwrap();
+        assert!(second.is_err(), "one code let two sign-ins in");
+
+        let kept = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Authenticator, &conn).await.unwrap();
+        assert_eq!((kept.data.as_str(), kept.enabled), (SECRET, true));
+        assert!(kept.last_used > 0);
+    }
+
+    crate::on_each_database!(one_code_twice, 2, one_code_gets_one_sign_in_in);
 }

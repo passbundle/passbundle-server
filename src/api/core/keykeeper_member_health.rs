@@ -134,7 +134,7 @@ async fn owner_or_admin(org_id: &OrganizationId, user: &UserId, conn: &DbConn) -
 /// client are left out: a client never sees its MSP's people's numbers, and
 /// the MSP console doesn't count them as the client's.
 async fn member_rows(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Vec<Value>> {
-    let confirmed = Membership::find_confirmed_by_org(org_id, conn).await;
+    let confirmed = Membership::find_confirmed_by_org(org_id, conn).await?;
     let from_msp = msp_memberships_among(confirmed.iter().map(|m| m.uuid.clone()).collect(), conn).await?;
     let members: Vec<Membership> = confirmed.into_iter().filter(|m| !from_msp.contains(&m.uuid)).collect();
     let reported: HashMap<_, _> =

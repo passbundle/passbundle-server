@@ -177,6 +177,128 @@ pub fn check_limit_new_device_status(ip: &IpAddr) -> Result<(), Error> {
     }
 }
 
+// Keykeeper: getting back into an account (DESIGN.md, "Getting back into a
+// personal account"), counted apart from logins, so neither uses up the
+// other's allowance. The grants count by address, and by the email as typed,
+// whether or not it has an account, from one network. The calls about a
+// request or an account count by address, and by its id once whoever calls has
+// shown they may (`check_limit_recovery_call`); an email's Cancel and "sign
+// that device out" links by address alone, since nobody guesses their 32
+// random bytes and nobody else may use up what stops an intruder.
+static LIMITER_RECOVERY: LazyLock<Limiter> = LazyLock::new(|| {
+    let seconds = Duration::from_secs(u64::from(CONFIG.login_ratelimit_seconds()));
+    let burst = NonZeroU32::new(u32::from(CONFIG.login_ratelimit_max_burst())).expect("Non-zero login ratelimit burst");
+    RateLimiter::keyed(Quota::with_period(seconds).expect("Non-zero login ratelimit seconds").allow_burst(burst))
+});
+static LIMITER_RECOVERY_ACCOUNT: LazyLock<Limiter<AccountKey>> = LazyLock::new(|| {
+    let seconds = Duration::from_secs(CONFIG.login_ratelimit_account_seconds());
+    let burst =
+        NonZeroU32::new(CONFIG.login_ratelimit_account_max_burst()).expect("Non-zero account login ratelimit burst");
+    RateLimiter::keyed(
+        Quota::with_period(seconds).expect("Non-zero account login ratelimit seconds").allow_burst(burst),
+    )
+});
+static LIMITER_RECOVERY_NAMED: LazyLock<Limiter<AccountKey>> = LazyLock::new(|| {
+    RateLimiter::keyed(
+        Quota::per_second(NonZeroU32::new(1).expect("one")).allow_burst(NonZeroU32::new(60).expect("sixty")),
+    )
+});
+// Codes by email for one account from one network, five an hour, whatever
+// device they name; and links that start deleting an account, three a day for each
+// (R6), counted by the day.
+static LIMITER_RECOVERY_EMAIL: LazyLock<Limiter<AccountKey>> =
+    LazyLock::new(|| RateLimiter::keyed(Quota::per_hour(NonZeroU32::new(5).expect("five"))));
+static LIMITER_DELETE_LINKS: LazyLock<Limiter<AccountKey>> = LazyLock::new(|| {
+    RateLimiter::keyed(
+        Quota::with_period(Duration::from_hours(24))
+            .expect("Non-zero period")
+            .allow_burst(NonZeroU32::new(3).expect("three")),
+    )
+});
+static RECOVERY_CHECKS: AtomicU32 = AtomicU32::new(0);
+
+/// Now and then, forgets the keys whose limits have filled back up.
+fn tidy_recovery_limiters() {
+    if RECOVERY_CHECKS.fetch_add(1, Ordering::Relaxed) % 1024 == 1023 {
+        LIMITER_RECOVERY.retain_recent();
+        LIMITER_RECOVERY.shrink_to_fit();
+        for limiter in
+            [&*LIMITER_RECOVERY_ACCOUNT, &*LIMITER_RECOVERY_NAMED, &*LIMITER_RECOVERY_EMAIL, &*LIMITER_DELETE_LINKS]
+        {
+            limiter.retain_recent();
+            limiter.shrink_to_fit();
+        }
+    }
+}
+
+/// Any unauthenticated call for getting back in, by address.
+pub fn check_limit_recovery(ip: &IpAddr) -> Result<(), Error> {
+    tidy_recovery_limiters();
+    if LIMITER_RECOVERY.check_key(&ip_key(ip)).is_ok() {
+        Ok(())
+    } else {
+        err_code!("Too many requests", 429);
+    }
+}
+
+/// A recovery code for this email, as typed, whether or not it has an account:
+/// from one network only. A limit across every network, as a sign-in has,
+/// would let anyone with the email keep its owner from starting, and nobody
+/// guesses a 155-bit code (DESIGN.md, "Login limits", in the meta repo).
+pub fn check_limit_recovery_account(username: &str, ip: &IpAddr) -> Result<(), Error> {
+    if LIMITER_RECOVERY_ACCOUNT.check_key(&account_key(username, Some(&network(ip)))).is_ok() {
+        Ok(())
+    } else {
+        err_code!("Too many tries for this account. Wait a minute and try again.", 429);
+    }
+}
+
+/// What a call for getting back in is about. Each use counts apart, so none
+/// of them uses up another's.
+#[derive(Clone, Copy, Debug)]
+pub enum RecoveryCall {
+    /// A request's waiting page asking where it is.
+    Status,
+    /// A request's device going on with it.
+    Step,
+    /// A request's device finishing it.
+    Finish,
+    /// An account's emailed delete link.
+    DeleteLink,
+    /// An account's second step checked in Settings.
+    CheckUp,
+    /// A new master password set from one of the account's devices that still
+    /// unlocks (keykeeper_unlocked_reset).
+    Reset,
+}
+
+/// A call about a request or an account, by its id: only once whoever calls
+/// has shown they may (the request's token, its recovery session, the link, or
+/// a session), so an id by itself, which isn't secret, uses nothing up.
+pub fn check_limit_recovery_call(call: RecoveryCall, id: &str) -> Result<(), Error> {
+    if LIMITER_RECOVERY_NAMED.check_key(&account_key(&format!("{call:?} {id}"), None)).is_ok() {
+        Ok(())
+    } else {
+        err_code!("Too many requests", 429);
+    }
+}
+
+/// A code by email to get back into the account, asked for from this address's
+/// network: by network and not by device, since whoever asks names the device.
+pub fn check_limit_recovery_email(user: &UserId, ip: &IpAddr) -> Result<(), Error> {
+    if LIMITER_RECOVERY_EMAIL.check_key(&account_key(&user.to_string(), Some(&network(ip)))).is_ok() {
+        Ok(())
+    } else {
+        err_code!("Too many codes by email were asked for. Wait a while, then try again.", 429);
+    }
+}
+
+/// Whether the account may get another link that starts deleting it on `day`.
+pub fn delete_link_allowed(user: &UserId, day: &str) -> bool {
+    tidy_recovery_limiters();
+    LIMITER_DELETE_LINKS.check_key(&account_key(&format!("{user} {day}"), None)).is_ok()
+}
+
 static LIMITER_ADMIN: LazyLock<Limiter> = LazyLock::new(|| {
     let seconds = Duration::from_secs(u64::from(CONFIG.admin_ratelimit_seconds()));
     let burst = NonZeroU32::new(u32::from(CONFIG.admin_ratelimit_max_burst())).expect("Non-zero admin ratelimit burst");
