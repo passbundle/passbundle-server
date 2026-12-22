@@ -731,6 +731,20 @@ mod tests {
             assert_eq!(made.iter().filter(|d| d.as_deref().unwrap_or_default().contains(&waiting[0])).count(), 1);
         }
         assert_eq!(send(&ana, 1, json!([]), 3, &conn).await.alerts, 0);
+        // Each at its own time, so the log's pages, which go by time, keep
+        // them all.
+        let (org, kind) = (acme.uuid.clone(), EventType::KeykeeperExtensionFlagged as i32);
+        let dates: Vec<NaiveDateTime> = conn
+            .run(move |c| {
+                event::table
+                    .filter(event::org_uuid.eq(org))
+                    .filter(event::event_type.eq(kind))
+                    .select(event::event_date)
+                    .load(c)
+            })
+            .await
+            .unwrap();
+        assert_eq!(dates.iter().collect::<HashSet<_>>().len(), MOST_EXTENSION_ALERTS + 1);
     }
 
     /// A shared computer is one computer, with a dated report for each person

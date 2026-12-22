@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use chrono::{NaiveDateTime, Utc};
+use chrono::{NaiveDateTime, TimeDelta, Utc};
 use diesel::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
@@ -1110,8 +1110,10 @@ impl ExtensionAlert {
 
     /// Makes an event in the organization's log for each alert waiting
     /// there, oldest first, at most MOST_ALERTS: about the member, by them
-    /// and their device, dated when it was seen, with the computer, the
-    /// extension, and its flags in words. Each alert's mark and its event
+    /// and their device, with the computer, the extension, and its flags in
+    /// words, as they were seen. Each is dated when it's made, a microsecond
+    /// after the one before: the log pages by time, and events of the same
+    /// moment could fall between its pages. Each alert's mark and its event
     /// are written together, and an alert another report is telling at the
     /// same moment is left to that one. Answers with the events made.
     fn drain_in(org: &OrganizationId, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<Vec<Event>> {
@@ -1126,6 +1128,7 @@ impl ExtensionAlert {
             .limit(i64::try_from(MOST_ALERTS).expect("a small number"))
             .load(conn)?;
         let mut made = Vec::new();
+        let mut at = now;
         for alert in waiting {
             let marked = diesel::update(
                 keykeeper_extension_alerts::table
@@ -1139,7 +1142,8 @@ impl ExtensionAlert {
             if marked == 0 {
                 continue;
             }
-            let mut event = Event::new(EventType::KeykeeperExtensionFlagged as i32, Some(alert.created_at));
+            let mut event = Event::new(EventType::KeykeeperExtensionFlagged as i32, Some(at));
+            at += TimeDelta::microseconds(1);
             event.org_uuid = Some(alert.org_uuid);
             event.org_user_uuid = Some(alert.member_uuid);
             event.act_user_uuid = Some(alert.user_uuid);
