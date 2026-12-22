@@ -58,6 +58,27 @@ fn public(name: &str) -> &'static str {
     text(V["keys"].as_array().unwrap().iter().find(|k| k["name"] == name).unwrap(), "publicKey")
 }
 
+/// Every route the server mounts, mounted as it mounts them: Rocket refuses to
+/// start when two take the same request at the same rank, which only shows
+/// when it starts (twice so far with the helpers' routes).
+#[rocket::async_test]
+async fn no_two_routes_take_the_same_request() {
+    let rocket = rocket::build()
+        .mount("/", crate::api::web_routes())
+        .mount("/api", crate::api::core_routes())
+        .mount("/admin", crate::api::admin_routes())
+        .mount("/events", crate::api::core_events_routes())
+        .mount("/identity", crate::api::identity_routes())
+        .mount("/icons", crate::api::icons_routes())
+        .mount("/notifications", crate::api::notifications_routes())
+        .mount("/scim", crate::api::scim_routes());
+    // Without the server's managed state it may stop for other reasons; only
+    // a collision fails this.
+    if let Err(e) = rocket.ignite().await {
+        assert!(!matches!(e.kind(), rocket::error::ErrorKind::Collisions(_)), "{e:?}");
+    }
+}
+
 #[test]
 fn file_must_be_separate() {
     let root = std::env::temp_dir().join(get_uuid());

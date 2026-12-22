@@ -601,7 +601,9 @@ struct FamilyHelperData {
     device_id: String,
 }
 
-#[post("/keykeeper/recovery/helpers/family/<org_id>", data = "<data>")]
+// Ranked after `<id>/compare` and `<id>/confirm`, which `family/compare` and
+// `family/confirm` would also match (organization ids are UUIDs).
+#[post("/keykeeper/recovery/helpers/family/<org_id>", data = "<data>", rank = 2)]
 async fn add_family_helper(
     org_id: OrganizationId,
     data: Json<FamilyHelperData>,
