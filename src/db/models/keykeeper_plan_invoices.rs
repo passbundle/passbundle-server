@@ -5,7 +5,8 @@
 //   (`msp_client_seats`), the seats of each organization with a Business plan
 //   of its own. While it's an MSP's client its seats are the MSP's, so its own
 //   reading that day is 0: on any day an organization's seats are its MSP's
-//   or its own, never both.
+//   or its own, never both. Both are written together, in one transaction
+//   (`keykeeper_msp_seats::record_day`).
 // - `plan_invoices`: one row for each plan billed by the day and each month,
 //   ever. It's written, with the figures the server worked out, before the
 //   provider is asked for the invoice, and completed with the provider's id
@@ -20,7 +21,7 @@ use diesel::prelude::*;
 use serde_json::Value;
 
 use crate::{
-    api::{ApiResult, EmptyResult},
+    api::ApiResult,
     db::{
         DbConn,
         keykeeper_schema::{org_seats, plan_invoices, plans},
@@ -47,10 +48,11 @@ pub struct OrgSeats {
 }
 
 impl OrgSeats {
-    /// Records a day's readings, each replacing that organization's earlier
-    /// reading of the same day, so a day keeps its last reading, as the MSP
-    /// clients' readings do.
-    pub async fn record(rows: Vec<Self>, conn: &DbConn) -> EmptyResult {
+    /// Records readings of one side only, each replacing that organization's
+    /// earlier reading of the same day. Only tests write one side alone: the
+    /// daily job writes both at once (`keykeeper_msp_seats::record_day`).
+    #[cfg(test)]
+    pub async fn record(rows: Vec<Self>, conn: &DbConn) -> crate::api::EmptyResult {
         if rows.is_empty() {
             return Ok(());
         }

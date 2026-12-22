@@ -13,8 +13,8 @@ use diesel::prelude::*;
 use crate::{
     api::{ApiResult, EmptyResult},
     db::{
-        DbConn,
-        keykeeper_schema::{msp_client_seats, msp_clients, msp_staff, msps},
+        DbConn, DbConnInner,
+        keykeeper_schema::{msp_client_seats, msp_clients, msp_staff, msps, org_seats},
         schema::{organizations, users_organizations},
     },
     error::MapResult,
@@ -42,9 +42,10 @@ pub struct ClientSeats {
 }
 
 impl ClientSeats {
-    /// Records a day's readings, each replacing that client's earlier reading
-    /// of the same day, so a day keeps its last reading. A client that left
-    /// since an earlier reading that day keeps that one.
+    /// Records readings of one side only, each replacing that client's
+    /// earlier reading of the same day under the same MSP. Only tests write
+    /// one side alone: the daily job writes both at once (`record_day`).
+    #[cfg(test)]
     pub async fn record(rows: Vec<Self>, conn: &DbConn) -> EmptyResult {
         if rows.is_empty() {
             return Ok(());
@@ -95,6 +96,90 @@ impl ClientSeats {
         })
         .await
     }
+}
+
+/// How many ids go in one `IN (...)`, well under what either database takes.
+const IDS_AT_ONCE: usize = 500;
+
+/// Keykeeper: records a day's readings, both sides together (DESIGN.md, "Who
+/// pays for a client", "The day it changes"): the MSPs' clients' (`pool`)
+/// and those of organizations billed on their own (`own`). For each
+/// organization in them, all its readings of that day are replaced at once,
+/// under any MSP and its own, in one transaction. So a day keeps its last
+/// reading of each organization and counts its seats once: a client moved to
+/// another MSP, or now paying directly, since an earlier reading that day
+/// keeps only the new one, and a run that stopped partway leaves the day as
+/// it was, for its retry to replace. An organization in neither (a client
+/// that left its MSP since an earlier reading that day and isn't read now)
+/// keeps that reading. A row whose MSP or organization was deleted while the
+/// job read is left out, rather than failing the day.
+pub async fn record_day(pool: Vec<ClientSeats>, own: Vec<super::OrgSeats>, conn: &DbConn) -> EmptyResult {
+    if pool.is_empty() && own.is_empty() {
+        return Ok(());
+    }
+    conn.run(move |conn| {
+        conn.transaction(|conn| {
+            let mut read: HashMap<String, HashSet<OrganizationId>> = HashMap::new();
+            for (day, org) in
+                pool.iter().map(|r| (&r.day, &r.org_uuid)).chain(own.iter().map(|r| (&r.day, &r.org_uuid)))
+            {
+                read.entry(day.clone()).or_default().insert(org.clone());
+            }
+            for (day, orgs) in read {
+                let orgs: Vec<OrganizationId> = orgs.into_iter().collect();
+                for some in orgs.chunks(IDS_AT_ONCE) {
+                    diesel::delete(
+                        msp_client_seats::table
+                            .filter(msp_client_seats::day.eq(&day))
+                            .filter(msp_client_seats::org_uuid.eq_any(some.to_vec())),
+                    )
+                    .execute(conn)?;
+                    diesel::delete(
+                        org_seats::table
+                            .filter(org_seats::day.eq(&day))
+                            .filter(org_seats::org_uuid.eq_any(some.to_vec())),
+                    )
+                    .execute(conn)?;
+                }
+            }
+            let msps = existing_msps(conn, pool.iter().map(|r| r.msp_uuid.clone()).collect())?;
+            for row in pool.iter().filter(|r| msps.contains(&r.msp_uuid)) {
+                diesel::insert_into(msp_client_seats::table).values(row).execute(conn)?;
+            }
+            let orgs = existing_orgs(conn, own.iter().map(|r| r.org_uuid.clone()).collect())?;
+            for row in own.iter().filter(|r| orgs.contains(&r.org_uuid)) {
+                diesel::insert_into(org_seats::table).values(row).execute(conn)?;
+            }
+            Ok::<(), diesel::result::Error>(())
+        })
+        .map_res("Error recording the day's seats")
+    })
+    .await
+}
+
+/// Which of `ids` are MSPs that still exist.
+fn existing_msps(conn: &mut DbConnInner, ids: HashSet<MspId>) -> QueryResult<HashSet<MspId>> {
+    let ids: Vec<MspId> = ids.into_iter().collect();
+    let mut there = HashSet::new();
+    for some in ids.chunks(IDS_AT_ONCE) {
+        there.extend(msps::table.filter(msps::uuid.eq_any(some.to_vec())).select(msps::uuid).load::<MspId>(conn)?);
+    }
+    Ok(there)
+}
+
+/// Which of `ids` are organizations that still exist.
+fn existing_orgs(conn: &mut DbConnInner, ids: HashSet<OrganizationId>) -> QueryResult<HashSet<OrganizationId>> {
+    let ids: Vec<OrganizationId> = ids.into_iter().collect();
+    let mut there = HashSet::new();
+    for some in ids.chunks(IDS_AT_ONCE) {
+        there.extend(
+            organizations::table
+                .filter(organizations::uuid.eq_any(some.to_vec()))
+                .select(organizations::uuid)
+                .load::<OrganizationId>(conn)?,
+        );
+    }
+    Ok(there)
 }
 
 /// Every MSP, for the daily reading.

@@ -62,7 +62,7 @@ use crate::{
         models::{
             ClientSeats, MembershipId, MspId, MspMembership, MspOwnCompany, MspRole, OrgSeats, OrganizationId, Payers,
             Plan, PlanInvoice, PlanOwner, business_orgs_of_their_own,
-            keykeeper_msp_seats::{all_msps, clients_now, joined_members, staff_users},
+            keykeeper_msp_seats::{self, all_msps, clients_now, joined_members, staff_users},
         },
     },
     error::Error,
@@ -194,9 +194,9 @@ pub(crate) fn parse_month(text: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(text[..4].parse().ok()?, text[5..].parse().ok()?, 1)
 }
 
-/// Records every client's seats for one MSP, for today, as `payers` has them.
-async fn record_msp(msp_id: &MspId, day: &str, payers: &Payers, conn: &DbConn) -> EmptyResult {
-    let rows = read_now(msp_id, payers, conn)
+/// Every client's seats for one MSP, for today, as `payers` has them.
+async fn read_msp(msp_id: &MspId, day: &str, payers: &Payers, conn: &DbConn) -> ApiResult<Vec<ClientSeats>> {
+    Ok(read_now(msp_id, payers, conn)
         .await?
         .into_iter()
         .map(|r| ClientSeats {
@@ -208,17 +208,16 @@ async fn record_msp(msp_id: &MspId, day: &str, payers: &Payers, conn: &DbConn) -
             own_company: r.own_company,
             in_effect: r.in_effect,
         })
-        .collect();
-    ClientSeats::record(rows, conn).await
+        .collect())
 }
 
-/// Records the seats of each organization with a Business plan of its own,
-/// for today: its members who joined and aren't revoked, the rule for what a
+/// The seats of each organization with a Business plan of its own, for
+/// today: its members who joined and aren't revoked, the rule for what a
 /// seat is, and whether its plan is in effect. While an MSP's pool covers it
 /// its seats are the MSP's, so its own reading is 0. A client that pays
 /// directly has its own plan, and its MSP's people aren't its seats. Whose
 /// seats they are is as `payers` has it, the same reading the pools' got.
-async fn record_own_orgs(day: &str, payers: &Payers, conn: &DbConn) -> EmptyResult {
+async fn read_own_orgs(day: &str, payers: &Payers, conn: &DbConn) -> ApiResult<Vec<OrgSeats>> {
     let mut rows = Vec::new();
     for (org, client) in business_orgs_of_their_own(payers, conn).await? {
         let (seats, in_effect) = if client {
@@ -233,14 +232,43 @@ async fn record_own_orgs(day: &str, payers: &Payers, conn: &DbConn) -> EmptyResu
             in_effect,
         });
     }
-    OrgSeats::record(rows, conn).await
+    Ok(rows)
+}
+
+/// Keykeeper: reads the day's seats, every MSP's clients and, with
+/// `own_too`, each organization billed on its own, all as `payers` has them,
+/// and records them together (`record_day`), so each organization's
+/// readings of the day are replaced on every side at once. A reading that
+/// fails records nothing that run: a day with no reading counts as one the
+/// server was down (DESIGN.md, "Seats by client"), where half a day's
+/// readings could count a client on both sides.
+async fn record_day(day: &str, payers: &Payers, own_too: bool, conn: &DbConn) -> EmptyResult {
+    let mut pool = Vec::new();
+    for msp_id in all_msps(conn).await? {
+        match read_msp(&msp_id, day, payers, conn).await {
+            Ok(rows) => pool.extend(rows),
+            Err(e) => {
+                error!("Couldn't read the seats of MSP {msp_id}'s clients: {e:?}");
+                return Err(e);
+            }
+        }
+    }
+    let own = if own_too {
+        read_own_orgs(day, payers, conn).await?
+    } else {
+        Vec::new()
+    };
+    keykeeper_msp_seats::record_day(pool, own, conn).await
 }
 
 /// The daily job: records each MSP client's seats for today (UTC), and,
 /// where plans are enforced and a payment provider is set, each organization
 /// billed on its own. Who pays for each client is read once, first, and both
 /// come from that one reading (`Payers`), so a client whose payer changes
-/// while the job runs is counted by exactly one side.
+/// while the job runs is counted by exactly one side; and both are written
+/// in one transaction, replacing each organization's earlier readings of the
+/// day on every side, so the job run again that day, after a move to another
+/// MSP or a run that stopped partway, still counts its seats once.
 pub async fn record_client_seats_job(pool: DbPool) {
     debug!("Recording MSP clients' seats");
     let Ok(conn) = pool.get().await else {
@@ -248,22 +276,16 @@ pub async fn record_client_seats_job(pool: DbPool) {
         return;
     };
     let day = day_text(Utc::now().date_naive());
-    let (msps, payers) = match (all_msps(&conn).await, Payers::now(&conn).await) {
-        (Ok(msps), Ok(payers)) => (msps, payers),
-        (Err(e), _) | (_, Err(e)) => {
+    let payers = match Payers::now(&conn).await {
+        Ok(payers) => payers,
+        Err(e) => {
             error!("Couldn't record MSP clients' seats: {e:?}");
             return;
         }
     };
-    for msp_id in msps {
-        if let Err(e) = record_msp(&msp_id, &day, &payers, &conn).await {
-            error!("Couldn't record the seats of MSP {msp_id}'s clients: {e:?}");
-        }
-    }
-    if crate::keykeeper_billing::billing().is_some()
-        && let Err(e) = record_own_orgs(&day, &payers, &conn).await
-    {
-        error!("Couldn't record the seats of the organizations billed on their own: {e:?}");
+    let own_too = crate::keykeeper_billing::billing().is_some();
+    if let Err(e) = record_day(&day, &payers, own_too, &conn).await {
+        error!("Couldn't record the day's seats: {e:?}");
     }
 }
 
@@ -1138,7 +1160,7 @@ mod tests {
 
         // The day's record has the client paying directly at 0, so a day on
         // which it was the MSP's only client still has a reading.
-        record_msp(&msp.uuid, "2026-11-20", &Payers::now(&conn).await.unwrap(), &conn).await.unwrap();
+        record_day("2026-11-20", &Payers::now(&conn).await.unwrap(), false, &conn).await.unwrap();
         let mut recorded: Vec<(String, i32)> = ClientSeats::find_between(&msp.uuid, "2026-11-20", "2026-11-21", &conn)
             .await
             .unwrap()
@@ -1196,18 +1218,119 @@ mod tests {
         };
         for (pays_after, expected) in [(true, (2, 0)), (false, (0, 2))] {
             let payers = Payers::now(&conn).await.unwrap();
-            record_msp(&msp.uuid, "2026-11-21", &payers, &conn).await.unwrap();
+            let pool = read_msp(&msp.uuid, "2026-11-21", &payers, &conn).await.unwrap();
             MspClient::set_client_pays(&acme_id, pays_after, &conn).await.unwrap();
-            record_own_orgs("2026-11-21", &payers, &conn).await.unwrap();
+            let own = read_own_orgs("2026-11-21", &payers, &conn).await.unwrap();
+            keykeeper_msp_seats::record_day(pool, own, &conn).await.unwrap();
             assert_eq!(counted("2026-11-21").await, expected, "switched to paying directly: {pays_after}");
             // Again that day, with the switch seen.
-            let payers = Payers::now(&conn).await.unwrap();
-            record_msp(&msp.uuid, "2026-11-21", &payers, &conn).await.unwrap();
-            record_own_orgs("2026-11-21", &payers, &conn).await.unwrap();
+            record_day("2026-11-21", &Payers::now(&conn).await.unwrap(), true, &conn).await.unwrap();
             let (pool, own) = counted("2026-11-21").await;
             assert_eq!(pool + own, 2, "switched to paying directly: {pays_after}");
         }
     }
+
+    fn client_of(org: &OrganizationId, msp: &MspId, pays: bool) -> crate::db::models::MspClient {
+        crate::db::models::MspClient {
+            org_uuid: org.clone(),
+            msp_uuid: msp.clone(),
+            created_at: Utc::now().naive_utc(),
+            preset: None,
+            enrollment_token: None,
+            enrollment_token_created_at: None,
+            everyone_collection: None,
+            templates_collection: None,
+            enrollment_secret: None,
+            enrollment_token_hash: None,
+            client_seal: None,
+            joined_with_code: false,
+            client_pays: pays,
+        }
+    }
+
+    /// A day's readings replace a client's earlier ones of that day on every
+    /// side at once (DESIGN.md, "Who pays for a client", "The day it
+    /// changes"). Three seats read under one MSP's pool, the client moved to
+    /// another MSP, and the job run again that day: three, all the new MSP's.
+    /// Then a run that stops after the pools' readings and before the
+    /// organizations' own: the day stays as it was, and its retry still
+    /// counts three.
+    async fn a_day_counts_a_clients_seats_once_after_a_move_or_a_stopped_run(pool: DbPool) {
+        use crate::db::models::{
+            Billed, Membership, MembershipStatus, Msp, MspClient, Organization, PlanName, PlanWrite, SetBy, Standing,
+            User,
+        };
+        let conn = pool.get().await.unwrap();
+        let (northwind, contoso) = (Msp::new("Northwind IT".to_owned()), Msp::new("Contoso IT".to_owned()));
+        northwind.insert(&conn).await.unwrap();
+        contoso.insert(&conn).await.unwrap();
+        let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+        acme.save(&conn).await.unwrap();
+        for name in ["ana", "ben", "cy"] {
+            let mut user = User::new(&format!("{name}@example.test"), None);
+            user.save(&conn).await.unwrap();
+            let mut member = Membership::new(user.uuid.clone(), acme.uuid.clone(), None);
+            member.status = MembershipStatus::Confirmed as i32;
+            member.save(&conn).await.unwrap();
+        }
+        let day = "2026-11-20";
+        // Acme's seats that day: in Northwind's pool, in Contoso's, its own.
+        let counted = async || {
+            let mut sides = Vec::new();
+            for msp in [&northwind.uuid, &contoso.uuid] {
+                let rows = ClientSeats::find_between(msp, day, "2026-11-21", &conn).await.unwrap();
+                sides.push(rows.iter().filter(|r| r.org_uuid == acme.uuid).map(|r| r.seats).sum::<i32>());
+            }
+            let own = OrgSeats::find_between(&acme.uuid, day, "2026-11-21", &conn).await.unwrap();
+            sides.push(own.iter().map(|r| r.seats).sum());
+            sides
+        };
+
+        client_of(&acme.uuid, &northwind.uuid, false).insert(&conn).await.unwrap();
+        record_day(day, &Payers::now(&conn).await.unwrap(), true, &conn).await.unwrap();
+        assert_eq!(counted().await, [3, 0, 0]);
+        // Moved to Contoso, and the job again that day.
+        MspClient::find_by_org(&acme.uuid, &conn).await.unwrap().delete(&conn).await.unwrap();
+        client_of(&acme.uuid, &contoso.uuid, false).insert(&conn).await.unwrap();
+        record_day(day, &Payers::now(&conn).await.unwrap(), true, &conn).await.unwrap();
+        assert_eq!(counted().await, [0, 3, 0]);
+
+        // Contoso sets it to pay directly, on a Business plan of its own.
+        let business = PlanWrite {
+            plan: PlanName::Business,
+            free_until: None,
+            free_why: None,
+            standing: Standing::Open,
+            until: None,
+            renews: true,
+            billed: Billed::ByTheDay,
+        };
+        Plan::set(&PlanOwner::Organization(acme.uuid.clone()), business, SetBy::Server, &conn).await.unwrap();
+        MspClient::set_client_pays(&acme.uuid, true, &conn).await.unwrap();
+        record_day(day, &Payers::now(&conn).await.unwrap(), true, &conn).await.unwrap();
+        assert_eq!(counted().await, [0, 0, 3]);
+        // Back on the pool. A run reads both sides, and its write stops after
+        // the pools' readings (here a second reading of Acme's own fails it):
+        // nothing of it stays, so the pool's three never sit beside the
+        // earlier own three.
+        MspClient::set_client_pays(&acme.uuid, false, &conn).await.unwrap();
+        let payers = Payers::now(&conn).await.unwrap();
+        let pools = read_msp(&contoso.uuid, day, &payers, &conn).await.unwrap();
+        let mut own = read_own_orgs(day, &payers, &conn).await.unwrap();
+        assert_eq!(own.len(), 1);
+        own.push(own[0].clone());
+        assert!(keykeeper_msp_seats::record_day(pools, own, &conn).await.is_err());
+        assert_eq!(counted().await, [0, 0, 3]);
+        // Its retry: three, the pool's.
+        record_day(day, &payers, true, &conn).await.unwrap();
+        assert_eq!(counted().await, [0, 3, 0]);
+    }
+
+    crate::on_each_database!(
+        a_day_counts_once_after_a_move_or_a_stopped_run,
+        1,
+        a_day_counts_a_clients_seats_once_after_a_move_or_a_stopped_run
+    );
 
     /// The days a client paid directly count none of its seats in the pool's
     /// month, in the report and the invoice alike, even when it was the MSP's
@@ -1808,15 +1931,15 @@ mod tests {
         }
         let (acme, northwind) = (&clients[0], &clients[1]);
         // The reading as the daily job takes it, on a day of the test's.
-        record_msp(&msp.uuid, "2026-11-01", &Payers::now(&conn).await.unwrap(), &conn).await.unwrap();
+        record_day("2026-11-01", &Payers::now(&conn).await.unwrap(), false, &conn).await.unwrap();
         MspOwnCompany::set(&msp.uuid, Some(&northwind.uuid), &conn).await.unwrap();
-        record_msp(&msp.uuid, "2026-11-02", &Payers::now(&conn).await.unwrap(), &conn).await.unwrap();
-        record_msp(&msp.uuid, "2026-11-03", &Payers::now(&conn).await.unwrap(), &conn).await.unwrap();
+        record_day("2026-11-02", &Payers::now(&conn).await.unwrap(), false, &conn).await.unwrap();
+        record_day("2026-11-03", &Payers::now(&conn).await.unwrap(), false, &conn).await.unwrap();
         // A later reading the same day replaces the day's, mark and all.
         MspOwnCompany::set(&msp.uuid, Some(&acme.uuid), &conn).await.unwrap();
-        record_msp(&msp.uuid, "2026-11-03", &Payers::now(&conn).await.unwrap(), &conn).await.unwrap();
+        record_day("2026-11-03", &Payers::now(&conn).await.unwrap(), false, &conn).await.unwrap();
         MspOwnCompany::set(&msp.uuid, None, &conn).await.unwrap();
-        record_msp(&msp.uuid, "2026-11-04", &Payers::now(&conn).await.unwrap(), &conn).await.unwrap();
+        record_day("2026-11-04", &Payers::now(&conn).await.unwrap(), false, &conn).await.unwrap();
         let read: Vec<(String, String)> = ClientSeats::find_between(&msp.uuid, "2026-11-01", "2026-12-01", &conn)
             .await
             .unwrap()
