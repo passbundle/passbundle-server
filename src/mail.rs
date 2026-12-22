@@ -429,6 +429,22 @@ pub async fn send_member_joined(
     how: JoinedWith,
     approve: bool,
 ) -> EmptyResult {
+    send_member_joined_with_id(address, new_user_email, org_name, org_id, how, approve, None).await
+}
+
+/// Keykeeper: `send_member_joined`, with `delivery` as its Message-ID's own
+/// part where it's given: the same each time the email about one join with a
+/// family's link goes to one owner, so a mail app shows one sent twice as the
+/// one message.
+pub async fn send_member_joined_with_id(
+    address: &str,
+    new_user_email: &str,
+    org_name: &str,
+    org_id: &OrganizationId,
+    how: JoinedWith,
+    approve: bool,
+    delivery: Option<&str>,
+) -> EmptyResult {
     let (subject, body_html, body_text) = get_text(
         "email/keykeeper_member_joined",
         json!({
@@ -442,7 +458,7 @@ pub async fn send_member_joined(
             "approve": approve,
         }),
     )?;
-    send_email(address, &subject, body_html, body_text).await
+    send_email_with_id(address, &subject, body_html, body_text, delivery).await
 }
 
 /// Keykeeper: a place an organization's or MSP's events are sent kept

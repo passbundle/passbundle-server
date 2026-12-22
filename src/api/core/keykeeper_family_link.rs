@@ -33,10 +33,10 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Collection, CollectionId, EmergencyAccess, FAMILY_LINK_DAYS, FamilyLimit, FamilyLink, FamilyLinkJoin,
-            LegacyContactSuggestion, MEMBERSHIP_CHANGED, MemberRead, Membership, MembershipStatus, MembershipType,
-            MspClient, OrgSetup, Organization, OrganizationId, PlanOwner, User, UserId, plan_at,
-            valid_family_link_token, valid_sealed_settings,
+            BeforeSending, Collection, CollectionId, EmergencyAccess, FAMILY_LINK_DAYS, FamilyLimit, FamilyLink,
+            FamilyLinkJoin, LegacyContactSuggestion, MEMBERSHIP_CHANGED, MemberRead, Membership, MembershipStatus,
+            MembershipType, MspClient, NoticeClaim, OrgSetup, Organization, OrganizationId, PlanOwner, User, UserId,
+            plan_at, valid_family_link_token, valid_sealed_settings,
         },
     },
     mail,
@@ -501,80 +501,102 @@ async fn accept(user: &User, member: Membership, conn: &DbConn) -> EmptyResult {
 /// for them to approve (not the person who joined), where the server sends
 /// email: each owner once. Two tries of one join at the same moment don't
 /// both email an owner (`FamilyLinkJoin::claim_notice`), and when the person
-/// tries again, only an owner whose email didn't go hears again. Once every
-/// owner has been told, the join is done.
+/// tries again, only an owner whose email didn't go hears again. Just before
+/// each email goes it's looked at again, as a plan's reminder is
+/// (`tell_one`): still this try's, to someone still one of the family's
+/// owners, at their address then, with the same Message-ID each time it
+/// goes to them. Once every owner is told, the join is done.
 async fn tell_owners(user: &User, org: &Organization, join: &FamilyLinkJoin, conn: &DbConn) -> EmptyResult {
     let mail = CONFIG.mail_enabled();
-    let owners = owners_to_tell(user, org, conn).await;
     if mail {
-        for owner in claim_notices(join, &owners, conn).await? {
-            let sent = mail::send_member_joined(
-                &owner.email,
-                &user.email,
-                &org.name,
-                &org.uuid,
-                mail::JoinedWith::InviteLink,
-                !join.automatic,
-            )
-            .await;
-            if let Err(e) = &sent {
-                error!("Error sending the invite link's join email for {}: {e:#?}", org.name);
-            }
-            noticed(join, owner, sent.is_ok(), conn).await?;
+        let owners = owners_to_tell(user, org, conn).await;
+        for claim in claim_notices(join, &owners, Utc::now().naive_utc(), conn).await? {
+            let delivery = claim.delivery_id();
+            tell_one(&claim, conn, async move |address| {
+                mail::send_member_joined_with_id(
+                    &address,
+                    &user.email,
+                    &org.name,
+                    &org.uuid,
+                    mail::JoinedWith::InviteLink,
+                    !join.automatic,
+                    Some(&delivery),
+                )
+                .await
+            })
+            .await?;
         }
     }
-    finish_if_told(join, &owners, mail, conn).await
+    finish_if_told(join, mail, conn).await
 }
 
 /// The family's owners to tell about `user`'s join: its confirmed owners,
 /// not the person who joined.
-async fn owners_to_tell(user: &User, org: &Organization, conn: &DbConn) -> Vec<User> {
-    let mut owners = Vec::new();
-    for owner in Membership::find_by_org_and_type(&org.uuid, MembershipType::Owner, conn).await {
-        if owner.status != MembershipStatus::Confirmed as i32 || owner.user_uuid == user.uuid {
-            continue;
-        }
-        if let Some(owner) = User::find_by_uuid(&owner.user_uuid, conn).await {
-            owners.push(owner);
-        }
-    }
-    owners
+async fn owners_to_tell(user: &User, org: &Organization, conn: &DbConn) -> Vec<UserId> {
+    Membership::find_by_org_and_type(&org.uuid, MembershipType::Owner, conn)
+        .await
+        .into_iter()
+        .filter(|owner| owner.status == MembershipStatus::Confirmed as i32 && owner.user_uuid != user.uuid)
+        .map(|owner| owner.user_uuid)
+        .collect()
 }
 
-/// The owners of `owners` this try takes to email about the join: each not
-/// told yet, and not being told by another try just now.
-async fn claim_notices<'a>(join: &FamilyLinkJoin, owners: &'a [User], conn: &DbConn) -> ApiResult<Vec<&'a User>> {
+/// The emails to `owners` this try takes, at `now`, to send about the join:
+/// each owner's not sent yet, and not being sent by another try just now.
+async fn claim_notices(
+    join: &FamilyLinkJoin,
+    owners: &[UserId],
+    now: NaiveDateTime,
+    conn: &DbConn,
+) -> ApiResult<Vec<NoticeClaim>> {
     let mut claimed = Vec::new();
     for owner in owners {
-        if FamilyLinkJoin::claim_notice(&join.membership_uuid, &owner.uuid, Utc::now().naive_utc(), conn).await? {
-            claimed.push(owner);
+        if let Some(claim) = FamilyLinkJoin::claim_notice(&join.membership_uuid, owner, now, conn).await? {
+            claimed.push(claim);
         }
     }
     Ok(claimed)
 }
 
-/// What became of this try's email to `owner`: it went, and they're never
-/// emailed about the join again, or it didn't, and the person's next try
-/// emails them again.
-async fn noticed(join: &FamilyLinkJoin, owner: &User, sent: bool, conn: &DbConn) -> EmptyResult {
-    if sent {
-        FamilyLinkJoin::notice_sent(&join.membership_uuid, &owner.uuid, Utc::now().naive_utc(), conn).await
-    } else {
-        FamilyLinkJoin::notice_failed(&join.membership_uuid, &owner.uuid, conn).await
+/// One owner's email about the join, as this try took it: looked at again
+/// just before it goes (`NoticeClaim::check`), then sent with `send` to
+/// their address now and noted, or let go so the person's next try takes it
+/// again. Nothing is sent once another try took it over (this one stalled),
+/// or to someone no longer one of the family's owners.
+async fn tell_one<F, Sending>(claim: &NoticeClaim, conn: &DbConn, send: F) -> EmptyResult
+where
+    F: FnOnce(String) -> Sending,
+    Sending: Future<Output = EmptyResult>,
+{
+    match claim.check(conn).await? {
+        BeforeSending::Send(address) => {
+            let delivered = send(address).await;
+            if let Err(e) = &delivered {
+                error!("Error sending the invite link's join email: {e:#?}");
+            }
+            noticed(claim, delivered.is_ok(), conn).await
+        }
+        BeforeSending::LetGo => claim.release(conn).await,
+        BeforeSending::NotOurs => Ok(()),
     }
 }
 
-/// The join is done once each of `owners` has been told, by this try or
-/// another (or at once, where the server sends no email): trying again then
-/// changes nothing.
-async fn finish_if_told(join: &FamilyLinkJoin, owners: &[User], mail: bool, conn: &DbConn) -> EmptyResult {
-    if mail {
-        let told = FamilyLinkJoin::owners_told(&join.membership_uuid, conn).await;
-        if !owners.iter().all(|owner| told.contains(&owner.uuid)) {
-            return Ok(());
-        }
+/// What became of this try's email: it went, and its owner is never emailed
+/// about the join again, or it didn't, and the person's next try emails them
+/// again. Either only while this try still holds it.
+async fn noticed(claim: &NoticeClaim, sent: bool, conn: &DbConn) -> EmptyResult {
+    if sent {
+        claim.sent(Utc::now().naive_utc(), conn).await
+    } else {
+        claim.release(conn).await
     }
-    FamilyLinkJoin::complete(&join.membership_uuid, Utc::now().naive_utc(), conn).await
+}
+
+/// The join is done once each of the family's owners then has been told, by
+/// this try or another (or at once, where the server sends no email): trying
+/// again then changes nothing.
+async fn finish_if_told(join: &FamilyLinkJoin, mail: bool, conn: &DbConn) -> EmptyResult {
+    FamilyLinkJoin::complete_once_told(&join.membership_uuid, mail, Utc::now().naive_utc(), conn).await
 }
 
 /// For the list of who's waiting (keykeeper_joining.rs): a member who joined
@@ -1039,7 +1061,7 @@ mod tests {
         // Until the owners are told, trying again tells them.
         assert_eq!(recorded.completed_at, None);
         assert!(matches!(join_family(&ben, &org, &link, FAMILIES, None, now(), &conn).await.unwrap(), Joined::New(_)));
-        FamilyLinkJoin::complete(&in_family.uuid, now(), &conn).await.unwrap();
+        FamilyLinkJoin::complete_once_told(&in_family.uuid, false, now(), &conn).await.unwrap();
 
         // The list of who's waiting lets them in only while the link is live
         // and automatic, on a server that enforces plans.
@@ -1132,13 +1154,41 @@ mod tests {
     ) -> Vec<String> {
         let owners = owners_to_tell(user, org, conn).await;
         let mut emailed = Vec::new();
-        for owner in claim_notices(join, &owners, conn).await.unwrap() {
-            noticed(join, owner, !fails.contains(&&owner.uuid), conn).await.unwrap();
-            emailed.push(owner.name.clone());
+        for claim in claim_notices(join, &owners, now(), conn).await.unwrap() {
+            let fails = fails.contains(&&claim.owner);
+            if deliver(&claim, fails, conn).await.is_some() {
+                emailed.push(name_of(&claim.owner, conn).await);
+            }
         }
-        finish_if_told(join, &owners, true, conn).await.unwrap();
+        finish_if_told(join, true, conn).await.unwrap();
         emailed.sort();
         emailed
+    }
+
+    /// One owner's email as `tell_owners` sends it (`tell_one`), going unless
+    /// it `fails`: the address it was sent to, or None when nothing was sent.
+    async fn deliver(claim: &NoticeClaim, fails: bool, conn: &DbConn) -> Option<String> {
+        let mut to = None;
+        tell_one(claim, conn, |address| {
+            to = Some(address);
+            std::future::ready(if fails {
+                Err(crate::error::Error::new_msg("The mail server refused it"))
+            } else {
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        to
+    }
+
+    async fn name_of(user: &UserId, conn: &DbConn) -> String {
+        User::find_by_uuid(user, conn).await.unwrap().name
+    }
+
+    /// Whether the join is done.
+    async fn is_done(join: &FamilyLinkJoin, conn: &DbConn) -> bool {
+        FamilyLinkJoin::find(&join.membership_uuid, conn).await.unwrap().completed_at.is_some()
     }
 
     /// A join that stopped partway (the server stopped after the place, its
@@ -1234,6 +1284,140 @@ mod tests {
         assert_eq!(Membership::people_counted(&org.uuid, &conn).await.unwrap(), 3);
     }
 
+    /// A family's two owners' emails about Dee's join, as one try took them:
+    /// Ana's, and Bo's.
+    async fn emails_taken(
+        join: &FamilyLinkJoin,
+        dee: &User,
+        org: &Organization,
+        ana: &User,
+        at: NaiveDateTime,
+        conn: &DbConn,
+    ) -> (NoticeClaim, NoticeClaim) {
+        let owners = owners_to_tell(dee, org, conn).await;
+        let mut claims = claim_notices(join, &owners, at, conn).await.unwrap();
+        assert_eq!(claims.len(), 2, "both owners' emails");
+        claims.sort_by_key(|claim| claim.owner != ana.uuid);
+        let bos = claims.pop().unwrap();
+        (claims.pop().unwrap(), bos)
+    }
+
+    /// Between Ana's email and Bo's, taken together, the owners change: Bo
+    /// is made a member, and Cy an owner. Bo's email isn't sent, and is let
+    /// go, and the join isn't done while Cy, whom that try never knew of,
+    /// hasn't been told. The person's next try emails Cy alone, and it's
+    /// done. Before, Bo was emailed as an owner, and the join was done with
+    /// Cy never told.
+    #[rocket::async_test]
+    async fn an_owner_demoted_between_emails_gets_none_and_one_made_meanwhile_is_waited_for() {
+        let conn = DbPool::for_test().await;
+        let (org, [ana, bo], _, link) = two_owners_and_a_folder(&conn).await;
+        let dee = person("Dee", &conn).await;
+        let Joined::New(join) = join_family(&dee, &org, &link, FAMILIES, None, now(), &conn).await.unwrap() else {
+            panic!("a new join")
+        };
+        let (to_ana, to_bo) = emails_taken(&join, &dee, &org, &ana, now(), &conn).await;
+        assert_eq!(deliver(&to_ana, false, &conn).await, Some(ana.email.clone()));
+
+        let mut demoted = Membership::find_by_user_and_org(&bo.uuid, &org.uuid, &conn).await.unwrap();
+        demoted.atype = MembershipType::User as i32;
+        demoted.save(&conn).await.unwrap();
+        let cy = person("Cy Rivera", &conn).await;
+        member(&cy, &org, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+
+        assert_eq!(deliver(&to_bo, false, &conn).await, None, "no longer an owner");
+        finish_if_told(&join, true, &conn).await.unwrap();
+        assert!(!is_done(&join, &conn).await, "Cy hasn't been told");
+
+        assert_eq!(tell(&join, &dee, &org, &[], &conn).await, ["Cy Rivera"]);
+        assert!(is_done(&join, &conn).await);
+    }
+
+    /// Between Ana's email and Bo's, taken together, Bo changes his address:
+    /// his email goes to the new one. Before, it went to the address read
+    /// before the first was sent. Each email's Message-ID is the same every
+    /// time it goes to that owner, whichever try sends it, differs between
+    /// owners, and names neither the join nor the owner.
+    #[rocket::async_test]
+    async fn an_address_changed_between_emails_gets_the_email() {
+        let conn = DbPool::for_test().await;
+        let (org, [ana, bo], _, link) = two_owners_and_a_folder(&conn).await;
+        let dee = person("Dee", &conn).await;
+        let Joined::New(join) = join_family(&dee, &org, &link, FAMILIES, None, now(), &conn).await.unwrap() else {
+            panic!("a new join")
+        };
+        let (to_ana, to_bo) = emails_taken(&join, &dee, &org, &ana, now(), &conn).await;
+        assert_eq!(deliver(&to_ana, false, &conn).await, Some(ana.email.clone()));
+
+        let mut moved = User::find_by_uuid(&bo.uuid, &conn).await.unwrap();
+        let read = crate::db::models::Credentials::of(&moved);
+        moved.email = format!("bo-new-{}@example.test", crate::util::get_uuid());
+        moved.save_from(&read, &conn).await.unwrap();
+        assert_eq!(User::find_by_uuid(&bo.uuid, &conn).await.unwrap().email, moved.email);
+        assert_eq!(deliver(&to_bo, false, &conn).await, Some(moved.email.clone()));
+        finish_if_told(&join, true, &conn).await.unwrap();
+        assert!(is_done(&join, &conn).await);
+
+        let another_try = NoticeClaim {
+            taken_at: now() + TimeDelta::hours(1),
+            ..to_bo.clone()
+        };
+        assert_eq!(another_try.delivery_id(), to_bo.delivery_id());
+        assert_ne!(to_ana.delivery_id(), to_bo.delivery_id());
+        for named in [join.membership_uuid.to_string(), bo.uuid.to_string()] {
+            assert!(!to_bo.delivery_id().contains(&named), "{named}");
+        }
+    }
+
+    /// A try that took both owners' emails sends Ana's and stalls before
+    /// Bo's. Within NOTICE_CLAIM_FOR the person's next try takes nothing;
+    /// past it, it takes Bo's over. The first then comes back: it sends
+    /// nothing, and neither letting Bo's go nor noting it sent touches the
+    /// newer try's hold, and its finish doesn't make the join done while Bo
+    /// hasn't heard. The newer try sends Bo's, with the same Message-ID, and
+    /// the join is done. Before, the first sent Bo's too, and its letting go
+    /// or noting removed or settled the newer try's hold.
+    async fn a_stalled_try_taken_over_sends_nothing_and_leaves_the_newer_hold(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let (org, [ana, bo], _, link) = two_owners_and_a_folder(&conn).await;
+        let dee = person("Dee", &conn).await;
+        let Joined::New(join) = join_family(&dee, &org, &link, FAMILIES, None, now(), &conn).await.unwrap() else {
+            panic!("a new join")
+        };
+        let (first, second) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+        let start = now();
+        let (to_ana, stale) = emails_taken(&join, &dee, &org, &ana, start, &first).await;
+        assert_eq!(deliver(&to_ana, false, &first).await, Some(ana.email.clone()));
+        finish_if_told(&join, true, &first).await.unwrap();
+        assert!(!is_done(&join, &first).await);
+
+        let owners = owners_to_tell(&dee, &org, &second).await;
+        assert!(claim_notices(&join, &owners, start + TimeDelta::minutes(9), &second).await.unwrap().is_empty());
+        let later = claim_notices(&join, &owners, start + TimeDelta::minutes(11), &second).await.unwrap();
+        assert_eq!(later.iter().map(|claim| &claim.owner).collect::<Vec<_>>(), [&bo.uuid]);
+        let newer = &later[0];
+
+        assert_eq!(stale.check(&first).await.unwrap(), BeforeSending::NotOurs);
+        assert_eq!(deliver(&stale, false, &first).await, None, "not the first's any more");
+        stale.release(&first).await.unwrap();
+        stale.sent(now(), &first).await.unwrap();
+        finish_if_told(&join, true, &first).await.unwrap();
+        assert!(!is_done(&join, &first).await, "Bo hasn't heard");
+        assert_eq!(newer.check(&second).await.unwrap(), BeforeSending::Send(bo.email.clone()));
+
+        assert_eq!(deliver(newer, false, &second).await, Some(bo.email.clone()));
+        assert_eq!(newer.delivery_id(), stale.delivery_id());
+        finish_if_told(&join, true, &second).await.unwrap();
+        assert!(is_done(&join, &second).await);
+        assert!(claim_notices(&join, &owners, start + TimeDelta::hours(1), &second).await.unwrap().is_empty());
+    }
+
+    crate::on_each_database!(
+        a_stalled_try_taken_over,
+        3,
+        a_stalled_try_taken_over_sends_nothing_and_leaves_the_newer_hold
+    );
+
     /// A join that upstream's acceptance refuses (single organization, from
     /// another organization Fay is in) takes back its place, with its record
     /// and its folder: nothing of it is left.
@@ -1280,8 +1464,11 @@ mod tests {
             panic!("an unfinished join")
         };
         let owners = owners_to_tell(&dee, &org, &first).await;
-        let mut first_emails: Vec<String> =
-            claim_notices(&join, &owners, &first).await.unwrap().into_iter().map(|o| o.name.clone()).collect();
+        let first_claims = claim_notices(&join, &owners, now(), &first).await.unwrap();
+        let mut first_emails = Vec::new();
+        for claim in &first_claims {
+            first_emails.push(name_of(&claim.owner, &first).await);
+        }
         first_emails.sort();
         let committed = first.commit_after(FIRST_COMMITS);
 
@@ -1298,10 +1485,10 @@ mod tests {
         assert_eq!(Membership::people_counted(&org.uuid, &conn).await.unwrap(), 3);
 
         // The first's emails went: the join is done, and a third try changes nothing.
-        for owner in &owners {
-            noticed(&join, owner, true, &conn).await.unwrap();
+        for claim in &first_claims {
+            assert!(deliver(claim, false, &conn).await.is_some());
         }
-        finish_if_told(&join, &owners, true, &conn).await.unwrap();
+        finish_if_told(&join, true, &conn).await.unwrap();
         assert!(matches!(join_family(&dee, &org, &link, FAMILIES, None, now(), &conn).await.unwrap(), Joined::Already));
     }
 
