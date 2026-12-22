@@ -334,7 +334,12 @@ async fn delete_organization(
 }
 
 #[post("/organizations/<org_id>/leave")]
-async fn leave_organization(org_id: OrganizationId, headers: OrgMemberHeaders, conn: DbConn) -> EmptyResult {
+async fn leave_organization(
+    org_id: OrganizationId,
+    headers: OrgMemberHeaders,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
     if headers.membership.status != MembershipStatus::Confirmed as i32 {
         err!("You need to be a Member of the Organization to call this endpoint")
     }
@@ -367,6 +372,10 @@ async fn leave_organization(org_id: OrganizationId, headers: OrgMemberHeaders, c
     }
     membership.after_removed(&conn).await?;
     left.log(&conn).await;
+    // Keykeeper: their other open apps (the extension beside the web vault
+    // they left from, a phone) sync and drop the organization's items, as
+    // after a removal, instead of filling them until their next sync.
+    nt.send_user_update(UpdateType::SyncOrgKeys, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
     super::keykeeper_offboarding::after_leaving(&membership, &conn).await
 }
 
