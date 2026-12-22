@@ -3,7 +3,7 @@
 // a key, and never holds one that opens a vault: before it stores a hybrid
 // public key, a private form, or a wrap, it checks only that each has the form
 // it should, and that a wrap's hash names the recipient's current public key.
-// RSA wraps (types 3 to 6) are refused wherever a wrap is stored. Pinned by
+// An RSA wrap (types 3 to 6) of an organization key is refused. Pinned by
 // docs/vectors/hybrid-wrap-v1.json (a copy is in keykeeper_hybrid/vectors):
 // its forms, its wraps, and the refusals the server can see without opening;
 // and, for account recovery keys (piece 2), by recovery-at-unlock-v2.json.

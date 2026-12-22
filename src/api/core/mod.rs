@@ -70,6 +70,8 @@ pub use keykeeper_attachment_uploads::unfinished_uploads_job;
 pub use keykeeper_msp_seats::record_client_seats_job;
 // Keykeeper: the plans' clock: trials, sync notices, and reminders.
 pub use keykeeper_plan_clock::plan_clock_job;
+// Keykeeper: requests to get back into an account, as their waits end.
+pub use keykeeper_recovery::recovery_job;
 // Keykeeper: a tab's reload key goes when its account's sessions do.
 pub use keykeeper_reload_keys::forget_user as forget_reload_keys;
 // Keykeeper: the end of an account's sessions, in the transaction that saves
@@ -367,6 +369,14 @@ fn config() -> Json<Value> {
           "vapidPublicKey": null
         },
         "featureStates": feature_states,
+        // Keykeeper: what the sign-up and sign-in screens say depends on
+        // (DESIGN.md, "Two-step login at sign-up", "A server that sends no
+        // email"): whether the server sends email, and whether it checks new
+        // devices.
+        "keykeeper": {
+            "sendsEmail": CONFIG.mail_enabled(),
+            "newDeviceCheck": CONFIG.new_device_check(),
+        },
         // Not supported right now
         // Used for by clients to learn if the server requires extra work to establish a connection.
         // See: https://github.com/bitwarden/server/pull/6892 | https://github.com/bitwarden/server/commit/52955d1860b4dfb905f67bbe39d9b10bbd61ded0
