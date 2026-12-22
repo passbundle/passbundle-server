@@ -2079,6 +2079,96 @@ mod keykeeper_tests {
 
     crate::on_each_database!(password_sign_in, 1, a_password_sign_in_is_proof);
 
+    /// A device that shows a second step that counts without the master
+    /// password, after the request started, has proved itself too: here a
+    /// sign-in with another device's approval and an authenticator app's code,
+    /// through the token endpoint's own code, and one with single sign-on and
+    /// a security key, as its path records it. The cancel email's "sign that
+    /// device out" is refused, and its session stays. The same approval
+    /// without a second step proves nothing.
+    async fn a_second_step_without_the_password_is_proof(pool: DbPool) {
+        use crate::{
+            api::core::keykeeper_sign_in_history::signing_in, auth::AuthMethod,
+            db::models::keykeeper_recovery::RequestSecondStep,
+        };
+        let conn = pool.get().await.unwrap();
+        let canceled_from = async |user: &User, device: &str| {
+            let (device, now) = (DeviceId::from(device.to_owned()), Utc::now().naive_utc());
+            let (kind, state) = (RequestKind::Code, RequestState::Waiting);
+            let request = RecoveryRequest::new(&user.uuid, kind, state, None, "203.0.113.9", now);
+            request.insert(&conn).await.unwrap();
+            RecoveryRequest::cancel_from(&user.uuid, &request.uuid, &device, sso_hash("out"), now, &conn)
+                .await
+                .unwrap();
+            request
+        };
+        let link = async |user: &User, request: &RecoveryRequest, device: &str| {
+            let (device, now) = (DeviceId::from(device.to_owned()), Utc::now().naive_utc());
+            RecoveryRequest::sign_device_out(&user.uuid, &device, Some(&request.uuid), now, &conn).await.unwrap()
+        };
+        let session = async |user: &User, device: &str| {
+            Device::find_by_uuid_and_user(&DeviceId::from(device.to_owned()), &user.uuid, &conn)
+                .await
+                .map(|device| device.refresh_token)
+        };
+
+        for (email, with_second_step) in [("approved@example.test", true), ("approved-only@example.test", false)] {
+            let (user, data) = signs_in(email, &conn).await;
+            if with_second_step {
+                let method = TwoFactor::new(user.uuid.clone(), TwoFactorType::Authenticator, SECRET.to_owned());
+                method.save(&conn).await.unwrap();
+            }
+            let request = canceled_from(&user, LAPTOP).await;
+            let mut approval = AuthRequest::new(
+                user.uuid.clone(),
+                DeviceId::from(LAPTOP.to_owned()),
+                10,
+                ip().ip.to_string(),
+                "access-code".to_owned(),
+                "key".to_owned(),
+            );
+            approval.approved = Some(true);
+            approval.save(&conn).await.unwrap();
+            let data = ConnectData {
+                password: Some("access-code".to_owned()),
+                auth_request: Some(approval.uuid.clone()),
+                two_factor_provider: with_second_step.then_some(0),
+                two_factor_token: with_second_step.then(|| totp(0)),
+                ..data
+            };
+            password_login(data, &mut None, &conn, &ip()).await.unwrap();
+            let kept: Vec<_> = SignInRecord::find_by_user(&user.uuid, &conn)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.how, s.second_step))
+                .collect();
+            let second_step = with_second_step.then(|| "authenticator".to_owned());
+            assert_eq!(kept, [("device".to_owned(), second_step)]);
+            let before = session(&user, LAPTOP).await.expect("signed in");
+            if with_second_step {
+                assert!(matches!(link(&user, &request, LAPTOP).await, DeviceOut::ProvedItself));
+                assert_eq!(session(&user, LAPTOP).await, Some(before), "its session stays as it was");
+            } else {
+                assert!(matches!(link(&user, &request, LAPTOP).await, DeviceOut::SignedOut(_)), "nothing proved");
+                assert_eq!(session(&user, LAPTOP).await, None);
+            }
+        }
+
+        // Single sign-on with a security key: what its sign-in keeps.
+        let (user, _) = signs_in("sso@example.test", &conn).await;
+        let request = canceled_from(&user, LAPTOP).await;
+        let mut device = Device::new(DeviceId::from(LAPTOP.to_owned()), user.uuid.clone(), "firefox".to_owned(), 10);
+        device.save(false, &conn).await.unwrap();
+        let told = signing_in(&user, &device, &AuthMethod::Sso, Some(RequestSecondStep::SecurityKey), &ip().ip).await;
+        device.save_signed_in(&user, told.kept, &conn).await.unwrap();
+        let before = session(&user, LAPTOP).await;
+        assert!(matches!(link(&user, &request, LAPTOP).await, DeviceOut::ProvedItself));
+        assert_eq!(session(&user, LAPTOP).await, before);
+    }
+
+    crate::on_each_database!(second_step_alone, 1, a_second_step_without_the_password_is_proof);
+
     const VECTORS: &str = include_str!("../keykeeper_recovery/vectors/recovery-code-v1.json");
 
     /// A two-step recovery code as the token endpoint takes it: as typed,
