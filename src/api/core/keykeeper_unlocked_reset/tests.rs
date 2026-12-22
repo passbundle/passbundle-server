@@ -560,7 +560,7 @@ async fn no_wait_and_this_wasnt_me(pool: DbPool) {
     let ana = account("ana@example.test", Some(&signer), &conn).await;
     let long_ago = Utc::now().naive_utc() - TimeDelta::days(4);
     let none = Some(WaitHours::try_from(0_i64).unwrap());
-    Waits::change(&SignedIn::of(&ana), none, None, long_ago, &conn).await.unwrap();
+    Waits::change(&SignedIn::of(&ana), none, None, None, long_ago, &conn).await.unwrap();
     let given = challenged(&ana, "laptop", &pool, &conn).await;
     let sent = data(&signer, &ana.uuid, &given);
     let answer = send(&ana, "laptop", sent, &pool, &conn).await.unwrap().into_inner();
@@ -570,7 +570,7 @@ async fn no_wait_and_this_wasnt_me(pool: DbPool) {
     // Another, whose link's token the test knows.
     let ana = fresh(&ana, &conn).await;
     let higher = Some(WaitHours::try_from(72_i64).unwrap());
-    Waits::change(&SignedIn::of(&ana), higher, None, long_ago, &conn).await.unwrap();
+    Waits::change(&SignedIn::of(&ana), higher, None, None, long_ago, &conn).await.unwrap();
     let ana = fresh(&ana, &conn).await;
     let request = started(&ana, &signer, "laptop", &pool, &conn).await;
     let first_link = request.cancel_token_hash.clone().unwrap();

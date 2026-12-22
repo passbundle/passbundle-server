@@ -2,7 +2,7 @@
 // for keys, commitments and nonces. Writes return an empty success unless
 // noted. Only password and SSO sessions, and only apps and extensions write.
 //
-// GET helping -> {entries,keys}. Keys have deviceId, publicKey, createdAt.
+// GET helping -> {entries,keys,requests}. Keys have deviceId, publicKey, createdAt.
 // GET recovery/helpers -> {entries}. Both lists have one row per device
 // or invitation: id, personId, personEmail, personKey, helperId, helperEmail,
 // deviceId, helperKey, kind, organizationId, status (invited, accepted,
@@ -27,6 +27,23 @@
 // Include {helperList,helperListCounter} if already on the list.
 // DELETE helping/<id> stops helping this person on all devices.
 
+// GET helping requests have id, kind, entryId, round, startedAt, endsAt,
+// openedAt, roundEnded, heldBy (thisDevice, another or null), message,
+// and only after a second step, device, location and locationSource.
+// GET helping/requests/<id> adds requestKey, commitment and, for the
+// device that opened it, askerNonce. Poll this for the reveal.
+// POST helping/requests/<id>/{open,approve,wrong-number,deny} takes
+// {entryId,round,mac}, plus helperNonce for open, handOff for approval
+// of a helper request only.
+// GET helping/check-in -> {challenges:[{entryId,challenge,expiresAt}]}.
+// POST helping/check-in {entries:[{entryId,mac}]}.
+// POST recovery/requests/<id>/... takes token plus the fields below.
+// ask-helper {requestKey,commitment}, commit {round,commitment},
+// reveal {round,askerNonce}, drop-helper {handle}. Poll status for
+// round, roundEnded, approved, then helperNonce, handle, entryId,
+// personId, personKeySha256 and helperId.
+
+pub(super) mod requests;
 pub(crate) mod seal;
 #[cfg(test)]
 mod tests;
@@ -71,7 +88,18 @@ pub fn routes() -> Vec<Route> {
         confirm,
         put_list,
         remove,
-        stop
+        stop,
+        requests::details,
+        requests::open,
+        requests::approve,
+        requests::wrong,
+        requests::deny,
+        requests::challenges,
+        requests::check_in,
+        requests::ask_request,
+        requests::commit_request,
+        requests::reveal_request,
+        requests::drop_request
     ]
 }
 
@@ -154,12 +182,14 @@ async fn helping(headers: Headers, method: SignInMethod, conn: DbConn) -> JsonRe
     let helper = &headers.user;
     let keys = HelperKey::all(&helper.uuid, &conn).await?;
     let mut entries = Vec::new();
-    for row in Entry::helping(&helper.uuid, &helper.email, &conn).await? {
+    let rows = Entry::helping(&helper.uuid, &helper.email, &conn).await?;
+    let requests = requests::list(&headers, &rows, &conn).await?;
+    for row in rows {
         if let Some(person) = User::find_by_uuid(&row.person_uuid, &conn).await {
             entries.push(entry_json(&row, &person, Some(helper), &keys, true));
         }
     }
-    Ok(Json(json!({"entries":entries,"keys":keys.iter().map(key_json).collect::<Vec<_>>()})))
+    Ok(Json(json!({"entries":entries,"requests":requests,"keys":keys.iter().map(key_json).collect::<Vec<_>>()})))
 }
 
 #[get("/keykeeper/recovery/helpers")]
@@ -299,7 +329,7 @@ async fn accept(id: &str, headers: Headers, method: SignInMethod, conn: DbConn) 
     Ok(Json(json!({"id":entry.uuid})))
 }
 
-fn check_32(text: String) -> ApiResult<String> {
+pub(super) fn check_32(text: String) -> ApiResult<String> {
     if thirty_two_bytes(&text).is_none() {
         err!(INVALID)
     }
@@ -406,16 +436,19 @@ impl SealedList {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Pair {
+pub(super) struct Pair {
     helper_half_wrap: String,
     server_half: String,
     approval_key: String,
     key_wrap: String,
 }
 impl Pair {
-    fn seal(self, id: &str, user: &UserId) -> ApiResult<Halves> {
+    pub(super) fn values(&self) -> [&str; 4] {
+        [&self.helper_half_wrap, &self.server_half, &self.approval_key, &self.key_wrap]
+    }
+    pub(super) fn seal(self, id: &str, user: &UserId) -> ApiResult<Halves> {
         if !wrap_form(&self.key_wrap) {
             err!(INVALID)
         }

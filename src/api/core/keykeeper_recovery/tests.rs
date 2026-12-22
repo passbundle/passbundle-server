@@ -187,7 +187,7 @@ pub(in crate::api::core) async fn signed_in(user: &User, device: &str, conn: &Db
     }
 }
 
-fn fields<'a>(device: &'a DeviceId, email: &'a str, proof: &'a str) -> GrantFields<'a> {
+pub(in crate::api::core) fn fields<'a>(device: &'a DeviceId, email: &'a str, proof: &'a str) -> GrantFields<'a> {
     GrantFields {
         username: Some(email),
         device_identifier: Some(device),
@@ -196,6 +196,8 @@ fn fields<'a>(device: &'a DeviceId, email: &'a str, proof: &'a str) -> GrantFiel
         two_factor_provider: None,
         two_factor_token: None,
         proof: Some(proof),
+        request_key: None,
+        commitment: None,
         request_id: None,
         request_token: None,
         email_code: None,
@@ -540,6 +542,7 @@ fn finish_data(signer: &Signer, user: &UserId, request: &str, challenge: &str, n
             memory: Some(64),
             parallelism: Some(4),
         },
+        pair: None,
         recovery_code_proof_hash: proof_hash,
         recovery_code_wrap: wrap,
         signature: signer.sign("finish", user, challenge, hash.as_ref()),
@@ -796,7 +799,8 @@ async fn a_code_by_email(pool: DbPool) {
     // The waits as they are when it's entered.
     let hours = |hours: i64| Some(WaitHours::try_from(hours).unwrap());
     let signed = SignedIn::of(&fresh(&ana, &conn).await);
-    let (code, second_step) = Waits::change(&signed, None, hours(336), now, &conn).await.unwrap();
+    let (code, second_step, helper) = Waits::change(&signed, None, hours(336), hours(24), now, &conn).await.unwrap();
+    assert_eq!(helper, WaitChange::Unchanged);
     assert_eq!(code, WaitChange::Unchanged);
     assert_eq!(
         second_step,
@@ -810,7 +814,7 @@ async fn a_code_by_email(pool: DbPool) {
     };
     assert_eq!(started.ends_at.unwrap() - started.started_at.unwrap(), TimeDelta::days(14));
     assert_eq!(started.email_code_hash, None);
-    Waits::change(&signed, None, hours(0), now, &conn).await.unwrap();
+    Waits::change(&signed, None, hours(0), None, now, &conn).await.unwrap();
     let kept = RecoveryRequest::find(&id, &conn).await.unwrap().unwrap();
     assert_eq!(kept.ends_at.unwrap() - kept.started_at.unwrap(), TimeDelta::days(14), "it keeps its wait");
     // Lowered from 14 days to none, the wait is still 14 days.
@@ -1103,7 +1107,12 @@ async fn only_a_passkey(pool: DbPool) {
 
 crate::on_each_database!(passkeys, 1, only_a_passkey);
 
-async fn member_of(user: &User, org: &Organization, atype: MembershipType, conn: &DbConn) -> Membership {
+pub(in crate::api::core) async fn member_of(
+    user: &User,
+    org: &Organization,
+    atype: MembershipType,
+    conn: &DbConn,
+) -> Membership {
     let mut member = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
     member.status = MembershipStatus::Confirmed as i32;
     member.atype = atype as i32;
@@ -2034,7 +2043,9 @@ async fn a_finish(user: &User, request: &str, session: RecoverySession, conn: &D
     Finish {
         request: request.to_owned(),
         session,
-        code: RecoveryCode::new(&user.uuid, &code(1).1, &code(1).2, now).unwrap(),
+        replacement: crate::db::models::keykeeper_recovery_steps::Replacement::Code(
+            RecoveryCode::new(&user.uuid, &code(1).1, &code(1).2, now).unwrap(),
+        ),
         user,
         read,
         sign_in,

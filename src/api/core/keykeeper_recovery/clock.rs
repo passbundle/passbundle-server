@@ -37,6 +37,7 @@ use crate::{
                 CANCELED_BY_NO_EMAIL, RecoveryAttempts, RecoveryChallenge, RecoveryRequest, RecoverySession,
                 RequestKind, RequestSecondStep, RequestState, StateChange, StateChanged,
             },
+            keykeeper_recovery_helpers::HelperRequest,
             keykeeper_recovery_steps::Finished,
             sso_hash, sso_random,
         },
@@ -79,6 +80,7 @@ pub async fn run(now: NaiveDateTime, conn: &DbConn) {
         logged("canceling what needs email", without_email(now, conn).await);
     }
     apply_strict_policies(conn).await;
+    logged("ending unanswered requests for help", HelperRequest::end_stale(now, conn).await);
     logged("sending reminders", remind(now, conn).await);
     logged("finishing what ended", finish_ended(now, conn).await);
     logged("saving new master passwords", keykeeper_unlocked_reset::save_ended(now, conn).await);

@@ -3,7 +3,7 @@ use crate::{
     auth::AuthMethod,
     db::{
         DbPool,
-        keykeeper_schema::{keykeeper_recovery_helpers as rows, keykeeper_recovery_requests as requests},
+        keykeeper_schema::{keykeeper_recovery_helpers as rows, keykeeper_recovery_requests as parents},
         models::{
             Msp, MspRole, MspStaff,
             keykeeper_recovery::{AccountRecovery, RequestKind, RequestState},
@@ -340,7 +340,7 @@ async fn run_confirmation(pool: DbPool) {
     list(2).save(person(), vec![], None, &db).await.unwrap();
     assert_eq!(AccountRecovery::find(&ana.uuid, &db).await.unwrap().unwrap().helper_list_counter, 2);
     let request = waiting(&ana, RequestKind::Helper, None, &db).await;
-    db.run(|conn| diesel::update(requests::table.find(&request.uuid)).set(requests::approved_by.eq(&id)).execute(conn))
+    db.run(|conn| diesel::update(parents::table.find(&request.uuid)).set(parents::approved_by.eq(&id)).execute(conn))
         .await
         .unwrap();
     HelperKey::replace(helper(), "phone", Some(keykeeper_hybrid::stand_in::public_key("replacement")), &db)
@@ -501,3 +501,4 @@ async fn lists(pool: DbPool) {
     assert!(Entry::for_person(&ana.uuid, &db).await.unwrap().is_empty());
     assert!(sent(&ana.email).iter().any(|s| s.contains("stopped helping")));
 }
+mod requests;

@@ -1078,6 +1078,9 @@ table! {
 table! {
     keykeeper_helper_requests (request_uuid) {
         request_uuid -> Text,
+        parent_uuid -> Nullable<Text>,
+        pending -> Nullable<Text>,
+        expires_at -> Nullable<Timestamp>,
         public_key -> Text,
         round -> Integer,
         hand_off -> Nullable<Text>,

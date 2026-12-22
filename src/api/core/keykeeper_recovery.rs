@@ -36,7 +36,7 @@ pub(in crate::api::core) use self::settings::check_strict_policy;
 pub use self::{
     clock::recovery_job,
     deleting::{LINK_ENDED, delete_link_followed, deleting, send_delete_link},
-    grants::{GrantFields, code_grant, lost_second_step},
+    grants::{GrantFields, code_grant, helper_grant, lost_second_step},
     settings::apply_strict_policies,
 };
 pub use crate::db::models::keykeeper_recovery::{CANCELED_BY_EMAIL_CHANGE, CANCELED_BY_PASSWORD_CHANGE};
@@ -75,7 +75,7 @@ pub fn routes() -> Vec<Route> {
 /// The one answer to a recovery code that isn't right, an account without
 /// one, an account set to Strict, and an email with no account.
 const NOT_RIGHT: &str = "That recovery code isn't right.";
-const NO_SIGNING_KEY: &str = "This account can't be recovered with its code yet. It needs one unlock with its master password in an up-to-date PassBundle app first.";
+pub(crate) const NO_SIGNING_KEY: &str = "This account can't be recovered with its code yet. It needs one unlock with its master password in an up-to-date PassBundle app first.";
 pub(super) use crate::db::models::keykeeper_recovery::STRICT_REFUSED;
 const NO_CODE_UNDER_STRICT: &str = "This account is set to Strict, so it has no recovery code.";
 const NOT_A_CODE: &str = "That isn't a recovery code this server can keep. Update the app, then try again.";

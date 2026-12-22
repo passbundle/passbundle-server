@@ -806,6 +806,19 @@ fn new_device_check_text(
 #[allow(dead_code, reason = "Helpers, the second part, send the rest (DESIGN.md, \"Two parts\")")]
 #[derive(Clone, Copy, Debug)]
 pub enum RecoveryNotice<'a> {
+    HelperCode {
+        code: &'a str,
+        device: &'a str,
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+        no_helpers: bool,
+    },
+    HelperAsked {
+        message: &'a str,
+        device: Option<&'a str>,
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+    },
     HelperInvitation {
         person: &'a str,
         entry: &'a str,
@@ -954,6 +967,7 @@ pub enum CanceledBy<'a> {
     Device(&'a str),
     EmailLink,
     HelperChange,
+    Superseded,
     KeyChange,
     /// The recovery code it used was replaced or turned off.
     NewCode,
@@ -983,7 +997,7 @@ pub async fn send_recovery_notice(address: &str, notice: &RecoveryNotice<'_>) ->
 
 const RECOVERY_DATE_FORMAT: &str = "%A, %B %_d, %Y at %r %Z";
 
-fn recovery_date(dt: &NaiveDateTime) -> String {
+pub(crate) fn recovery_date(dt: &NaiveDateTime) -> String {
     crate::util::format_naive_datetime_local(dt, RECOVERY_DATE_FORMAT)
 }
 
@@ -1079,6 +1093,28 @@ const IF_NOT_YOU_CHANGE_PASSWORD: &str = "If this wasn't you, change your master
 
 fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
     match *notice {
+        RecoveryNotice::HelperAsked { message, device, ip, at } => {
+            let words = NoticeWords::new("Someone asked for your help getting back into PassBundle").says(message);
+            if device.is_some() {
+                words.seen_from(device, ip, at)
+            } else {
+                words
+            }
+        }
+        RecoveryNotice::HelperCode { code, device, ip, at, no_helpers } => {
+            let words = recovery_notice_words(&RecoveryNotice::EmailCode {
+                kind: RequestKind::Helper,
+                code,
+                device,
+                ip,
+                at,
+            });
+            if no_helpers {
+                words.then("Your account has no helpers. Use your recovery code instead, or add a helper once you're back in.")
+            } else {
+                words
+            }
+        }
         RecoveryNotice::HelperInvitation { person, entry } => NoticeWords::new("An invitation to help someone get back into PassBundle")
             .says(format!("{person} wants you as a helper. If {person} is ever locked out of PassBundle, you'd approve getting back in from your own device when {person} asks, and you'd never see {person}'s passwords. You'll need the PassBundle app or browser extension: helping happens only there, and PassBundle shows the number you read to {person} only there, never on a web page."))
             .link("Create a PassBundle account", "signup", entry)
@@ -1381,6 +1417,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             let why = match by {
                 CanceledBy::Device(device) => format!("It was canceled from {device}."),
                 CanceledBy::EmailLink => "It was canceled with the link in our email.".to_owned(),
+                CanceledBy::Superseded => "It was canceled because you asked a helper again.".to_owned(),
                 CanceledBy::HelperChange => "It was canceled because the helper who approved it can no longer help from that device.".to_owned(),
                 CanceledBy::KeyChange => "It was canceled because your encryption key was changed.".to_owned(),
                 CanceledBy::NewCode => {

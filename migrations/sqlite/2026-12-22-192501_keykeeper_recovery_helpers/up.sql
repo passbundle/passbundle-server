@@ -55,12 +55,17 @@ CREATE TABLE keykeeper_family_helper_choices (
     PRIMARY KEY (user_uuid, org_uuid)
 );
 
--- The parent recovery request owns the lock, lifetime, approval and wait.
+-- Until the email code checks out, an unknown address has the same
+-- pending step and reserves the same id. Then the parent owns the lock.
 CREATE TABLE keykeeper_helper_requests (
-    request_uuid TEXT NOT NULL PRIMARY KEY REFERENCES keykeeper_recovery_requests(uuid) ON DELETE CASCADE,
+    request_uuid TEXT NOT NULL PRIMARY KEY,
+    parent_uuid TEXT UNIQUE REFERENCES keykeeper_recovery_requests(uuid) ON DELETE CASCADE,
+    pending TEXT,
+    expires_at DATETIME,
     public_key TEXT NOT NULL,
     round INTEGER NOT NULL,
-    hand_off TEXT
+    hand_off TEXT,
+    CHECK (parent_uuid IS NULL OR parent_uuid = request_uuid)
 );
 
 -- Keep dropped handles across rounds even if an entry goes away.

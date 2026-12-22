@@ -285,6 +285,7 @@ async fn settings_json(user: &User, conn: &DbConn) -> ApiResult<Value> {
         "waits": {
             "code": wait_json(&waits.code, now),
             "secondStep": wait_json(&waits.second_step, now),
+            "helper": wait_json(&waits.helper, now),
         },
         "strict": {
             "on": strict.on,
@@ -335,6 +336,7 @@ pub(super) struct WaitsData {
     /// Whole hours, from none (0) to 90 days; left out, it stays as it is.
     code: Option<WaitHours>,
     second_step: Option<WaitHours>,
+    helper: Option<WaitHours>,
 }
 
 /// Sets the waits. Raising one takes effect at once; lowering one, only once
@@ -350,9 +352,10 @@ pub(super) async fn put_waits(
     confirm(user, &signed_in, &data.master_password_hash)?;
     shown(&headers, DeviceProof::PASSWORD, &conn).await;
     let now = Utc::now().naive_utc();
-    let (code, second_step) = Waits::change(&SignedIn::of(user), data.code, data.second_step, now, &conn).await?;
+    let (code, second_step, helper) =
+        Waits::change(&SignedIn::of(user), data.code, data.second_step, data.helper, now, &conn).await?;
     let mut changed = false;
-    for (wait, change) in [(WaitName::Code, code), (WaitName::SecondStep, second_step)] {
+    for (wait, change) in [(WaitName::Code, code), (WaitName::SecondStep, second_step), (WaitName::Helper, helper)] {
         if change != WaitChange::Unchanged {
             changed = true;
             let notice = RecoveryNotice::WaitChanged {

@@ -1,5 +1,7 @@
 // Recovery helpers. The account owns its list counter and its device limit.
 // An invitation becomes a device entry only when its recipient accepts.
+mod grant;
+pub mod requests;
 use super::{
     MspStaff, SignedIn, UserId, answer,
     keykeeper_recovery::{AccountRecovery, RecoveryRequest, STRICT_REFUSED, Strict},
@@ -25,6 +27,7 @@ use crate::{
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use data_encoding::{BASE64, HEXLOWER};
 use diesel::prelude::*;
+pub use grant::{Email, EmailStep, INVALID_ID, Pending, SUPERSEDED};
 use keykeeper_helper_keys as keys;
 use keykeeper_recovery_helpers as entries;
 use ring::digest::{SHA256, digest};
@@ -66,7 +69,6 @@ pub struct Entry {
     pub ended: bool,
 }
 
-#[allow(dead_code, reason = "Storage for helper requests, check-ins and family owners")]
 #[derive(Clone, Queryable, Insertable, Identifiable, AsChangeset)]
 #[diesel(table_name = keykeeper_helper_challenges, primary_key(entry_uuid), treat_none_as_null = true)]
 pub struct CheckInChallenge {
@@ -75,8 +77,8 @@ pub struct CheckInChallenge {
     pub expires_at: NaiveDateTime,
 }
 
-#[allow(dead_code, reason = "Storage for helper requests, check-ins and family owners")]
 #[derive(Clone, Queryable, Insertable, Identifiable, AsChangeset)]
+#[allow(dead_code, reason = "Family owners come next")]
 #[diesel(table_name = keykeeper_family_helper_choices, primary_key(user_uuid, org_uuid), treat_none_as_null = true)]
 pub struct FamilyChoice {
     pub user_uuid: UserId,
@@ -84,17 +86,18 @@ pub struct FamilyChoice {
     pub opted_out: bool,
 }
 
-#[allow(dead_code, reason = "Storage for helper requests, check-ins and family owners")]
 #[derive(Clone, Queryable, Insertable, Identifiable, AsChangeset)]
 #[diesel(table_name = keykeeper_helper_requests, primary_key(request_uuid), treat_none_as_null = true)]
 pub struct HelperRequest {
     pub request_uuid: String,
+    pub parent_uuid: Option<String>,
+    pub pending: Option<String>,
+    pub expires_at: Option<NaiveDateTime>,
     pub public_key: String,
     pub round: i32,
     pub hand_off: Option<String>,
 }
 
-#[allow(dead_code, reason = "Storage for helper requests, check-ins and family owners")]
 #[derive(Clone, Queryable, Insertable, Identifiable, AsChangeset)]
 #[diesel(table_name = keykeeper_helper_handles, primary_key(request_uuid, handle), treat_none_as_null = true)]
 pub struct Handle {
@@ -105,7 +108,6 @@ pub struct Handle {
     pub dropped: bool,
 }
 
-#[allow(dead_code, reason = "Storage for helper requests, check-ins and family owners")]
 #[derive(Clone, Queryable, Insertable, Identifiable, AsChangeset)]
 #[diesel(table_name = keykeeper_helper_rounds, primary_key(request_uuid, round), treat_none_as_null = true)]
 pub struct HelperRound {
@@ -123,7 +125,6 @@ pub struct HelperRound {
 impl HelperRequest {
     // The parent is the lock even before the first commitment exists. A
     // round, its handle and any change to the wait commit together.
-    #[allow(dead_code, reason = "Helper request relay and approval")]
     pub(super) async fn locked<T: Send + 'static>(
         id: &str,
         db: &DbConn,
@@ -145,14 +146,14 @@ const COUNTER: &str = "Your helper list changed. Reload, then try again.";
 
 // A refusal rolls back the same way as a failed write, even halfway through a list.
 #[derive(Debug)]
-struct Refused(String);
+pub(super) struct Refused(String);
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 impl std::error::Error for Refused {}
-fn refuse(message: impl Into<String>) -> diesel::result::Error {
+pub(super) fn refuse(message: impl Into<String>) -> diesel::result::Error {
     diesel::result::Error::QueryBuilderError(Box::new(Refused(message.into())))
 }
 
