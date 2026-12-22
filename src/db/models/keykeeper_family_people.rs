@@ -21,7 +21,7 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         keykeeper_schema::{family_link_joins, revoked_until_accepted},
-        schema::{invitations, users, users_organizations},
+        schema::{invitations, users_organizations},
         write_locked,
     },
     error::MapResult,
@@ -210,7 +210,7 @@ impl Membership {
         read: &Credentials,
         join: &FamilyLinkJoin,
         limit: Option<i64>,
-        also: impl FnOnce(&User, &mut DbConnInner) -> QueryResult<()> + std::marker::Send,
+        also: impl FnOnce(&User, &mut DbConnInner) -> QueryResult<()> + Send,
         conn: &DbConn,
     ) -> ApiResult<(Within, Vec<MembershipId>)> {
         if !crate::util::is_valid_email(&user.email) {

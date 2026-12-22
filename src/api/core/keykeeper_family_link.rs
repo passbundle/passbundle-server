@@ -1450,7 +1450,12 @@ mod tests {
         // The last place goes before the sign-up is saved.
         member(&person("quicker", &conn).await, &org, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
         let late = User::new("late@example.test", None);
-        let e = sign_up(&late, &Credentials::of(&late), looked, &conn).await.unwrap_err();
+        let writes = super::super::keykeeper_recovery::SignUpWrites::of(
+            &late,
+            super::super::keykeeper_recovery::SignUp::Neither,
+        )
+        .unwrap();
+        let e = sign_up(&late, &Credentials::of(&late), looked, writes, &conn).await.unwrap_err();
         assert_eq!(e.message(), "A Families plan covers 6 people, and this one has 6. Remove someone first.");
         assert!(User::find_by_mail("late@example.test", &conn).await.is_none());
         // And a look at a full family refuses first.
@@ -1833,7 +1838,14 @@ mod at_once {
                 start.wait().await;
                 let family = sign_up_family_on(true, &link, Utc::now().naive_utc(), &conn).await;
                 match family {
-                    Ok(family) => sign_up(&user, &Credentials::of(&user), family, &conn).await,
+                    Ok(family) => {
+                        let writes = super::super::keykeeper_recovery::SignUpWrites::of(
+                            &user,
+                            super::super::keykeeper_recovery::SignUp::Neither,
+                        )
+                        .unwrap();
+                        sign_up(&user, &Credentials::of(&user), family, writes, &conn).await
+                    }
                     Err(e) => Err(e),
                 }
                 .map_err(|e| e.message().to_owned())
