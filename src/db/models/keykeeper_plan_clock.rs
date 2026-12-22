@@ -10,11 +10,15 @@
 //   set to renew, when its payment failed, 3 days before its grace ends, and
 //   when it has. Which one is due is worked out from a row and a time
 //   (`reminder_due`), and `plan_reminder_sends` sends each to each person who
-//   manages the plan once, trying again one that didn't go.
+//   manages the plan once, trying again one that didn't go. Just before each
+//   goes, it's looked at again (`ReminderSend::check`): still due, still
+//   theirs, to their address then.
 // - When the clock moves a plan into another state, the people it reaches
-//   are sent the sync notice once (`clock_changes`), and once more when only
-//   an organization's own owners can open its shared items, 30 days after its
-//   plan ended (PLAN_OWNERS_ONLY_DAYS), so open devices drop them then.
+//   are sent the sync notice once (`clock_changes_at`), and once more when
+//   only an organization's own owners can open its shared items, 30 days
+//   after its plan ended (PLAN_OWNERS_ONLY_DAYS), so open devices drop them
+//   then. Each is noted once it went (`SyncNotice::sent`), so a run that
+//   stopped before sending it leaves it to the next.
 //
 // All of it only where plans are enforced: the callers check, and with
 // PLANS_ENFORCED off nothing here is called. Nothing here takes a payment or
@@ -363,6 +367,17 @@ fn note(conn: &mut DbConnInner, plan: &str, notice: &str, about: NaiveDateTime, 
     insert_once(conn, |conn| diesel::insert_into(plan_notices::table).values(&row).execute(conn))
 }
 
+/// Whether `notice` about `about` was noted for the plan.
+fn noted(conn: &mut DbConnInner, plan: &str, notice: &str, about: NaiveDateTime) -> Query<bool> {
+    let found = plan_notices::table
+        .filter(plan_notices::plan_uuid.eq(plan))
+        .filter(plan_notices::notice.eq(notice))
+        .filter(plan_notices::about.eq(about))
+        .count()
+        .get_result::<i64>(conn)?;
+    Ok(found > 0)
+}
+
 /// A plan's owner, from its row.
 fn owner_of(row: &Plan) -> Option<PlanOwner> {
     match (&row.user_uuid, &row.org_uuid, &row.msp_uuid) {
@@ -397,17 +412,45 @@ fn rows_in_force(conn: &mut DbConnInner) -> Query<Vec<(Plan, PlanOwner)>> {
         .collect())
 }
 
+/// A sync notice the clock owes the people a plan reaches (`clock_changes_at`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncNotice {
+    pub whose: PlanOwner,
+    plan_uuid: String,
+    /// What's noted for the plan once it went: each notice, and what it's
+    /// about.
+    notes: Vec<(String, NaiveDateTime)>,
+}
+
+impl SyncNotice {
+    /// The notice went: it's noted, so no later run sends it again. Until
+    /// then a later run finds it owed again, so a run that stopped before
+    /// sending it never loses it; two runs at once may both send it, which
+    /// only has devices sync twice.
+    pub async fn sent(&self, at: NaiveDateTime, conn: &DbConn) -> ApiResult<()> {
+        let (plan, notes) = (self.plan_uuid.clone(), self.notes.clone());
+        conn.run(move |conn| {
+            for (notice, about) in &notes {
+                note(conn, &plan, notice, *about, at)?;
+            }
+            Ok::<(), diesel::result::Error>(())
+        })
+        .await
+        .map_res("Error noting a plan's sync notice as sent")
+    }
+}
+
 /// The plans whose state the clock has moved since they were written, each
-/// answered once for each state it moves into, for the sync notice. A plan's
-/// state at the moment it was written is what its writer already told
-/// people (the operator's route sends the notice), so only a state that
-/// differs from it counts.
+/// owed the sync notice once for each state it moves into, until it's noted
+/// as sent (`SyncNotice::sent`). A plan's state at the moment it was written
+/// is what its writer already told people (the operator's route sends the
+/// notice), so only a state that differs from it counts.
 fn clock_changes_at(
     conn: &mut DbConnInner,
     at: NaiveDateTime,
     grace_days: i64,
     owners_only_days: i64,
-) -> Query<Vec<PlanOwner>> {
+) -> Query<Vec<SyncNotice>> {
     let terms = Terms {
         grace_days,
         owners_only_days,
@@ -426,16 +469,22 @@ fn clock_changes_at(
             }
             _ => None,
         };
+        let mut notes = Vec::new();
         if let Some(from) = owners_only
-            && note(conn, &row.uuid, "owners_only", from, at)?
+            && !noted(conn, &row.uuid, "owners_only", from)?
         {
-            changed.push(whose.clone());
+            notes.push(("owners_only".to_owned(), from));
         }
-        if now == row.state_at(row.updated_at, grace_days) {
-            continue;
+        let state = format!("state_{}", now.as_str());
+        if now != row.state_at(row.updated_at, grace_days) && !noted(conn, &row.uuid, &state, row.updated_at)? {
+            notes.push((state, row.updated_at));
         }
-        if note(conn, &row.uuid, &format!("state_{}", now.as_str()), row.updated_at, at)? && !changed.contains(&whose) {
-            changed.push(whose);
+        if !notes.is_empty() {
+            changed.push(SyncNotice {
+                whose,
+                plan_uuid: row.uuid,
+                notes,
+            });
         }
     }
     Ok(changed)
@@ -458,6 +507,22 @@ pub struct DueReminder {
     /// Whoever manages the plan and hasn't had it: the person, an
     /// organization's confirmed owners, or an MSP's admins.
     pub to: Vec<Recipient>,
+    /// When this run took it to send (`claim`), so it knows the reminder is
+    /// still its own to send when it comes to it (`ReminderSend::check`).
+    pub taken_at: NaiveDateTime,
+}
+
+impl DueReminder {
+    /// The same for every time this reminder is sent to `user`: its plan,
+    /// which reminder, what it's about, and the person, hashed so the
+    /// message says nothing of them. It's the email's Message-ID, so a mail
+    /// app shows one that went twice (a run that stopped after sending it and
+    /// before noting it) as the one message.
+    pub fn delivery_id(&self, user: &UserId) -> String {
+        let about = self.about.format("%Y-%m-%dT%H:%M:%S%.6f");
+        let key = format!("{}|{}|{about}|{user}", self.plan_uuid, self.reminder.as_str());
+        format!("plan-reminder.{}", crate::crypto::sha256_hex(key.as_bytes()))
+    }
 }
 
 /// Whoever manages a plan, with their email addresses (the rule in
@@ -565,10 +630,11 @@ pub fn note_ended_unpaid(conn: &mut DbConnInner, plan: &str, ends: NaiveDateTime
 
 /// The reminders due at `at`, each to whoever manages its plan now and
 /// hasn't had it, taken by this run to send (`claim`) before it's answered,
-/// so none goes twice. Each one sent is marked as sent (`ReminderSend::sent`);
-/// one that couldn't be sent is let go (`ReminderSend::release`) and tried at
-/// the next run while it's still due, as is one a run took and never said
-/// it sent.
+/// so none goes twice. Just before each goes it's looked at again
+/// (`ReminderSend::check`). Each one sent is marked as sent
+/// (`ReminderSend::sent`); one that couldn't be sent, or isn't due to that
+/// person any more, is let go (`ReminderSend::release`) and tried at the next
+/// run while it's still due, as is one a run took and never said it sent.
 fn due_reminders_at(conn: &mut DbConnInner, at: NaiveDateTime, grace_days: i64) -> Query<Vec<DueReminder>> {
     let mut due = Vec::new();
     for (row, whose) in rows_in_force(conn)? {
@@ -615,6 +681,7 @@ fn due_reminders_at(conn: &mut DbConnInner, at: NaiveDateTime, grace_days: i64) 
             name,
             clients,
             to,
+            taken_at: at,
         });
     }
     Ok(due)
@@ -635,9 +702,10 @@ fn forget_gone(conn: &mut DbConnInner) -> Query<usize> {
 }
 
 /// One run of the plans' clock, handed a time: trials for whatever has no
-/// row, then the plans the clock moved (for the sync notice), then the
-/// reminders due (for the emails), each noted so none goes twice.
-pub async fn run_clock(at: NaiveDateTime, conn: &DbConn) -> ApiResult<(Vec<PlanOwner>, Vec<DueReminder>)> {
+/// row, then the plans the clock moved (for the sync notice, noted once the
+/// caller sent it), then the reminders due (for the emails), each taken so
+/// none goes twice.
+pub async fn run_clock(at: NaiveDateTime, conn: &DbConn) -> ApiResult<(Vec<SyncNotice>, Vec<DueReminder>)> {
     let (grace_days, owners_only_days, trial_days) =
         (CONFIG.plan_grace_days(), CONFIG.plan_owners_only_days(), CONFIG.plan_trial_days());
     let mail = CONFIG.mail_enabled();
@@ -654,7 +722,7 @@ fn clock_at(
     owners_only_days: i64,
     trial_days: i64,
     mail: bool,
-) -> Query<(Vec<PlanOwner>, Vec<DueReminder>)> {
+) -> Query<(Vec<SyncNotice>, Vec<DueReminder>)> {
     start_missing_trials(conn, at, trial_days)?;
     forget_gone(conn)?;
     let changed = clock_changes_at(conn, at, grace_days, owners_only_days)?;
@@ -666,10 +734,97 @@ fn clock_at(
     Ok((changed, due))
 }
 
+/// The reminder for `user`, looked at again just before it goes, at `at`
+/// (`ReminderSend::check`).
+fn check_before_sending(
+    conn: &mut DbConnInner,
+    due: &DueReminder,
+    user: &UserId,
+    at: NaiveDateTime,
+    grace_days: i64,
+) -> Query<BeforeSending> {
+    let ours = plan_reminder_sends::table
+        .filter(plan_reminder_sends::plan_uuid.eq(&due.plan_uuid))
+        .filter(plan_reminder_sends::notice.eq(due.reminder.as_str()))
+        .filter(plan_reminder_sends::about.eq(due.about))
+        .filter(plan_reminder_sends::user_uuid.eq(user.to_string()))
+        .filter(plan_reminder_sends::sent_at.is_null())
+        .filter(plan_reminder_sends::claimed_at.eq(due.taken_at))
+        .count()
+        .get_result::<i64>(conn)?;
+    if ours == 0 {
+        return Ok(BeforeSending::NotOurs);
+    }
+    // The plan as it stands: still there, still in force (not a client's own
+    // row while its MSP's pool covers it), with the same reminder due about
+    // the same moment.
+    let Some(row) = plans::table.filter(plans::uuid.eq(&due.plan_uuid)).first::<Plan>(conn).optional()? else {
+        return Ok(BeforeSending::LetGo);
+    };
+    let Some(whose) = owner_of(&row) else {
+        return Ok(BeforeSending::LetGo);
+    };
+    if let PlanOwner::Organization(org) = &whose {
+        let covered = msp_clients::table
+            .filter(msp_clients::org_uuid.eq(org))
+            .filter(msp_clients::client_pays.eq(false))
+            .count()
+            .get_result::<i64>(conn)?;
+        if covered > 0 {
+            return Ok(BeforeSending::LetGo);
+        }
+    }
+    let unpaid = ended_unpaid(conn, &row.uuid, row.ends_at(grace_days))?;
+    if reminder_due(&row, at, grace_days, unpaid) != Some((due.reminder, due.about)) {
+        return Ok(BeforeSending::LetGo);
+    }
+    // The person still manages it, at their address now.
+    Ok(match managers(conn, &whose)?.into_iter().find(|manager| manager.user == *user) {
+        Some(manager) => BeforeSending::Send(manager.email),
+        None => BeforeSending::LetGo,
+    })
+}
+
+/// What a reminder this run took finds when it comes to send it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BeforeSending {
+    /// Still this run's, still due for the plan as it stands, and the person
+    /// still manages it: send it now, to this address, theirs now.
+    Send(String),
+    /// Not to them any more: the plan is gone, paid, or has another reminder
+    /// due, or they no longer manage it. Let it go (`ReminderSend::release`),
+    /// so it goes to them at a later run if it's due to them again.
+    LetGo,
+    /// Another run has taken it since (this one took longer than `CLAIM_FOR`),
+    /// or it went: that's for the other run.
+    NotOurs,
+}
+
 /// One reminder to one person (`plan_reminder_sends`).
 pub struct ReminderSend;
 
 impl ReminderSend {
+    /// Looks again at the reminder for `user`, as things stand at `at`, just
+    /// before it goes: whether this run still holds it, whether the plan
+    /// still has it due about the same moment, and whether they still manage
+    /// the plan, with their address now. A plan paid, an owner removed, or a
+    /// run that stalled while another took it over, between taking it and
+    /// sending it, sends nothing.
+    pub async fn check(
+        due: &DueReminder,
+        user: &UserId,
+        at: NaiveDateTime,
+        grace_days: i64,
+        conn: &DbConn,
+    ) -> ApiResult<BeforeSending> {
+        let (due, user) = (due.clone(), user.clone());
+        conn.run(move |conn| {
+            conn.transaction(|conn| check_before_sending(conn, &due, &user, at, grace_days))
+                .map_res("Error looking again at a reminder before sending it")
+        })
+        .await
+    }
+
     /// The reminder went to `user` at `at`: it never goes to them again.
     pub async fn sent(due: &DueReminder, user: &UserId, at: NaiveDateTime, conn: &DbConn) -> ApiResult<()> {
         let (plan, notice, about, user) = (due.plan_uuid.clone(), due.reminder.as_str(), due.about, user.clone());
@@ -689,10 +844,13 @@ impl ReminderSend {
         .await
     }
 
-    /// The reminder couldn't be sent to `user`: the next run tries again,
-    /// while it's still due and they still manage the plan.
+    /// The reminder couldn't be sent to `user`, or isn't theirs to have now:
+    /// the next run tries again, while it's still due and they still manage
+    /// the plan. Only while this run still holds it: one another run took
+    /// over is that run's.
     pub async fn release(due: &DueReminder, user: &UserId, conn: &DbConn) -> ApiResult<()> {
         let (plan, notice, about, user) = (due.plan_uuid.clone(), due.reminder.as_str(), due.about, user.clone());
+        let taken_at = due.taken_at;
         conn.run(move |conn| {
             diesel::delete(
                 plan_reminder_sends::table
@@ -700,7 +858,8 @@ impl ReminderSend {
                     .filter(plan_reminder_sends::notice.eq(notice))
                     .filter(plan_reminder_sends::about.eq(about))
                     .filter(plan_reminder_sends::user_uuid.eq(user.to_string()))
-                    .filter(plan_reminder_sends::sent_at.is_null()),
+                    .filter(plan_reminder_sends::sent_at.is_null())
+                    .filter(plan_reminder_sends::claimed_at.eq(taken_at)),
             )
             .execute(conn)
             .map(drop)
@@ -982,8 +1141,13 @@ mod database_tests {
         }
     }
 
+    /// A run of the clock, and its sync notices sent, as the job sends them.
     async fn clock(at: NaiveDateTime, conn: &DbConn) -> (Vec<PlanOwner>, Vec<DueReminder>) {
-        conn.run(move |conn| clock_at(conn, at, GRACE, 30, 30, true)).await.unwrap()
+        let (notices, due) = conn.run(move |conn| clock_at(conn, at, GRACE, 30, 30, true)).await.unwrap();
+        for notice in &notices {
+            notice.sent(at, conn).await.unwrap();
+        }
+        (notices.into_iter().map(|notice| notice.whose).collect(), due)
     }
 
     #[rocket::async_test]
@@ -1514,6 +1678,136 @@ mod database_tests {
         assert_eq!(count(&clock(noon() + days(30), &conn).await.0), 1);
         assert_eq!(count(&clock(noon() + days(31), &conn).await.0), 0);
     }
+
+    fn paid_for() -> PlanWrite {
+        PlanWrite {
+            plan: PlanName::Business,
+            free_until: None,
+            free_why: None,
+            standing: Standing::Open,
+            until: None,
+            renews: true,
+            billed: Billed::ByTheDay,
+        }
+    }
+
+    /// Just before a reminder goes it's looked at again. Between the run
+    /// taking it and sending it: an owner removed gets nothing, an owner
+    /// whose address changed gets it at the new one, and once the plan is
+    /// paid for it goes to nobody. What's let go is free for a later run,
+    /// which finds nothing due once it's paid.
+    async fn a_reminder_looks_again_just_before_it_goes(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let acme = organization("Acme", &conn).await;
+        let owner = person("owner", &conn).await;
+        let leaving = person("leaving", &conn).await;
+        owner_of_org(&owner, &acme, &conn).await;
+        owner_of_org(&leaving, &acme, &conn).await;
+        // Its trial ends at noon.
+        clock(noon() - days(30), &conn).await;
+        let taken = noon() - days(7);
+        let (_, due) = clock(taken, &conn).await;
+        assert_eq!(due.len(), 1);
+        let reminder = &due[0];
+        assert_eq!(reminder.to.len(), 2);
+        let sending = taken + TimeDelta::minutes(1);
+        let check = async |user: &UserId| ReminderSend::check(reminder, user, sending, GRACE, &conn).await.unwrap();
+        assert_eq!(check(&leaving.uuid).await, BeforeSending::Send("leaving@example.test".to_owned()));
+
+        // An owner removed: nothing to them.
+        Membership::find_by_user_and_org(&leaving.uuid, &acme.uuid, &conn).await.unwrap().delete(&conn).await.unwrap();
+        assert_eq!(check(&leaving.uuid).await, BeforeSending::LetGo);
+        ReminderSend::release(reminder, &leaving.uuid, &conn).await.unwrap();
+        // An address changed: the new one.
+        let id = owner.uuid.clone();
+        conn.run(move |conn| {
+            diesel::update(users::table.filter(users::uuid.eq(id)))
+                .set(users::email.eq("owner-new@example.test"))
+                .execute(conn)
+        })
+        .await
+        .unwrap();
+        assert_eq!(check(&owner.uuid).await, BeforeSending::Send("owner-new@example.test".to_owned()));
+        // Paid for: nothing to anyone.
+        Plan::set(&of_org(&acme), paid_for(), SetBy::Operator, &conn).await.unwrap();
+        assert_eq!(check(&owner.uuid).await, BeforeSending::LetGo);
+        ReminderSend::release(reminder, &owner.uuid, &conn).await.unwrap();
+        assert!(clock(taken + TimeDelta::hours(1), &conn).await.1.is_empty());
+        let left = conn.run(|conn| plan_reminder_sends::table.count().get_result::<i64>(conn)).await.unwrap();
+        assert_eq!(left, 0, "nothing is left taken");
+    }
+
+    crate::on_each_database!(looking_again_before_a_reminder_goes, 1, a_reminder_looks_again_just_before_it_goes);
+
+    /// A run that stopped (a restart) between taking a reminder and sending
+    /// it leaves it to a run half an hour on, which sends it once. If the
+    /// first run was only slow and comes back to it, it isn't its own any
+    /// more: it sends nothing and leaves the later run's alone, before that
+    /// one sends it and after. Both would have sent it with the same
+    /// Message-ID.
+    async fn a_reminder_taken_over_after_a_restart_goes_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let acme = organization("Acme", &conn).await;
+        let owner = person("owner", &conn).await;
+        owner_of_org(&owner, &acme, &conn).await;
+        clock(noon() - days(30), &conn).await;
+        let taken = noon() - days(7);
+        let (_, first) = clock(taken, &conn).await;
+        assert_eq!(first.len(), 1);
+        assert!(clock(taken + TimeDelta::minutes(29), &conn).await.1.is_empty());
+        let later = taken + TimeDelta::minutes(30);
+        let (_, again) = clock(later, &conn).await;
+        assert_eq!(again.len(), 1);
+        let check = async |due: &DueReminder| ReminderSend::check(due, &owner.uuid, later, GRACE, &conn).await.unwrap();
+
+        assert_eq!(check(&first[0]).await, BeforeSending::NotOurs);
+        ReminderSend::release(&first[0], &owner.uuid, &conn).await.unwrap();
+        assert_eq!(check(&again[0]).await, BeforeSending::Send("owner@example.test".to_owned()));
+        ReminderSend::sent(&again[0], &owner.uuid, later, &conn).await.unwrap();
+        assert_eq!(check(&first[0]).await, BeforeSending::NotOurs);
+        assert_eq!(check(&again[0]).await, BeforeSending::NotOurs);
+        assert!(clock(taken + TimeDelta::hours(2), &conn).await.1.is_empty());
+
+        assert_eq!(first[0].delivery_id(&owner.uuid), again[0].delivery_id(&owner.uuid));
+        let other = person("other", &conn).await;
+        assert_ne!(first[0].delivery_id(&owner.uuid), first[0].delivery_id(&other.uuid));
+        assert!(!first[0].delivery_id(&owner.uuid).contains(&first[0].plan_uuid));
+    }
+
+    crate::on_each_database!(a_reminder_after_a_restart, 1, a_reminder_taken_over_after_a_restart_goes_once);
+
+    /// A run that stopped after finding a plan the clock moved and before
+    /// telling its people leaves the sync notice to the next run, which still
+    /// owes it; once it's noted as sent, no run owes it again.
+    async fn a_sync_notice_a_run_never_sent_goes_at_the_next(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let acme = organization("Acme", &conn).await;
+        let theirs = of_org(&acme);
+        let trial = PlanWrite {
+            plan: PlanName::Business,
+            free_until: Some(noon()),
+            free_why: Some(FreeWhy::Trial),
+            standing: Standing::None,
+            until: None,
+            renews: false,
+            billed: Billed::ByTheDay,
+        };
+        Plan::set(&theirs, trial, SetBy::Operator, &conn).await.unwrap();
+        let owed = async |at: NaiveDateTime| {
+            let (notices, _) = conn.run(move |conn| clock_at(conn, at, GRACE, 30, 30, false)).await.unwrap();
+            notices.into_iter().filter(|notice| notice.whose == theirs).collect::<Vec<_>>()
+        };
+
+        // The trial ends; that run stops before telling anyone.
+        assert_eq!(owed(noon() + second()).await.len(), 1);
+        // The next run still owes it, and sends it.
+        let next = owed(noon() + TimeDelta::hours(1)).await;
+        assert_eq!(next.len(), 1);
+        next[0].sent(noon() + TimeDelta::hours(1), &conn).await.unwrap();
+        assert!(owed(noon() + TimeDelta::hours(2)).await.is_empty());
+    }
+
+    crate::on_each_database!(a_sync_notice_after_a_stop, 1, a_sync_notice_a_run_never_sent_goes_at_the_next);
 }
 
 /// The clock forgetting what it noted while another run of it writes.

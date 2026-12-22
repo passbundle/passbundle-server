@@ -5,7 +5,8 @@
 // - organizations and MSPs with no plan get a trial (`run_clock`);
 // - when the clock moves a plan into another state (a trial ending, grace
 //   starting or ending), the people it reaches are sent the sync notice the
-//   apps already act on, once;
+//   apps already act on, once, noted only once it went, so a run that
+//   stopped before sending it leaves it to the next;
 // - when only an organization's own owners can open its shared items, 30
 //   days after its plan ended (PLAN_OWNERS_ONLY_DAYS), the same notice, once,
 //   so open devices drop its items then;
@@ -13,7 +14,9 @@
 //   day, and for a renewing plan whose payment failed, when the provider says
 //   so, 3 days before grace ends, and when it has. An MSP's go to its admins,
 //   and a person's Premium to them. Each says when only an organization's own
-//   owners would open its shared items.
+//   owners would open its shared items. Just before each goes, it's looked
+//   at again: a plan paid, an owner removed, or another run that took it
+//   over since sends nothing, and an address changed since gets it.
 //
 // What's due, and that nothing goes twice, is worked out in
 // `src/db/models/keykeeper_plan_clock.rs`. The words are here.
@@ -25,7 +28,7 @@ use crate::{
     api::notifications::WebSocketUsers,
     db::{
         DbConn, DbPool,
-        models::{DueReminder, FreeWhy, PlanName, PlanOwner, Reminder, ReminderSend, run_clock},
+        models::{BeforeSending, DueReminder, FreeWhy, PlanName, PlanOwner, Reminder, ReminderSend, run_clock},
     },
     mail,
 };
@@ -45,33 +48,52 @@ pub async fn plan_clock_job(pool: DbPool) {
 }
 
 async fn run(at: NaiveDateTime, conn: &DbConn, ws: &WebSocketUsers) {
-    let (changed, due) = match run_clock(at, conn).await {
+    // The run's own time, `at` and however long it has taken since.
+    let started = std::time::Instant::now();
+    let now = || at + TimeDelta::from_std(started.elapsed()).unwrap_or_default();
+    let (notices, due) = match run_clock(at, conn).await {
         Ok(found) => found,
         Err(e) => {
             error!("The plans' clock couldn't run: {e:#?}");
             return;
         }
     };
-    for whose in &changed {
-        tell_people_to_sync(whose, conn, ws).await;
+    for notice in &notices {
+        tell_people_to_sync(&notice.whose, conn, ws).await;
+        // Noted only now that it went, so a run that stopped before sending
+        // it leaves it to the next run.
+        if let Err(e) = notice.sent(now(), conn).await {
+            error!("That the sync notice for the plan of {} went couldn't be noted: {e:#?}", notice.whose);
+        }
     }
     let grace_days = CONFIG.plan_grace_days();
     for reminder in due {
         let (subject, paragraphs) = words(&reminder, grace_days);
-        // Taken to send before it went, so it never goes twice. Each one that
-        // went is marked so; one that didn't is tried again at the next run
-        // while it's still due, and so is one this run never got to.
+        // Taken to send before it went, so it never goes twice, and looked at
+        // again just before it goes. Each one that went is marked so; one
+        // that didn't, or that isn't due to that person any more, is let go
+        // and tried again at the next run while it's still due, and so is one
+        // this run never got to. Its Message-ID is the same each time it's
+        // sent to that person.
         for to in &reminder.to {
-            let address = &to.email;
-            let noted = match mail::send_plan_reminder(address, &subject, &paragraphs).await {
-                Ok(()) => ReminderSend::sent(&reminder, &to.user, Utc::now().naive_utc(), conn).await,
-                Err(e) => {
-                    warn!("A plan's reminder couldn't be sent to {address}: {e:#?}");
-                    ReminderSend::release(&reminder, &to.user, conn).await
+            let noted = match ReminderSend::check(&reminder, &to.user, now(), grace_days, conn).await {
+                Ok(BeforeSending::Send(address)) => {
+                    let id = reminder.delivery_id(&to.user);
+                    match mail::send_plan_reminder(&address, &subject, &paragraphs, &id).await {
+                        Ok(()) => ReminderSend::sent(&reminder, &to.user, now(), conn).await,
+                        Err(e) => {
+                            warn!("A plan's reminder couldn't be sent to {address}: {e:#?}");
+                            ReminderSend::release(&reminder, &to.user, conn).await
+                        }
+                    }
                 }
+                Ok(BeforeSending::LetGo) => ReminderSend::release(&reminder, &to.user, conn).await,
+                Ok(BeforeSending::NotOurs) => Ok(()),
+                // Left taken: a later run takes it again once `CLAIM_FOR` has passed.
+                Err(e) => Err(e),
             };
             if let Err(e) = noted {
-                error!("Whether a plan's reminder went to {address} couldn't be noted: {e:#?}");
+                error!("Whether a plan's reminder went to {} couldn't be checked or noted: {e:#?}", to.email);
             }
         }
     }
@@ -339,6 +361,7 @@ mod tests {
                 user: "owner".to_owned().into(),
                 email: "owner@example.test".to_owned(),
             }],
+            taken_at: noon(),
         }
     }
 

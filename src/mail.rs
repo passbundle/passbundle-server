@@ -471,7 +471,10 @@ pub async fn send_event_stream_paused(
 /// Keykeeper: a plan's reminder (DESIGN.md, "What happens when payment
 /// stops"): a trial that's about to end, or a renewing plan whose grace is
 /// about to end or has. The words are the job's (`keykeeper_plan_clock.rs`).
-pub async fn send_plan_reminder(address: &str, subject: &str, paragraphs: &[String]) -> EmptyResult {
+/// `delivery` is the same each time the same reminder goes to the same
+/// person, and is its Message-ID's own part, so a mail app shows one sent
+/// twice as the one message.
+pub async fn send_plan_reminder(address: &str, subject: &str, paragraphs: &[String], delivery: &str) -> EmptyResult {
     let (subject, body_html, body_text) = get_text(
         "email/keykeeper_plan_reminder",
         json!({
@@ -481,7 +484,7 @@ pub async fn send_plan_reminder(address: &str, subject: &str, paragraphs: &[Stri
             "paragraphs": paragraphs,
         }),
     )?;
-    send_email(address, &subject, body_html, body_text).await
+    send_email_with_id(address, &subject, body_html, body_text, Some(delivery)).await
 }
 
 /// Keykeeper: an account was linked to an organization's single sign-on, so
@@ -1737,6 +1740,19 @@ async fn send_with_selected_transport(email: Message) -> EmptyResult {
 }
 
 async fn send_email(address: &str, subject: &str, body_html: String, body_text: String) -> EmptyResult {
+    send_email_with_id(address, subject, body_html, body_text, None).await
+}
+
+// Keykeeper: `send_email`, with `id` as the Message-ID's part before its `@`
+// where it's given (the same each time the same email is sent), and a new
+// one otherwise.
+async fn send_email_with_id(
+    address: &str,
+    subject: &str,
+    body_html: String,
+    body_text: String,
+    id: Option<&str>,
+) -> EmptyResult {
     let smtp_from = Address::from_str(&CONFIG.smtp_from())?;
 
     let body = if CONFIG.smtp_embed_images() {
@@ -1758,15 +1774,22 @@ async fn send_email(address: &str, subject: &str, body_html: String, body_text: 
         MultiPart::alternative_plain_html(body_text, body_html)
     };
 
-    let email = build_message(smtp_from, address, subject, body)?;
+    let email = build_message(smtp_from, address, subject, body, id)?;
 
     send_with_selected_transport(email).await
 }
 
 // Keykeeper: apart from sending, so the tests can read who a message goes to and what's in it.
-fn build_message(smtp_from: Address, address: &str, subject: &str, body: MultiPart) -> Result<Message, Error> {
+fn build_message(
+    smtp_from: Address,
+    address: &str,
+    subject: &str,
+    body: MultiPart,
+    id: Option<&str>,
+) -> Result<Message, Error> {
+    let id = id.map_or_else(crate::util::get_uuid, str::to_owned);
     Ok(Message::builder()
-        .message_id(Some(format!("<{}@{}>", crate::util::get_uuid(), smtp_from.domain())))
+        .message_id(Some(format!("<{id}@{}>", smtp_from.domain())))
         .to(Mailbox::new(None, Address::from_str(address)?))
         .from(Mailbox::new(Some(CONFIG.smtp_from_name()), smtp_from))
         .subject(subject)
@@ -1803,7 +1826,7 @@ mod tests {
 
     fn message_to(address: &str, subject: &str, text: &str) -> Message {
         let body = MultiPart::alternative_plain_html(text.to_owned(), format!("<p>{text}</p>"));
-        build_message("no-reply@example.test".parse().unwrap(), address, subject, body).unwrap()
+        build_message("no-reply@example.test".parse().unwrap(), address, subject, body, None).unwrap()
     }
 
     /// The server takes an address with a quoted local part, to sign up with
@@ -1819,6 +1842,22 @@ mod tests {
             let to: Vec<String> = message.envelope().to().iter().map(ToString::to_string).collect();
             assert_eq!(to, [address]);
         }
+    }
+
+    /// Keykeeper: a message given its own id has it as its Message-ID, the
+    /// same each time it's built, so a plan's reminder sent twice to someone
+    /// is the one message to their mail app. Without one, each is new.
+    #[test]
+    fn a_message_given_an_id_has_it_as_its_message_id() {
+        let built = |id: Option<&str>| {
+            let body = MultiPart::alternative_plain_html("Hello".to_owned(), "<p>Hello</p>".to_owned());
+            let message = build_message("no-reply@example.test".parse().unwrap(), "dana@example.com", "Hi", body, id);
+            let formatted = String::from_utf8(message.unwrap().formatted()).unwrap();
+            formatted.lines().find_map(|line| line.strip_prefix("Message-ID: ").map(str::to_owned)).unwrap()
+        };
+        assert_eq!(built(Some("plan-reminder.abc")), "<plan-reminder.abc@example.test>");
+        assert_eq!(built(Some("plan-reminder.abc")), built(Some("plan-reminder.abc")));
+        assert_ne!(built(None), built(None));
     }
 
     /// A name or a password hint can have a bare carriage return in it, which
