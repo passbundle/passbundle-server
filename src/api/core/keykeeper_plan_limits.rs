@@ -480,13 +480,17 @@ pub async fn save_counted_from(
 }
 
 /// Holds a revoked member's place until they accept their role, for a restore
-/// that waits for them (keykeeper_two_step, `restore_waits_for_them`): counted
-/// under the same lock as every other way in (`Membership::hold_within`).
-pub async fn hold_counted(member: &Membership, conn: &DbConn) -> EmptyResult {
+/// that waits for them (keykeeper_two_step, `restore_waits_for_them`) and read
+/// their membership as `read`: counted under the same lock as every other way
+/// in (`Membership::hold_within`), and only while what decides the member's
+/// access is still `read`, so an owner's revoke meanwhile isn't undone. Where
+/// plans aren't enforced, compared the same way, with nothing counted.
+pub async fn hold_counted(member: &Membership, read: &MemberRead, conn: &DbConn) -> EmptyResult {
     if !CONFIG.plans_enforced() {
-        return RevokedUntilAccepted::hold(&member.uuid, conn).await;
+        let id = member.uuid.clone();
+        return member.save_from_with(read, &[], None, conn, |c| RevokedUntilAccepted::hold_in(&id, c)).await;
     }
-    within(member.hold_within(FamilyLimit::plan(true), conn).await?)
+    within(member.hold_within(FamilyLimit::plan(true), read, conn).await?)
 }
 
 /// A counted write's answer, as the route's: a family's sentence when it was

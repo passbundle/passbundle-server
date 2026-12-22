@@ -844,7 +844,17 @@ table! {
         proof -> Nullable<Text>,
         automatic -> Bool,
         joined_at -> Timestamp,
-        owners_told_at -> Nullable<Timestamp>,
+        collection_uuid -> Nullable<Text>,
+        completed_at -> Nullable<Timestamp>,
+    }
+}
+
+table! {
+    family_link_join_notices (membership_uuid, owner_uuid) {
+        membership_uuid -> Text,
+        owner_uuid -> Text,
+        claimed_at -> Timestamp,
+        sent_at -> Nullable<Timestamp>,
     }
 }
 

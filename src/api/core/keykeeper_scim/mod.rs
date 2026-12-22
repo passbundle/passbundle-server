@@ -993,8 +993,10 @@ async fn update_user(caller: &ScimCaller, mut person: ScimPerson, fields: UserFi
             refuse_if_ended(org, conn).await?;
             scim.turned_off = false;
             // Keykeeper: a role they never accepted, where it requires
-            // two-step login, comes back only when they accept it.
-            if !crate::api::core::keykeeper_two_step::restore_waits_for_them(&person.member, conn).await? {
+            // two-step login, comes back only when they accept it; its hold
+            // only while they're still as this read them, so an owner's
+            // revoke meanwhile stands.
+            if !crate::api::core::keykeeper_two_step::restore_waits_for_them(&person.member, &read, conn).await? {
                 // Restored, they may come under two-step login for admins.
                 let watch = crate::api::core::keykeeper_two_step::Watch::user(&person.member.user_uuid, conn).await?;
                 person.member.restore();

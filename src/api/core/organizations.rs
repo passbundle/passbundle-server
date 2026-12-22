@@ -1292,7 +1292,10 @@ struct InviteData {
 }
 
 impl InviteData {
-    async fn validate(&self, org_id: &OrganizationId, conn: &DbConn) -> EmptyResult {
+    /// Keykeeper: answers the list's addresses as they're invited: each
+    /// trimmed and in lower case, once, checked before anything is saved or
+    /// sent.
+    async fn validate(&self, org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Vec<String>> {
         // Keykeeper: every grid follows the grid's rules, before anything changes.
         for c in self.collections.iter().flatten() {
             c.grid()?;
@@ -1318,25 +1321,43 @@ impl InviteData {
         }
 
         // Keykeeper: the list is settled before anything is saved or sent:
-        // at least one address, each once, and nobody already in it, so a
-        // family's places are taken by each person once or not at all
-        // (DESIGN.md, "The people limit").
+        // at least one address, each a whole one (not blank, not only spaces,
+        // not malformed), each once, nobody already in it, and each new
+        // account one the server may invite, so a family's places are taken
+        // by each person once or not at all (DESIGN.md, "The people limit").
+        // The addresses are normalized here, once, and invited as they are.
         if self.emails.is_empty() {
             err!("Add an email address to invite.")
         }
-        let mut seen = HashSet::new();
+        let mut emails: Vec<String> = Vec::with_capacity(self.emails.len());
         for email in &self.emails {
-            if !seen.insert(email.trim().to_lowercase()) {
-                err!(format!("{} is in the list twice. Invite each address once.", email.trim().escape_debug()))
+            let email = email.trim().to_lowercase();
+            if email.is_empty() {
+                err!("One of the addresses is blank. Fill it in or remove it.")
             }
-            if let Some(user) = User::find_by_mail(email, conn).await
-                && Membership::find_by_user_and_org(&user.uuid, org_id, conn).await.is_some()
-            {
-                err!(format!("User already in organization: {}", email.escape_debug()))
+            if !crate::util::is_valid_email(&email) {
+                err!(format!("{} isn't an email address. Check it and try again.", email.escape_debug()))
             }
+            if emails.contains(&email) {
+                err!(format!("{} is in the list twice. Invite each address once.", email.escape_debug()))
+            }
+            if let Some(user) = User::find_by_mail(&email, conn).await {
+                if Membership::find_by_user_and_org(&user.uuid, org_id, conn).await.is_some() {
+                    err!(format!("User already in organization: {}", email.escape_debug()))
+                }
+            } else {
+                // As the invitation itself checks, before anyone is invited.
+                if !CONFIG.invitations_allowed() {
+                    err!(format!("User does not exist: {}", email.escape_debug()))
+                }
+                if !CONFIG.is_email_domain_allowed(&email) {
+                    err!("Email domain not eligible for invitations")
+                }
+            }
+            emails.push(email);
         }
 
-        Ok(())
+        Ok(emails)
     }
 }
 
@@ -1354,10 +1375,11 @@ async fn send_invite(
     // ended (DESIGN.md, "What happens when payment stops").
     super::keykeeper_plan_limits::refuse_if_ended(&org_id, &conn).await?;
     let data: InviteData = data.into_inner();
-    data.validate(&org_id, &conn).await?;
+    // Keykeeper: the addresses as validate() settled them, each once.
+    let emails = data.validate(&org_id, &conn).await?;
     // Keykeeper: a family has room for so many people, counting everyone
     // invited (DESIGN.md, "What the server refuses").
-    let inviting = i64::try_from(data.emails.len()).unwrap_or(i64::MAX);
+    let inviting = i64::try_from(emails.len()).unwrap_or(i64::MAX);
     super::keykeeper_plan_limits::refuse_if_family_full(&org_id, inviting, &conn).await?;
 
     // HACK: We need the raw user-type to be sure custom role is selected to determine the access_all permission
@@ -1420,7 +1442,7 @@ async fn send_invite(
     }
 
     let mut user_created: bool;
-    for email in &data.emails {
+    for email in &emails {
         let mut member_status = MembershipStatus::Invited as i32;
         let user = match User::find_by_mail(email, &conn).await {
             None => {
@@ -1487,7 +1509,8 @@ async fn send_invite(
             keykeeper_roles::set(&new_member.uuid, custom_role.as_ref(), &conn).await?;
         }
         // Keykeeper: the invitation's seal, or none, so an earlier one never vouches for this.
-        let seal = data.keykeeper_seals.iter().find(|(e, _)| e.eq_ignore_ascii_case(email)).map(|(_, seal)| seal);
+        let seal =
+            data.keykeeper_seals.iter().find(|(e, _)| e.trim().eq_ignore_ascii_case(email)).map(|(_, seal)| seal);
         crate::db::models::JoinSeal::set(
             &org_id,
             email,
@@ -1498,6 +1521,9 @@ async fn send_invite(
         .await?;
 
         if CONFIG.mail_enabled() {
+            // Keykeeper: the invitation as this made it, so its cleanup below
+            // never removes it once it's changed (keykeeper_stale_memberships).
+            let made = MemberRead::of(&new_member, &conn).await?;
             let org_name = if let Some(org) = Organization::find_by_uuid(&org_id, &conn).await {
                 org.name
             } else {
@@ -1518,9 +1544,11 @@ async fn send_invite(
             .await
             {
                 // Upon error delete the user, invite and org member records when needed
-                // Keykeeper: this invitation's place, then the account it
-                // made only while nothing else uses it.
-                new_member.delete(&conn).await?;
+                // Keykeeper: this invitation's place, only while it's still
+                // the pending invitation this made (one accepted from a
+                // resent email meanwhile stays), then the account it made
+                // only while nothing else uses it.
+                new_member.remove_unchanged(&made, &conn).await?;
                 if user_created {
                     User::delete_if_unused_placeholder(&user.uuid, &conn).await?;
                 }
@@ -3292,8 +3320,10 @@ pub(super) async fn restore_member_impl(
             let held = RevokedUntilAccepted::is(&member.uuid, conn).await;
             super::keykeeper_plan_limits::refuse_if_family_full(org_id, i64::from(!held), conn).await?;
             // Keykeeper: a role its person never accepted, where it requires
-            // two-step login, comes back only when they accept it.
-            super::keykeeper_two_step::require_accepted_to_restore(&member, conn).await?;
+            // two-step login, comes back only when they accept it; its hold
+            // only while they're still as this read them, so an owner's
+            // revoke meanwhile stands.
+            super::keykeeper_two_step::require_accepted_to_restore(&member, &read, conn).await?;
 
             // Keykeeper: restored, they may come under two-step login for admins.
             let watch = super::keykeeper_two_step::Watch::user(&member.user_uuid, conn).await?;
@@ -4402,6 +4432,55 @@ mod keykeeper_tests {
         );
         // The rule is still on.
         assert!(OrgAdminTwoStep::required(&org.uuid, &conn).await.unwrap());
+    }
+
+    /// A repeat restore of a held admin reads them, held; the owner revokes
+    /// them, which ends the hold; then the restore comes to write its hold.
+    /// It's refused, and the revoke stands: accepting their role leaves them
+    /// revoked, with no place held. Before, the restore's hold came back over
+    /// the revoke, and accepting the role restored them.
+    #[rocket::async_test]
+    async fn an_older_restore_never_undoes_an_owners_revoke() {
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let org = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let olivia = person("olivia", &conn).await;
+        join(&olivia, &org, MembershipType::Owner, &conn).await;
+        let ana = person("ana", &conn).await;
+        let admin = join(&ana, &org, MembershipType::Admin, &conn).await;
+        UnacceptedMembership::mark(vec![admin.uuid.clone()], &conn).await.unwrap();
+        super::super::keykeeper_two_step::set_org_scope(&org.uuid, TwoStepScope::Admins, &olivia.uuid, 9, &ip, &conn)
+            .await
+            .unwrap();
+        let admin = Membership::find_by_uuid(&admin.uuid, &conn).await.unwrap();
+        assert!(RevokedUntilAccepted::is(&admin.uuid, &conn).await);
+
+        let restore_read = MemberRead::of(&admin, &conn).await.unwrap();
+        revoke_member_impl(&org.uuid, &admin.uuid, &headers(&olivia, &org, MembershipType::Owner, &conn).await, &conn)
+            .await
+            .unwrap();
+        let e = super::super::keykeeper_two_step::require_accepted_to_restore(&admin, &restore_read, &conn)
+            .await
+            .unwrap_err();
+        assert_eq!(e.message(), crate::db::models::MEMBERSHIP_CHANGED);
+        assert!(!RevokedUntilAccepted::is(&admin.uuid, &conn).await);
+
+        let ana_signed_in = Headers {
+            host: "https://127.0.0.1".to_owned(),
+            device: Device::new(DeviceId::from(format!("device-{}", ana.uuid)), ana.uuid.clone(), "test".to_owned(), 9),
+            user: User::find_by_uuid(&ana.uuid, &conn).await.unwrap(),
+            ip: ClientIp {
+                ip,
+            },
+        };
+        super::super::keykeeper_two_step::accept_membership(org.uuid.clone(), ana_signed_in, pool.get().await.unwrap())
+            .await
+            .unwrap();
+        let admin = Membership::find_by_uuid(&admin.uuid, &conn).await.unwrap();
+        assert!(admin.status < MembershipStatus::Invited as i32, "still revoked");
+        assert!(!RevokedUntilAccepted::is(&admin.uuid, &conn).await);
     }
 
     /// Account recovery sets someone's new master password with their own KDF
