@@ -1972,8 +1972,13 @@ pub fn redacts(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeDelta;
+
     use super::*;
-    use crate::db::DbPool;
+    use crate::db::{
+        DbPool,
+        models::{Device, DeviceId},
+    };
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
@@ -2044,9 +2049,15 @@ mod tests {
         let org = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
         org.save(&conn).await.unwrap();
         let (ana, ben) = (person("ana", &conn).await, person("ben", &conn).await);
-        // Ways to link single sign-on each had going: a linking session, and a ticket.
+        // Each signed in on a device a day ago, and had ways to link single
+        // sign-on going: a linking session, and a ticket.
         let mut links = Vec::new();
         for who in [&ana, &ben] {
+            let mut device =
+                Device::new(DeviceId::from(format!("{}-device", who.email)), who.uuid.clone(), "chrome".into(), 9);
+            device.created_at -= TimeDelta::days(2);
+            device.updated_at -= TimeDelta::days(1);
+            device.save(false, &conn).await.unwrap();
             let (session, row) = SsoLinkSession::generate(who.uuid.clone(), org.uuid.clone());
             row.insert(&conn).await.unwrap();
             let (ticket, binding, row) =
@@ -2060,6 +2071,10 @@ mod tests {
         let stamp = async |user: &User| User::find_by_uuid(&user.uuid, &conn).await.unwrap().security_stamp;
         assert_ne!(stamp(&ana).await, ana.security_stamp);
         assert_eq!(stamp(&ben).await, ben.security_stamp);
+        // When hers ended is kept, so no device it signed out approves a new
+        // one until it signs in again (keykeeper_new_device).
+        assert!(crate::db::models::SessionsEnded::last(&ana.uuid, &conn).await.is_some());
+        assert!(crate::db::models::SessionsEnded::last(&ben.uuid, &conn).await.is_none());
         // Ana's ways to link went with her sessions; Ben's are as they were.
         let (session, ticket, binding) = &links[0];
         assert!(SsoLinkSession::find(session, &conn).await.is_none());
