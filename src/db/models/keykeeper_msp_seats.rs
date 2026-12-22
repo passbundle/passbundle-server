@@ -117,9 +117,13 @@ const IDS_AT_ONCE: usize = 500;
 /// An organization read under another payer than an MSP whose pool counted
 /// its seats earlier that month also gets a reading of 0 under that MSP
 /// (`moved_away`), so a day it was another's is never taken from the days
-/// either side in that MSP's month. And two runs that record days of the
-/// same month go one at a time (`lock_months`): each replaces what the other
-/// wrote, rather than both finding nothing to replace and both adding theirs.
+/// either side in that MSP's month. A day recorded after a later one does the
+/// same the other way: an MSP whose pool counts a client on it gets a
+/// reading of 0 on the next day the client was read under another payer
+/// (`moved_after`), as it would have with the days recorded in order. And two
+/// runs that record days of the same month go one at a time (`lock_months`):
+/// each replaces what the other wrote, rather than both finding nothing to
+/// replace and both adding theirs.
 pub async fn record_day(pool: Vec<ClientSeats>, own: Vec<super::OrgSeats>, conn: &DbConn) -> EmptyResult {
     if pool.is_empty() && own.is_empty() {
         return Ok(());
@@ -163,6 +167,19 @@ pub async fn record_day(pool: Vec<ClientSeats>, own: Vec<super::OrgSeats>, conn:
                 for row in own.iter().filter(|r| orgs.contains(&r.org_uuid)) {
                     diesel::insert_into(org_seats::table).values(row).execute(conn)?;
                 }
+                // Last, with all of the run's readings in place, so a later
+                // day it read too is one of those `moved_after` looks at.
+                let mut counted: BTreeMap<&str, Vec<&ClientSeats>> = BTreeMap::new();
+                for row in pool.iter().filter(|r| r.seats > 0 && msps.contains(&r.msp_uuid)) {
+                    counted.entry(row.day.as_str()).or_default().push(row);
+                }
+                for (day, rows) in counted {
+                    for some in rows.chunks(IDS_AT_ONCE) {
+                        for row in moved_after(conn, day, some)? {
+                            diesel::insert_into(msp_client_seats::table).values(&row).execute(conn)?;
+                        }
+                    }
+                }
                 Ok(())
             },
         )
@@ -179,10 +196,10 @@ fn month_of(day: &str) -> &str {
 /// On PostgreSQL, a lock for each month of `days`, which are in order, held
 /// to the transaction's end (an advisory lock, keyed on the month), so two runs that
 /// record days of the same month go one at a time: the second replaces what
-/// the first wrote, and reads the month's earlier days as the first left
-/// them (`moved_away`). Without it, two runs at once for a day not read yet
-/// could both find nothing to replace and both add their own reading of a
-/// client, under different MSPs. It locks no row. On SQLite the transaction
+/// the first wrote, and reads the month's other days as the first left them
+/// (`moved_away`, `moved_after`). Without it, two runs at once for a day not
+/// read yet could both find nothing to replace and both add their own reading
+/// of a client, under different MSPs. It locks no row. On SQLite the transaction
 /// holds the write lock already.
 fn lock_months(conn: &mut DbConnInner, days: &[&str]) -> QueryResult<()> {
     match conn {
@@ -239,6 +256,65 @@ fn moved_away(
             own_company: false,
             in_effect: true,
             ..row
+        })
+        .collect())
+}
+
+/// Readings of 0 for clients whose seats an MSP's pool counted on `day`
+/// (`counted`, that day's run's): one under that MSP on the next day of that
+/// month the client has a reading on, where that day's readings have it
+/// under another payer and none under that MSP. `moved_away` looks only at
+/// the days before: a day recorded after a later one (its run read late, or
+/// waited for another's lock), when the client had moved by the later day,
+/// would otherwise leave that MSP with no reading on the day it moved, as
+/// the later day's run found no reading before it to give it one from. That
+/// MSP's month would take the days after from either side, and the client's
+/// seats would be billed by both. A day with no reading at all is left as
+/// it was: a client read under the same MSP on the next day it has a
+/// reading on gets nothing here. Each keeps the name this day's reading has,
+/// as `moved_away`'s do.
+fn moved_after(conn: &mut DbConnInner, day: &str, counted: &[&ClientSeats]) -> QueryResult<Vec<ClientSeats>> {
+    let orgs: Vec<OrganizationId> = counted.iter().map(|row| row.org_uuid.clone()).collect();
+    // No month has a day after its 31st.
+    let last = format!("{}-31", month_of(day));
+    let pooled = msp_client_seats::table
+        .filter(msp_client_seats::org_uuid.eq_any(orgs.clone()))
+        .filter(msp_client_seats::day.gt(day))
+        .filter(msp_client_seats::day.le(&last))
+        .select((msp_client_seats::msp_uuid, msp_client_seats::org_uuid, msp_client_seats::day))
+        .load::<(MspId, OrganizationId, String)>(conn)?;
+    let own = org_seats::table
+        .filter(org_seats::org_uuid.eq_any(orgs))
+        .filter(org_seats::day.gt(day))
+        .filter(org_seats::day.le(&last))
+        .select((org_seats::org_uuid, org_seats::day))
+        .load::<(OrganizationId, String)>(conn)?;
+    // Each client's next day with a reading, on either side.
+    let mut next: HashMap<&OrganizationId, &str> = HashMap::new();
+    let read_later = pooled
+        .iter()
+        .map(|(_, org, later)| (org, later.as_str()))
+        .chain(own.iter().map(|(org, later)| (org, later.as_str())));
+    for (org, later) in read_later {
+        next.entry(org).and_modify(|first| *first = (*first).min(later)).or_insert(later);
+    }
+    // The MSPs it has a reading under then.
+    let mut under: HashSet<(&MspId, &OrganizationId)> = HashSet::new();
+    for (msp, org, later) in &pooled {
+        if next.get(org) == Some(&later.as_str()) {
+            under.insert((msp, org));
+        }
+    }
+    Ok(counted
+        .iter()
+        .filter(|row| !under.contains(&(&row.msp_uuid, &row.org_uuid)))
+        .filter_map(|row| next.get(&row.org_uuid).map(|later| (*row, *later)))
+        .map(|(row, later)| ClientSeats {
+            day: later.to_owned(),
+            seats: 0,
+            own_company: false,
+            in_effect: true,
+            ..row.clone()
         })
         .collect())
 }

@@ -1448,6 +1448,142 @@ mod tests {
 
     crate::on_each_database!(two_runs_at_once, 2, two_runs_at_once_leave_one_payers_reading);
 
+    /// The day's readings of both MSPs' clients and of the organizations
+    /// billed on their own, as the day's job takes them (`record_day`), for a
+    /// test to record when it chooses.
+    async fn read_day(day: &str, msps: [&MspId; 2], conn: &DbConn) -> (Vec<ClientSeats>, Vec<OrgSeats>) {
+        let payers = Payers::now(conn).await.unwrap();
+        let mut pool = Vec::new();
+        for msp in msps {
+            pool.extend(read_msp(msp, day, &payers, conn).await.unwrap());
+        }
+        (pool, read_own_orgs(day, &payers, conn).await.unwrap())
+    }
+
+    /// Records a day's readings that `read_day` took.
+    async fn record_read(read: (Vec<ClientSeats>, Vec<OrgSeats>), conn: &DbConn) {
+        keykeeper_msp_seats::record_day(read.0, read.1, conn).await.unwrap();
+    }
+
+    /// Each MSP's invoice seat-days for the month `which` (`YYYY-MM`), from
+    /// the readings recorded, as the month's invoice works them out. The
+    /// report's are the same.
+    async fn invoiced(which: &str, msps: [&MspId; 2], conn: &DbConn) -> [i64; 2] {
+        let first = month(which);
+        let (from, until) = (day_text(first), day_text(next_month(first)));
+        let mut both = [0; 2];
+        for (msp, seat_days) in msps.into_iter().zip(&mut both) {
+            let rows: Vec<DayReading> = ClientSeats::find_between(msp, &from, &until, conn)
+                .await
+                .unwrap()
+                .iter()
+                .map(DayReading::from)
+                .collect();
+            let invoice = month_to_invoice(which, &rows, None, None).unwrap();
+            assert_eq!(summarize(first, &rows, &[], None).seat_days(), invoice.seat_days);
+            *seat_days = invoice.seat_days;
+        }
+        both
+    }
+
+    /// A day recorded after a later one (DESIGN.md, "Who pays for a
+    /// client", "The day it changes"): a client with three seats read under
+    /// Northwind's pool on the 19th, under Contoso's on the 20th, and on the
+    /// 21st under Contoso's still or back under Northwind's. The 19th's run
+    /// records after the 20th's, as when it read late, or waited for the
+    /// 20th's lock. The 20th's run found no reading before it to give
+    /// Northwind a reading of 0 on the 20th from, so the 19th's gives it one:
+    /// nine seat-days between the two invoices, split as with the days in
+    /// order. Without it, Northwind's month took the 20th from the 19th and
+    /// the 21st, and with the client back on the 21st billed the 20th beside
+    /// Contoso.
+    async fn a_day_recorded_after_a_later_one_is_billed_once(pool: DbPool) {
+        #[derive(Clone, Copy, Debug)]
+        enum Recorded {
+            InOrder,
+            TheLaterDayFirst,
+            WaitingForTheLaterDaysLock,
+        }
+        const LATER_DAY_COMMITS: std::time::Duration = std::time::Duration::from_millis(300);
+        let conn = pool.get().await.unwrap();
+        let (northwind, contoso, acme) = two_msps_and_a_client(&conn).await;
+        let msps = [&northwind, &contoso];
+        // A month of its own for each way, so none sees another's readings.
+        let mut months = ["2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12"].into_iter();
+        for back in [false, true] {
+            for recorded in [Recorded::InOrder, Recorded::TheLaterDayFirst, Recorded::WaitingForTheLaterDaysLock] {
+                let which = months.next().unwrap();
+                move_client(&acme, &northwind, &conn).await;
+                let nineteenth = read_day(&format!("{which}-19"), msps, &conn).await;
+                move_client(&acme, &contoso, &conn).await;
+                let twentieth = read_day(&format!("{which}-20"), msps, &conn).await;
+                if back {
+                    move_client(&acme, &northwind, &conn).await;
+                }
+                let twenty_first = read_day(&format!("{which}-21"), msps, &conn).await;
+                match recorded {
+                    Recorded::InOrder => {
+                        record_read(nineteenth, &conn).await;
+                        record_read(twentieth, &conn).await;
+                    }
+                    Recorded::TheLaterDayFirst => {
+                        record_read(twentieth, &conn).await;
+                        record_read(nineteenth, &conn).await;
+                    }
+                    Recorded::WaitingForTheLaterDaysLock => {
+                        let other = pool.another_request().await;
+                        record_read(twentieth, &other).await;
+                        let committed = other.commit_after(LATER_DAY_COMMITS);
+                        record_read(nineteenth, &conn).await;
+                        committed.await.unwrap();
+                    }
+                }
+                record_read(twenty_first, &conn).await;
+                let billed = invoiced(which, msps, &conn).await;
+                let as_in_order = if back {
+                    [6, 3]
+                } else {
+                    [3, 6]
+                };
+                assert_eq!(billed.iter().sum::<i64>(), 9, "{recorded:?}, back on the 21st: {back}");
+                assert_eq!(billed, as_in_order, "{recorded:?}, back on the 21st: {back}");
+            }
+        }
+    }
+
+    crate::on_each_database!(a_day_recorded_after_a_later_one, 2, a_day_recorded_after_a_later_one_is_billed_once);
+
+    /// A day with no reading at all (the server was down) between two of a
+    /// client's under the same MSP still takes its seats from the days either
+    /// side, whatever order the days were recorded in. Three seats under
+    /// Northwind's pool on the 19th and the 21st, nothing read on the 20th,
+    /// and under Contoso's on the 22nd: Northwind's invoice has nine
+    /// seat-days and Contoso's three, with the 19th recorded first or last.
+    async fn a_day_with_no_reading_is_still_filled_when_recorded_late(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let (northwind, contoso, acme) = two_msps_and_a_client(&conn).await;
+        let msps = [&northwind, &contoso];
+        for (which, order) in [("2026-10", [19, 21, 22]), ("2026-11", [22, 21, 19])] {
+            move_client(&acme, &northwind, &conn).await;
+            let mut days = BTreeMap::new();
+            for day in [19, 21] {
+                days.insert(day, read_day(&format!("{which}-{day}"), msps, &conn).await);
+            }
+            move_client(&acme, &contoso, &conn).await;
+            days.insert(22, read_day(&format!("{which}-22"), msps, &conn).await);
+            for day in order {
+                record_read(days.remove(&day).unwrap(), &conn).await;
+            }
+            assert_eq!(invoiced(which, msps, &conn).await, [9, 3], "recorded in the order {order:?}");
+        }
+    }
+
+    crate::on_each_database!(
+        a_day_with_no_reading_recorded_late,
+        1,
+        a_day_with_no_reading_is_still_filled_when_recorded_late
+    );
+
     /// The days a client paid directly count none of its seats in the pool's
     /// month, in the report and the invoice alike, even when it was the MSP's
     /// only client then: those days have a reading of 0, never one taken from
