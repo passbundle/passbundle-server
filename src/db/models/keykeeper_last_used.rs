@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{NaiveDateTime, Utc};
+use chrono::{NaiveDateTime, TimeDelta, Utc};
 use diesel::prelude::*;
 
 use crate::{
@@ -108,6 +108,45 @@ impl LastUsedDays {
     }
 }
 
+/// How many days back an app's own date for an event is kept
+/// (`app_event_date`): an app that couldn't send for a while sends what
+/// waited, as ours do (passbundle-apps' activity queue).
+pub const APP_DATE_DAYS_BACK: i64 = 7;
+
+/// How far ahead of the server's clock an app's own date is kept, for a
+/// device whose clock runs a little fast.
+pub const APP_DATE_MINUTES_AHEAD: i64 = 5;
+
+/// The event types an app sends with its own date, which `/events/collect`
+/// takes (api/core/events.rs, which takes nothing else): an export, a
+/// banner's button, an assisted password change, and an item's uses.
+/// Everything else in an organization's log the server dates itself, when
+/// it happens.
+pub fn dated_by_apps(event_type: i32) -> bool {
+    matches!(event_type, 1007 | 1107..=1114 | 1117 | 1119..=1133 | 1192 | 1193 | 1522 | 1602)
+}
+
+/// The same types, listed, for a query.
+fn dated_by_apps_list() -> Vec<i32> {
+    (1000..2000).filter(|t| dated_by_apps(*t)).collect()
+}
+
+/// The date kept for an event an app sends: its own, when that's within
+/// the last `APP_DATE_DAYS_BACK` days and no later than the server's clock
+/// allows (`APP_DATE_MINUTES_AHEAD`); otherwise the time it arrived. So no
+/// member, and no device with a wrong clock, can date a use years ahead,
+/// which would keep an item off the "Not used" lists for good, or months
+/// back. A wrong date errs toward "used lately", never toward "not used".
+pub fn app_event_date(sent: NaiveDateTime, arrived: NaiveDateTime) -> NaiveDateTime {
+    let earliest = arrived - TimeDelta::days(APP_DATE_DAYS_BACK);
+    let latest = arrived + TimeDelta::minutes(APP_DATE_MINUTES_AHEAD);
+    if sent < earliest || sent > latest {
+        arrived
+    } else {
+        sent
+    }
+}
+
 /// An item's latest use in its organization's event log, and who.
 #[derive(Debug, PartialEq, Eq)]
 pub struct OrgLastUse {
@@ -120,8 +159,9 @@ pub struct OrgLastUse {
 /// What an organization's event log says of its items' use.
 #[derive(Debug, PartialEq, Eq)]
 pub struct OrgLastUsed {
-    /// The oldest event the organization's log holds, of any kind: what it
-    /// knows starts there. None when it holds none.
+    /// The oldest event the organization's log holds that the server dated
+    /// itself (`dated_by_apps`): what it knows starts there, and no date an
+    /// app sends moves it. None when it holds none.
     pub since: Option<NaiveDateTime>,
     /// Each of its items with a use in the log, the latest, by item id.
     pub uses: Vec<OrgLastUse>,
@@ -133,12 +173,15 @@ impl OrgLastUsed {
     /// its log starts (`event_org_date`). Only items still in the
     /// organization; the latest use of each, and the person whose it was
     /// (the later id when two people's uses share a time, so it's always the
-    /// same answer).
+    /// same answer). A use dated later than the server's clock allows, which
+    /// `/events/collect` no longer keeps, is left out.
     pub async fn of(org: &OrganizationId, conn: &DbConn) -> Result<Self, crate::error::Error> {
         let org = org.clone();
+        let newest = Utc::now().naive_utc() + TimeDelta::minutes(APP_DATE_MINUTES_AHEAD);
         conn.run(move |conn| -> QueryResult<Self> {
             let since: Option<NaiveDateTime> = event::table
                 .filter(event::org_uuid.eq(&org))
+                .filter(event::event_type.ne_all(dated_by_apps_list()))
                 .select(diesel::dsl::min(event::event_date))
                 .first(conn)?;
             // A use is what the apps report of an item being used or looked
@@ -153,6 +196,7 @@ impl OrgLastUsed {
                         .or(event::event_type.eq(1117))
                         .or(event::event_type.between(1119, 1133)),
                 )
+                .filter(event::event_date.le(newest))
                 .group_by((event::cipher_uuid, event::act_user_uuid))
                 .select((event::cipher_uuid, event::act_user_uuid, diesel::dsl::max(event::event_date)))
                 .load(conn)?;
@@ -219,6 +263,42 @@ mod tests {
         assert!(valid_last_used(&big(64 * 1024)));
         assert!(valid_last_used(&big(MAX_LAST_USED - 12)));
         assert!(!valid_last_used(&big(MAX_LAST_USED - 11)));
+    }
+
+    /// An app's own date is kept within the last week and up to five
+    /// minutes ahead; anything else is dated when it arrived.
+    #[test]
+    fn an_apps_date_is_kept_only_within_the_last_week_and_not_ahead() {
+        let arrived = at(20, 12);
+        let kept = |sent: NaiveDateTime| app_event_date(sent, arrived);
+        assert_eq!(kept(arrived), arrived);
+        assert_eq!(kept(at(13, 12)), at(13, 12));
+        assert_eq!(kept(at(14, 9)), at(14, 9));
+        assert_eq!(kept(arrived + TimeDelta::minutes(5)), arrived + TimeDelta::minutes(5));
+        // Too far back, or ahead: when it arrived.
+        assert_eq!(kept(at(13, 11)), arrived);
+        assert_eq!(kept(at(1, 9)), arrived);
+        assert_eq!(kept(arrived + TimeDelta::minutes(6)), arrived);
+        let year_2099 = chrono::NaiveDate::from_ymd_opt(2099, 12, 31).unwrap().and_hms_opt(23, 59, 59).unwrap();
+        assert_eq!(kept(year_2099), arrived);
+        assert_eq!(kept(chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap()), arrived);
+    }
+
+    /// Exactly what `/events/collect` takes with an app's date; the rest of
+    /// the log is the server's.
+    #[test]
+    fn the_types_apps_date_are_those_the_collect_route_takes() {
+        let listed = dated_by_apps_list();
+        let mut expected = vec![1007];
+        expected.extend(1107..=1114);
+        expected.push(1117);
+        expected.extend(1119..=1133);
+        expected.extend([1192, 1193, 1522, 1602]);
+        assert_eq!(listed, expected);
+        // Made, edited, a member confirmed, a policy changed: the server's.
+        for server in [1000, 1100, 1101, 1300, 1503, 1600, 1700] {
+            assert!(!dated_by_apps(server), "{server}");
+        }
     }
 
     fn at(day: u32, hour: u32) -> NaiveDateTime {
@@ -361,6 +441,42 @@ mod log_tests {
     }
 
     crate::on_each_database!(a_seeded_log, 2, a_seeded_log_gives_each_items_latest_use);
+
+    /// Dates an app sent before `/events/collect` checked them: one far
+    /// back doesn't move where the log starts, and one years ahead doesn't
+    /// hide later uses or say who used it last.
+    async fn an_apps_wrong_dates_move_nothing(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let mut ana = User::new("ana.wrong-dates@example.test", None);
+        ana.save(&conn).await.unwrap();
+        let mut mal = User::new("mal.wrong-dates@example.test", None);
+        mal.save(&conn).await.unwrap();
+        let acme = Organization::new("Acme".to_owned(), "acme.wrong-dates@example.test", None, None);
+        acme.save(&conn).await.unwrap();
+        let bank = item(Some(&acme.uuid), &ana, &conn).await;
+
+        let now = Utc::now().naive_utc();
+        let close = |a: NaiveDateTime, b: NaiveDateTime| (a - b).num_milliseconds().abs() < 2;
+        // Only what apps sent: no start yet.
+        let year_2000 = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        event(1107, &acme.uuid, Some(&bank), &mal, year_2000, &conn).await;
+        assert_eq!(OrgLastUsed::of(&acme.uuid, &conn).await.unwrap().since, None);
+
+        // The bank login made three days ago, as the server logged it.
+        event(1100, &acme.uuid, Some(&bank), &ana, now - TimeDelta::days(3), &conn).await;
+        // Mal's app said 2099; Ana copied its password two days ago.
+        let year_2099 = chrono::NaiveDate::from_ymd_opt(2099, 12, 31).unwrap().and_hms_opt(23, 59, 59).unwrap();
+        event(1114, &acme.uuid, Some(&bank), &mal, year_2099, &conn).await;
+        event(1111, &acme.uuid, Some(&bank), &ana, now - TimeDelta::days(2), &conn).await;
+
+        let seen = OrgLastUsed::of(&acme.uuid, &conn).await.unwrap();
+        assert!(close(seen.since.unwrap(), now - TimeDelta::days(3)), "{:?}", seen.since);
+        assert_eq!(seen.uses.len(), 1, "{:?}", seen.uses);
+        assert_eq!(seen.uses[0].user, Some(ana.uuid.to_string()));
+        assert!(close(seen.uses[0].date, now - TimeDelta::days(2)), "{:?}", seen.uses);
+    }
+
+    crate::on_each_database!(wrong_dates, 2, an_apps_wrong_dates_move_nothing);
 
     /// A map saved from a session that ended since it signed in isn't
     /// saved; from one that's current, it is, and it replaces the last.

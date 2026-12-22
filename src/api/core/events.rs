@@ -1,6 +1,6 @@
-use std::net::IpAddr;
+use std::{collections::HashMap, net::IpAddr};
 
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, Utc};
 use rocket::{Route, form::FromForm, serde::json::Json};
 use serde_json::Value;
 
@@ -10,7 +10,10 @@ use crate::{
     auth::{AdminHeaders, Headers},
     db::{
         DbConn, DbPool,
-        models::{Cipher, CipherId, Event, EventType, Membership, MembershipId, OrganizationId, UserId},
+        models::{
+            Cipher, CipherId, Event, EventType, Membership, MembershipId, OrganizationId, UserId, app_event_date,
+            dated_by_apps,
+        },
     },
     error::MapResult,
     util::parse_date,
@@ -194,8 +197,17 @@ async fn post_events_collect(data: Json<Vec<EventCollection>>, headers: Headers,
         err_code!("Too many events at once. Try again later.", rocket::http::Status::TooManyRequests.code)
     }
 
+    // Keykeeper: an app's own date is kept only within the last week and not
+    // ahead of the server's clock, and only an organization with the company
+    // features keeps what its members' apps send: a family has no event log
+    // (DESIGN.md, "When a login was last used").
+    let arrived = Utc::now().naive_utc();
+    let mut takes: HashMap<OrganizationId, bool> = HashMap::new();
     for event in data.iter() {
-        let event_date = parse_date(&event.date).map_res("Invalid event date")?;
+        let event_date = app_event_date(parse_date(&event.date).map_res("Invalid event date")?, arrived);
+        if !dated_by_apps(event.r#type) {
+            continue;
+        }
         // Only the event types upstream accepts from clients, the rest are written server-side.
         match event.r#type {
             t if t == EventType::UserClientExportedVault as i32 => {
@@ -214,6 +226,7 @@ async fn post_events_collect(data: Json<Vec<EventCollection>>, headers: Headers,
                 // Only allow logging events for an organization the user is actually a member of.
                 if let Some(org_id) = &event.organization_id
                     && Membership::find_confirmed_by_user_and_org(&headers.user.uuid, org_id, &conn).await.is_some()
+                    && takes_events(org_id, &mut takes, &conn).await
                 {
                     log_event_impl(
                         event.r#type,
@@ -234,6 +247,7 @@ async fn post_events_collect(data: Json<Vec<EventCollection>>, headers: Headers,
                 if let Some(org_id) = &event.organization_id
                     && let Some(membership) =
                         Membership::find_confirmed_by_user_and_org(&headers.user.uuid, org_id, &conn).await
+                    && takes_events(org_id, &mut takes, &conn).await
                 {
                     log_event_impl(
                         event.r#type,
@@ -259,6 +273,7 @@ async fn post_events_collect(data: Json<Vec<EventCollection>>, headers: Headers,
                     && let Some(cipher) = Cipher::find_by_uuid(cipher_uuid, &conn).await
                     && let Some(org_id) =
                         super::keykeeper_password_change::takes_cipher_event(&cipher, &headers.user.uuid, &conn).await
+                    && takes_events(&org_id, &mut takes, &conn).await
                 {
                     log_event_impl(
                         event.r#type,
@@ -281,6 +296,7 @@ async fn post_events_collect(data: Json<Vec<EventCollection>>, headers: Headers,
                     && let Some(cipher) = Cipher::find_by_uuid(cipher_uuid, &conn).await
                     && cipher.is_accessible_to_user(&headers.user.uuid, &conn).await
                     && let Some(org_id) = cipher.organization_uuid
+                    && takes_events(&org_id, &mut takes, &conn).await
                 {
                     log_event_impl(
                         event.r#type,
@@ -299,6 +315,19 @@ async fn post_events_collect(data: Json<Vec<EventCollection>>, headers: Headers,
         }
     }
     Ok(())
+}
+
+/// Keykeeper: whether an organization's log keeps what its members' apps
+/// send: only with the company features, so a family's never holds who used
+/// which shared login, and switching it to Business later shows nothing from
+/// before. Asked once a request for each organization.
+async fn takes_events(org: &OrganizationId, seen: &mut HashMap<OrganizationId, bool>, conn: &DbConn) -> bool {
+    if let Some(takes) = seen.get(org) {
+        return *takes;
+    }
+    let takes = super::keykeeper_plan_limits::company_features_on(org, conn).await.unwrap_or(false);
+    seen.insert(org.clone(), takes);
+    takes
 }
 
 pub async fn log_user_event(event_type: EventType, user_id: &UserId, device_type: i32, ip: &IpAddr, conn: &DbConn) {
