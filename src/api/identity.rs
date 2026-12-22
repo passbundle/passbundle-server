@@ -43,10 +43,11 @@ use crate::{
     db::{
         DbConn,
         models::{
-            AuthRequest, AuthRequestId, Device, DeviceId, EventType, Invitation, OIDCCodeResponseError,
-            OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser, TwoFactor, TwoFactorIncomplete,
-            TwoFactorType, User, UserId, keykeeper_recovery::RequestSecondStep,
-            keykeeper_recovery_sign_ins::KeptSignIn,
+            AuthRequest, AuthRequestId, Device, DeviceId, EventType, Invitation, KnownDeviceToken,
+            OIDCCodeResponseError, OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser, TwoFactor,
+            TwoFactorIncomplete, TwoFactorType, User, UserId,
+            keykeeper_recovery::RequestSecondStep,
+            keykeeper_recovery_sign_ins::{self, KeptSignIn},
         },
     },
     error::MapResult,
@@ -365,7 +366,7 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
             user.verified_at = Some(now);
             user.save(conn).await?;
 
-            let device = get_device(&data, conn, &user).await?;
+            let device = get_device_for_session(&data, conn, &user).await?;
 
             (user, device, None, None)
         }
@@ -379,7 +380,7 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
             )
         }
         Some((mut user, sso_user)) => {
-            let mut device = get_device(&data, conn, &user).await?;
+            let mut device = get_device_for_session(&data, conn, &user).await?;
 
             let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
 
@@ -446,7 +447,7 @@ async fn keykeeper_sso_login(
     .await?;
     *user_id = Some(user.uuid.clone());
 
-    let mut device = get_device(&data, conn, &user).await?;
+    let mut device = get_device_for_session(&data, conn, &user).await?;
     let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
 
     if user.private_key.is_none() {
@@ -639,7 +640,7 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
         )
     }
 
-    let mut device = get_device(&data, conn, &user).await?;
+    let mut device = get_device_for_session(&data, conn, &user).await?;
 
     // Keykeeper: whether the account has two-step login, before a recovery
     // code can turn it off: that's a second step too.
@@ -701,6 +702,13 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     } else {
         None
     };
+    // Keykeeper: a sign-in another device approved through the new-device
+    // check keeps that device, as one with a device's approval does.
+    if device_token.is_some() && approved_by.is_none() {
+        approved_by =
+            keykeeper_recovery_sign_ins::new_device_approver(&user.uuid, &device.uuid, Utc::now().naive_utc(), conn)
+                .await;
+    }
 
     // Keykeeper: required to use single sign-on and not linked yet: their
     // password and two-step login checked out, so they get a linking session,
@@ -816,11 +824,11 @@ async fn authenticated_response(
 /// login checked out. An organization that requires its single sign-on still
 /// sends them there, and a rule that requires two-step login of them gives a
 /// setup session, both as at a password sign-in. The finish keeps the sign-in
-/// in the history itself, and told the person.
+/// in the history itself, and told the person. The device's token from the
+/// new-device check is given only to a sign-in that goes through.
 pub async fn recovered_sign_in(
     user: &User,
     device: &mut Device,
-    device_token: String,
     client_id: Option<String>,
     ip: &ClientIp,
     conn: &DbConn,
@@ -842,6 +850,7 @@ pub async fn recovered_sign_in(
         )
     }
     keykeeper_two_step::check_sign_in(user, None, device.atype, conn).await?;
+    let device_token = KnownDeviceToken::issue(&user.uuid, &device.uuid, Utc::now().naive_utc(), conn).await;
     let auth_tokens = auth::AuthTokens::new(device, user, AuthMethod::Password, client_id);
     let answer = signed_in_answer(user, device, &auth_tokens, Some(device_token), None, conn, ip).await?;
     log_user_event(EventType::UserLoggedIn, &user.uuid, device.atype, &ip.ip, conn).await;
@@ -1040,11 +1049,13 @@ async fn user_api_key_login(
     // See: https://github.com/dani-garcia/vaultwarden/issues/4156
     // ---
     // let orgs = Membership::find_confirmed_by_user(&user.uuid, conn).await;
-    let access_claims = auth::LoginJwtClaims::default(&device, &user, &AuthMethod::UserApiKey, data.client_id);
+    let mut access_claims = auth::LoginJwtClaims::default(&device, &user, &AuthMethod::UserApiKey, data.client_id);
 
     // Save to update `device.updated_at` to track usage and toggle new status
-    // Keykeeper: with the sign-in's row in the history, both or neither.
-    device.save_signed_in(&user, told.kept, conn).await?;
+    // Keykeeper: with the sign-in's row in the history, both or neither. An
+    // API key's session is the device's own, apart from a sign-in's, which it
+    // never replaces, and its token names it.
+    access_claims.keykeeper_session = Some(device.save_api_key_signed_in(&user, told.kept, conn).await?);
 
     info!("User {} logged in successfully via API key. IP: {}", user.email, ip.ip);
 
@@ -1161,6 +1172,17 @@ async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult
     } else {
         Ok(Device::new(device_id, user.uuid.clone(), device_name, device_type))
     }
+}
+
+/// Keykeeper: the device for a sign-in that starts a session of its own, a
+/// password's, single sign-on's, or a device's approval's: one the account
+/// knows gets a new refresh token, so the session it had (another sign-in's,
+/// or one someone else holds) ends once this one is saved, and never goes on
+/// as this one. An API key's sign-in keeps it (`user_api_key_login`).
+async fn get_device_for_session(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult<Device> {
+    let mut device = get_device(data, conn, user).await?;
+    device.refresh_token = Device::generate_refresh_token();
+    Ok(device)
 }
 
 async fn twofactor_auth(
@@ -2379,4 +2401,69 @@ mod keykeeper_tests {
     }
 
     crate::on_each_database!(remembered_alone, 1, a_remembered_device_proves_nothing);
+
+    /// A device signed out, or every one once the account's sessions ended,
+    /// can't approve a new device's sign-in: the new-device check counts only
+    /// devices signed in now. With none, on a server that sends no email, the
+    /// sign-in goes through as it did before the check.
+    async fn only_a_device_signed_in_now_approves(pool: DbPool) {
+        use crate::db::models::keykeeper_recovery_sign_ins::DeviceSession;
+        let conn = pool.get().await.unwrap();
+        let (user, data) = signs_in("sofia-ndc@example.test", &conn).await;
+        password_login(data.clone(), &mut None, &conn, &ip()).await.expect("her first sign-in");
+        let mut ended = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+        ended.end_sessions_now(&conn).await.unwrap();
+        assert!(DeviceSession::live(&user.uuid, Utc::now().naive_utc(), &conn).await.unwrap().is_empty());
+        let on_new_phone = ConnectData {
+            device_identifier: Some(DeviceId::from("new-phone".to_owned())),
+            ..data
+        };
+        let answer = password_login(on_new_phone, &mut None, &conn, &ip()).await;
+        assert!(answer.is_ok(), "no device can approve it: {:?}", answer.err().map(|e| e.to_string()));
+    }
+
+    crate::on_each_database!(dead_approvers, 1, only_a_device_signed_in_now_approves);
+
+    /// A sign-in another device approved through the new-device check keeps
+    /// that device: signing it out signs this one out too.
+    async fn a_new_device_check_approval_keeps_its_approver(pool: DbPool) {
+        use crate::db::{keykeeper_schema::new_device_checks as checks, models::keykeeper_recovery::RecoveryRequest};
+        use diesel::prelude::*;
+        let conn = pool.get().await.unwrap();
+        let (user, data) = signs_in("ndc-approver@example.test", &conn).await;
+        password_login(data.clone(), &mut None, &conn, &ip()).await.expect("her first sign-in, on the laptop");
+        let tablet = DeviceId::from("tablet".to_owned());
+        let on_tablet = ConnectData {
+            device_identifier: Some(tablet.clone()),
+            ..data
+        };
+        let held = password_login(on_tablet.clone(), &mut None, &conn, &ip()).await.unwrap_err();
+        let body: Value = serde_json::from_str(&held.to_string()).unwrap();
+        let token = body["KeykeeperNewDeviceCheck"]["token"].as_str().expect("held").to_owned();
+        // The laptop approves it (as `approve` saves it).
+        let (id, approver) = (user.uuid.clone(), LAPTOP.to_owned());
+        conn.run(move |conn| {
+            diesel::update(checks::table.filter(checks::user_uuid.eq(id)))
+                .set((
+                    checks::approved_at.eq(Some(Utc::now().naive_utc())),
+                    checks::approved_how.eq(Some("device")),
+                    checks::approved_by.eq(Some(approver)),
+                ))
+                .execute(conn)
+                .unwrap()
+        })
+        .await;
+        let finished = ConnectData {
+            new_device_otp: Some(token),
+            ..on_tablet
+        };
+        password_login(finished, &mut None, &conn, &ip()).await.expect("approved");
+        assert!(Device::find_by_uuid_and_user(&tablet, &user.uuid, &conn).await.is_some());
+
+        let laptop = DeviceId::from(LAPTOP.to_owned());
+        RecoveryRequest::sign_device_out(&user.uuid, &laptop, None, Utc::now().naive_utc(), &conn).await.unwrap();
+        assert!(Device::find_by_uuid_and_user(&tablet, &user.uuid, &conn).await.is_none(), "signed out with it");
+    }
+
+    crate::on_each_database!(check_approver, 1, a_new_device_check_approval_keeps_its_approver);
 }

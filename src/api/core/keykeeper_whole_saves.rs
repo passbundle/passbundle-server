@@ -713,8 +713,12 @@ pub(crate) fn end_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult
     }
     diesel::delete(two_step_setup_sessions::table.filter(two_step_setup_sessions::user_uuid.eq(user))).execute(conn)?;
     // The "This wasn't me" links of sign-ins and resets from before end too:
-    // the sessions they name are over.
-    crate::db::models::keykeeper_recovery_sign_ins::end_not_me_links(user, conn)
+    // the sessions they name are over. So do the devices' sessions, which
+    // their access tokens name, and what would let a device in without
+    // signing in again.
+    crate::db::models::keykeeper_recovery_sign_ins::end_not_me_links(user, conn)?;
+    crate::db::models::keykeeper_recovery_sign_ins::end_device_sessions(user, conn)?;
+    crate::db::models::keykeeper_recovery_sign_ins::end_ways_in(user, conn)
 }
 
 /// A key change's locks on PostgreSQL: the account's row, so a second key

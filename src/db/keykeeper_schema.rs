@@ -965,10 +965,11 @@ table! {
 }
 
 table! {
-    keykeeper_device_sessions (user_uuid, device_uuid) {
+    keykeeper_device_sessions (user_uuid, device_uuid, session_hash) {
         user_uuid -> Text,
         device_uuid -> Text,
         session_hash -> Text,
+        kind -> Text,
         approved_by -> Nullable<Text>,
         started_at -> Timestamp,
     }

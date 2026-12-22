@@ -19,12 +19,12 @@ use crate::{
         DbPool,
         keykeeper_schema::{keykeeper_not_me_tokens, keykeeper_sign_in_history, new_device_checks},
         models::{
-            AuthRequest, KnownDeviceToken, UserId,
+            AuthRequest, KnownDeviceToken, NewDeviceCheck, UserId,
             keykeeper_recovery::{
                 AccountRecovery, CANCELED_BY_NOT_ME, RecoveryRequest, RecoverySession, RequestKind, RequestState,
                 StateChanged,
             },
-            keykeeper_recovery_sign_ins::DeviceProof,
+            keykeeper_recovery_sign_ins::{DeviceProof, DeviceSession},
             keykeeper_recovery_steps::DeviceOut,
             sso_hash,
         },
@@ -816,6 +816,11 @@ async fn after_every_session_ends(pool: DbPool) {
     let from: IpAddr = ADDRESS.parse().unwrap();
     let told = signing_in(&ana, &laptop, &AuthMethod::Password, Shown::default(), &from, &conn).await;
     assert!(!told.fresh, "signed in now");
+    // A sign-in there again starts a session of its own, with a new refresh
+    // token: still not a new device.
+    let mut again = Device::find_by_uuid_and_user(&laptop.uuid, &ana.uuid, &conn).await.unwrap();
+    again.refresh_token = Device::generate_refresh_token();
+    assert!(!signing_in(&ana, &again, &AuthMethod::Password, Shown::default(), &from, &conn).await.fresh);
 
     let mut ended = User::find_by_uuid(&ana.uuid, &conn).await.unwrap();
     ended.end_sessions_now(&conn).await.unwrap();
@@ -901,3 +906,207 @@ async fn the_hub_takes_only_a_session_that_goes_on(pool: DbPool) {
 }
 
 crate::on_each_database!(hub_sessions, 2, the_hub_takes_only_a_session_that_goes_on);
+
+/// A new-device check `approver` approved for `asking`, not used yet.
+async fn check_approved_by(user: &User, approver: &Device, asking: &str, conn: &DbConn) -> NewDeviceCheck {
+    let now = Utc::now().naive_utc();
+    let check = NewDeviceCheck {
+        uuid: crate::util::get_uuid(),
+        user_uuid: user.uuid.clone(),
+        device_uuid: DeviceId::from(asking.to_owned()),
+        device_type: 10,
+        device_name: "firefox".to_owned(),
+        ip: ADDRESS.to_owned(),
+        token_hash: sso_hash(&format!("{asking}-token")),
+        number: 47,
+        created_at: now,
+        expires_at: now + TimeDelta::minutes(10),
+        approved_at: Some(now),
+        approved_how: Some("device".to_owned()),
+        approved_by: Some(approver.uuid.to_string()),
+        denied_at: None,
+        denied_why: None,
+        email_after: None,
+        code_hash: None,
+        code_sends: 0,
+        code_tries: 0,
+        used_at: None,
+    };
+    check.insert(conn).await.unwrap();
+    check
+}
+
+/// Every way the account's sessions end also ends what would let a device in
+/// without signing in again: sign-ins another device approved or was asked
+/// to, new-device checks waiting or approved, and the setup and single
+/// sign-on link sessions. A new master password, and "Deauthorize sessions".
+async fn ended_sessions_end_every_way_in(pool: DbPool) {
+    use super::super::keykeeper_recovery::tests::{NEW_PASSWORD, fresh};
+    use crate::db::models::{Credentials, TwoStepSetupSession, keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE};
+    for what in ["a new master password", "Deauthorize sessions"] {
+        let conn = pool.get().await.unwrap();
+        let ana = account(&format!("{}@example.test", what.replace(' ', "-")), None, &conn).await;
+        let phone = session(&ana, "phone", &conn).await.device;
+        let approved = approval_by(&ana, &phone, "thief");
+        approved.save(&conn).await.unwrap();
+        let check = check_approved_by(&ana, &phone, "thief-laptop", &conn).await;
+        let (setup, row) = TwoStepSetupSession::generate(ana.uuid.clone(), 10);
+        row.insert(&conn).await.unwrap();
+
+        let mut user = fresh(&ana, &conn).await;
+        if what == "Deauthorize sessions" {
+            user.end_sessions_now(&conn).await.unwrap();
+        } else {
+            let read = Credentials::of(&user);
+            user.set_password(NEW_PASSWORD, None, true, None, &conn).await.unwrap();
+            user.save_canceling(&read, Some(CANCELED_BY_PASSWORD_CHANGE), &conn).await.unwrap();
+        }
+        assert!(AuthRequest::find_by_uuid_and_user(&approved.uuid, &ana.uuid, &conn).await.is_none(), "{what}");
+        assert!(NewDeviceCheck::find(&check.uuid, &conn).await.is_none(), "{what}");
+        assert!(TwoStepSetupSession::find(&setup, &conn).await.is_none(), "{what}");
+        assert!(DeviceSession::live(&ana.uuid, Utc::now().naive_utc(), &conn).await.unwrap().is_empty(), "{what}");
+    }
+}
+
+crate::on_each_database!(ways_in_end, 1, ended_sessions_end_every_way_in);
+
+/// Signing a device out ends a new-device check it approved that wasn't used,
+/// and a sign-in that used its approval is signed out with it. One with the
+/// approval of a device signed out meanwhile gets no session.
+async fn new_device_approvals_go_with_their_device(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let phone = session(&ana, "phone", &conn).await.device;
+    let unused = check_approved_by(&ana, &phone, "thief-laptop", &conn).await;
+    signs_in_on(&ana, "tablet", Some(&phone), &conn).await;
+    let laptop = session(&ana, "laptop", &conn).await;
+    sign_out(phone.uuid.clone(), laptop, pool.get().await.unwrap()).await.unwrap();
+    assert!(NewDeviceCheck::find(&unused.uuid, &conn).await.is_none());
+    assert!(!signed_in_still(&ana, "tablet", &conn).await);
+
+    // The approval was checked as the sign-in was saved: phone is out by now.
+    let mut desk = Device::new(DeviceId::from("desk".to_owned()), ana.uuid.clone(), "firefox".to_owned(), 10);
+    let kept = KeptSignIn {
+        sign_in: SignInRecord::new(&ana.uuid, &desk, SignInHow::DeviceApproval, ADDRESS, Utc::now().naive_utc()),
+        not_me: None,
+        approved_by: Some(phone.uuid.clone()),
+    };
+    let before = conn.every_row().await;
+    assert!(desk.save_signed_in(&ana, Some(kept), &conn).await.is_err());
+    assert_eq!(conn.every_row().await, before);
+}
+
+crate::on_each_database!(approvals_go, 2, new_device_approvals_go_with_their_device);
+
+/// An API key's sign-in on a device has a session of its own: it never
+/// replaces the device's sign-in session, or what approved it, and two at
+/// once share one. Each access token is taken only while its own session is
+/// live; one from a session that ended never comes back, whatever signs in on
+/// that device after, in the same second or not.
+async fn each_token_names_its_session(pool: DbPool) {
+    use crate::auth::{LoginJwtClaims, session_goes_on};
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let phone = session(&ana, "phone", &conn).await.device;
+    let tablet = signs_in_on(&ana, "tablet", Some(&phone), &conn).await;
+    let token = |device: &Device, method: AuthMethod| LoginJwtClaims::default(device, &ana, &method, None);
+    let signed_in = token(&tablet, AuthMethod::AuthRequest);
+
+    // The CLI signs in on the tablet with an API key, twice.
+    let api_key = async || {
+        let mut read = Device::find_by_uuid_and_user(&tablet.uuid, &ana.uuid, &conn).await.unwrap();
+        read.save_api_key_signed_in(&ana, None, &conn).await.unwrap()
+    };
+    let first = api_key().await;
+    assert_eq!(api_key().await, first, "one API key session for the device");
+    let mut by_key = token(&tablet, AuthMethod::UserApiKey);
+    by_key.keykeeper_session = Some(first.clone());
+    assert!(session_goes_on(&signed_in, &conn).await && session_goes_on(&by_key, &conn).await);
+    let kept = Device::find_by_uuid_and_user(&tablet.uuid, &ana.uuid, &conn).await.unwrap();
+    assert_eq!(kept.refresh_token, tablet.refresh_token, "the sign-in's session is as it was");
+
+    // Signing the phone out still signs the tablet out: its approval stands.
+    sign_out(phone.uuid.clone(), session(&ana, "laptop", &conn).await, pool.get().await.unwrap()).await.unwrap();
+    assert!(!signed_in_still(&ana, "tablet", &conn).await);
+
+    // The tablet comes back at once, with the API key, in the same second as
+    // the token it had: that token stays dead, and so does its API key's.
+    let mut again = Device::new(tablet.uuid.clone(), ana.uuid.clone(), "cli".to_owned(), 25);
+    again.created_at = chrono::DateTime::from_timestamp(signed_in.nbf, 0).unwrap().naive_utc();
+    again.updated_at = again.created_at;
+    let fresh_key = again.save_api_key_signed_in(&ana, None, &conn).await.unwrap();
+    assert_ne!(fresh_key, first);
+    assert!(!session_goes_on(&signed_in, &conn).await, "a signed-out sign-in's token");
+    assert!(!session_goes_on(&by_key, &conn).await, "a signed-out API key session's token");
+    by_key.keykeeper_session = Some(fresh_key);
+    assert!(session_goes_on(&by_key, &conn).await);
+    let mut unnamed = token(&tablet, AuthMethod::Password);
+    unnamed.keykeeper_session = None;
+    assert!(!session_goes_on(&unnamed, &conn).await, "a token that names no session");
+
+    // Ending every sign-in session another way (single sign-on unlinked): the
+    // history shows none, and their tokens aren't taken either.
+    let laptop = session(&ana, "sso-laptop", &conn).await.device;
+    let by_sso = token(&laptop, AuthMethod::Sso);
+    assert!(session_goes_on(&by_sso, &conn).await);
+    Device::rotate_refresh_tokens_by_user(&ana.uuid, &conn).await.unwrap();
+    let shown = sign_ins(session(&ana, "my-laptop", &conn).await, pool.get().await.unwrap()).await.unwrap().into_inner();
+    assert!(!shown["signedIn"].as_array().unwrap().iter().any(|d| d["deviceIdentifier"] == "sso-laptop"));
+    assert!(!session_goes_on(&by_sso, &conn).await);
+}
+
+crate::on_each_database!(token_sessions, 2, each_token_names_its_session);
+
+/// A device that finishes a sign-in in the microsecond it was made still
+/// reads as one that has: it's listed, and its session is live.
+async fn a_sign_in_in_the_same_microsecond(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let mut quick = Device::new(DeviceId::from("quick".to_owned()), ana.uuid.clone(), "cli".to_owned(), 25);
+    // Its clock reads the same, or even behind, when the sign-in is saved.
+    quick.created_at = Utc::now().naive_utc() + TimeDelta::milliseconds(50);
+    quick.updated_at = quick.created_at;
+    quick.save_api_key_signed_in(&ana, None, &conn).await.unwrap();
+    let kept = Device::find_by_uuid_and_user(&quick.uuid, &ana.uuid, &conn).await.unwrap();
+    assert!(kept.updated_at > kept.created_at && !kept.is_new());
+    let live = DeviceSession::live(&ana.uuid, Utc::now().naive_utc(), &conn).await.unwrap();
+    assert!(live.iter().any(|(d, _)| d.uuid == quick.uuid));
+}
+
+crate::on_each_database!(same_microsecond, 1, a_sign_in_in_the_same_microsecond);
+
+/// "This wasn't me" also ends what would let someone in without signing in
+/// again: two-step login's setup sessions, single sign-on's link sessions and
+/// tickets, and every new-device check.
+async fn not_me_ends_setup_and_link_sessions(pool: DbPool) {
+    use crate::db::models::{Organization, SsoLinkSession, SsoLinkTicket, TwoStepSetupSession};
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let laptop = session(&ana, "laptop", &conn).await.device;
+    let phone = session(&ana, "phone", &conn).await.device;
+    let token = signed_in_at(&ana, &laptop, SignInHow::Recovery, Utc::now().naive_utc(), &conn).await;
+    let (setup, row) = TwoStepSetupSession::generate(ana.uuid.clone(), 10);
+    row.insert(&conn).await.unwrap();
+    let org = Organization::new("Acme".to_owned(), "billing@example.test", None, None);
+    org.save(&conn).await.unwrap();
+    let (linking, row) = SsoLinkSession::generate(ana.uuid.clone(), org.uuid.clone());
+    row.insert(&conn).await.unwrap();
+    let (_, _, ticket) = SsoLinkTicket::generate(ana.uuid.clone(), Some(org.uuid.clone()), "a-session".to_owned());
+    ticket.insert(&conn).await.unwrap();
+    let check = check_approved_by(&ana, &phone, "thief-laptop", &conn).await;
+
+    not_me(link(&token), ip(), pool.get().await.unwrap()).await.unwrap();
+    assert!(TwoStepSetupSession::find(&setup, &conn).await.is_none());
+    assert!(SsoLinkSession::find(&linking, &conn).await.is_none());
+    assert!(NewDeviceCheck::find(&check.uuid, &conn).await.is_none());
+    let tickets: i64 = conn
+        .run(|conn| {
+            use crate::db::keykeeper_schema::keykeeper_sso_link_tickets as tickets;
+            tickets::table.count().get_result(conn).unwrap()
+        })
+        .await;
+    assert_eq!(tickets, 0);
+}
+
+crate::on_each_database!(not_me_setup, 2, not_me_ends_setup_and_link_sessions);

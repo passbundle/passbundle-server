@@ -29,7 +29,7 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Credentials, Device, EventType, KnownDeviceToken, User, UserKdfType,
+            Credentials, Device, EventType, User, UserKdfType,
             keykeeper_recovery::{
                 AccountRecovery, RecoveryCode, RecoveryRequest, RecoverySession, RequestState, wrap_form,
             },
@@ -226,8 +226,7 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
         log_user_event(EventType::UserRecovered2fa, &user.uuid, device.atype, &ip.ip, conn).await;
         enforce_2fa_policy(&user, &user.uuid, device.atype, &ip.ip, conn).await?;
     }
-    let device_token = KnownDeviceToken::issue(&user.uuid, &device.uuid, now, conn).await;
-    recovered_sign_in(&user, &mut device, device_token, data.client_id.clone(), ip, conn).await
+    recovered_sign_in(&user, &mut device, data.client_id.clone(), ip, conn).await
 }
 
 /// Why a finish was refused, with nothing saved.

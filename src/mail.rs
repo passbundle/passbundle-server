@@ -1523,7 +1523,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 SignInHow::Recovery => "at the end of getting back in",
             };
             NoticeWords::new("New sign-in to your PassBundle account")
-                .says(format!("Your PassBundle account was signed in to on a device it hasn't used before, {how}."))
+                .says(format!("Your PassBundle account was just signed in to on {device}, {how}."))
                 .seen_from(Some(device), ip, at)
                 .link("This wasn't me", "not-me", not_me_token)
                 .then(
@@ -2140,7 +2140,7 @@ mod tests {
             "It was canceled by your organization's policy.",
             "Your recovery code stopped working when your encryption key changed. Make a new one.",
             "The key that confirms your account's recoveries was replaced on Web vault in Firefox. If you didn't just unlock PassBundle there, change your master password.",
-            "with your master password.",
+            "Your PassBundle account was just signed in to on Web vault in Firefox, with your master password.",
             "If you just changed your master password and are signing back in on your own devices, you can ignore this email.",
             "Your recovery code was used on Web vault in Firefox, but the second step after it was wrong. If that wasn't you, someone has your recovery code: make a new one.",
             "Someone has your recovery code. Make a new one",

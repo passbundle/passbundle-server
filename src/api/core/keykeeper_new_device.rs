@@ -30,7 +30,10 @@ use crate::{
     auth::{ClientIp, Headers},
     db::{
         DbConn,
-        models::{Device, DeviceType, EventType, KnownDeviceToken, NewDeviceCheck, User, sso_hash},
+        models::{
+            Device, DeviceId, DeviceType, EventType, KnownDeviceToken, NewDeviceCheck, User, UserId,
+            keykeeper_recovery_sign_ins::DeviceSession, sso_hash,
+        },
     },
     mail,
     util::format_date,
@@ -142,7 +145,7 @@ pub async fn check_sign_in(s: SignIn<'_>, conn: &DbConn) -> ApiResult<Option<Str
         None => None,
     };
 
-    let approvers = devices.iter().any(|d| d.uuid != device.uuid && can_approve(d, now));
+    let approvers = live_approvers(user, &device.uuid, now, conn).await;
     let covered = !keykeeper_two_step::requirements(user, conn).await?.is_empty();
 
     let mut check = if let Some(check) = open {
@@ -483,10 +486,17 @@ async fn own_check(data: &CheckToken, now: NaiveDateTime, conn: &DbConn) -> ApiR
 }
 
 async fn approvers_for(check: &NewDeviceCheck, now: NaiveDateTime, conn: &DbConn) -> bool {
-    Device::find_by_user(&check.user_uuid, conn)
+    live_approvers(&check.user_uuid, &check.device_uuid, now, conn).await
+}
+
+/// Whether another of the account's devices can approve `device`'s sign-in:
+/// one signed in now, with a sign-in's session (`DeviceSession`), not only a
+/// device the account had. One whose session ended (it was signed out, or the
+/// account's sessions ended) can't hear of it, so it doesn't count.
+async fn live_approvers(user: &UserId, device: &DeviceId, now: NaiveDateTime, conn: &DbConn) -> bool {
+    DeviceSession::signed_in(user, now, conn)
         .await
-        .iter()
-        .any(|d| d.uuid != check.device_uuid && can_approve(d, now))
+        .is_ok_and(|live| live.iter().any(|d| d.uuid != *device && can_approve(d, now)))
 }
 
 /// The new device asks how its check stands, every few seconds.

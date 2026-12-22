@@ -34,7 +34,8 @@ use crate::{
         models::{
             AttachmentId, CipherId, Collection, CollectionId, Device, DeviceId, DeviceType, EmergencyAccessId,
             EventType, Membership, MembershipId, MembershipStatus, MembershipType, OrgApiKeyId, OrganizationId,
-            SendFileId, SendId, User, UserId, UserStampException, keykeeper_recovery_steps::DeleteLink,
+            SendFileId, SendId, User, UserId, UserStampException, keykeeper_recovery_sign_ins::DeviceSession,
+            keykeeper_recovery_steps::DeleteLink,
         },
     },
     error::Error,
@@ -305,6 +306,16 @@ pub struct LoginJwtClaims {
     // when it counts for two-step login for admins (keykeeper_two_step).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kk_sso_org: Option<OrganizationId>,
+
+    // Keykeeper: the device session this token belongs to, by its hash
+    // (keykeeper_device_sessions): a sign-in's, the SHA-256 of the refresh
+    // token it gave the device, or an API key's random id. A token is taken
+    // only while that session is the device's and live, so one from a session
+    // that ended (the device signed out, or the account's sessions ended)
+    // never works again, whatever comes after it on that device. See
+    // DESIGN.md, "Sign-in history and 'This wasn't me'".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keykeeper_session: Option<String>,
 }
 
 impl LoginJwtClaims {
@@ -362,6 +373,7 @@ impl LoginJwtClaims {
             amr: vec!["Application".into()],
             keykeeper_signin: None,
             kk_sso_org: None,
+            keykeeper_session: Some(crate::db::models::sso_hash(&device.refresh_token)),
         }
     }
 
@@ -777,7 +789,9 @@ pub async fn session_goes_on(claims: &LoginJwtClaims, conn: &DbConn) -> bool {
     if claims.nbf < device.created_at.and_utc().timestamp() {
         return false;
     }
+    let now = Utc::now().naive_utc();
     User::find_by_uuid(&claims.sub, conn).await.is_some_and(|user| user.security_stamp == claims.sstamp)
+        && DeviceSession::admits(&device, claims.keykeeper_session.as_deref(), now, conn).await
 }
 
 #[rocket::async_trait]
@@ -829,6 +843,17 @@ impl<'r> FromRequest<'r> for Headers {
         let Some(user) = User::find_by_uuid(&user_id, &conn).await else {
             err_handler!("Device has no user associated")
         };
+
+        // Keykeeper: and only while the device session it names is the
+        // device's and live (keykeeper_device_sessions): a token from a session
+        // that ended never works again. A stamp exception's few routes, right
+        // after the account's own change ended every session, go on as
+        // upstream's do (below).
+        if user.security_stamp == claims.sstamp
+            && !DeviceSession::admits(&device, claims.keykeeper_session.as_deref(), Utc::now().naive_utc(), &conn).await
+        {
+            err_handler!("This device's session has ended")
+        }
 
         if user.security_stamp != claims.sstamp {
             if let Some(stamp_exception) =

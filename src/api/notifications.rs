@@ -443,6 +443,11 @@ impl WebSocketUsers {
 
         if CONFIG.enable_websocket() {
             self.send_update(&user.uuid, &data).await;
+            // Keykeeper: then every other device's open connection closes:
+            // its session ended, so nothing more reaches it.
+            if let Some(mut entry) = self.map.get_mut(user.uuid.as_ref()) {
+                entry.retain(|(_, device, _)| acting_device.is_some_and(|acting| acting.uuid == *device));
+            }
         }
 
         if CONFIG.push_enabled() {
@@ -771,5 +776,35 @@ mod keykeeper_tests {
         assert!(to_phone.recv().await.is_none(), "its stream ends");
         users.send_update(&ana, b"an update").await;
         assert!(to_laptop.recv().await.is_some());
+    }
+
+    /// When the account's sessions end, every other device hears it, then its
+    /// open connection closes; the device that ended them keeps its own.
+    #[rocket::async_test]
+    async fn a_logout_closes_the_other_devices_connections() {
+        let conn = crate::db::DbPool::for_test().await;
+        let users = WebSocketUsers {
+            map: Arc::new(dashmap::DashMap::new()),
+        };
+        let ana = User::new("ana@example.test", None);
+        let mut to = Vec::new();
+        for device in ["laptop", "phone", "tablet"] {
+            let (sender, receiver) = tokio::sync::mpsc::channel::<Message>(4);
+            let device = DeviceId::from(device.to_owned());
+            users.map.entry(ana.uuid.to_string()).or_default().push((uuid::Uuid::new_v4(), device, sender));
+            to.push(receiver);
+        }
+        let laptop = Device::new(DeviceId::from("laptop".to_owned()), ana.uuid.clone(), "firefox".to_owned(), 10);
+        users.send_logout(&ana, Some(&laptop), &conn).await;
+        let [to_laptop, to_phone, to_tablet] = &mut to[..] else {
+            unreachable!()
+        };
+        for other in [to_phone, to_tablet] {
+            assert!(other.recv().await.is_some(), "told first");
+            assert!(other.recv().await.is_none(), "then closed");
+        }
+        assert!(to_laptop.recv().await.is_some());
+        users.send_update(&ana.uuid, b"an update").await;
+        assert!(to_laptop.recv().await.is_some(), "still open");
     }
 }
