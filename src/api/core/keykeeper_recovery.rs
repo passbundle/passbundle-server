@@ -426,8 +426,9 @@ pub async fn sign_device_out(user: &User, device: &DeviceId, conn: &DbConn) -> E
     };
     crate::api::core::forget_reload_keys(&user.uuid);
     notices::canceled(&user.email, &canceled, CanceledBy::SignOut, None).await;
-    if !canceled.is_empty() {
-        notices::tell_devices(user, conn).await;
-    }
+    // Every open app of the account syncs, the one signed out among them, which
+    // is refused and signs itself out, so a lost phone that's still unlocked
+    // stops showing the vault.
+    notices::tell_devices(user, conn).await;
     Ok(())
 }
