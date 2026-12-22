@@ -42,7 +42,7 @@ fn says<T>(result: ApiResult<T>, words: &str) {
 
 /// The same, for a step inside the transaction.
 #[track_caller]
-fn stops<T>(result: diesel::QueryResult<T>, words: &str) {
+fn stops<T>(result: QueryResult<T>, words: &str) {
     match result {
         Ok(_) => panic!("taken, not refused with {words:?}"),
         Err(error) => assert!(error.to_string().contains(words), "{error} instead of {words:?}"),
