@@ -31,6 +31,9 @@ const PRIVATE_FORM_CIPHERTEXT_LEN: usize = 48;
 pub enum Purpose {
     /// An organization's key, for a member (`users_organizations.akey`).
     OrganizationKey = 1,
+    /// The user key, for a device asking to sign in (`auth_requests.enc_key`;
+    /// DESIGN.md, "Quantum-safe requests").
+    SignInApproval = 4,
 }
 
 /// Why a hybrid key or wrap isn't taken, in words the person can act on.

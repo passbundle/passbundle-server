@@ -641,16 +641,19 @@ mod reproductions {
                 answered(put_settings(data, session, conn, nt()).await)
             }
             "a sign-in approved" => {
+                // A quantum-safe request key, and an approval naming it
+                // (DESIGN.md, "Quantum-safe requests").
+                let public_key = crate::keykeeper_hybrid::stand_in::public_key("stale-request");
                 let request = AuthRequest::new(
                     kit.mia.uuid.clone(),
                     DeviceId::from(format!("phone-{}", kit.who)),
                     1,
                     "127.0.0.1".to_owned(),
                     "access-code".to_owned(),
-                    "public-key".to_owned(),
+                    public_key.clone(),
                 );
                 request.save(&conn).await.unwrap();
-                let key = format!("4.{}", data_encoding::BASE64.encode(&[7; 256]));
+                let key = super::super::keykeeper_device_approval::stand_in::approval(&public_key);
                 let data = json!({"deviceIdentifier": session.device.uuid, "key": key, "requestApproved": true});
                 let (ant, signed_in) =
                     ((&*crate::api::WS_ANONYMOUS_SUBSCRIPTIONS).into(), SignInMethod::master_password());
