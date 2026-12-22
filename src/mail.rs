@@ -1529,6 +1529,9 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 .then(
                     "If this wasn't you, the link signs that device out, and your devices will ask for a new master password at their next unlock.",
                 )
+                .then(
+                    "If you just changed your master password and are signing back in on your own devices, you can ignore this email.",
+                )
         }
         RecoveryNotice::NotMe {
             device,
@@ -2138,6 +2141,7 @@ mod tests {
             "Your recovery code stopped working when your encryption key changed. Make a new one.",
             "The key that confirms your account's recoveries was replaced on Web vault in Firefox. If you didn't just unlock PassBundle there, change your master password.",
             "with your master password.",
+            "If you just changed your master password and are signing back in on your own devices, you can ignore this email.",
             "Your recovery code was used on Web vault in Firefox, but the second step after it was wrong. If that wasn't you, someone has your recovery code: make a new one.",
             "Someone has your recovery code. Make a new one",
             "Someone knows your master password. Change it.",
