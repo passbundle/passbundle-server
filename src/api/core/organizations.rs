@@ -2703,15 +2703,15 @@ fn get_dummy_master_password_policy() -> JsonResult {
 // Called during the SSO enrollment return the org policy if it exists
 #[get("/organizations/<org_id>/policies/master-password", rank = 2)]
 async fn get_master_password_policy(org_id: OrganizationId, _headers: OrgMemberHeaders, conn: DbConn) -> JsonResult {
-    let policy =
-        OrgPolicy::find_by_org_and_type(&org_id, OrgPolicyType::MasterPassword, &conn).await.unwrap_or_else(|| {
-            let (enabled, data) = match CONFIG.sso_master_password_policy_value() {
-                Some(policy) if CONFIG.sso_enabled() => (true, policy.to_string()),
-                _ => (false, "null".to_owned()),
-            };
+    // Keykeeper: only one that holds (OrgPolicy::in_force).
+    let policy = OrgPolicy::find_in_force(&org_id, OrgPolicyType::MasterPassword, &conn).await.unwrap_or_else(|| {
+        let (enabled, data) = match CONFIG.sso_master_password_policy_value() {
+            Some(policy) if CONFIG.sso_enabled() => (true, policy.to_string()),
+            _ => (false, "null".to_owned()),
+        };
 
-            OrgPolicy::new(org_id, OrgPolicyType::MasterPassword, enabled, data)
-        });
+        OrgPolicy::new(org_id, OrgPolicyType::MasterPassword, enabled, data)
+    });
 
     Ok(Json(policy.to_json()))
 }

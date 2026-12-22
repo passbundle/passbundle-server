@@ -21,15 +21,15 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         keykeeper_schema::{family_link_joins, revoked_until_accepted},
-        schema::{users, users_organizations},
+        schema::{invitations, users, users_organizations},
         write_locked,
     },
     error::MapResult,
 };
 
 use super::{
-    Credentials, FamilyLinkJoin, MemberColumn, MemberRead, Membership, MembershipStatus, OrganizationId, User,
-    keykeeper_stale_memberships,
+    Credentials, FamilyLinkJoin, MemberColumn, MemberRead, Membership, MembershipId, MembershipStatus, OrganizationId,
+    User, keykeeper_stale_memberships,
 };
 
 /// The statuses that hold a place: invited, accepted, and confirmed.
@@ -199,7 +199,11 @@ impl Membership {
     /// way in (`limit`, None for no limit). Nothing is written when the
     /// family is full, or when the account changed since the request read it
     /// (`read`, as `User::save_from`), so the link never makes an account
-    /// that isn't in the family, nor more people than its plan covers.
+    /// that isn't in the family, nor more people than its plan covers. An
+    /// invitation waiting for the address (on a server that sends no email)
+    /// is taken here too, and the account's other invitations accepted, as
+    /// upstream's sign-up does: never when nothing is saved. Answers the
+    /// memberships accepted that way.
     pub async fn sign_up_within(
         &self,
         user: &User,
@@ -207,7 +211,7 @@ impl Membership {
         join: &FamilyLinkJoin,
         limit: Option<i64>,
         conn: &DbConn,
-    ) -> ApiResult<Within> {
+    ) -> ApiResult<(Within, Vec<MembershipId>)> {
         if !crate::util::is_valid_email(&user.email) {
             err!(format!("User email {} is not a valid email address", user.email.escape_debug()))
         }
@@ -222,9 +226,12 @@ impl Membership {
                             let held = held!(conn)?;
                             let everyone = everyone!(conn, &member.org_uuid, &held)?;
                             if everyone.saturating_add(1) > limit {
-                                return Ok(Within::Full {
-                                    has: everyone,
-                                });
+                                return Ok((
+                                    Within::Full {
+                                        has: everyone,
+                                    },
+                                    Vec::new(),
+                                ));
                             }
                         }
                         match users::table.filter(users::uuid.eq(&user.uuid)).first::<User>(conn).optional()? {
@@ -238,9 +245,23 @@ impl Membership {
                             }
                             Some(_) => return Err(diesel::result::Error::NotFound),
                         }
+                        let taken = diesel::delete(invitations::table.filter(invitations::email.eq(&user.email)))
+                            .execute(conn)?;
+                        let accepted = if taken > 0 {
+                            let invited = users_organizations::table
+                                .filter(users_organizations::user_uuid.eq(&user.uuid))
+                                .filter(users_organizations::status.eq(MembershipStatus::Invited as i32));
+                            let ids = invited.select(users_organizations::uuid).load::<MembershipId>(conn)?;
+                            diesel::update(invited)
+                                .set(users_organizations::status.eq(MembershipStatus::Accepted as i32))
+                                .execute(conn)?;
+                            ids
+                        } else {
+                            Vec::new()
+                        };
                         diesel::insert_into(users_organizations::table).values(member).execute(conn)?;
                         diesel::insert_into(family_link_joins::table).values(join).execute(conn)?;
-                        Ok(Within::Saved)
+                        Ok((Within::Saved, accepted))
                     },
                 )
             })

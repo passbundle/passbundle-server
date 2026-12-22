@@ -16,8 +16,8 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            Cipher, ContactColumn, ContactRead, Credentials, EMERGENCY_ACCESS_TIMEOUT_RANGE, EmergencyAccess,
-            EmergencyAccessId, EmergencyAccessStatus, EmergencyAccessType, Invitation, Membership, MembershipStatus,
+            AuthRequest, Cipher, ContactColumn, ContactRead, Credentials, EMERGENCY_ACCESS_TIMEOUT_RANGE,
+            EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, EmergencyAccessType, Invitation, Membership,
             MembershipType, MspStaff, OrgPolicy, SignedIn, TwoFactor, User, UserId,
         },
     },
@@ -55,13 +55,39 @@ async fn refuse_takeover_of_msp_staff(grantor: &UserId, atype: i32, conn: &DbCon
     Ok(())
 }
 
-/// Keykeeper: whether someone other than this member is a confirmed owner of
-/// its organization.
+/// Keykeeper: puts every one of the grantor's legacy contacts that asked for
+/// access, or was approved, back to confirmed: after a takeover, and after
+/// the grantor changes their master password, KDF settings, or key. So an
+/// approval never outlives any of them, and is never handed the new key:
+/// another takeover needs another request and its wait (DESIGN.md, "Legacy
+/// contacts").
+pub(super) async fn back_to_confirmed(grantor: &UserId, conn: &DbConn) -> EmptyResult {
+    for mut contact in EmergencyAccess::find_all_by_grantor_uuid(grantor, conn).await {
+        if contact.status <= EmergencyAccessStatus::Confirmed as i32 {
+            continue;
+        }
+        let read = ContactRead::of(&contact);
+        contact.status = EmergencyAccessStatus::Confirmed as i32;
+        contact.updated_at = Utc::now().naive_utc();
+        contact.recovery_initiated_at = None;
+        contact.last_notification_at = None;
+        let columns = [ContactColumn::Status, ContactColumn::AskedAt, ContactColumn::RemindedAt];
+        contact.save_from(&read, &columns, None, conn).await?;
+    }
+    Ok(())
+}
+
+/// Keykeeper: whether someone other than this member is one of its
+/// organization's own owners, confirmed: never an owner's place an MSP's
+/// staff have there (keykeeper_offboarding::is_own_owner), so a client keeps
+/// an owner of its own.
 async fn has_another_owner(member: &Membership, conn: &DbConn) -> bool {
-    Membership::find_by_org_and_type(&member.org_uuid, MembershipType::Owner, conn)
-        .await
-        .iter()
-        .any(|m| m.user_uuid != member.user_uuid && m.status == MembershipStatus::Confirmed as i32)
+    for other in Membership::find_by_org_and_type(&member.org_uuid, MembershipType::Owner, conn).await {
+        if other.user_uuid != member.user_uuid && super::keykeeper_offboarding::is_own_owner(&other, conn).await {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn routes() -> Vec<Route> {
@@ -824,22 +850,16 @@ pub(super) async fn password_emergency_access(
     // Keykeeper: every one of the grantor's legacy contacts goes back to
     // confirmed first, this one included, so no approval outlives the
     // takeover: another needs its wait again (DESIGN.md, "Legacy contacts").
-    for mut contact in EmergencyAccess::find_all_by_grantor_uuid(&grantor_user.uuid, &conn).await {
-        if contact.status <= EmergencyAccessStatus::Confirmed as i32 {
-            continue;
-        }
-        let read = ContactRead::of(&contact);
-        contact.status = EmergencyAccessStatus::Confirmed as i32;
-        contact.updated_at = Utc::now().naive_utc();
-        contact.recovery_initiated_at = None;
-        contact.last_notification_at = None;
-        let columns = [ContactColumn::Status, ContactColumn::AskedAt, ContactColumn::RemindedAt];
-        contact.save_from(&read, &columns, None, &conn).await?;
-    }
+    back_to_confirmed(&grantor_user.uuid, &conn).await?;
 
     // change grantor_user password
     grantor_user.set_password(&new_master_password_hash, Some(new_key), true, None, &conn).await?;
+    // Keykeeper: and a new API key, so nothing signs in with the old one.
+    grantor_user.api_key = Some(crate::crypto::generate_api_key());
     grantor_user.save_from(&read, &conn).await?;
+    // Keykeeper: and no device's request to sign in, waiting or approved,
+    // outlives it.
+    AuthRequest::delete_all_by_user(&grantor_user.uuid, &conn).await?;
     // Keykeeper: a new master password cancels every request to get back in
     // (keykeeper_recovery::password_changed).
     super::keykeeper_recovery::password_changed(&grantor_user, &conn).await?;
@@ -859,6 +879,7 @@ pub(super) async fn password_emergency_access(
             continue;
         }
         if member.remove(Some(super::keykeeper_offboarding::LEAVING), &conn).await? {
+            member.after_removed(&conn).await?;
             super::keykeeper_offboarding::after_leaving(&member, &conn).await?;
         }
     }
@@ -1082,7 +1103,7 @@ mod keykeeper_tests {
     use super::*;
     use crate::{
         auth::ClientIp,
-        db::models::{Device, DeviceId},
+        db::models::{Device, DeviceId, MembershipStatus},
     };
 
     /// An account with this master password hash. The server's own rounds on
@@ -1310,6 +1331,81 @@ mod keykeeper_tests {
         }
         // The spouse still owns the family.
         assert!(Membership::find_confirmed_by_user_and_org(&spouse.uuid, &shared.uuid, &conn).await.is_some());
+    }
+
+    /// A takeover also replaces the grantor's API key, so nothing signs in
+    /// with the old one, and ends every device's request to sign in.
+    #[rocket::async_test]
+    async fn a_takeover_replaces_the_api_key_and_ends_sign_in_requests() {
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let mut grantor = account("api-key-owner@example.test", "hash", &conn).await;
+        let read = Credentials::of(&grantor);
+        grantor.api_key = Some("the-old-api-key".to_owned());
+        grantor.save_from(&read, &conn).await.unwrap();
+        let executor = account("api-key-executor@example.test", "executor-hash", &conn).await;
+        let request = AuthRequest::new(
+            grantor.uuid.clone(),
+            "device-asking".to_owned().into(),
+            9,
+            "127.0.0.1".to_owned(),
+            "access-code".to_owned(),
+            "public-key".to_owned(),
+        );
+        request.save(&conn).await.unwrap();
+        let access =
+            contact(&grantor, &executor, EmergencyAccessStatus::RecoveryApproved, EmergencyAccessType::Takeover, &conn)
+                .await;
+
+        password_emergency_access(
+            access.uuid.clone(),
+            new_password(&grantor.email, 600_000),
+            headers(&executor.uuid, &conn).await,
+            SignInMethod::master_password(),
+            pool.get().await.unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let after = User::find_by_uuid(&grantor.uuid, &conn).await.unwrap();
+        assert!(after.api_key.is_some_and(|key| key != "the-old-api-key"));
+        assert!(AuthRequest::find_by_uuid(&request.uuid, &conn).await.is_none());
+    }
+
+    /// In an MSP's client, an owner's place the MSP's staff have there isn't
+    /// another owner: the takeover of the client's only own owner leaves
+    /// their place, as the last owner's.
+    #[rocket::async_test]
+    async fn a_takeover_keeps_an_msp_clients_last_own_owner() {
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let alice = account("alice-owner@bakery.example.test", "hash", &conn).await;
+        let msp_admin = account("admin@northwind.example.test", "msp-hash", &conn).await;
+        let spouse = account("spouse@bakery.example.test", "spouse-hash", &conn).await;
+        let bakery = organization("Acme Bakery", &conn).await;
+        let msp = crate::db::models::Msp::new("Northwind IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+        member_of(&alice, &bakery, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        let mut synced = Membership::new(msp_admin.uuid.clone(), bakery.uuid.clone(), None);
+        synced.atype = MembershipType::Owner as i32;
+        synced.status = MembershipStatus::Confirmed as i32;
+        synced.save(&conn).await.unwrap();
+        crate::db::models::MspMembership::new(synced.uuid.clone(), msp.uuid.clone()).insert(&conn).await.unwrap();
+
+        let access =
+            contact(&alice, &spouse, EmergencyAccessStatus::RecoveryApproved, EmergencyAccessType::Takeover, &conn)
+                .await;
+        password_emergency_access(
+            access.uuid.clone(),
+            new_password(&alice.email, 600_000),
+            headers(&spouse.uuid, &conn).await,
+            SignInMethod::master_password(),
+            pool.get().await.unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert!(Membership::find_confirmed_by_user_and_org(&alice.uuid, &bakery.uuid, &conn).await.is_some());
     }
 
     /// An MSP's staff name legacy contacts for View only: naming one for

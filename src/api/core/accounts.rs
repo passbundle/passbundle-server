@@ -332,10 +332,14 @@ const INVITATION_CANCELED: &str = "This invitation was canceled. Ask whoever sen
 /// there: the invited membership the token names, in its organization, for
 /// its account. One the organization canceled or revoked makes no account.
 /// The operator's invitation from the admin page has no membership: the
-/// account it keeps the address for is its row, and deleting that cancels it.
+/// account it keeps the address for is its row, with no password yet, and
+/// deleting that cancels it.
 async fn live_invitation(claims: &crate::auth::InviteJwtClaims, conn: &DbConn) -> EmptyResult {
     if *claims.member_id == crate::api::admin::FAKE_ADMIN_UUID {
-        return Ok(());
+        match User::find_by_uuid(&claims.sub, conn).await {
+            Some(user) if user.email == claims.email && user.password_hash.is_empty() => return Ok(()),
+            _ => err!(INVITATION_CANCELED),
+        }
     }
     match Membership::find_by_uuid_and_org(&claims.member_id, &claims.org_id, conn).await {
         Some(member)
@@ -450,9 +454,11 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     enforce_password_hint_setting(password_hint.as_ref())?;
 
     // Keykeeper: a family's invite link, checked before anything is written.
-    let family = match &data.keykeeper_family_link {
-        Some(link) => Some(sign_up_family(link, &conn).await?),
-        None => None,
+    // Only with the sign-up form's own token: never with an invitation's,
+    // whose sign-up is that invitation's alone.
+    let family = match (&data.keykeeper_family_link, &data.email_verification_token) {
+        (Some(link), Some(_)) => Some(sign_up_family(link, &conn).await?),
+        _ => None,
     };
 
     let mut user = match SsoUser::find_by_mail(&email, &conn).await {
@@ -475,10 +481,13 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
                 } else {
                     err!("Registration email does not match invite email")
                 }
-            } else if Invitation::take(&email, &conn).await {
+            } else if family.is_none() && Invitation::take(&email, &conn).await {
                 accept_invitations_for_them(&user.uuid, &conn).await?;
                 user
             } else if CONFIG.is_signup_allowed(&email) || family.is_some() {
+                // Keykeeper: with a family's link, an invitation waiting for
+                // the address is taken in the sign-up's own transaction, once
+                // the family's place is (Membership::sign_up_within).
                 // Keykeeper: where the server is closed to the address, a
                 // legacy contact's invitation doesn't open sign-up: there it
                 // reaches only existing accounts. A family's link does, for
@@ -492,7 +501,8 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             // Order is important here; the invitation check must come first
             // because the vaultwarden admin can invite anyone, regardless
             // of other signup restrictions.
-            if Invitation::take(&email, &conn).await || CONFIG.is_signup_allowed(&email) || family.is_some() {
+            // Keykeeper: with a family's link, never taken before its place is.
+            if family.is_some() || Invitation::take(&email, &conn).await || CONFIG.is_signup_allowed(&email) {
                 User::new(&email, None)
             } else {
                 err!("Registration not allowed or user already exists")
@@ -505,7 +515,10 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     let read = Credentials::of(&user);
 
     // Make sure we don't leave a lingering invitation.
-    Invitation::take(&email, &conn).await;
+    // Keykeeper: a family's sign-up takes it in its own transaction.
+    if family.is_none() {
+        Invitation::take(&email, &conn).await;
+    }
 
     set_kdf_data(&mut user, data.kdf())?;
 
@@ -874,6 +887,9 @@ pub(super) async fn post_password(
     // Keykeeper: a new master password cancels every request to get back in
     // (keykeeper_recovery::password_changed).
     super::keykeeper_recovery::password_changed(&user, &conn).await?;
+    // Keykeeper: and every legacy contact's request or approval (DESIGN.md,
+    // "Legacy contacts").
+    super::emergency_access::back_to_confirmed(&user.uuid, &conn).await?;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
@@ -1011,6 +1027,9 @@ pub(super) async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: 
     .await?;
     // Keykeeper: a refused change signs nobody out (keykeeper_stale_saves).
     user.save_from(&read, &conn).await?;
+    // Keykeeper: a new master key cancels every legacy contact's request or
+    // approval (DESIGN.md, "Legacy contacts").
+    super::emergency_access::back_to_confirmed(&user.uuid, &conn).await?;
 
     nt.send_logout(&user, Some(&headers.device), &conn).await;
 
@@ -1230,6 +1249,11 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
     Cipher::validate_cipher_data(&data.account_data.ciphers)?;
 
     let user_id = &headers.user.uuid;
+
+    // Keykeeper: a new key cancels every legacy contact's request or approval
+    // first, so it's never wrapped for a contact who could take over without
+    // a wait (DESIGN.md, "Legacy contacts").
+    super::emergency_access::back_to_confirmed(user_id, &conn).await?;
 
     let mut existing_ciphers = Cipher::find_owned_by_user(user_id, &conn).await;
     let mut existing_folders = Folder::find_by_user(user_id, &conn).await;
@@ -2977,6 +3001,92 @@ mod tests {
             }))
             .unwrap(),
         )
+    }
+
+    /// Keykeeper: a new master password, or new KDF settings, put every legacy contact who asked for access, or
+    /// was approved, back to confirmed: another takeover needs another request and its wait (DESIGN.md, "Legacy
+    /// contacts").
+    #[rocket::async_test]
+    async fn a_new_master_password_or_kdf_puts_legacy_contacts_back_to_confirmed() {
+        use crate::db::models::{EmergencyAccessStatus, EmergencyAccessType};
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let nt: Notify<'_> = (&*crate::api::WS_USERS).into();
+        let contact = async |grantor: &User, status: EmergencyAccessStatus| {
+            let grantee = account(&format!("contact-{}@example.test", crate::util::get_uuid()), "c", &conn).await;
+            let mut access = EmergencyAccess::new(
+                grantor.uuid.clone(),
+                grantee.email.clone(),
+                status as i32,
+                EmergencyAccessType::Takeover as i32,
+                1,
+            );
+            access.grantee_uuid = Some(grantee.uuid.clone());
+            access.key_encrypted = Some("2.wrapped".to_owned());
+            access.recovery_initiated_at = Some(Utc::now().naive_utc());
+            access.save(&conn).await.unwrap();
+            access.uuid
+        };
+        let statuses = async |grantor: &User| {
+            EmergencyAccess::find_all_by_grantor_uuid(&grantor.uuid, &conn)
+                .await
+                .into_iter()
+                .map(|c| (c.status, c.recovery_initiated_at.is_none()))
+                .collect::<Vec<_>>()
+        };
+        let confirmed = (EmergencyAccessStatus::Confirmed as i32, true);
+
+        let lee = account("lee-contacts@example.test", "hash", &conn).await;
+        contact(&lee, EmergencyAccessStatus::RecoveryApproved).await;
+        contact(&lee, EmergencyAccessStatus::RecoveryInitiated).await;
+        post_password(
+            password_change(&lee.email, 600_000),
+            headers(&lee.uuid, &conn).await,
+            pool.get().await.unwrap(),
+            nt,
+        )
+        .await
+        .unwrap();
+        assert_eq!(statuses(&lee).await, vec![confirmed; 2]);
+
+        let kim = account("kim-contacts@example.test", "hash", &conn).await;
+        contact(&kim, EmergencyAccessStatus::RecoveryApproved).await;
+        post_kdf(kdf_change(&kim.email, 600_000), headers(&kim.uuid, &conn).await, pool.get().await.unwrap(), nt)
+            .await
+            .unwrap();
+        assert_eq!(statuses(&kim).await, vec![confirmed]);
+    }
+
+    /// Keykeeper: the operator's invitation makes an account only while the account it keeps the address for is
+    /// still there with no password: once the operator deleted it, its link makes none, whatever account has the
+    /// address since.
+    #[rocket::async_test]
+    async fn a_canceled_operator_invitation_makes_no_account() {
+        crate::auth::signing_key_for_tests();
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let email = "canceled-operator@example.test";
+        let mut invited = User::new(email, None);
+        invited.save(&conn).await.unwrap();
+        let fake = crate::api::admin::FAKE_ADMIN_UUID.to_owned();
+        let claims = crate::auth::generate_invite_claims(
+            invited.uuid.clone(),
+            invited.email.clone(),
+            fake.clone().into(),
+            fake.clone().into(),
+            None,
+            120,
+        )
+        .unwrap();
+        let token = json!({ "organizationUserId": fake, "token": crate::auth::encode_jwt(&claims) });
+        invited.delete(&conn).await.unwrap();
+        // A place another invitation keeps for the address since.
+        let mut later = User::new(email, None);
+        later.save(&conn).await.unwrap();
+
+        let answer = register(invited_sign_up(email, &token), pool.get().await.unwrap()).await;
+        assert_eq!(refusal(answer), INVITATION_CANCELED);
+        assert!(!signed_up(email, &conn).await);
     }
 
     /// Changing the master password, which sends the KDF settings too: with 599,999 iterations it's refused and

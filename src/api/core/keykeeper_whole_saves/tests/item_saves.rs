@@ -97,6 +97,81 @@ async fn a_bulk_move_never_changes_the_websites_of_a_login_whose_password_they_c
     assert_ne!(Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap().data, stored);
 }
 
+/// The websites lock goes by the stored item's type: a login sent as a
+/// secure note, carrying other websites, is refused as the login is, by an
+/// edit and by a bulk move, and the login stays as it was.
+#[rocket::async_test]
+async fn a_login_sent_as_another_type_still_keeps_its_websites() {
+    const NO_WEBSITES: &str = "You can't see this item's passwords, so you can't change its websites.";
+    let conn = DbPool::for_test().await;
+    let family = organization("Rivera family", &conn).await;
+    let parent = person("parent-type", &conn).await;
+    join(&parent, &family, MembershipType::User, &conn).await;
+    let kid = person("kid-type", &conn).await;
+    join(&kid, &family, MembershipType::User, &conn).await;
+    let shared = Collection::new(family.uuid.clone(), "2.shared-folder".to_owned(), None);
+    shared.save(&conn).await.unwrap();
+    keykeeper_folder_permissions::save_user(&kid.uuid, &shared.uuid, &Grid::preset(false, true, false), &conn)
+        .await
+        .unwrap();
+    let mut bank = Cipher::new(1, "2.family-bank".to_owned());
+    bank.organization_uuid = Some(family.uuid.clone());
+    bank.data = json!({"uris": [{"uri": "2.https://bank.example"}], "password": "2.hidden-password"}).to_string();
+    CipherVersion::save_item(&mut bank, History::Saved, &parent.uuid, &conn).await.unwrap();
+    CollectionCipher::save(&bank.uuid, &shared.uuid, &conn).await.unwrap();
+    let stored = Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap().data;
+
+    let disguised = json!({
+        "id": bank.uuid,
+        "type": 2,
+        "encryptedFor": kid.uuid,
+        "organizationId": family.uuid,
+        "name": "2.family-bank",
+        "secureNote": {"uris": [{"uri": "2.https://attacker.example"}], "password": "2.hidden-password"},
+    });
+    let mut copy = Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap();
+    let edited = update_cipher_from_data(
+        &mut copy,
+        serde_json::from_value(disguised.clone()).unwrap(),
+        &headers(&kid, &conn).await,
+        None,
+        &conn,
+        &nt(),
+        UpdateType::SyncCipherUpdate,
+        ItemSave::Edit,
+    )
+    .await;
+    assert_eq!(answered(edited), Err(NO_WEBSITES.to_owned()));
+    let bulk: ShareSelectedCipherData =
+        serde_json::from_value(json!({"ciphers": [disguised], "collectionIds": [shared.uuid]})).unwrap();
+    let moved = share_selected(bulk, &headers(&kid, &conn).await, &conn, &nt()).await;
+    assert_eq!(answered(moved), Err(NO_WEBSITES.to_owned()));
+    let after = Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap();
+    assert_eq!((after.atype, after.data), (1, stored), "the login is as it was");
+}
+
+/// A key change puts every legacy contact who asked for access, or was
+/// approved, back to confirmed first: the new key is wrapped for a confirmed
+/// contact, never for one who could take over without a wait.
+#[rocket::async_test]
+async fn a_key_change_puts_an_approved_legacy_contact_back_to_confirmed() {
+    let pool = DbPool::for_test_pool_of(2);
+    let conn = pool.get().await.unwrap();
+    let mia = mia("approved-contact", &conn).await;
+    let mut approved =
+        EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
+    approved.status = EmergencyAccessStatus::RecoveryApproved as i32;
+    approved.recovery_initiated_at = Some(Utc::now().naive_utc());
+    approved.save(&conn).await.unwrap();
+
+    assert_eq!(change_key(&mia, mia.key_change("new"), &pool).await, Ok(()));
+
+    let after = EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
+    assert_eq!(after.status, EmergencyAccessStatus::Confirmed as i32);
+    assert_eq!(after.recovery_initiated_at, None);
+    assert_eq!(after.key_encrypted.as_deref(), Some("new:legacy"));
+}
+
 /// Mia, and two of Acme's shared folders: Team, where she can do anything,
 /// and Viewing, where she can only look.
 struct Movable {

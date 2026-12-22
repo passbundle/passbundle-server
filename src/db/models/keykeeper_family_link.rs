@@ -18,7 +18,7 @@ use diesel::prelude::*;
 use crate::{
     api::EmptyResult,
     db::{
-        DbConn,
+        DbConn, DbConnInner,
         keykeeper_schema::{family_link_joins, family_links, legacy_contact_suggestions, plans},
     },
     error::MapResult,
@@ -188,6 +188,25 @@ impl FamilyLink {
                 .map_res("Error saving the invite link")
         })
         .await
+    }
+
+    /// After someone leaves the family or is removed or revoked: its link,
+    /// if it lets people in automatically, waits for a tap from now on,
+    /// until an owner or admin turns automatic on again or makes a new link
+    /// (DESIGN.md, "A family's invite link"). So a link they kept, used with
+    /// any address, only asks. In the caller's transaction (a removal's).
+    pub fn one_tap_in(org_uuid: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::update(
+            family_links::table.filter(family_links::org_uuid.eq(org_uuid)).filter(family_links::automatic.eq(true)),
+        )
+        .set(family_links::automatic.eq(false))
+        .execute(conn)
+        .map(drop)
+    }
+
+    /// `one_tap_in`, by itself (a revoke, saved first).
+    pub async fn one_tap(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| Self::one_tap_in(org_uuid, conn).map_res("Error changing the invite link")).await
     }
 }
 

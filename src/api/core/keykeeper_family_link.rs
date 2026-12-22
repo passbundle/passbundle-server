@@ -377,7 +377,7 @@ async fn join(data: Json<JoinData>, headers: Headers, conn: DbConn) -> JsonResul
     let Some(org) = Organization::find_by_uuid(&data.organization_id, &conn).await else {
         return Err(doesnt_work());
     };
-    let automatic = joins_automatically(&link, &headers.user.uuid, &conn).await;
+    let automatic = joins_automatically(&link, &headers.user, &conn).await;
     let status = join_family(&headers.user, &org, &link, limit, proof, now, &conn).await?;
     if status == Joined::New {
         tell_owners(&headers.user, &org, automatic, &conn).await;
@@ -396,8 +396,8 @@ async fn join(data: Json<JoinData>, headers: Headers, conn: DbConn) -> JsonResul
 /// anyone invited them again. Someone it removed who comes back with a link
 /// they kept waits for an owner or admin, as with a kept install command
 /// (DESIGN.md, "Offboarding").
-async fn joins_automatically(link: &FamilyLink, user: &UserId, conn: &DbConn) -> bool {
-    link.automatic && !RemovedMember::exists(&link.org_uuid, user, conn).await
+async fn joins_automatically(link: &FamilyLink, user: &User, conn: &DbConn) -> bool {
+    link.automatic && !RemovedMember::exists_for(&link.org_uuid, user, conn).await
 }
 
 /// For someone the family has already: Ok if they're in (waiting or
@@ -507,7 +507,7 @@ pub async fn sign_up(user: &User, read: &Credentials, family: SignUpFamily, conn
     member.status = MembershipStatus::Accepted as i32;
     // As upstream's acceptance checks, before anything is written.
     OrgPolicy::check_user_allowed(&member, "join", conn).await?;
-    let automatic = joins_automatically(&link, &user.uuid, conn).await;
+    let automatic = joins_automatically(&link, user, conn).await;
     let join = FamilyLinkJoin {
         membership_uuid: member.uuid.clone(),
         org_uuid: org.uuid.clone(),
@@ -515,12 +515,15 @@ pub async fn sign_up(user: &User, read: &Credentials, family: SignUpFamily, conn
         automatic,
         joined_at: Utc::now().naive_utc(),
     };
+    let (within, accepted) = member.sign_up_within(user, read, &join, limit, conn).await?;
     if let FamilyWithin::Full {
         has,
-    } = member.sign_up_within(user, read, &join, limit, conn).await?
+    } = within
     {
         err!(super::keykeeper_plan_limits::family_full(limit.unwrap_or(has), has))
     }
+    // As upstream's sign-up after taking an invitation (accounts.rs).
+    super::keykeeper_two_step::accepted_without_them(accepted, conn).await?;
     give_link_folder(&link, &org.uuid, &user.uuid, conn).await?;
     tell_owners(user, &org, automatic, conn).await;
     Ok(())
@@ -605,7 +608,7 @@ async fn join_family(
         membership_uuid: member_id,
         org_uuid: org.uuid.clone(),
         proof,
-        automatic: joins_automatically(link, &user.uuid, conn).await,
+        automatic: joins_automatically(link, user, conn).await,
         joined_at: now,
     }
     .insert(conn)
@@ -1251,17 +1254,17 @@ mod tests {
     }
 
     /// Someone the family removed, back with an automatic link they kept,
-    /// joins waiting for a tap: their join is recorded as one tap, and the
-    /// owner's apps are told not to let them in on their own. So is someone
-    /// whose removal was recorded after they joined. Someone it never removed
-    /// is let in automatically, as before.
+    /// joins waiting for a tap, even once an owner turned automatic on again
+    /// after the removal: their join is recorded as one tap, and the owner's
+    /// apps are told not to let them in on their own. So is someone whose
+    /// removal was recorded after they joined. Someone it never removed is
+    /// let in automatically, as before.
     #[rocket::async_test]
     async fn someone_the_family_removed_waits_for_a_tap_when_they_come_back_with_a_kept_link() {
         let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
         let (org, owner) = family(true, &conn).await;
         made_as(&org, FAMILY_PRESET, &conn).await;
-        let link = FamilyLink::find(&org.uuid, &conn).await.unwrap();
         let keyed = async |name: &str| {
             let mut user = User::new(&format!("{name}-{}@example.test", crate::util::get_uuid()), None);
             user.name = name.to_owned();
@@ -1273,6 +1276,11 @@ mod tests {
         member(&ex, &org, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
         let removed = Membership::find_by_user_and_org(&ex.uuid, &org.uuid, &conn).await.unwrap();
         assert!(removed.remove(Some(crate::db::models::RemovalRecord::Removed(None)), &conn).await.unwrap());
+        // The removal put the link on one tap; the owner turns automatic on again.
+        let mut link = FamilyLink::find(&org.uuid, &conn).await.unwrap();
+        assert!(!link.automatic);
+        link.automatic = true;
+        link.save(&conn).await.unwrap();
 
         for user in [&ex, &newcomer, &later] {
             let joined = join_family(user, &org, &link, None, Some(PROOF.to_owned()), now(), &conn).await.unwrap();
@@ -1441,6 +1449,182 @@ mod tests {
         // And a look at a full family refuses first.
         let e = sign_up_family_on(true, &link, now(), &conn).await.err().unwrap();
         assert_eq!(e.message(), "A Families plan covers 6 people, and this one has 6. Remove someone first.");
+    }
+
+    /// Once someone is removed from the family, leaves it, or is revoked, its
+    /// link waits for a tap until an owner turns automatic on again: a kept
+    /// link, with any address, only asks. And someone it removed who deletes
+    /// their account and signs up again with the same address is still
+    /// someone it removed, even with automatic on again.
+    #[rocket::async_test]
+    async fn after_a_removal_the_link_waits_for_a_tap_whatever_account_comes_back() {
+        crate::auth::signing_key_for_tests();
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let (org, owner) = family_made_as_one(true, &conn).await;
+        let automatic_again = async || {
+            let mut link = FamilyLink::find(&org.uuid, &conn).await.unwrap();
+            assert!(!link.automatic, "one tap after the change");
+            link.automatic = true;
+            link.save(&conn).await.unwrap();
+        };
+
+        // Removed, left, and revoked: each puts the link on one tap.
+        for how in ["removed", "left", "revoked"] {
+            let mut user = User::new(&format!("{how}@example.test"), None);
+            user.save(&conn).await.unwrap();
+            member(&user, &org, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
+            let in_family = Membership::find_by_user_and_org(&user.uuid, &org.uuid, &conn).await.unwrap();
+            match how {
+                "removed" => {
+                    in_family.remove(Some(crate::db::models::RemovalRecord::Removed(None)), &conn).await.unwrap();
+                }
+                "left" => {
+                    in_family.remove(Some(super::super::keykeeper_offboarding::LEAVING), &conn).await.unwrap();
+                }
+                _ => {
+                    let mut revoked = in_family;
+                    assert!(revoked.revoke());
+                    revoked.save(&conn).await.unwrap();
+                    super::super::keykeeper_offboarding::before_revoke(
+                        &revoked,
+                        super::super::keykeeper_offboarding::By::Member(&owner),
+                        &conn,
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            automatic_again().await;
+        }
+
+        // Someone removed signs up with another address and the kept link:
+        // the link waits for a tap.
+        let mut evan = User::new("evan@example.test", None);
+        evan.save(&conn).await.unwrap();
+        member(&evan, &org, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
+        let removed = Membership::find_by_user_and_org(&evan.uuid, &org.uuid, &conn).await.unwrap();
+        removed.remove(Some(crate::db::models::RemovalRecord::Removed(None)), &conn).await.unwrap();
+        crate::api::core::accounts::register(
+            sign_up_with_link("evan-again@example.test", &org.uuid, TOKEN),
+            pool.get().await.unwrap(),
+        )
+        .await
+        .unwrap();
+        let second = User::find_by_mail("evan-again@example.test", &conn).await.unwrap();
+        let joined = Membership::find_by_user_and_org(&second.uuid, &org.uuid, &conn).await.unwrap();
+        assert!(!FamilyLinkJoin::find(&joined.uuid, &conn).await.unwrap().automatic);
+        automatic_again().await;
+
+        // With automatic on again, Evan deletes his account and signs up with
+        // the same address: still someone the family removed.
+        evan.delete(&conn).await.unwrap();
+        crate::api::core::accounts::register(
+            sign_up_with_link("evan@example.test", &org.uuid, TOKEN),
+            pool.get().await.unwrap(),
+        )
+        .await
+        .unwrap();
+        let reborn = User::find_by_mail("evan@example.test", &conn).await.unwrap();
+        let back = Membership::find_by_user_and_org(&reborn.uuid, &org.uuid, &conn).await.unwrap();
+        assert!(!FamilyLinkJoin::find(&back.uuid, &conn).await.unwrap().automatic, "recorded as one tap");
+        assert!(!link_join_entry_on(false, &back, now(), &conn).await.unwrap().1, "never let in on its own");
+    }
+
+    /// A family's link kept in the browser never goes with an emailed
+    /// invitation's sign-up: an owner invited by email to the same family
+    /// signs up with the invitation, and someone invited to another
+    /// organization isn't put in the family.
+    #[rocket::async_test]
+    async fn an_invitations_sign_up_never_takes_a_familys_link() {
+        crate::auth::signing_key_for_tests();
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let (family, _) = family_made_as_one(false, &conn).await;
+        let work = organization("Acme Corp", &conn).await;
+        let kdf = json!({"kdfType": 0, "iterations": 600_000});
+        for (email, org, atype) in [
+            ("co-owner@example.test", &family, MembershipType::Owner),
+            ("worker@acme.example.test", &work, MembershipType::User),
+        ] {
+            let mut invited = User::new(email, None);
+            invited.save(&conn).await.unwrap();
+            let mut place = Membership::new(invited.uuid.clone(), org.uuid.clone(), None);
+            place.atype = atype as i32;
+            place.status = MembershipStatus::Invited as i32;
+            place.save(&conn).await.unwrap();
+            let claims = crate::auth::generate_invite_claims(
+                invited.uuid.clone(),
+                invited.email.clone(),
+                org.uuid.clone(),
+                place.uuid.clone(),
+                Some("rosa@example.test".to_owned()),
+                120,
+            )
+            .unwrap();
+            let signed_up = crate::api::core::accounts::register(
+                Json(
+                    serde_json::from_value(json!({
+                        "email": email,
+                        "organizationUserId": place.uuid,
+                        "token": crate::auth::encode_jwt(&claims),
+                        "masterPasswordAuthentication": {"kdf": kdf, "salt": email, "masterPasswordAuthenticationHash": "hash"},
+                        "masterPasswordUnlock": {"kdf": kdf, "salt": email, "masterKeyWrappedUserKey": "2.key"},
+                        "keykeeperKemPublicKey": crate::keykeeper_hybrid::stand_in::public_key(email),
+                        "keykeeperKemPrivateKey": crate::keykeeper_hybrid::stand_in::private_form(email),
+                        "keykeeperFamilyLink": {"organizationId": family.uuid, "token": TOKEN},
+                    }))
+                    .unwrap(),
+                ),
+                pool.get().await.unwrap(),
+            )
+            .await;
+            assert!(signed_up.is_ok(), "{email}: {:?}", signed_up.err().map(|e| e.message().to_owned()));
+        }
+        let worker = User::find_by_mail("worker@acme.example.test", &conn).await.unwrap();
+        assert!(Membership::find_by_user_and_org(&worker.uuid, &family.uuid, &conn).await.is_none());
+        assert!(FamilyLinkJoin::for_org(&family.uuid, &conn).await.is_empty());
+    }
+
+    /// A sign-up with the link that's refused leaves an invitation waiting
+    /// for the address as it was: the server's invitation, and the
+    /// organization's place, still invited. One that's saved takes the
+    /// server's invitation with it.
+    #[rocket::async_test]
+    async fn a_refused_sign_up_with_the_link_leaves_invitations_as_they_were() {
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let (org, _) = family_made_as_one(false, &conn).await;
+
+        // As inviting by email leaves it on a server that sends no email.
+        crate::db::models::Invitation::new("sofia-invited@example.test").save(&conn).await.unwrap();
+        let mut invited = User::new("sofia-invited@example.test", None);
+        invited.save(&conn).await.unwrap();
+        member(&invited, &org, MembershipType::Owner, MembershipStatus::Invited, &conn).await;
+        let refused = crate::api::core::accounts::register(
+            sign_up_with_link("sofia-invited@example.test", &org.uuid, TOKEN),
+            pool.get().await.unwrap(),
+        )
+        .await;
+        assert!(refused.is_err());
+        assert!(User::find_by_mail("sofia-invited@example.test", &conn).await.unwrap().password_hash.is_empty());
+        let place = Membership::find_by_user_and_org(&invited.uuid, &org.uuid, &conn).await.unwrap();
+        assert_eq!(place.status, MembershipStatus::Invited as i32);
+        assert!(crate::db::models::Invitation::find_by_mail("sofia-invited@example.test", &conn).await.is_some());
+
+        // The operator's invitation of an address, taken by a sign-up with
+        // the link once it's saved.
+        crate::db::models::Invitation::new("operator-invited@example.test").save(&conn).await.unwrap();
+        let mut skeleton = User::new("operator-invited@example.test", None);
+        skeleton.save(&conn).await.unwrap();
+        crate::api::core::accounts::register(
+            sign_up_with_link("operator-invited@example.test", &org.uuid, TOKEN),
+            pool.get().await.unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(crate::db::models::Invitation::find_by_mail("operator-invited@example.test", &conn).await.is_none());
+        assert!(Membership::find_by_user_and_org(&skeleton.uuid, &org.uuid, &conn).await.is_some());
     }
 
     /// A family made with New organization, where plans are enforced, starts
