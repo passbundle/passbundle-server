@@ -483,7 +483,9 @@ struct EnrollmentTokenData {
 }
 
 /// Which organization a token joins, and what's needed to join it. The
-/// public key is for account recovery enrollment. The extension's question
+/// quantum-safe public key is for account recovery enrollment: the extension
+/// wraps the user key to it only if it's the one the install command pins
+/// (DESIGN.md, "Account recovery (piece 2)"). The extension's question
 /// says what joining lets the organization's admins see: account recovery,
 /// and how many of the person's own passwords are weak, reused, or exposed
 /// (`memberHealth`; DESIGN.md, "Members' own passwords").
@@ -509,6 +511,7 @@ async fn enrollment_info(data: Json<EnrollmentTokenData>, headers: Headers, conn
         "organizationId": org.uuid,
         "organizationName": org.name,
         "publicKey": org.public_key,
+        "keykeeperKemPublicKey": org.keykeeper_kem_public_key,
         "accountRecovery": OrgPolicy::org_is_reset_password_auto_enroll(&org.uuid, &conn).await,
         "memberHealth": OrgMemberHealth::enabled(&org.uuid, &conn).await?,
     })))
@@ -518,8 +521,9 @@ async fn enrollment_info(data: Json<EnrollmentTokenData>, headers: Headers, conn
 #[serde(rename_all = "camelCase")]
 struct JoinData {
     token: String,
-    /// The person's user key encrypted to the organization's public key, when
-    /// the organization enrolls members in account recovery automatically.
+    /// The person's user key wrapped to the organization's quantum-safe key
+    /// (purpose 2), when the organization enrolls members in account recovery
+    /// automatically; accept_org_invite_as checks its form.
     reset_password_key: Option<String>,
     /// That the extension knew the command's join secret, bound to the
     /// person's hybrid public key, for the apps that confirm: version 2

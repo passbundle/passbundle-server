@@ -158,7 +158,9 @@ mod reproductions {
         let mia = person(&format!("mia-{who}"), conn).await;
         let kin = person(&format!("kin-{who}"), conn).await;
         let newcomer = person(&format!("newcomer-{who}"), conn).await;
-        let acme = Organization::new("Acme".to_owned(), "billing@example.test", None, None);
+        let mut acme = Organization::new("Acme".to_owned(), "billing@example.test", None, None);
+        // Its quantum-safe key, which recovery keys are wrapped to (keykeeper_hybrid).
+        acme.keykeeper_kem_public_key = Some(crate::keykeeper_hybrid::stand_in::public_key("acme"));
         acme.save(conn).await.unwrap();
         let mut in_acme = Membership::new(mia.uuid.clone(), acme.uuid.clone(), None);
         in_acme.status = MembershipStatus::Confirmed as i32;
@@ -202,6 +204,15 @@ mod reproductions {
         }
     }
 
+    /// Her recovery key in Acme as her key change sends it: a purpose 2 stand-in
+    /// to Acme's quantum-safe key (keykeeper_hybrid).
+    pub(super) fn new_recovery_key(kit: &Kit) -> String {
+        crate::keykeeper_hybrid::stand_in::recovery_wrap_marked(
+            kit.acme.keykeeper_kem_public_key.as_deref().expect("Acme's quantum-safe key"),
+            "new:recovery",
+        )
+    }
+
     /// The key change her web vault sends: everything her key protects, under
     /// the new one, marked "new:".
     pub(super) fn key_change(kit: &Kit) -> Value {
@@ -221,7 +232,7 @@ mod reproductions {
                 },
                 "emergencyAccessUnlockData": [{"id": kit.legacy.uuid, "keyEncrypted": "new:legacy"}],
                 "organizationAccountRecoveryUnlockData": [
-                    {"organizationId": kit.acme.uuid, "resetPasswordKey": "new:recovery"},
+                    {"organizationId": kit.acme.uuid, "resetPasswordKey": new_recovery_key(kit)},
                 ],
             },
             "accountKeys": {"userKeyEncryptedAccountPrivateKey": "new:private-key", "accountPublicKey": "public-key"},
@@ -554,7 +565,21 @@ mod reproductions {
         let stored_send = Send::find_by_uuid(&kit.send.uuid, &conn).await.unwrap();
         let stored_folder = Folder::find_by_uuid_and_user(&kit.folder.uuid, &kit.mia.uuid, &conn).await.unwrap();
         let saved = [
-            ("an admin's change of her role", member.atype == 1, member.reset_password_key.unwrap_or_default()),
+            (
+                "an admin's change of her role",
+                member.atype == 1,
+                // Her new recovery key is a wrap, which says so here.
+                member
+                    .reset_password_key
+                    .map(|key| {
+                        if key == new_recovery_key(&kit) {
+                            "new:recovery".to_owned()
+                        } else {
+                            key
+                        }
+                    })
+                    .unwrap_or_default(),
+            ),
             ("her contact's request", initiated, legacy.key_encrypted.unwrap_or_default()),
             ("the Send's password removed", stored_send.disabled, stored_send.akey),
             ("the Send's copy", true, send.akey),

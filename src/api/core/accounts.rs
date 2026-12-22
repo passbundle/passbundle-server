@@ -1226,6 +1226,9 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
             err!("Reset password doesn't exist")
         };
 
+        // Keykeeper: the new user key, wrapped to the organization's current
+        // quantum-safe key; never RSA (DESIGN.md, "Account recovery (piece 2)").
+        super::check_recovery_key(&membership.org_uuid, &reset_password_data.reset_password_key, &conn).await?;
         membership.reset_password_key = Some(reset_password_data.reset_password_key);
     }
 

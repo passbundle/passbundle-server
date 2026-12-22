@@ -4026,6 +4026,12 @@ async fn get_reset_password_details(
         "masterPasswordSalt": user.master_password_salt(),
         "resetPasswordKey": member.reset_password_key,
         "encryptedPrivateKey": org.private_key,
+        // Keykeeper: the organization's quantum-safe private form, which opens
+        // the member's recovery key, and the member's user id, which it's bound
+        // to, to exactly whom the RSA private key goes here (DESIGN.md,
+        // "Account recovery (piece 2)").
+        "keykeeperKemPrivateKey": org.keykeeper_kem_private_key,
+        "keykeeperUserId": member.user_uuid,
     })))
 }
 
@@ -4122,6 +4128,13 @@ pub(super) async fn put_reset_password_enrollment(
             || crate::db::models::MspStaff::is_staff_anywhere(&membership.user_uuid, &conn).await)
     {
         err!("MSP staff can't join an organization's account recovery")
+    }
+
+    // Keykeeper: only a quantum-safe recovery key, to the organization's
+    // current key, before anything else is checked or kept (DESIGN.md,
+    // "Account recovery (piece 2)").
+    if let Some(key) = &reset_password_key {
+        super::check_recovery_key(&org_id, key, &conn).await?;
     }
 
     if reset_password_key.is_some() {
