@@ -2663,7 +2663,7 @@ async fn list_policies(org_id: OrganizationId, headers: AdminHeaders, conn: DbCo
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
     }
-    let policies = OrgPolicy::find_by_org(&org_id, &conn).await;
+    let policies = OrgPolicy::find_by_org(&org_id, &conn).await?;
     let policies_json: Vec<Value> = policies.iter().map(OrgPolicy::to_json).collect();
 
     Ok(Json(json!({
@@ -2688,7 +2688,7 @@ async fn list_policies_token(org_id: OrganizationId, token: &str, conn: DbConn) 
 
     // TODO: We receive the invite token as ?token=<>, validate it contains the org id
     // Keykeeper: only those that hold, for the invited person's app to apply.
-    let policies = OrgPolicy::find_in_force_by_org(&org_id, &conn).await;
+    let policies = OrgPolicy::find_in_force_by_org(&org_id, &conn).await?;
     let policies_json: Vec<Value> = policies.iter().map(OrgPolicy::to_json).collect();
 
     Ok(Json(json!({
@@ -2876,6 +2876,11 @@ pub(super) async fn set_policy(
         super::keykeeper_vault_lock::check(&data)?;
     }
 
+    // Keykeeper: only Strict set to on or off (keykeeper_recovery).
+    if pol_type_enum == OrgPolicyType::Strict {
+        super::keykeeper_recovery::check_strict_policy(&data)?;
+    }
+
     if pol_type_enum == OrgPolicyType::FillAssist {
         let fill_assist_data = match data.data.as_ref() {
             None | Some(Value::Null) => FillAssistPolicyData {
@@ -2966,6 +2971,12 @@ pub(super) async fn set_policy(
     // policy until something else changed.
     for member in Membership::find_by_org(org_id, conn).await {
         User::update_uuid_revision(&member.user_uuid, conn).await;
+    }
+
+    // Keykeeper: Strict forced on applies to members at once, and forced off
+    // starts its 7 days (keykeeper_recovery).
+    if pol_type_enum == OrgPolicyType::Strict {
+        super::keykeeper_recovery::apply_strict_policies(conn).await;
     }
 
     log_event(EventType::PolicyUpdated, policy.uuid.as_ref(), org_id, act_user_id, device_type, ip, conn).await;
@@ -3981,20 +3992,19 @@ async fn recover_account(
         }
     }
 
-    // Keykeeper: a new master password set by an admin puts every one of the
-    // member's legacy contacts who asked for access, or was approved, back to
-    // confirmed in the same transaction (DESIGN.md, "Legacy contacts").
-    if new_master_key {
-        user.save_new_master_key(&read, &conn).await?;
+    // Keykeeper: a new master password cancels every request to get back in,
+    // and puts every one of the member's legacy contacts who asked for access,
+    // or was approved, back to confirmed, in the same transaction
+    // (keykeeper_recovery::password_changed; DESIGN.md, "Legacy contacts").
+    // Resetting only two-step login does neither.
+    let canceled = if new_master_key {
+        let cancel = Some(super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE);
+        user.save_new_master_key(&read, cancel, &conn).await?
     } else {
-        user.save_from(&read, &conn).await?;
-    }
+        user.save_canceling(&read, None, &conn).await?
+    };
     watch.settle(&conn).await?;
-    // Keykeeper: a new master password cancels every request to get back in
-    // (keykeeper_recovery::password_changed).
-    if req.reset_master_password {
-        super::keykeeper_recovery::password_changed(&user, &conn).await?;
-    }
+    super::keykeeper_recovery::password_changed(&user, &canceled).await;
 
     nt.send_logout(&user, None, &conn).await;
 

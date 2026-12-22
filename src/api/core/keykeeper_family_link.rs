@@ -491,7 +491,13 @@ async fn sign_up_family_on(
 /// it by email, or turned off there. The join has no proof yet: the account
 /// had no id to bind one to, so the joining browser sends it with its next
 /// join (`join_family`), and until then it waits for a tap.
-pub async fn sign_up(user: &User, read: &Credentials, family: SignUpFamily, conn: &DbConn) -> EmptyResult {
+pub async fn sign_up(
+    user: &User,
+    read: &Credentials,
+    family: SignUpFamily,
+    writes: super::keykeeper_recovery::SignUpWrites,
+    conn: &DbConn,
+) -> EmptyResult {
     let SignUpFamily {
         link,
         org,
@@ -515,7 +521,8 @@ pub async fn sign_up(user: &User, read: &Credentials, family: SignUpFamily, conn
         automatic,
         joined_at: Utc::now().naive_utc(),
     };
-    let (within, accepted) = member.sign_up_within(user, read, &join, limit, conn).await?;
+    let (within, accepted) =
+        member.sign_up_within(user, read, &join, limit, move |user, conn| writes.write(user, conn), conn).await?;
     if let FamilyWithin::Full {
         has,
     } = within

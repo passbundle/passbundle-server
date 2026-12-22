@@ -829,17 +829,18 @@ pub(super) async fn password_emergency_access(
     grantor_user.set_password(&new_master_password_hash, Some(new_key), true, None, &conn).await?;
     // Keykeeper: and a new API key, so nothing signs in with the old one.
     grantor_user.api_key = Some(crate::crypto::generate_api_key());
-    // Keykeeper: saved with every one of the grantor's legacy contacts back
-    // to confirmed, this one included, in one transaction: no approval
-    // outlives the takeover, and another needs its wait again (DESIGN.md,
-    // "Legacy contacts").
-    grantor_user.save_new_master_key(&read, &conn).await?;
+    // Keykeeper: saved in one transaction with every request to get back in
+    // canceled (keykeeper_recovery::password_changed), and every one of the
+    // grantor's legacy contacts back to confirmed, this one included: no
+    // approval outlives the takeover, and another needs its wait again
+    // (DESIGN.md, "Legacy contacts").
+    let canceled = grantor_user
+        .save_new_master_key(&read, Some(super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE), &conn)
+        .await?;
     // Keykeeper: and no device's request to sign in, waiting or approved,
     // outlives it.
     AuthRequest::delete_all_by_user(&grantor_user.uuid, &conn).await?;
-    // Keykeeper: a new master password cancels every request to get back in
-    // (keykeeper_recovery::password_changed).
-    super::keykeeper_recovery::password_changed(&grantor_user, &conn).await?;
+    super::keykeeper_recovery::password_changed(&grantor_user, &canceled).await;
 
     // Disable TwoFactor providers since they will otherwise block logins
     TwoFactor::delete_all_by_user(&grantor_user.uuid, &conn).await?;
@@ -882,8 +883,8 @@ async fn policies_emergency_access(emer_id: EmergencyAccessId, headers: Headers,
         err!("Grantor user not found.")
     };
 
-    let policies = OrgPolicy::find_confirmed_by_user(&grantor_user.uuid, &conn);
-    let policies_json: Vec<Value> = policies.await.iter().map(OrgPolicy::to_json).collect();
+    let policies = OrgPolicy::find_confirmed_by_user(&grantor_user.uuid, &conn).await?;
+    let policies_json: Vec<Value> = policies.iter().map(OrgPolicy::to_json).collect();
 
     Ok(Json(json!({
         "data": policies_json,

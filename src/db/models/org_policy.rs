@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{EmptyResult, core::two_factor},
+    api::{ApiResult, EmptyResult, core::two_factor},
     db::{
         DbConn,
         schema::{org_policies, users_organizations},
@@ -61,6 +61,25 @@ pub enum OrgPolicyType {
     OrganizationUserNotification = 20,
     // SendControls = 21, // Not supported yet
     FillAssist = 22,
+    // Keykeeper: whether members may be set to Strict, no way back into their
+    // account (DESIGN.md, "Strict: no way back"). Its number is ours, after
+    // the kinds keykeeper_msp_policies keeps elsewhere (1000 to 1004).
+    Strict = 1005,
+}
+
+/// Keykeeper: what an organization's Strict policy says of its members'
+/// accounts, `{"strict": "on"}` or `{"strict": "off"}` while it's enabled.
+/// Without it, members choose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StrictRule {
+    On,
+    Off,
+}
+
+#[derive(Deserialize)]
+pub struct StrictPolicyData {
+    pub strict: StrictRule,
 }
 
 // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Core/AdminConsole/Models/Data/Organizations/Policies/SendOptionsPolicyData.cs#L5
@@ -219,8 +238,8 @@ impl OrgPolicy {
 
     /// Keykeeper: an organization's policies that hold (`in_force`), for the
     /// apps of someone joining it to apply.
-    pub async fn find_in_force_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> Vec<Self> {
-        Self::in_force(Self::find_by_org(org_uuid, conn).await, conn).await
+    pub async fn find_in_force_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> ApiResult<Vec<Self>> {
+        Ok(Self::in_force(Self::find_by_org(org_uuid, conn).await?, conn).await)
     }
 
     /// Keykeeper: an organization's policy of this type, if it holds
@@ -231,22 +250,22 @@ impl OrgPolicy {
         Self::in_force(vec![policy], conn).await.pop()
     }
 
-    pub async fn find_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> Vec<Self> {
+    pub async fn find_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> ApiResult<Vec<Self>> {
         conn.run(move |conn| {
             org_policies::table
                 .filter(org_policies::org_uuid.eq(org_uuid))
                 .load::<Self>(conn)
-                .expect("Error loading org_policy")
+                .map_res("Error loading org_policy")
         })
         .await
     }
 
-    pub async fn find_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+    pub async fn find_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {
         // Keykeeper: only those that hold (`in_force`).
-        Self::in_force(Self::confirmed_by_user(user_uuid, conn).await, conn).await
+        Ok(Self::in_force(Self::confirmed_by_user(user_uuid, conn).await?, conn).await)
     }
 
-    async fn confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+    async fn confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {
         conn.run(move |conn| {
             org_policies::table
                 .inner_join(
@@ -257,17 +276,17 @@ impl OrgPolicy {
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                 .select(org_policies::all_columns)
                 .load::<Self>(conn)
-                .expect("Error loading org_policy")
+                .map_res("Error loading org_policy")
         })
         .await
     }
 
-    pub async fn find_accepted_and_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+    pub async fn find_accepted_and_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {
         // Keykeeper: only those that hold (`in_force`).
-        Self::in_force(Self::accepted_and_confirmed_by_user(user_uuid, conn).await, conn).await
+        Ok(Self::in_force(Self::accepted_and_confirmed_by_user(user_uuid, conn).await?, conn).await)
     }
 
-    async fn accepted_and_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+    async fn accepted_and_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {
         conn.run(move |conn| {
             org_policies::table
                 .inner_join(
@@ -282,7 +301,7 @@ impl OrgPolicy {
                 )
                 .select(org_policies::all_columns)
                 .load::<Self>(conn)
-                .expect("Error loading org_policy")
+                .map_res("Error loading org_policy")
         })
         .await
     }
@@ -302,6 +321,19 @@ impl OrgPolicy {
         .await
     }
 
+    /// Keykeeper: every organization's policy of this type that's on, for the
+    /// job that applies Strict's to members who joined since.
+    pub async fn find_active_by_type(policy_type: OrgPolicyType, conn: &DbConn) -> ApiResult<Vec<Self>> {
+        conn.run(move |conn| {
+            org_policies::table
+                .filter(org_policies::atype.eq(policy_type as i32))
+                .filter(org_policies::enabled.eq(true))
+                .load::<Self>(conn)
+                .map_res("Error loading org_policy")
+        })
+        .await
+    }
+
     pub async fn delete_all_by_organization(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
             diesel::delete(org_policies::table.filter(org_policies::org_uuid.eq(org_uuid)))
@@ -315,16 +347,17 @@ impl OrgPolicy {
         user_uuid: &UserId,
         policy_type: OrgPolicyType,
         conn: &DbConn,
-    ) -> Vec<Self> {
+    ) -> ApiResult<Vec<Self>> {
         // Keykeeper: only those that hold (`in_force`).
-        Self::in_force(Self::accepted_and_confirmed_by_user_and_active(user_uuid, policy_type, conn).await, conn).await
+        Ok(Self::in_force(Self::accepted_and_confirmed_by_user_and_active(user_uuid, policy_type, conn).await?, conn)
+            .await)
     }
 
     async fn accepted_and_confirmed_by_user_and_active(
         user_uuid: &UserId,
         policy_type: OrgPolicyType,
         conn: &DbConn,
-    ) -> Vec<Self> {
+    ) -> ApiResult<Vec<Self>> {
         conn.run(move |conn| {
             org_policies::table
                 .inner_join(
@@ -338,7 +371,7 @@ impl OrgPolicy {
                 .filter(org_policies::enabled.eq(true))
                 .select(org_policies::all_columns)
                 .load::<Self>(conn)
-                .expect("Error loading org_policy")
+                .map_res("Error loading org_policy")
         })
         .await
     }
@@ -347,12 +380,16 @@ impl OrgPolicy {
         user_uuid: &UserId,
         policy_type: OrgPolicyType,
         conn: &DbConn,
-    ) -> Vec<Self> {
+    ) -> ApiResult<Vec<Self>> {
         // Keykeeper: only those that hold (`in_force`).
-        Self::in_force(Self::confirmed_by_user_and_active(user_uuid, policy_type, conn).await, conn).await
+        Ok(Self::in_force(Self::confirmed_by_user_and_active(user_uuid, policy_type, conn).await?, conn).await)
     }
 
-    async fn confirmed_by_user_and_active(user_uuid: &UserId, policy_type: OrgPolicyType, conn: &DbConn) -> Vec<Self> {
+    async fn confirmed_by_user_and_active(
+        user_uuid: &UserId,
+        policy_type: OrgPolicyType,
+        conn: &DbConn,
+    ) -> ApiResult<Vec<Self>> {
         conn.run(move |conn| {
             org_policies::table
                 .inner_join(
@@ -365,7 +402,7 @@ impl OrgPolicy {
                 .filter(org_policies::enabled.eq(true))
                 .select(org_policies::all_columns)
                 .load::<Self>(conn)
-                .expect("Error loading org_policy")
+                .map_res("Error loading org_policy")
         })
         .await
     }
@@ -379,9 +416,22 @@ impl OrgPolicy {
         exclude_org_uuid: Option<&OrganizationId>,
         conn: &DbConn,
     ) -> bool {
-        for policy in
-            OrgPolicy::find_accepted_and_confirmed_by_user_and_active_policy(user_uuid, policy_type, conn).await
+        // Keykeeper: a policy that can't be read applies, so nothing it
+        // forbids goes through for want of it.
+        let policies = match OrgPolicy::find_accepted_and_confirmed_by_user_and_active_policy(
+            user_uuid,
+            policy_type,
+            conn,
+        )
+        .await
         {
+            Ok(policies) => policies,
+            Err(e) => {
+                error!("{e:#?}");
+                return true;
+            }
+        };
+        for policy in policies {
             // Check if we need to skip this organization.
             if exclude_org_uuid.is_some() && *exclude_org_uuid.unwrap() == policy.org_uuid {
                 continue;
@@ -473,9 +523,21 @@ impl OrgPolicy {
     /// Returns true if the user belongs to an org that has enabled the `DisableHideEmail`
     /// option of the `Send Options` policy, and the user is not an owner or admin of that org.
     pub async fn is_hide_email_disabled(user_uuid: &UserId, conn: &DbConn) -> bool {
-        for policy in
-            OrgPolicy::find_confirmed_by_user_and_active_policy(user_uuid, OrgPolicyType::SendOptions, conn).await
+        // Keykeeper: one that can't be read applies.
+        let policies = match OrgPolicy::find_confirmed_by_user_and_active_policy(
+            user_uuid,
+            OrgPolicyType::SendOptions,
+            conn,
+        )
+        .await
         {
+            Ok(policies) => policies,
+            Err(e) => {
+                error!("{e:#?}");
+                return true;
+            }
+        };
+        for policy in policies {
             // Keykeeper: owners, admins, and MSP staff are exempt.
             if let Some(user) = Membership::find_confirmed_by_user_and_org(user_uuid, &policy.org_uuid, conn).await
                 && !exempt_from_member_policies(&user, conn).await
@@ -547,8 +609,8 @@ mod tests {
         let mut companys = OrgPolicy::new(business.uuid.clone(), OrgPolicyType::SingleOrg, true, "null".to_owned());
         companys.save(&conn).await.unwrap();
         let both = async || {
-            let mut both = OrgPolicy::find_by_org(&family.uuid, &conn).await;
-            both.extend(OrgPolicy::find_by_org(&business.uuid, &conn).await);
+            let mut both = OrgPolicy::find_by_org(&family.uuid, &conn).await.unwrap();
+            both.extend(OrgPolicy::find_by_org(&business.uuid, &conn).await.unwrap());
             both
         };
         let now = Utc::now().naive_utc();
@@ -557,6 +619,6 @@ mod tests {
         assert_eq!(holding.iter().map(|p| p.org_uuid.clone()).collect::<Vec<_>>(), vec![business.uuid.clone()]);
         assert_eq!(OrgPolicy::in_force_on(false, both().await, now, &conn).await.len(), 2);
         // Still stored, for its owners to read and turn off.
-        assert_eq!(OrgPolicy::find_by_org(&family.uuid, &conn).await.len(), 1);
+        assert_eq!(OrgPolicy::find_by_org(&family.uuid, &conn).await.unwrap().len(), 1);
     }
 }

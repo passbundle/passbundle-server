@@ -210,6 +210,7 @@ impl Membership {
         read: &Credentials,
         join: &FamilyLinkJoin,
         limit: Option<i64>,
+        also: impl FnOnce(&User, &mut DbConnInner) -> QueryResult<()> + std::marker::Send,
         conn: &DbConn,
     ) -> ApiResult<(Within, Vec<MembershipId>)> {
         if !crate::util::is_valid_email(&user.email) {
@@ -234,17 +235,12 @@ impl Membership {
                                 ));
                             }
                         }
-                        match users::table.filter(users::uuid.eq(&user.uuid)).first::<User>(conn).optional()? {
-                            None => diesel::insert_into(users::table).values(user).execute(conn).map(drop)?,
-                            // An address someone invited, with no account yet.
-                            Some(stored) if Credentials::of(&stored) == read => {
-                                crate::api::core::end_sessions(&user.uuid, conn)?;
-                                diesel::update(users::table.filter(users::uuid.eq(&user.uuid)))
-                                    .set(user)
-                                    .execute(conn)?;
-                            }
-                            Some(_) => return Err(diesel::result::Error::NotFound),
-                        }
+                        // A new account, or an address someone invited, with
+                        // no account yet: as `User::save_from` writes it, with
+                        // what the sign-up carries besides (`also`: its
+                        // recovery code, or Strict).
+                        super::keykeeper_stale_saves::write_account(user, &read, conn)?;
+                        also(user, conn)?;
                         let taken = diesel::delete(invitations::table.filter(invitations::email.eq(&user.email)))
                             .execute(conn)?;
                         let accepted = if taken > 0 {
