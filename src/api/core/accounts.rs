@@ -1274,6 +1274,18 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
 
     let user_id = &headers.user.uuid;
 
+    // Keykeeper: each legacy contact's new key is the new user key wrapped to
+    // that contact's current quantum-safe key, never RSA, checked before
+    // anything changes (DESIGN.md, "Legacy contacts", "On the hybrid wrap").
+    // An id that isn't one of hers holding a key is refused below, as before.
+    for contact in &data.account_unlock_data.emergency_access_unlock_data {
+        let entry = EmergencyAccess::find_by_uuid_and_grantor_uuid(&contact.id, user_id, &conn).await;
+        if let Some(entry) = entry.filter(|e| e.status >= crate::db::models::EmergencyAccessStatus::Confirmed as i32) {
+            let grantee = super::emergency_access::grantee_of(&entry, &conn).await;
+            super::emergency_access::contact_key(&contact.key_encrypted, grantee.as_ref())?;
+        }
+    }
+
     // Keykeeper: the key change's save also puts every legacy contact back to
     // confirmed, in its transaction (keykeeper_whole_saves, `KeyChange::write`).
     let mut existing_ciphers = Cipher::find_owned_by_user(user_id, &conn).await;

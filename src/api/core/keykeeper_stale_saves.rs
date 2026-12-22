@@ -120,6 +120,20 @@ mod reproductions {
         item
     }
 
+    /// Keykeeper: a legacy contact's quantum-safe public key, for the person
+    /// named `name`, which keys of hers are wrapped to (DESIGN.md, "Legacy
+    /// contacts", "On the hybrid wrap").
+    pub(super) fn contact_public_key(name: &str) -> String {
+        crate::keykeeper_hybrid::stand_in::public_key(name)
+    }
+
+    /// Her user key wrapped to the legacy contact `name`, marked as the other
+    /// values here are ("new:", "stale:"), in the form the server takes.
+    pub(super) fn contact_key(name: &str, mark: &str) -> String {
+        use crate::keykeeper_hybrid::{Purpose, stand_in};
+        stand_in::wrap_marked(&contact_public_key(name), Purpose::LegacyContact, mark)
+    }
+
     async fn contact(grantor: &User, grantee: &User, status: EmergencyAccessStatus, conn: &DbConn) -> EmergencyAccess {
         let takeover = EmergencyAccessType::Takeover as i32;
         let status = status as i32;
@@ -156,8 +170,15 @@ mod reproductions {
         // Answers with an item's files sign their links.
         crate::auth::signing_key_for_tests();
         let mia = person(&format!("mia-{who}"), conn).await;
-        let kin = person(&format!("kin-{who}"), conn).await;
-        let newcomer = person(&format!("newcomer-{who}"), conn).await;
+        let mut kin = person(&format!("kin-{who}"), conn).await;
+        let mut newcomer = person(&format!("newcomer-{who}"), conn).await;
+        // Keykeeper: her legacy contacts have quantum-safe keys, which hers
+        // are wrapped to.
+        for contact in [&mut kin, &mut newcomer] {
+            let read = crate::db::models::Credentials::of(contact);
+            contact.keykeeper_kem_public_key = Some(contact_public_key(contact.email.split('@').next().unwrap()));
+            contact.save_from(&read, conn).await.unwrap();
+        }
         let acme = Organization::new("Acme".to_owned(), "billing@example.test", None, None);
         acme.save(conn).await.unwrap();
         let mut in_acme = Membership::new(mia.uuid.clone(), acme.uuid.clone(), None);
@@ -219,7 +240,9 @@ mod reproductions {
                     "masterKeyAuthenticationHash": "new-hash",
                     "masterKeyEncryptedUserKey": "new:user-key",
                 },
-                "emergencyAccessUnlockData": [{"id": kit.legacy.uuid, "keyEncrypted": "new:legacy"}],
+                "emergencyAccessUnlockData": [
+                    {"id": kit.legacy.uuid, "keyEncrypted": contact_key(&format!("kin-{}", kit.who), "new:legacy")},
+                ],
                 "organizationAccountRecoveryUnlockData": [
                     {"organizationId": kit.acme.uuid, "resetPasswordKey": "new:recovery"},
                 ],
@@ -551,11 +574,17 @@ mod reproductions {
         let legacy =
             EmergencyAccess::find_by_uuid_and_grantor_uuid(&kit.legacy.uuid, &kit.mia.uuid, &conn).await.unwrap();
         let initiated = EmergencyAccessStatus::RecoveryInitiated as i32 == legacy.status;
+        // Keykeeper: her contact's key is a wrap, which can't carry "new:";
+        // the one the key change sent stands for it.
+        let legacy_key = match legacy.key_encrypted {
+            Some(key) if key == contact_key(&format!("kin-{}", kit.who), "new:legacy") => "new:legacy".to_owned(),
+            other => other.unwrap_or_default(),
+        };
         let stored_send = Send::find_by_uuid(&kit.send.uuid, &conn).await.unwrap();
         let stored_folder = Folder::find_by_uuid_and_user(&kit.folder.uuid, &kit.mia.uuid, &conn).await.unwrap();
         let saved = [
             ("an admin's change of her role", member.atype == 1, member.reset_password_key.unwrap_or_default()),
-            ("her contact's request", initiated, legacy.key_encrypted.unwrap_or_default()),
+            ("her contact's request", initiated, legacy_key),
             ("the Send's password removed", stored_send.disabled, stored_send.akey),
             ("the Send's copy", true, send.akey),
             ("the folder", true, stored_folder.name),
@@ -623,12 +652,14 @@ mod reproductions {
                 answered(post_attachment_v2(kit.item.uuid.clone(), data, session, conn, nt()).await)
             }
             "a legacy contact confirmed" => {
-                let data = json(json!({"key": "stale:legacy"}));
+                let key = contact_key(&format!("newcomer-{}", kit.who), "stale:legacy");
+                let data = json(json!({"key": key}));
                 let signed_in = SignInMethod::master_password();
                 answered(confirm_emergency_access(kit.waiting.uuid.clone(), data, session, signed_in, conn).await)
             }
             "a legacy contact's new key" => {
-                let data = json(json!({"type": 1, "waitTimeDays": 7, "keyEncrypted": "stale:legacy"}));
+                let key = contact_key(&format!("kin-{}", kit.who), "stale:legacy");
+                let data = json(json!({"type": 1, "waitTimeDays": 7, "keyEncrypted": key}));
                 let signed_in = SignInMethod::master_password();
                 answered(post_emergency_access(kit.legacy.uuid.clone(), data, session, signed_in, conn).await)
             }
