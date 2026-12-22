@@ -172,9 +172,10 @@ pub async fn send_password_hint(address: &str, hint: Option<String>) -> EmptyRes
     send_email(address, &subject, body_html, body_text).await
 }
 
-pub async fn send_delete_account(address: &str, user_id: &UserId) -> EmptyResult {
-    let claims = generate_delete_claims(user_id.to_string())?;
+pub async fn send_delete_account(user: &User) -> EmptyResult {
+    let claims = generate_delete_claims(user)?;
     let delete_token = encode_jwt(&claims);
+    let (address, user_id) = (user.email.as_str(), &user.uuid);
 
     let (subject, body_html, body_text) = get_text(
         "email/delete_account",
@@ -801,8 +802,8 @@ fn new_device_check_text(
 /// and Cancel", in the meta repo). Each says what happened, from which device
 /// and where, and what to do if it wasn't the person. The words are all here,
 /// so a notice reads the same whichever route sends it (keykeeper_recovery,
-/// keykeeper_sign_in_history, and keykeeper_unlocked_reset, in the next wave).
-#[allow(dead_code, reason = "Sent from the next wave's routes (DESIGN.md, \"Build order\", W2-1, W2-2)")]
+/// keykeeper_sign_in_history, and keykeeper_unlocked_reset).
+#[allow(dead_code, reason = "Helpers, the second part, send the rest (DESIGN.md, \"Two parts\")")]
 #[derive(Clone, Copy, Debug)]
 pub enum RecoveryNotice<'a> {
     /// A request's code by email: 8 digits, good for 10 minutes.
@@ -813,7 +814,8 @@ pub enum RecoveryNotice<'a> {
         ip: &'a str,
         at: &'a NaiveDateTime,
     },
-    /// A request's wait started, with its link to cancel it.
+    /// A request's wait started, with its link to cancel it. With
+    /// `ends_two_step`, it turns two-step login off when it finishes.
     Started {
         kind: RequestKind,
         device: &'a str,
@@ -821,6 +823,7 @@ pub enum RecoveryNotice<'a> {
         at: &'a NaiveDateTime,
         ends: &'a NaiveDateTime,
         cancel_token: &'a str,
+        ends_two_step: bool,
     },
     /// 24 hours before the end of a wait of 2 days or more.
     Reminder {
@@ -828,6 +831,7 @@ pub enum RecoveryNotice<'a> {
         device: Option<&'a str>,
         ends: &'a NaiveDateTime,
         cancel_token: &'a str,
+        ends_two_step: bool,
     },
     /// Its device came back after the wait and was given what it recovers.
     Released {
@@ -844,7 +848,16 @@ pub enum RecoveryNotice<'a> {
         ip: &'a str,
         at: &'a NaiveDateTime,
     },
-    /// Finished, with the "This wasn't me" link of the sign-in it ended in.
+    /// About to be saved: sent while the person's sessions still exist, before
+    /// anything is saved, so it says only that it's finishing.
+    Finishing {
+        kind: RequestKind,
+        device: &'a str,
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+    },
+    /// Finished, once it's saved, with the "This wasn't me" link of the
+    /// sign-in it ended in.
     Finished {
         kind: RequestKind,
         device: &'a str,
@@ -883,6 +896,12 @@ pub enum RecoveryNotice<'a> {
     CodeTurnedOff {
         device: &'a str,
     },
+    /// A key change without a new code stopped the one there was.
+    CodeStopped,
+    /// The user key's signing key was replaced by another (L-b).
+    SigningKeyReplaced {
+        device: &'a str,
+    },
     WaitChanged {
         wait: WaitName,
         change: WaitChange,
@@ -918,22 +937,26 @@ pub enum RecoveryNotice<'a> {
 }
 
 /// Why a request was canceled.
-#[allow(dead_code, reason = "Sent from the next wave's routes (DESIGN.md, \"Build order\", W2-1, W2-2)")]
+#[allow(dead_code, reason = "Helpers, the second part, send the rest (DESIGN.md, \"Two parts\")")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanceledBy<'a> {
     /// From a session on this device.
     Device(&'a str),
     EmailLink,
     KeyChange,
+    /// The recovery code it used was replaced or turned off.
+    NewCode,
     PasswordChange,
     EmailChange,
     NotMe,
     /// The device that started it was signed out.
     SignOut,
+    /// An organization's policy.
+    Policy,
 }
 
 /// One of an account's waits.
-#[allow(dead_code, reason = "Sent from the next wave's routes (DESIGN.md, \"Build order\", W2-1, W2-2)")]
+#[allow(dead_code, reason = "Helpers, the second part, send the rest (DESIGN.md, \"Two parts\")")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitName {
     Code,
@@ -942,7 +965,6 @@ pub enum WaitName {
 }
 
 /// Sends a recovery notice to `address`.
-#[allow(dead_code, reason = "Sent from the next wave's routes (DESIGN.md, \"Build order\", W2-1, W2-2)")]
 pub async fn send_recovery_notice(address: &str, notice: &RecoveryNotice<'_>) -> EmptyResult {
     let (subject, body_html, body_text) = recovery_notice_text(notice, &location_fields)?;
     send_email(address, &subject, body_html, body_text).await
@@ -1030,6 +1052,17 @@ impl NoticeWords {
 }
 
 const CANCEL_IT: &str = "This wasn't me: cancel it";
+
+/// What a request that ends with two-step login off adds to its notices.
+fn two_step_off(words: NoticeWords, ends_two_step: bool) -> NoticeWords {
+    if ends_two_step {
+        words.says(
+            "When it finishes, two-step login is turned off for your account, and your second step has to be set up again.",
+        )
+    } else {
+        words
+    }
+}
 const OTHER_DEVICES_CANCEL: &str = "Any of your signed-in devices can cancel it too.";
 const IF_NOT_YOU_CHANGE_PASSWORD: &str = "If this wasn't you, change your master password in the web vault now.";
 
@@ -1075,6 +1108,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             at,
             ends,
             cancel_token,
+            ends_two_step,
         } => {
             let end = recovery_date(ends);
             let (subject, what) = match kind {
@@ -1122,13 +1156,14 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             } else {
                 words
             };
-            words.then(OTHER_DEVICES_CANCEL)
+            two_step_off(words, ends_two_step).then(OTHER_DEVICES_CANCEL)
         }
         RecoveryNotice::Reminder {
             kind,
             device,
             ends,
             cancel_token,
+            ends_two_step,
         } => {
             let end = recovery_date(ends);
             let (subject, what, label) = match kind {
@@ -1186,7 +1221,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             } else {
                 words
             };
-            words.link(label, "recovery-cancel", cancel_token).then(OTHER_DEVICES_CANCEL)
+            two_step_off(words, ends_two_step).link(label, "recovery-cancel", cancel_token).then(OTHER_DEVICES_CANCEL)
         }
         RecoveryNotice::Released {
             kind,
@@ -1220,6 +1255,30 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             ))
             .seen_from(Some(device), ip, at)
             .then("Make a new recovery code in Settings, Getting back in."),
+        RecoveryNotice::Finishing {
+            kind,
+            device,
+            ip,
+            at,
+        } => {
+            let what = match kind {
+                RequestKind::SecondStep => format!(
+                    "{device} is signing in to your PassBundle account with your master password after losing its second step: two-step login is being turned off, and your other devices will be signed out."
+                ),
+                RequestKind::PinReset => format!(
+                    "A new master password set on {device} without the old one is being saved, and your other devices will be signed out."
+                ),
+                _ => format!(
+                    "{device} is finishing getting back into your PassBundle account: it's setting a new master password, and your other devices will be signed out."
+                ),
+            };
+            NoticeWords::new("Someone is finishing getting back into your PassBundle account")
+                .says(what)
+                .seen_from(Some(device), ip, at)
+                .then(
+                    "If this wasn't you, cancel it now from a signed-in device. We'll email you again once it's done, with a link if it wasn't you.",
+                )
+        }
         RecoveryNotice::Finished {
             kind,
             device,
@@ -1305,12 +1364,16 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 CanceledBy::Device(device) => format!("It was canceled from {device}."),
                 CanceledBy::EmailLink => "It was canceled with the link in our email.".to_owned(),
                 CanceledBy::KeyChange => "It was canceled because your encryption key was changed.".to_owned(),
+                CanceledBy::NewCode => {
+                    "It was canceled because the recovery code it used was replaced or turned off.".to_owned()
+                }
                 CanceledBy::PasswordChange => "It was canceled because your master password was changed.".to_owned(),
                 CanceledBy::EmailChange => "It was canceled because your account's email was changed.".to_owned(),
                 CanceledBy::NotMe => "It was canceled because \"This wasn't me\" was used.".to_owned(),
                 CanceledBy::SignOut => {
                     "It was canceled because the device that started it was signed out.".to_owned()
                 }
+                CanceledBy::Policy => "It was canceled by your organization's policy.".to_owned(),
             };
             let words = NoticeWords::new(subject).says(format!("{what} {why}"));
             let words = if after_release {
@@ -1390,6 +1453,14 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 "Your PassBundle account's recovery code was turned off on {device}. Without a recovery code, a forgotten master password can only be recovered from a device that still unlocks, or not at all."
             ))
             .then(IF_NOT_YOU_CHANGE_PASSWORD),
+        RecoveryNotice::CodeStopped => NoticeWords::new("Your recovery code stopped working")
+            .says("Your recovery code stopped working when your encryption key changed. Make a new one.")
+            .then("Make a new recovery code in Settings, Getting back in."),
+        RecoveryNotice::SigningKeyReplaced {
+            device,
+        } => NoticeWords::new("The key that confirms your account's recoveries was replaced").says(format!(
+            "The key that confirms your account's recoveries was replaced on {device}. If you didn't just unlock PassBundle there, change your master password."
+        )),
         RecoveryNotice::WaitChanged {
             wait,
             change,
@@ -1452,11 +1523,14 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 SignInHow::Recovery => "at the end of getting back in",
             };
             NoticeWords::new("New sign-in to your PassBundle account")
-                .says(format!("Your PassBundle account was signed in to on a device it hasn't used before, {how}."))
+                .says(format!("Your PassBundle account was just signed in to on {device}, {how}."))
                 .seen_from(Some(device), ip, at)
                 .link("This wasn't me", "not-me", not_me_token)
                 .then(
                     "If this wasn't you, the link signs that device out, and your devices will ask for a new master password at their next unlock.",
+                )
+                .then(
+                    "If you just changed your master password and are signing back in on your own devices, you can ignore this email.",
                 )
         }
         RecoveryNotice::NotMe {
@@ -1895,12 +1969,20 @@ mod tests {
                 at: &at,
                 ends: &ends,
                 cancel_token: "cancel-token",
+                ends_two_step: kind == RequestKind::Code,
             });
             notices.push(RecoveryNotice::Reminder {
                 kind,
                 device: Some(device),
                 ends: &ends,
                 cancel_token: "cancel-token",
+                ends_two_step: kind == RequestKind::Code,
+            });
+            notices.push(RecoveryNotice::Finishing {
+                kind,
+                device,
+                ip,
+                at: &at,
             });
             notices.push(RecoveryNotice::Released {
                 kind,
@@ -1920,10 +2002,12 @@ mod tests {
                 CanceledBy::Device("Pixel 9"),
                 CanceledBy::EmailLink,
                 CanceledBy::KeyChange,
+                CanceledBy::NewCode,
                 CanceledBy::PasswordChange,
                 CanceledBy::EmailChange,
                 CanceledBy::NotMe,
                 CanceledBy::SignOut,
+                CanceledBy::Policy,
             ] {
                 notices.push(RecoveryNotice::Canceled {
                     kind,
@@ -1948,6 +2032,10 @@ mod tests {
             device,
         });
         notices.push(RecoveryNotice::CodeTurnedOff {
+            device,
+        });
+        notices.push(RecoveryNotice::CodeStopped);
+        notices.push(RecoveryNotice::SigningKeyReplaced {
             device,
         });
         for wait in [WaitName::Code, WaitName::SecondStep, WaitName::Helper] {
@@ -2049,7 +2137,11 @@ mod tests {
             "* Device: Web vault in Firefox",
             "12345678",
             "It was canceled from Pixel 9.",
-            "with your master password.",
+            "It was canceled by your organization's policy.",
+            "Your recovery code stopped working when your encryption key changed. Make a new one.",
+            "The key that confirms your account's recoveries was replaced on Web vault in Firefox. If you didn't just unlock PassBundle there, change your master password.",
+            "Your PassBundle account was just signed in to on Web vault in Firefox, with your master password.",
+            "If you just changed your master password and are signing back in on your own devices, you can ignore this email.",
             "Your recovery code was used on Web vault in Firefox, but the second step after it was wrong. If that wasn't you, someone has your recovery code: make a new one.",
             "Someone has your recovery code. Make a new one",
             "Someone knows your master password. Change it.",

@@ -1,0 +1,6 @@
+ALTER TABLE keykeeper_account_recovery DROP COLUMN second_step_set_up_at;
+DROP INDEX keykeeper_recovery_requests_state;
+DROP INDEX keykeeper_recovery_requests_released_token;
+DROP INDEX keykeeper_recovery_requests_reminder_token;
+ALTER TABLE keykeeper_recovery_requests DROP COLUMN released_token_hash;
+ALTER TABLE keykeeper_recovery_requests DROP COLUMN reminder_token_hash;

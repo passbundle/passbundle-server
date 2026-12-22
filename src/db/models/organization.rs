@@ -971,13 +971,14 @@ impl Membership {
         .await
     }
 
-    pub async fn find_confirmed_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> Vec<Self> {
+    /// Keykeeper: an error, not nobody, when they can't be read.
+    pub async fn find_confirmed_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> ApiResult<Vec<Self>> {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::org_uuid.eq(org_uuid))
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                 .load::<Self>(conn)
-                .unwrap_or_default()
+                .map_res("Error loading memberships")
         })
         .await
     }

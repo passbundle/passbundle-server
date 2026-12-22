@@ -31,7 +31,8 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Device, DeviceType, EventType, KnownDeviceToken, NewDeviceCheck, SessionsEnded, User, UserId, sso_hash,
+            Device, DeviceId, DeviceType, EventType, KnownDeviceToken, NewDeviceCheck, SessionsEnded, User, UserId,
+            keykeeper_recovery_sign_ins::DeviceSession, sso_hash,
         },
     },
     mail,
@@ -145,7 +146,7 @@ pub async fn check_sign_in(s: SignIn<'_>, conn: &DbConn) -> ApiResult<Option<Str
         None => None,
     };
 
-    let approvers = devices.iter().any(|d| d.uuid != device.uuid && can_approve(d, ended, now));
+    let approvers = live_approvers(user, &device.uuid, now, conn).await;
     let covered = !keykeeper_two_step::requirements(user, conn).await?.is_empty();
 
     let mut check = if let Some(check) = open {
@@ -500,11 +501,21 @@ async fn own_check(data: &CheckToken, now: NaiveDateTime, conn: &DbConn) -> ApiR
 }
 
 async fn approvers_for(check: &NewDeviceCheck, now: NaiveDateTime, conn: &DbConn) -> bool {
-    let ended = SessionsEnded::last(&check.user_uuid, conn).await;
-    Device::find_by_user(&check.user_uuid, conn)
+    live_approvers(&check.user_uuid, &check.device_uuid, now, conn).await
+}
+
+/// Whether another of the account's devices can approve `device`'s sign-in:
+/// one signed in now, with a sign-in's session (`DeviceSession`), not only a
+/// device the account had. One whose session ended (it was signed out, or the
+/// account's sessions ended) can't hear of it, so it doesn't count. That
+/// decides for approvers what when the account's sessions last ended
+/// (`SessionsEnded`) did: ending them ends every device's session, so none
+/// from before is live, and one signed in since has a session of its own.
+/// `SessionsEnded` still says whether the account has signed in before.
+async fn live_approvers(user: &UserId, device: &DeviceId, now: NaiveDateTime, conn: &DbConn) -> bool {
+    DeviceSession::signed_in(user, now, conn)
         .await
-        .iter()
-        .any(|d| d.uuid != check.device_uuid && can_approve(d, ended, now))
+        .is_ok_and(|live| live.iter().any(|d| d.uuid != *device && can_approve(d, None, now)))
 }
 
 /// The new device asks how its check stands, every few seconds.
@@ -1002,6 +1013,23 @@ mod tests {
         again.updated_at = ended.unwrap() + TimeDelta::seconds(1);
         again.save(false, &conn).await.unwrap();
         assert!(approves(&laptop, &conn).await, "signed in again");
+    }
+
+    crate::on_each_database!(last_device_out, 1, signing_out_the_last_device_isnt_a_fresh_start);
+    /// Signing out the account's only device, from another browser's history
+    /// or an email's link, doesn't make its next sign-in look like its first,
+    /// which would skip this check.
+    async fn signing_out_the_last_device_isnt_a_fresh_start(pool: crate::db::DbPool) {
+        use crate::db::models::keykeeper_recovery::RecoveryRequest;
+        let conn = pool.get().await.unwrap();
+        let mut ana = User::new("ana@example.test", None);
+        ana.save(&conn).await.unwrap();
+        let laptop = finished(&ana, "laptop", &conn).await;
+        KnownDeviceToken::issue(&ana.uuid, &laptop.uuid, Utc::now().naive_utc(), &conn).await;
+        RecoveryRequest::sign_device_out(&ana.uuid, &laptop.uuid, None, Utc::now().naive_utc(), &conn).await.unwrap();
+        assert!(Device::find_by_user(&ana.uuid, &conn).await.is_empty());
+        assert!(!KnownDeviceToken::any(&ana.uuid, &conn).await);
+        assert!(signed_in(&ana.uuid, &conn).await, "she has signed in before");
     }
 
     /// Whether the device, as now kept, can approve a new device's sign-in.

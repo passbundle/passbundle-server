@@ -480,12 +480,14 @@ fn strictest<'a>(policies: impl IntoIterator<Item = &'a Value>) -> Allowed {
 /// reload key only means one more master password prompt, and our apps' lock
 /// policy binds admins and MSP staff too.
 async fn longest_wait(user: &UserId, conn: &DbConn) -> Allowed {
+    // One that can't be read refuses the reload key: a master password prompt.
+    let Ok(policies) =
+        OrgPolicy::find_confirmed_by_user_and_active_policy(user, OrgPolicyType::MaximumVaultTimeout, conn).await
+    else {
+        return Allowed::Refused;
+    };
     let policies: Vec<Value> =
-        OrgPolicy::find_confirmed_by_user_and_active_policy(user, OrgPolicyType::MaximumVaultTimeout, conn)
-            .await
-            .iter()
-            .map(|policy| serde_json::from_str::<Value>(&policy.data).unwrap_or(Value::Null))
-            .collect();
+        policies.iter().map(|policy| serde_json::from_str::<Value>(&policy.data).unwrap_or(Value::Null)).collect();
     strictest(&policies)
 }
 
