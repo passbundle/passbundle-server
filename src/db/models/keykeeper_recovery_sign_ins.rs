@@ -47,7 +47,7 @@ use crate::{
 };
 
 use super::{
-    Device, DeviceId, SignedIn, TwoFactorType, User, UserId, check_signed_in,
+    Device, DeviceId, SessionsEnded, SignedIn, TwoFactorType, User, UserId, check_signed_in,
     keykeeper_recovery::{
         AccountRecovery, CANCELED_BY_NOT_ME, RecoveryRequest, RequestKind, RequestSecondStep, RequestState,
     },
@@ -888,6 +888,10 @@ pub(super) fn end_device(user: &UserId, device: &DeviceId, conn: &mut DbConnInne
         .filter(keykeeper_device_sessions::approved_by.is_not_null())
         .select((keykeeper_device_sessions::device_uuid, keykeeper_device_sessions::approved_by))
         .load::<(DeviceId, Option<DeviceId>)>(conn)?;
+    // The account has signed in before, whatever goes: signing out its last
+    // device mustn't make its next sign-in look like its first, which skips
+    // the new-device check (keykeeper_new_device, `has_signed_in`).
+    SessionsEnded::record(user, chrono::Utc::now().naive_utc(), conn)?;
     let mut ending = vec![device.clone()];
     let mut next = 0;
     while let Some(approver) = ending.get(next).cloned() {

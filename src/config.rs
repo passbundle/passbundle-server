@@ -753,7 +753,7 @@ make_config! {
         admin_token:            Pass,   true,   option;
 
         /// Invitation organization name |> Name shown in the invitation emails that don't come from a specific organization
-        invitation_org_name:    String, true,   def,    "Vaultwarden".to_owned();
+        invitation_org_name:    String, true,   def,    "PassBundle".to_owned();
 
         /// Events days retain |> Number of days to retain events stored in the database. If unset or 0, events are kept indefinitely.
         events_days_retain:     u16,    false,   option;
@@ -1041,7 +1041,7 @@ make_config! {
         /// From Address
         smtp_from:                     String, false,   def,     String::new();
         /// From Name
-        smtp_from_name:                String, false,   def,     "Vaultwarden".to_owned();
+        smtp_from_name:                String, false,   def,     "PassBundle".to_owned();
         /// Username
         smtp_username:                 String, false,   option;
         /// Password
@@ -2753,5 +2753,20 @@ mod keykeeper_tests {
         let mut states = flags("");
         fill_assist_flag_for_clients("https://rules.example.com", &mut states);
         assert_eq!(states.get(FILL_ASSIST_FLAG), None);
+    }
+
+    #[test]
+    fn emails_name_passbundle_unless_the_operator_names_something_else() {
+        // An invitation from the admin page ("Join PassBundle"), and every
+        // email's sender name.
+        let default = config(|_| {});
+        assert_eq!(default.invitation_org_name(), "PassBundle");
+        assert_eq!(default.smtp_from_name(), "PassBundle");
+        let named = config(|b| {
+            b.invitation_org_name = Some("Rivera Home".to_owned());
+            b.smtp_from_name = Some("Rivera Home".to_owned());
+        });
+        assert_eq!(named.invitation_org_name(), "Rivera Home");
+        assert_eq!(named.smtp_from_name(), "Rivera Home");
     }
 }
