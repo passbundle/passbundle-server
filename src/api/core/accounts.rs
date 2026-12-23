@@ -2227,8 +2227,13 @@ pub(super) async fn put_auth_request(
         auth_request.response_device_id = Some(data.device_identifier.clone());
         auth_request.response_date = Some(response_date);
         // Keykeeper: it carries the user key, so it's saved only if this
-        // session hasn't ended since it signed in (keykeeper_stale_saves).
-        auth_request.save_signed_in(&SignedIn::of(&headers.user), &conn).await?;
+        // session hasn't ended since it signed in (keykeeper_stale_saves),
+        // and only while the request is still unanswered and unused: another
+        // device's answer that came first wins, and this one is told so,
+        // with nothing kept, sent, or logged.
+        if !auth_request.save_signed_in(&SignedIn::of(&headers.user), &conn).await? {
+            err_code!("This sign-in request has expired or was answered", 404)
+        }
 
         ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid).await;
         nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
@@ -2243,7 +2248,11 @@ pub(super) async fn put_auth_request(
         .await;
     } else {
         // If denied, there's no reason to keep the request
-        auth_request.delete(&conn).await?;
+        // Keykeeper: unless another device's approval came first: then it's
+        // answered, and this denial is told so (delete_unanswered).
+        if !auth_request.delete_unanswered(&conn).await? {
+            err_code!("This sign-in request has expired or was answered", 404)
+        }
         log_user_event(
             EventType::OrganizationUserRejectedAuthRequest,
             &headers.user.uuid,

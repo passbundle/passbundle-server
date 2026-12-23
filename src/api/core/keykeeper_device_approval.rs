@@ -124,8 +124,16 @@ pub fn valid_access_code(code: &str) -> bool {
 /// piece 1's words. What the wrap's context names (the request's id and the
 /// account's email) only the requesting device can check, when it opens it.
 pub fn approval_key(key: &str, request_public_key: &str) -> Result<(), &'static str> {
-    keykeeper_hybrid::wrap(key, Purpose::SignInApproval, request_public_key)
+    keykeeper_hybrid::wrap(key, Purpose::SignInApproval, request_public_key).map_err(|why| match why {
+        keykeeper_hybrid::OTHER_RECIPIENT => ANOTHER_REQUESTS_KEY,
+        why => why,
+    })
 }
+
+/// An approval wrapped to another request's key (piece 1's words, "for this
+/// person's current key", are about an account's key).
+pub const ANOTHER_REQUESTS_KEY: &str =
+    "That approval was made for another sign-in request, so nothing was kept. Approve this request again.";
 
 /// A request's answer to the account's own devices, with where the request
 /// comes from added for their prompts, in the new-device check's fields and
@@ -528,7 +536,7 @@ mod tests {
         let key = keykeeper_hybrid::stand_in::public_key("request");
         assert_eq!(approval_key(&stand_in::approval(&key), &key), Ok(()));
         let other = keykeeper_hybrid::stand_in::public_key("other");
-        assert_eq!(approval_key(&stand_in::approval(&key), &other), Err(keykeeper_hybrid::OTHER_RECIPIENT));
+        assert_eq!(approval_key(&stand_in::approval(&key), &other), Err(ANOTHER_REQUESTS_KEY));
     }
 
     #[test]
@@ -585,7 +593,7 @@ mod tests {
         let approval = asking["approval"]["key"].as_str().unwrap();
         assert_eq!(approval_key(approval, request), Ok(()));
         // Not to another request's key.
-        assert_eq!(approval_key(approval, other), Err(keykeeper_hybrid::OTHER_RECIPIENT));
+        assert_eq!(approval_key(approval, other), Err(ANOTHER_REQUESTS_KEY));
         assert_eq!(
             approval_key(approving["approval"]["key"].as_str().unwrap(), other),
             Ok(()),
@@ -604,7 +612,7 @@ mod tests {
             match stage {
                 "open" => assert_eq!(checked, Ok(()), "{why}"),
                 "purpose" => assert_eq!(checked, Err(keykeeper_hybrid::OTHER_PURPOSE), "{why}"),
-                "recipient" => assert_eq!(checked, Err(keykeeper_hybrid::OTHER_RECIPIENT), "{why}"),
+                "recipient" => assert_eq!(checked, Err(ANOTHER_REQUESTS_KEY), "{why}"),
                 _ if keykeeper_hybrid::is_rsa_wrap(key) => {
                     assert_eq!(checked, Err(keykeeper_hybrid::RSA_WRAP), "{why}");
                 }
@@ -618,6 +626,6 @@ mod tests {
         assert_eq!(approval_key(old, request), Err(keykeeper_hybrid::RSA_WRAP));
         // And for a request whose key isn't a quantum-safe one, nothing.
         let rsa_request = approving["refusedPublicKeys"][0]["publicKey"].as_str().unwrap();
-        assert_eq!(approval_key(approval, rsa_request), Err(keykeeper_hybrid::OTHER_RECIPIENT));
+        assert_eq!(approval_key(approval, rsa_request), Err(ANOTHER_REQUESTS_KEY));
     }
 }
