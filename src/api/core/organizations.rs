@@ -4016,12 +4016,17 @@ async fn recover_account(
     // the same transaction (keykeeper_recovery::password_changed).
     let cancel = req.reset_master_password.then_some(super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE);
     let canceled = user.save_recovered(&read, cancel, allowed, two_step, &conn).await?;
+    // Keykeeper: the recovery is saved, so what follows a saved one all runs
+    // (the two-step watch, the notices, the sign-out push, the event log),
+    // and only then is an error from any of it answered.
     // Without a method left, organizations that require two-step login revoke
     // them, as upstream does once it's reset.
-    if req.reset_two_factor && !fallback_2fa_email {
-        two_factor::enforce_2fa_policy(&user, &headers.user.uuid, headers.device.atype, &headers.ip.ip, &conn).await?;
-    }
-    watch.settle(&conn).await?;
+    let enforced = if req.reset_two_factor && !fallback_2fa_email {
+        two_factor::enforce_2fa_policy(&user, &headers.user.uuid, headers.device.atype, &headers.ip.ip, &conn).await
+    } else {
+        Ok(())
+    };
+    let settled = watch.settle(&conn).await;
     super::keykeeper_recovery::password_changed(&user, &canceled).await;
 
     nt.send_logout(&user, None, &conn).await;
@@ -4034,7 +4039,8 @@ async fn recover_account(
         headers.log_event(EventType::OrganizationUserAdminResetTwoFactor, &member_id, &org_id, &conn).await;
     }
 
-    Ok(())
+    enforced?;
+    settled
 }
 
 #[get("/organizations/<org_id>/users/<member_id>/reset-password-details")]
@@ -4889,10 +4895,10 @@ mod keykeeper_tests {
 
         // She withdrew while the email was sent: nothing saved, and her
         // two-step login as it was.
+        // (put_reset_password_enrollment's withdrawal, `forget_recovery_key`.)
         let (bo, mut member) = enrolled("bo").await;
         let read = allowed(&member);
-        member.reset_password_key = None;
-        member.save_signed_in(&SignedIn::of(&bo), &conn).await.unwrap();
+        member.forget_recovery_key(&conn).await.unwrap();
         assert_eq!(recover(&bo, read).await, refused, "withdrew");
 
         // Enrolled again meanwhile, with another recovery key.
@@ -4963,12 +4969,29 @@ mod keykeeper_tests {
         keykeeper_roles::set(&custom.uuid, None, &conn).await.unwrap();
         assert_eq!(recover(&max, read).await, refused, "the custom role taken away");
 
+        // A custom role recovers only regular members without a custom role
+        // of their own (`ensure_regular_target`): not one given a role
+        // meanwhile, which keeps a regular member's stored type.
+        keykeeper_roles::set(&custom.uuid, Some(&role(true)), &conn).await.unwrap();
+        let (ned, member) = enrolled("ned").await;
+        let read = allowed_by(&member, &as_custom);
+        let help_desk = CustomPermissions {
+            manage_users: true,
+            ..CustomPermissions::default()
+        };
+        keykeeper_roles::set(&member.uuid, Some(&help_desk), &conn).await.unwrap();
+        assert!(keykeeper_roles::ensure_regular_target(Some(&role(true)), &carl.uuid, &member, &conn).await.is_err());
+        assert_eq!(recover(&ned, read).await, refused, "the member given a custom role");
+        // An owner or admin still recovers them.
+        let (oz, member) = enrolled("oz").await;
+        keykeeper_roles::set(&member.uuid, Some(&help_desk), &conn).await.unwrap();
+        assert_eq!(recover(&oz, allowed(&member)).await, saved, "an admin, a member with a custom role");
+
         // And the check before anything is written says the same.
         let (hal, mut member) = enrolled("hal").await;
         assert!(allowed(&member).check(&conn).await.is_ok());
         let read = allowed(&member);
-        member.reset_password_key = None;
-        member.save_signed_in(&SignedIn::of(&hal), &conn).await.unwrap();
+        member.forget_recovery_key(&conn).await.unwrap();
         assert_eq!(read.check(&conn).await.map_err(|e| e.message().to_owned()), Err(RECOVERY_CHANGED.to_owned()));
         assert_eq!(recover(&hal, allowed(&member)).await, refused);
     }

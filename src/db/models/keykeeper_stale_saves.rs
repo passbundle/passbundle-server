@@ -165,7 +165,8 @@ fn cancel_requests(user: &User, cancel: Option<&str>, conn: &mut DbConnInner) ->
 
 /// What allowed an admin's account recovery of a member, as the request read
 /// it before its email was sent: the member's membership, confirmed in this
-/// role, with this recovery key; the organization's account recovery policy,
+/// role (for a custom role's recovery, with no custom role of their own), with
+/// this recovery key; the organization's account recovery policy,
 /// on; and the admin's own membership, confirmed in this role, and for a
 /// custom role, one that may still recover. The email takes time, so it's
 /// read again before anything is written (`check`), and once more as the new
@@ -592,9 +593,11 @@ pub(super) use lock_row;
 
 impl RecoveryAllowed {
     /// Whether it's all still so. The membership's row is locked on
-    /// PostgreSQL (`lock_row!`), after the account's, as a membership's own
-    /// saves lock them, so a removal or a withdrawal waits for this, or this
-    /// for it.
+    /// PostgreSQL (`lock_row!`, after the account's, in the order a
+    /// membership's own saves lock them), so whatever writes the row waits for
+    /// this, or this for it: a removal, an edit, and a withdrawal, which is a
+    /// plain update of the row (`forget_recovery_key`). On SQLite the
+    /// transaction holds the database's write lock.
     fn still(&self, conn: &mut DbConnInner) -> QueryResult<bool> {
         let member = lock_row!(
             conn,
@@ -636,8 +639,14 @@ impl RecoveryAllowed {
             return Ok(false);
         }
         // A custom role (stored as a regular member's type) recovers only
-        // while its permissions still say it may.
+        // regular members without a custom role of their own, as
+        // `keykeeper_roles::ensure_regular_target` asks (the member's row,
+        // held above, is the one an edit of their role holds), and only while
+        // its own permissions still say it may.
         if self.admin_type == MembershipType::User as i32 {
+            if keykeeper_roles::read(&self.member, conn)?.is_some() {
+                return Ok(false);
+            }
             let role = keykeeper_roles::read(&self.admin, conn)?;
             return Ok(role.is_some_and(|role| role.has(Permission::ManageResetPassword)));
         }
