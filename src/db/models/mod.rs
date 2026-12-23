@@ -91,8 +91,8 @@ pub use self::keykeeper_event_streaming::{
 };
 // Keykeeper: a family's invite link (`src/api/core/keykeeper_family_link.rs`).
 pub use self::keykeeper_family_link::{
-    FAMILY_LINK_DAYS, FamilyLink, FamilyLinkJoin, LegacyContactSuggestion, valid_family_link_token,
-    valid_sealed_settings,
+    FAMILY_LINK_DAYS, FamilyLink, FamilyLinkJoin, LegacyContactSuggestion, families_from_the_first_day,
+    valid_family_link_token, valid_sealed_settings,
 };
 // Keykeeper: a family's people limit, counted (`src/api/core/keykeeper_plan_limits.rs`).
 pub use self::keykeeper_family_people::Within as FamilyWithin;

@@ -605,6 +605,11 @@ impl Membership {
             }
             None => {}
         }
+        // Keykeeper: a family's invite link stops letting anyone in on its
+        // own once someone is removed or leaves (keykeeper_family_link).
+        if record.is_some() {
+            super::FamilyLink::one_tap_in(&self.org_uuid, conn)?;
+        }
         Ok((true, ended))
     }
 

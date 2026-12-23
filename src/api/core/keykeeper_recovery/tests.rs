@@ -2032,6 +2032,30 @@ async fn save_whole(request: &RecoveryRequest, conn: &DbConn) {
 
 crate::on_each_database!(later_rule, 1, a_rule_that_comes_later);
 
+/// A legacy contact `grantor` approved, for takeover.
+pub async fn approved_contact(grantor: &User, conn: &DbConn) -> crate::db::models::EmergencyAccessId {
+    use crate::db::models::{EmergencyAccess, EmergencyAccessStatus, EmergencyAccessType};
+    let mut contact = EmergencyAccess::new(
+        grantor.uuid.clone(),
+        format!("contact-of-{}", grantor.email),
+        EmergencyAccessStatus::RecoveryApproved as i32,
+        EmergencyAccessType::Takeover as i32,
+        7,
+    );
+    contact.key_encrypted = Some("2.wrapped".to_owned());
+    contact.recovery_initiated_at = Some(Utc::now().naive_utc());
+    contact.save(conn).await.unwrap();
+    contact.uuid
+}
+
+/// A legacy contact's status.
+pub async fn contact_status(grantor: &User, contact: &crate::db::models::EmergencyAccessId, conn: &DbConn) -> i32 {
+    crate::db::models::EmergencyAccess::find_by_uuid_and_grantor_uuid(contact, &grantor.uuid, conn)
+        .await
+        .unwrap()
+        .status
+}
+
 /// What `finish_recovery` takes from a device whose request was released.
 async fn a_finish(user: &User, request: &str, session: RecoverySession, conn: &DbConn) -> Finish {
     let now = Utc::now().naive_utc();
@@ -2062,6 +2086,9 @@ async fn the_finish_checks_again(pool: DbPool) {
     let conn = pool.get().await.unwrap();
     let signer = Signer::new();
     let ana = account("ana@example.test", Some(&signer), &conn).await;
+    // A legacy contact she approved: a refused finish leaves them as they
+    // were; the finish, a new master key, puts them back to confirmed.
+    let contact = approved_contact(&ana, &conn).await;
     let (request, token, challenge) = released(&ana, RequestSecondStep::NoTwoStep, &conn).await;
     let now = Utc::now().naive_utc();
     let session = async || RecoverySession::find(&token, now, &conn).await.unwrap().expect("its session");
@@ -2101,8 +2128,12 @@ async fn the_finish_checks_again(pool: DbPool) {
     save_whole(&request, &conn).await;
 
     // As it was, it finishes.
+    let approved = crate::db::models::EmergencyAccessStatus::RecoveryApproved as i32;
+    assert_eq!(contact_status(&ana, &contact, &conn).await, approved);
     let good = a_finish(&ana, &request.uuid, session().await, &conn).await;
     assert!(matches!(RecoveryRequest::finish_recovery(good, now, &conn).await.unwrap(), Finished::Done { .. }));
+    let confirmed = crate::db::models::EmergencyAccessStatus::Confirmed as i32;
+    assert_eq!(contact_status(&ana, &contact, &conn).await, confirmed);
 
     // A release 30 days after the wait's end, and just before.
     let ben = account("ben@example.test", Some(&signer), &conn).await;
