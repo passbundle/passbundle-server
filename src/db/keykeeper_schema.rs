@@ -637,6 +637,7 @@ table! {
         msp_uuid -> Nullable<Text>,
         revoked -> Bool,
         with_msp -> Bool,
+        email_hash -> Nullable<Text>,
     }
 }
 

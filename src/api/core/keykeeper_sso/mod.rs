@@ -269,7 +269,8 @@ async fn end_sessions(users: &[UserId], conn: &DbConn) -> EmptyResult {
 }
 
 async fn policy_on(org_id: &OrganizationId, policy: OrgPolicyType, conn: &DbConn) -> bool {
-    OrgPolicy::find_by_org_and_type(org_id, policy, conn).await.is_some_and(|p| p.enabled)
+    // Keykeeper: only a policy that holds: never a family's (OrgPolicy::in_force).
+    OrgPolicy::find_in_force(org_id, policy, conn).await.is_some_and(|p| p.enabled)
 }
 
 // ---------------------------------------------------------------------------
