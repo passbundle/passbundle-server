@@ -179,8 +179,12 @@ async fn create_organization(headers: Headers, data: Json<CreateOrgData>, conn: 
     owner.save(&conn).await?;
     collection.save(&conn).await?;
     // Keykeeper: its trial starts now, where plans are enforced (DESIGN.md,
-    // "The trial clock").
+    // "The trial clock"). A family's is on Families: six people and no
+    // company features from its first day ("Made as a family").
     crate::db::models::start_trial_now(&crate::db::models::PlanOwner::Organization(org.uuid.clone()), &conn).await?;
+    if family {
+        crate::db::models::families_from_the_first_day(&org.uuid, &conn).await?;
+    }
     if business {
         if let Some(admins) = admins_collection {
             Collection::new(org.uuid.clone(), admins, None).save(&conn).await?;

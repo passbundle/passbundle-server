@@ -607,6 +607,8 @@ make_config! {
         msp_seats_schedule:     String, false,  def,    "0 55 23 * * *".to_owned();
         /// Plans' clock schedule |> PassBundle: cron schedule of the job that gives a trial to organizations and MSPs with no plan, tells people to sync when a plan's state changes by the clock, and sends owners the reminders: a trial ending in 7 days and in 1 day, and a renewing plan whose grace ends in 3 days or has ended. Each goes once. Only where plans are enforced. Set blank to disable this job.
         plan_reminders_schedule: String, false, def,    "0 20 * * * *".to_owned();
+        /// Account recovery schedule |> PassBundle: cron schedule of the job that moves requests to get back into an account: a reminder a day before a wait ends; deleting an account, or turning Strict or its passkey tick off, once its 7 days have passed; saving a new master password set from a device that still unlocks, once its wait has; ending requests nobody went on with; applying organizations' Strict policies to members who joined since; and deleting sign-ins from the sign-in history after 90 days. Defaults to every minute. Set blank to disable this job, and then none of those happen.
+        recovery_schedule:      String, false,  def,    "45 * * * * *".to_owned();
         /// Billing look schedule |> PassBundle: cron schedule of the job that asks the payment provider again about the plans it set: each one whose last answer is a day old, each whose paid-through date has passed since, and each a webhook asked about whose look got no answer. It also clears webhooks' ids after 35 days. Runs only where PLANS_ENFORCED and BILLING_PROVIDER are both set. Defaults to hourly. Set blank to disable this job.
         billing_look_schedule:  String, false,  def,    "0 25 * * * *".to_owned();
         /// Billing invoice schedule |> PassBundle: cron schedule of the job that bills MSPs' pools and Business organizations with no MSP by the day, after each month: for the month just ended, each one's seat-days, prorated over the month's days, at the price for its tier, invoiced once through the payment provider to the card on file. Runs only where PLANS_ENFORCED and BILLING_PROVIDER are both set, and needs a seat's prices in the environment (BILLING_SEAT_PRICES_MSP and BILLING_SEAT_PRICES_BUSINESS). Defaults to hourly; each month is invoiced once, on the first run after it ends, and a run the provider couldn't answer is tried again on the next. Set blank to turn billing by the day off: then Business and MSPs' pools can't put a card on file with Stripe.
@@ -750,7 +752,7 @@ make_config! {
         admin_token:            Pass,   true,   option;
 
         /// Invitation organization name |> Name shown in the invitation emails that don't come from a specific organization
-        invitation_org_name:    String, true,   def,    "Vaultwarden".to_owned();
+        invitation_org_name:    String, true,   def,    "PassBundle".to_owned();
 
         /// Events days retain |> Number of days to retain events stored in the database. If unset or 0, events are kept indefinitely.
         events_days_retain:     u16,    false,   option;
@@ -1038,7 +1040,7 @@ make_config! {
         /// From Address
         smtp_from:                     String, false,   def,     String::new();
         /// From Name
-        smtp_from_name:                String, false,   def,     "Vaultwarden".to_owned();
+        smtp_from_name:                String, false,   def,     "PassBundle".to_owned();
         /// Username
         smtp_username:                 String, false,   option;
         /// Password
@@ -1602,6 +1604,10 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
     // Keykeeper: the daily reading of MSP clients' seats.
     if !cfg.msp_seats_schedule.is_empty() && cfg.msp_seats_schedule.parse::<Schedule>().is_err() {
         err!("`MSP_SEATS_SCHEDULE` is not a valid cron expression")
+    }
+    // Keykeeper: the job that moves requests to get back into an account.
+    if !cfg.recovery_schedule.is_empty() && cfg.recovery_schedule.parse::<Schedule>().is_err() {
+        err!("`RECOVERY_SCHEDULE` is not a valid cron expression")
     }
     // Keykeeper: looking again at what the payment provider says. The provider's
     // own settings are checked where they're read (`keykeeper_billing::init`).
@@ -2746,5 +2752,20 @@ mod keykeeper_tests {
         let mut states = flags("");
         fill_assist_flag_for_clients("https://rules.example.com", &mut states);
         assert_eq!(states.get(FILL_ASSIST_FLAG), None);
+    }
+
+    #[test]
+    fn emails_name_passbundle_unless_the_operator_names_something_else() {
+        // An invitation from the admin page ("Join PassBundle"), and every
+        // email's sender name.
+        let default = config(|_| {});
+        assert_eq!(default.invitation_org_name(), "PassBundle");
+        assert_eq!(default.smtp_from_name(), "PassBundle");
+        let named = config(|b| {
+            b.invitation_org_name = Some("Rivera Home".to_owned());
+            b.smtp_from_name = Some("Rivera Home".to_owned());
+        });
+        assert_eq!(named.invitation_org_name(), "Rivera Home");
+        assert_eq!(named.smtp_from_name(), "Rivera Home");
     }
 }

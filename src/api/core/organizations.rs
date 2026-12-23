@@ -334,7 +334,12 @@ async fn delete_organization(
 }
 
 #[post("/organizations/<org_id>/leave")]
-async fn leave_organization(org_id: OrganizationId, headers: OrgMemberHeaders, conn: DbConn) -> EmptyResult {
+async fn leave_organization(
+    org_id: OrganizationId,
+    headers: OrgMemberHeaders,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
     if headers.membership.status != MembershipStatus::Confirmed as i32 {
         err!("You need to be a Member of the Organization to call this endpoint")
     }
@@ -367,6 +372,10 @@ async fn leave_organization(org_id: OrganizationId, headers: OrgMemberHeaders, c
     }
     membership.after_removed(&conn).await?;
     left.log(&conn).await;
+    // Keykeeper: their other open apps (the extension beside the web vault
+    // they left from, a phone) sync and drop the organization's items, as
+    // after a removal, instead of filling them until their next sync.
+    nt.send_user_update(UpdateType::SyncOrgKeys, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
     super::keykeeper_offboarding::after_leaving(&membership, &conn).await
 }
 
@@ -2654,7 +2663,7 @@ async fn list_policies(org_id: OrganizationId, headers: AdminHeaders, conn: DbCo
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
     }
-    let policies = OrgPolicy::find_by_org(&org_id, &conn).await;
+    let policies = OrgPolicy::find_by_org(&org_id, &conn).await?;
     let policies_json: Vec<Value> = policies.iter().map(OrgPolicy::to_json).collect();
 
     Ok(Json(json!({
@@ -2678,7 +2687,8 @@ async fn list_policies_token(org_id: OrganizationId, token: &str, conn: DbConn) 
     }
 
     // TODO: We receive the invite token as ?token=<>, validate it contains the org id
-    let policies = OrgPolicy::find_by_org(&org_id, &conn).await;
+    // Keykeeper: only those that hold, for the invited person's app to apply.
+    let policies = OrgPolicy::find_in_force_by_org(&org_id, &conn).await?;
     let policies_json: Vec<Value> = policies.iter().map(OrgPolicy::to_json).collect();
 
     Ok(Json(json!({
@@ -2702,15 +2712,15 @@ fn get_dummy_master_password_policy() -> JsonResult {
 // Called during the SSO enrollment return the org policy if it exists
 #[get("/organizations/<org_id>/policies/master-password", rank = 2)]
 async fn get_master_password_policy(org_id: OrganizationId, _headers: OrgMemberHeaders, conn: DbConn) -> JsonResult {
-    let policy =
-        OrgPolicy::find_by_org_and_type(&org_id, OrgPolicyType::MasterPassword, &conn).await.unwrap_or_else(|| {
-            let (enabled, data) = match CONFIG.sso_master_password_policy_value() {
-                Some(policy) if CONFIG.sso_enabled() => (true, policy.to_string()),
-                _ => (false, "null".to_owned()),
-            };
+    // Keykeeper: only one that holds (OrgPolicy::in_force).
+    let policy = OrgPolicy::find_in_force(&org_id, OrgPolicyType::MasterPassword, &conn).await.unwrap_or_else(|| {
+        let (enabled, data) = match CONFIG.sso_master_password_policy_value() {
+            Some(policy) if CONFIG.sso_enabled() => (true, policy.to_string()),
+            _ => (false, "null".to_owned()),
+        };
 
-            OrgPolicy::new(org_id, OrgPolicyType::MasterPassword, enabled, data)
-        });
+        OrgPolicy::new(org_id, OrgPolicyType::MasterPassword, enabled, data)
+    });
 
     Ok(Json(policy.to_json()))
 }
@@ -2866,6 +2876,11 @@ pub(super) async fn set_policy(
         super::keykeeper_vault_lock::check(&data)?;
     }
 
+    // Keykeeper: only Strict set to on or off (keykeeper_recovery).
+    if pol_type_enum == OrgPolicyType::Strict {
+        super::keykeeper_recovery::check_strict_policy(&data)?;
+    }
+
     if pol_type_enum == OrgPolicyType::FillAssist {
         let fill_assist_data = match data.data.as_ref() {
             None | Some(Value::Null) => FillAssistPolicyData {
@@ -2956,6 +2971,12 @@ pub(super) async fn set_policy(
     // policy until something else changed.
     for member in Membership::find_by_org(org_id, conn).await {
         User::update_uuid_revision(&member.user_uuid, conn).await;
+    }
+
+    // Keykeeper: Strict forced on applies to members at once, and forced off
+    // starts its 7 days (keykeeper_recovery).
+    if pol_type_enum == OrgPolicyType::Strict {
+        super::keykeeper_recovery::apply_strict_policies(conn).await;
     }
 
     log_event(EventType::PolicyUpdated, policy.uuid.as_ref(), org_id, act_user_id, device_type, ip, conn).await;
@@ -3953,6 +3974,7 @@ async fn recover_account(
         err!(format!("Error sending user reset password email: {e:#?}"));
     }
 
+    let new_master_key = new_password.is_some();
     if let Some((new_master_password_hash, new_key)) = new_password {
         user.set_password(&new_master_password_hash, Some(new_key), true, None, &conn).await?;
     }
@@ -3970,13 +3992,19 @@ async fn recover_account(
         }
     }
 
-    user.save_from(&read, &conn).await?;
+    // Keykeeper: a new master password cancels every request to get back in,
+    // and puts every one of the member's legacy contacts who asked for access,
+    // or was approved, back to confirmed, in the same transaction
+    // (keykeeper_recovery::password_changed; DESIGN.md, "Legacy contacts").
+    // Resetting only two-step login does neither.
+    let canceled = if new_master_key {
+        let cancel = Some(super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE);
+        user.save_new_master_key(&read, cancel, &conn).await?
+    } else {
+        user.save_canceling(&read, None, &conn).await?
+    };
     watch.settle(&conn).await?;
-    // Keykeeper: a new master password cancels every request to get back in
-    // (keykeeper_recovery::password_changed).
-    if req.reset_master_password {
-        super::keykeeper_recovery::password_changed(&user, &conn).await?;
-    }
+    super::keykeeper_recovery::password_changed(&user, &canceled).await;
 
     nt.send_logout(&user, None, &conn).await;
 

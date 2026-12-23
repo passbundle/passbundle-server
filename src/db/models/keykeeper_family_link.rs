@@ -8,7 +8,8 @@
 // server can't read it.
 //
 // Also each join with a link (its proof and whether approval was automatic
-// then), and who said "No thanks" to the suggestion to add a legacy contact.
+// then), who said "No thanks" to the suggestion to add a legacy contact, and
+// a new family's trial on Families.
 
 use chrono::{NaiveDateTime, TimeDelta};
 use data_encoding::BASE64URL_NOPAD;
@@ -17,13 +18,41 @@ use diesel::prelude::*;
 use crate::{
     api::EmptyResult,
     db::{
-        DbConn,
-        keykeeper_schema::{family_link_joins, family_links, legacy_contact_suggestions},
+        DbConn, DbConnInner,
+        keykeeper_schema::{family_link_joins, family_links, legacy_contact_suggestions, plans},
     },
     error::MapResult,
 };
 
-use super::{CollectionId, MembershipId, OrganizationId, UserId};
+use super::{
+    CollectionId, MembershipId, OrganizationId, UserId,
+    keykeeper_plans::{FreeWhy, PlanName, PlanOwner, SetBy, Standing, writing_plan},
+};
+
+/// A family made with New organization, where plans are enforced: the trial
+/// the server just wrote for it (`start_trial_now`) is on Families, so the
+/// family has its six people and no company features from its first day, as
+/// once it pays (DESIGN.md, "Made as a family"). Only the server's own trial,
+/// never a plan anyone paid for or the operator set.
+pub async fn families_from_the_first_day(org: &OrganizationId, conn: &DbConn) -> EmptyResult {
+    let whose = PlanOwner::Organization(org.clone());
+    conn.run(move |conn| {
+        writing_plan(conn, &whose, |conn| {
+            diesel::update(
+                plans::table
+                    .filter(plans::org_uuid.eq(org))
+                    .filter(plans::set_by.eq(SetBy::Server.as_str()))
+                    .filter(plans::free_why.eq(FreeWhy::Trial.as_str()))
+                    .filter(plans::standing.eq(Standing::None.as_str())),
+            )
+            .set(plans::plan.eq(PlanName::Families.as_str()))
+            .execute(conn)
+        })
+        .map(|_| ())
+        .map_res("Error starting a family's trial")
+    })
+    .await
+}
 
 /// How long a link works, in days, as the owner picks it.
 pub const FAMILY_LINK_DAYS: [i64; 3] = [1, 7, 30];
@@ -160,6 +189,25 @@ impl FamilyLink {
         })
         .await
     }
+
+    /// After someone leaves the family or is removed or revoked: its link,
+    /// if it lets people in automatically, waits for a tap from now on,
+    /// until an owner or admin turns automatic on again or makes a new link
+    /// (DESIGN.md, "A family's invite link"). So a link they kept, used with
+    /// any address, only asks. In the caller's transaction (a removal's).
+    pub fn one_tap_in(org_uuid: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::update(
+            family_links::table.filter(family_links::org_uuid.eq(org_uuid)).filter(family_links::automatic.eq(true)),
+        )
+        .set(family_links::automatic.eq(false))
+        .execute(conn)
+        .map(drop)
+    }
+
+    /// `one_tap_in`, by itself (a revoke, saved first).
+    pub async fn one_tap(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| Self::one_tap_in(org_uuid, conn).map_res("Error changing the invite link")).await
+    }
 }
 
 /// The same work as comparing a token's hash, for no link, so timing doesn't
@@ -206,6 +254,23 @@ impl FamilyLinkJoin {
                 .filter(family_link_joins::membership_uuid.eq(membership_uuid))
                 .first::<Self>(conn)
                 .ok()
+        })
+        .await
+    }
+
+    /// The proof of a join made at sign-up, which had no account id to bind
+    /// one to: the first one the joining browser sends, never replaced.
+    pub async fn add_proof(membership_uuid: &MembershipId, proof: String, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::update(
+                family_link_joins::table
+                    .filter(family_link_joins::membership_uuid.eq(membership_uuid))
+                    .filter(family_link_joins::proof.is_null()),
+            )
+            .set(family_link_joins::proof.eq(proof))
+            .execute(conn)
+            .map(|_| ())
+            .map_res("Error recording a join's proof")
         })
         .await
     }

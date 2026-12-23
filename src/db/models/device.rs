@@ -5,9 +5,9 @@ use diesel::prelude::*;
 use serde_json::Value;
 
 use crate::{
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     crypto,
-    db::{DbConn, schema::devices},
+    db::{DbConn, keykeeper_schema::keykeeper_device_sessions, schema::devices},
     error::MapResult,
     util::{format_date, get_uuid},
 };
@@ -33,6 +33,22 @@ pub struct Device {
 
     pub refresh_token: String,
     pub twofactor_remember: Option<String>,
+}
+
+/// Keykeeper: whether `device` still has a session kept: the sign-in session
+/// `hash` names, or any of its sessions (keykeeper_device_sessions).
+fn has_session(device: &Device, hash: Option<&str>, conn: &mut crate::db::DbConnInner) -> QueryResult<bool> {
+    let mut sessions = keykeeper_device_sessions::table
+        .filter(keykeeper_device_sessions::user_uuid.eq(&device.user_uuid))
+        .filter(keykeeper_device_sessions::device_uuid.eq(&device.uuid))
+        .select(keykeeper_device_sessions::session_hash)
+        .into_boxed();
+    if let Some(hash) = hash {
+        sessions = sessions
+            .filter(keykeeper_device_sessions::session_hash.eq(hash.to_owned()))
+            .filter(keykeeper_device_sessions::kind.eq(super::keykeeper_recovery_sign_ins::SIGN_IN_SESSION));
+    }
+    Ok(sessions.first::<String>(conn).optional()?.is_some())
 }
 
 /// Local methods
@@ -171,6 +187,58 @@ impl Device {
         }
     }
 
+    /// Keykeeper: the device's session was used now, the sign-in session
+    /// whose refresh token this copy has (`find_by_session_token`). Only
+    /// `updated_at`, and only while that session is still kept: `save` adds
+    /// a device that isn't there and puts back an old refresh token, so a
+    /// request that read the device just before it was signed out, or its
+    /// account's sessions ended, would bring the session back. False once the
+    /// session has ended. (One that ends between the check and the write gets
+    /// tokens of a session that's over, which no request takes.)
+    pub async fn session_used(&mut self, conn: &DbConn) -> ApiResult<bool> {
+        self.updated_at = Utc::now().naive_utc();
+        let device = &*self;
+        let session = super::sso_hash(&device.refresh_token);
+        conn.run(move |conn| {
+            if !has_session(device, Some(&session), conn)? {
+                return Ok(0);
+            }
+            diesel::update(
+                devices::table.filter(devices::uuid.eq(&device.uuid)).filter(devices::user_uuid.eq(&device.user_uuid)),
+            )
+            .set(devices::updated_at.eq(device.updated_at))
+            .execute(conn)
+        })
+        .await
+        .map(|updated| updated == 1)
+        .map_res("Error saving device")
+    }
+
+    /// Keykeeper: keeps the device's push address and id, and that it was
+    /// used, only while the device still has a session: none once it was
+    /// signed out, or its account's sessions ended (`session_used`).
+    pub async fn save_push(&mut self, conn: &DbConn) -> ApiResult<bool> {
+        self.updated_at = Utc::now().naive_utc();
+        let device = &*self;
+        conn.run(move |conn| {
+            if !has_session(device, None, conn)? {
+                return Ok(0);
+            }
+            diesel::update(
+                devices::table.filter(devices::uuid.eq(&device.uuid)).filter(devices::user_uuid.eq(&device.user_uuid)),
+            )
+            .set((
+                devices::push_uuid.eq(&device.push_uuid),
+                devices::push_token.eq(&device.push_token),
+                devices::updated_at.eq(device.updated_at),
+            ))
+            .execute(conn)
+        })
+        .await
+        .map(|updated| updated == 1)
+        .map_res("Error saving device")
+    }
+
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
         // Keykeeper: and with them, every web vault tab's reload key
         // (keykeeper_reload_keys).
@@ -268,8 +336,11 @@ impl Device {
 
     pub async fn rotate_refresh_tokens_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
         // Keykeeper: every session ends, so no phone of the account's hears
-        // of its sign-ins any more (DESIGN.md, "Push to phones").
+        // of its sign-ins any more (DESIGN.md, "Push to phones"), and every
+        // sign-in session is over, which is what a refresh and an access token
+        // are checked against (keykeeper_device_sessions).
         super::PushEndpoint::delete_all_by_user(user_uuid, conn).await?;
+        super::keykeeper_recovery_sign_ins::end_sign_in_sessions(user_uuid, conn).await?;
         // Generate a new token per device.
         // We cannot do a single UPDATE with one value because each device needs a unique token.
         let devices = Self::find_by_user(user_uuid, conn).await;
@@ -391,6 +462,18 @@ impl DeviceType {
     Clone, Debug, DieselNewType, Display, From, FromForm, Hash, PartialEq, Eq, Serialize, Deserialize, IdFromParam,
 )]
 pub struct DeviceId(String);
+
+impl DeviceId {
+    /// Keykeeper: the most a device identifier is. The apps send a UUID.
+    pub const MAX_LEN: usize = 40;
+
+    /// Keykeeper: whether a sign-in may use it: 1 to 40 letters, digits and
+    /// hyphens, what the apps send and the URLs that name a device take, so
+    /// "Sign out this device" can always reach a device that signed in.
+    pub fn is_well_formed(&self) -> bool {
+        (1..=Self::MAX_LEN).contains(&self.0.len()) && self.0.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }
+}
 
 #[derive(Clone, Debug, DieselNewType, Display, From, FromForm, Serialize, Deserialize, UuidFromParam)]
 pub struct PushId(pub String);

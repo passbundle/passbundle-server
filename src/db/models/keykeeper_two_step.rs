@@ -439,6 +439,8 @@ mod tests {
             TwoFactorType::EmailVerificationChallenge,
             TwoFactorType::WebauthnRegisterChallenge,
             TwoFactorType::WebauthnLoginChallenge,
+            TwoFactorType::WebauthnCheckUpChallenge,
+            TwoFactorType::WebauthnWithoutCurrentChallenge,
             TwoFactorType::U2fRegisterChallenge,
             TwoFactorType::U2fLoginChallenge,
             TwoFactorType::ProtectedActions,

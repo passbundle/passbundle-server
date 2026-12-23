@@ -166,10 +166,10 @@ async fn sync(data: SyncData, headers: Headers, client_version: Option<ClientVer
         Send::find_by_user(&headers.user.uuid, &conn).await.iter().map(Send::to_json).collect();
 
     let policies_json: Vec<Value> =
-        OrgPolicy::find_confirmed_by_user(&headers.user.uuid, &conn).await.iter().map(OrgPolicy::to_json).collect();
+        OrgPolicy::find_confirmed_by_user(&headers.user.uuid, &conn).await?.iter().map(OrgPolicy::to_json).collect();
 
     let policies_new_json: Vec<Value> = OrgPolicy::find_accepted_and_confirmed_by_user(&headers.user.uuid, &conn)
-        .await
+        .await?
         .iter()
         .map(OrgPolicy::to_json)
         .collect();
@@ -491,9 +491,11 @@ async fn check_cipher_data(
     // websites, since autofill sends the password where they point. Our apps
     // send them back exactly as stored, encrypted, so a change shows here
     // even though the addresses don't (DESIGN.md, "Folders and permissions").
+    // Every edit, a bulk move's included, which sends no update of its own;
+    // by the stored item's type, never the request's, which a login sent as
+    // another type would otherwise slip past.
     if matches!(save, ItemSave::Edit)
-        && *ut != UpdateType::None
-        && data.r#type == 1
+        && cipher.atype == 1
         && let Some(org_id) = cipher.organization_uuid.clone()
     {
         let access = Access::in_org(&headers.user.uuid, &org_id, conn).await?;

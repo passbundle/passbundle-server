@@ -324,6 +324,7 @@ fn policy_name(kind: Kind) -> &'static str {
         OrgPolicyType::RequireSso => "Require single sign-on",
         OrgPolicyType::AutotypeDefaultSetting => "Desktop Autotype default setting",
         OrgPolicyType::FillAssist => "Activate fill assist",
+        OrgPolicyType::Strict => "Strict",
     }
 }
 
@@ -561,7 +562,7 @@ struct ClientPolicies {
 impl ClientPolicies {
     async fn of(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Self> {
         Ok(Self {
-            policies: OrgPolicy::find_by_org(org_id, conn).await,
+            policies: OrgPolicy::find_by_org(org_id, conn).await?,
             admin_two_step: OrgAdminTwoStep::scope(org_id, conn).await?,
             password_change: OrgPasswordChange::allowed(org_id, conn).await?,
             member_health: OrgMemberHealth::enabled(org_id, conn).await?,
