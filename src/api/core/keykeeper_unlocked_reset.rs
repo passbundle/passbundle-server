@@ -484,10 +484,15 @@ pub async fn without_current(
     } else {
         None
     };
+    // The session this comes from, of the device's several (a second tab of
+    // the web vault is one more): the reset goes on only while it does.
+    let Some(session) = signed_in.session() else {
+        return Err(refuse(ResetRefused::SessionEnded));
+    };
     let ask = ResetAsk {
         signed_in: SignedIn::of(user),
         device: headers.device.uuid.clone(),
-        session_hash: sso_hash(&headers.device.refresh_token),
+        session_hash: session.to_owned(),
         request: request.uuid.clone(),
         challenge: data.challenge.clone(),
         code_hash,
