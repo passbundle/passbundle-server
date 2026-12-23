@@ -762,6 +762,57 @@ table! {
 }
 
 table! {
+    plan_reminder_sends (plan_uuid, notice, about, user_uuid) {
+        plan_uuid -> Text,
+        notice -> Text,
+        about -> Timestamp,
+        user_uuid -> Text,
+        claimed_at -> Timestamp,
+        sent_at -> Nullable<Timestamp>,
+    }
+}
+
+table! {
+    billing_first_pages (provider, whose) {
+        provider -> Text,
+        whose -> Text,
+        plan -> Text,
+        attempt -> Text,
+        created_at -> Timestamp,
+    }
+}
+
+table! {
+    billing_deletions (whose) {
+        whose -> Text,
+        started_at -> Timestamp,
+    }
+}
+
+table! {
+    families_reservations (org_uuid) {
+        org_uuid -> Text,
+        attempt -> Text,
+        reserved_at -> Timestamp,
+    }
+}
+
+table! {
+    billing_checkouts (provider, customer) {
+        provider -> Text,
+        customer -> Text,
+        plan -> Text,
+        attempt -> Text,
+        session -> Nullable<Text>,
+        url -> Nullable<Text>,
+        created_at -> Timestamp,
+        expires_at -> Timestamp,
+        payer_gone_at -> Nullable<Timestamp>,
+        looked_at -> Nullable<Timestamp>,
+    }
+}
+
+table! {
     billing_customers (provider, customer) {
         provider -> Text,
         customer -> Text,
@@ -826,6 +877,17 @@ table! {
         proof -> Nullable<Text>,
         automatic -> Bool,
         joined_at -> Timestamp,
+        collection_uuid -> Nullable<Text>,
+        completed_at -> Nullable<Timestamp>,
+    }
+}
+
+table! {
+    family_link_join_notices (membership_uuid, owner_uuid) {
+        membership_uuid -> Text,
+        owner_uuid -> Text,
+        claimed_at -> Timestamp,
+        sent_at -> Nullable<Timestamp>,
     }
 }
 
@@ -840,6 +902,9 @@ table! {
 // statement, with the plans in a subquery (keykeeper_plan_clock.rs,
 // forget_gone).
 allow_tables_to_appear_in_same_query!(plans, plan_notices);
+allow_tables_to_appear_in_same_query!(plans, plan_reminder_sends);
+allow_tables_to_appear_in_same_query!(families_reservations, billing_checkouts);
+allow_tables_to_appear_in_same_query!(families_reservations, billing_first_pages);
 allow_tables_to_appear_in_same_query!(msp_own_company, msp_clients);
 
 table! {
@@ -862,6 +927,7 @@ table! {
         user_uuid -> Text,
         created_at -> Timestamp,
         cancelled_at -> Nullable<Timestamp>,
+        claimed_at -> Nullable<Timestamp>,
     }
 }
 

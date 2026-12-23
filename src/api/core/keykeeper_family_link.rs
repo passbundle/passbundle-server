@@ -33,10 +33,10 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Collection, CollectionId, CollectionUser, Credentials, EmergencyAccess, FAMILY_LINK_DAYS, FamilyLink,
-            FamilyLinkJoin, FamilyWithin, LegacyContactSuggestion, Membership, MembershipStatus, MembershipType,
-            MspClient, OrgPolicy, OrgSetup, Organization, OrganizationId, PlanOwner, RemovedMember, User, UserId,
-            plan_at, valid_family_link_token, valid_sealed_settings,
+            BeforeSending, Collection, CollectionId, Credentials, EmergencyAccess, FAMILY_LINK_DAYS, FamilyLimit,
+            FamilyLink, FamilyLinkJoin, LegacyContactSuggestion, Membership, MembershipStatus, MembershipType,
+            MspClient, NoticeClaim, OrgPolicy, OrgSetup, Organization, OrganizationId, PlanOwner, RemovedMember, User,
+            UserId, plan_at, valid_family_link_token, valid_sealed_settings,
         },
     },
     mail,
@@ -72,7 +72,8 @@ struct Family {
     /// How many people joining with the link counts against: the plan's
     /// people limit, where plans are enforced (six on Families). None for no
     /// limit: on a server that doesn't enforce plans, and on a plan with none,
-    /// such as the Business trial every new organization starts with.
+    /// such as the Business trial an organization not made as a family
+    /// starts with (one made as a family starts on Families).
     limit: Option<i64>,
     /// Whether its plan is Families, on a server that enforces plans.
     on_families_plan: bool,
@@ -373,14 +374,15 @@ async fn join(data: Json<JoinData>, headers: Headers, conn: DbConn) -> JsonResul
     let data = data.into_inner();
     let proof = super::keykeeper_enrollment::checked_join_proof(data.proof.as_ref())?.map(str::to_owned);
     let now = Utc::now().naive_utc();
-    let (link, limit) = usable_link(&data.organization_id, &data.token, CONFIG.plans_enforced(), now, &conn).await?;
+    let (link, _) = usable_link(&data.organization_id, &data.token, CONFIG.plans_enforced(), now, &conn).await?;
     let Some(org) = Organization::find_by_uuid(&data.organization_id, &conn).await else {
         return Err(doesnt_work());
     };
+    let limit = FamilyLimit::plan(CONFIG.plans_enforced());
     let automatic = joins_automatically(&link, &headers.user, &conn).await;
     let status = join_family(&headers.user, &org, &link, limit, proof, now, &conn).await?;
-    if status == Joined::New {
-        tell_owners(&headers.user, &org, automatic, &conn).await;
+    if let Joined::New(join) = &status {
+        tell_owners(&headers.user, &org, join, &conn).await?;
     }
     let member = Membership::find_by_user_and_org(&headers.user.uuid, &org.uuid, &conn).await;
     Ok(Json(json!({
@@ -413,24 +415,6 @@ fn already_there(member: &Membership, org: &Organization) -> EmptyResult {
     err!(format!("You have an emailed invitation to {}. Accept it from the email instead.", org.name))
 }
 
-/// Can edit in the shared folder the link names, as the install command gives
-/// Everyone (keykeeper_folder_permissions.rs), unless they have it already.
-async fn give_link_folder(link: &FamilyLink, org: &OrganizationId, user: &UserId, conn: &DbConn) -> EmptyResult {
-    if let Some(collection) = &link.collection_uuid
-        && Collection::find_by_uuid_and_org(collection, org, conn).await.is_some()
-        && CollectionUser::find_by_collection_and_user(collection, user, conn).await.is_none()
-    {
-        crate::db::models::keykeeper_folder_permissions::save_user(
-            user,
-            collection,
-            &crate::db::models::keykeeper_folder_permissions::Grid::preset(false, false, false),
-            conn,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 /// A family's invite link, as the sign-up form carries it: the family's
 /// organization and the link's token, in the request's body as everywhere.
 /// On a server that isn't taking new accounts, it opens sign-up for that
@@ -447,7 +431,9 @@ pub struct SignUpLink {
 pub struct SignUpFamily {
     link: FamilyLink,
     org: Organization,
-    limit: Option<i64>,
+    /// Whether plans are enforced, as the look found it: the sign-up's
+    /// count reads the plan with the same.
+    enforced: bool,
 }
 
 /// The family `link` is for, before an account is made with it: a link that
@@ -479,18 +465,22 @@ async fn sign_up_family_on(
     Ok(SignUpFamily {
         link: found,
         org,
-        limit,
+        enforced,
     })
 }
 
 /// Saves the account `user` that a sign-up with a family's link makes, with
 /// its place in the family: a member waiting for the family's key, as a join
-/// with the link makes, in one transaction that counts the family's people
-/// under its lock (`Membership::sign_up_within`). Nothing is saved if the
-/// family filled meanwhile, or if the address is already in it, invited to
-/// it by email, or turned off there. The join has no proof yet: the account
-/// had no id to bind one to, so the joining browser sends it with its next
-/// join (`join_family`), and until then it waits for a tap.
+/// with the link makes, with the join's record and Can edit in the link's
+/// shared folder, in one transaction that counts the family's people against
+/// its plan, read under its lock (`Membership::sign_up_within`). Nothing is
+/// saved if the family filled meanwhile, its plan ended, or the address is
+/// already in it, invited to it by email, or turned off there. The join has
+/// no proof yet: the account had no id to bind one to, so the joining
+/// browser sends it with its next join (`join_family`), and until then it
+/// waits for a tap. The owners are told as with a join with the link; any
+/// not told yet (an email that couldn't go, or the server stopped) are told
+/// at that next join.
 pub async fn sign_up(
     user: &User,
     read: &Credentials,
@@ -501,7 +491,7 @@ pub async fn sign_up(
     let SignUpFamily {
         link,
         org,
-        limit,
+        enforced,
     } = family;
     if let Some(member) = Membership::find_by_user_and_org(&user.uuid, &org.uuid, conn).await {
         already_there(&member, &org)?;
@@ -513,142 +503,227 @@ pub async fn sign_up(
     member.status = MembershipStatus::Accepted as i32;
     // As upstream's acceptance checks, before anything is written.
     OrgPolicy::check_user_allowed(&member, "join", conn).await?;
-    let automatic = joins_automatically(&link, user, conn).await;
     let join = FamilyLinkJoin {
         membership_uuid: member.uuid.clone(),
         org_uuid: org.uuid.clone(),
         proof: None,
-        automatic,
+        automatic: joins_automatically(&link, user, conn).await,
         joined_at: Utc::now().naive_utc(),
+        // Checked again with the write: only while it's the family's.
+        collection_uuid: link.collection_uuid.clone(),
+        completed_at: None,
     };
+    let limit = FamilyLimit::plan(enforced);
     let (within, accepted) =
         member.sign_up_within(user, read, &join, limit, move |user, conn| writes.write(user, conn), conn).await?;
-    if let FamilyWithin::Full {
-        has,
-    } = within
-    {
-        err!(super::keykeeper_plan_limits::family_full(limit.unwrap_or(has), has))
-    }
+    super::keykeeper_plan_limits::within(within)?;
     // As upstream's sign-up after taking an invitation (accounts.rs).
     super::keykeeper_two_step::accepted_without_them(accepted, conn).await?;
-    give_link_folder(&link, &org.uuid, &user.uuid, conn).await?;
-    tell_owners(user, &org, automatic, conn).await;
+    if let Err(e) = tell_owners(user, &org, &join, conn).await {
+        error!("Error telling a family's owners about a sign-up with its link: {e:#?}");
+    }
     Ok(())
 }
 
 /// What a join did.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum Joined {
-    /// A new member, waiting for the family's key.
-    New,
-    /// Already in, waiting or confirmed: nothing changed.
+    /// A member, waiting for the family's key, whose join isn't done yet:
+    /// some of the family's owners haven't been told. The join's record.
+    New(FamilyLinkJoin),
+    /// Already in, waiting or confirmed, with the join done (or never one
+    /// with the link): nothing changed.
     Already,
 }
 
 /// Joins `user` to the family `link` is for: with upstream's acceptance's
-/// checks, as a regular member waiting for the family's key, counted against
-/// its people limit (`limit`, None for no limit) in the same locked
-/// transaction as every other way in. With Can edit in the link's shared
-/// folder, and the join recorded with its proof and whether approval was
-/// automatic. One account joining several times at once gets one place:
-/// every join after the first is told it's in already.
+/// checks, before anything is written, as a regular member waiting for the
+/// family's key, counted against its plan's people limit (read with the
+/// count, `FamilyLimit::plan`, so a plan paid for as Families meanwhile is
+/// the one counted against) in the same locked transaction as every other
+/// way in, with the join's record (its proof, and whether approval is
+/// automatic for them) and Can edit in the link's shared folder, so the
+/// folder is given once, with the place, and never again. One account
+/// joining several times at once gets one place: every join after the first
+/// is told it's in already. A join that stopped partway (the server stopped,
+/// or a step failed) is picked up where it stopped when its person tries
+/// again, which its record says is theirs: telling the owners
+/// (`tell_owners`). A join that's done changes nothing when they try again,
+/// even once the family has a new link or other folders (decided by the
+/// owner, December 21, 2026), except that the proof of a join made at
+/// sign-up, which had none, is the first one their browser sends.
 async fn join_family(
     user: &User,
     org: &Organization,
     link: &FamilyLink,
-    limit: Option<i64>,
+    limit: FamilyLimit,
     proof: Option<String>,
     now: NaiveDateTime,
     conn: &DbConn,
 ) -> ApiResult<Joined> {
-    if let Some(member) = Membership::find_by_user_and_org(&user.uuid, &org.uuid, conn).await {
+    let record = if let Some(member) = Membership::find_by_user_and_org(&user.uuid, &org.uuid, conn).await {
         already_there(&member, org)?;
         // Someone who signed up with the link joined before their account
         // had an id to bind a proof to: their browser's next join brings it.
         if let Some(proof) = proof {
             FamilyLinkJoin::add_proof(&member.uuid, proof, conn).await?;
         }
-        return Ok(Joined::Already);
-    }
-    // Nobody joins an organization whose plan has ended.
-    super::keykeeper_plan_limits::refuse_if_ended(&org.uuid, conn).await?;
-
-    let mut member = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
-    member.atype = MembershipType::User as i32;
-    member.access_all = false;
-    member.status = MembershipStatus::Accepted as i32;
-    // Upstream's acceptance's checks (single organization among them), before
-    // anything is written. Joining may bring them under two-step login for
-    // admins, as accepting does.
-    OrgPolicy::check_user_allowed(&member, "join", conn).await?;
-    let watch = super::keykeeper_two_step::Watch::user(&user.uuid, conn).await?;
-    // Accepted, waiting for the family's key, in the one write that takes the
-    // place, under the lock, or refused with the plan's sentence. With no
-    // limit, it's saved as any membership is.
-    let saved = match limit {
-        Some(limit) => member.save_within(limit, conn).await.map(|within| (limit, within)),
-        None => member.save(conn).await.map(|()| (0, FamilyWithin::Saved)),
-    };
-    match saved {
-        Ok((
-            limit,
-            FamilyWithin::Full {
-                has,
-            },
-        )) => err!(super::keykeeper_plan_limits::family_full(limit, has)),
-        Ok((_, FamilyWithin::Saved)) => {}
-        // One account has one membership (the database holds that): another
-        // join of theirs at the same moment got in first, so this one is in
-        // already.
-        Err(e) => {
-            return match Membership::find_by_user_and_org(&user.uuid, &org.uuid, conn).await {
-                Some(_) => Ok(Joined::Already),
-                None => Err(e),
-            };
+        match FamilyLinkJoin::find(&member.uuid, conn).await {
+            Some(record) if record.completed_at.is_none() => record,
+            _ => return Ok(Joined::Already),
         }
-    }
-    watch.settle(conn).await?;
-    let member_id = member.uuid.clone();
-
-    give_link_folder(link, &org.uuid, &user.uuid, conn).await?;
-    FamilyLinkJoin {
-        membership_uuid: member_id,
-        org_uuid: org.uuid.clone(),
-        proof,
-        automatic: joins_automatically(link, user, conn).await,
-        joined_at: now,
-    }
-    .insert(conn)
-    .await?;
-    Ok(Joined::New)
+    } else {
+        // Nobody joins an organization whose plan has ended (and the
+        // count says so again, under the lock).
+        super::keykeeper_plan_limits::refuse_if_ended(&org.uuid, conn).await?;
+        let mut member = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
+        member.atype = MembershipType::User as i32;
+        member.access_all = false;
+        member.status = MembershipStatus::Accepted as i32;
+        // Upstream's acceptance's checks (single organization among them),
+        // before anything is written. Joining may bring them under two-step
+        // login for admins, as accepting does.
+        OrgPolicy::check_user_allowed(&member, "join", conn).await?;
+        let watch = super::keykeeper_two_step::Watch::user(&user.uuid, conn).await?;
+        // The link's shared folder, while it's the family's (checked
+        // again with the write).
+        let folder = match &link.collection_uuid {
+            Some(folder) if Collection::find_by_uuid_and_org(folder, &org.uuid, conn).await.is_some() => {
+                Some(folder.clone())
+            }
+            _ => None,
+        };
+        let record = FamilyLinkJoin {
+            membership_uuid: member.uuid.clone(),
+            org_uuid: org.uuid.clone(),
+            proof,
+            automatic: joins_automatically(link, user, conn).await,
+            joined_at: now,
+            collection_uuid: folder,
+            completed_at: None,
+        };
+        // Accepted, waiting for the family's key, with the join's record
+        // and the folder, in the one write that takes the place, under the
+        // lock, or refused with the plan's sentence.
+        let (written, joiner) = (record.clone(), user.uuid.clone());
+        match member.save_within_with(limit, conn, move |c| written.insert_in(&joiner, c)).await {
+            Ok(within) => super::keykeeper_plan_limits::within(within)?,
+            // One account has one membership (the database holds that):
+            // another join of theirs at the same moment got in first, so
+            // this one is in already.
+            Err(e) => {
+                return match Membership::find_by_user_and_org(&user.uuid, &org.uuid, conn).await {
+                    Some(_) => Ok(Joined::Already),
+                    None => Err(e),
+                };
+            }
+        }
+        watch.settle(conn).await?;
+        record
+    };
+    Ok(Joined::New(record))
 }
 
 /// Emails the family's owners that someone joined with the link, or waits
-/// for them to approve. Not the person who joined.
-async fn tell_owners(user: &User, org: &Organization, automatic: bool, conn: &DbConn) {
-    if !CONFIG.mail_enabled() {
-        return;
-    }
-    for owner in Membership::find_by_org_and_type(&org.uuid, MembershipType::Owner, conn).await {
-        if owner.status != MembershipStatus::Confirmed as i32 || owner.user_uuid == user.uuid {
-            continue;
+/// for them to approve (not the person who joined), where the server sends
+/// email: each owner once. Two tries of one join at the same moment don't
+/// both email an owner (`FamilyLinkJoin::claim_notice`), and when the person
+/// tries again, only an owner whose email didn't go hears again. Just before
+/// each email goes it's looked at again, as a plan's reminder is
+/// (`tell_one`): still this try's, to someone still one of the family's
+/// owners, at their address then, with the same Message-ID each time it
+/// goes to them. Once every owner is told, the join is done.
+async fn tell_owners(user: &User, org: &Organization, join: &FamilyLinkJoin, conn: &DbConn) -> EmptyResult {
+    let mail = CONFIG.mail_enabled();
+    if mail {
+        let owners = owners_to_tell(user, org, conn).await;
+        for claim in claim_notices(join, &owners, Utc::now().naive_utc(), conn).await? {
+            let delivery = claim.delivery_id();
+            tell_one(&claim, conn, async move |address| {
+                mail::send_member_joined_with_id(
+                    &address,
+                    &user.email,
+                    &org.name,
+                    &org.uuid,
+                    mail::JoinedWith::InviteLink,
+                    !join.automatic,
+                    Some(&delivery),
+                )
+                .await
+            })
+            .await?;
         }
-        let Some(owner) = User::find_by_uuid(&owner.user_uuid, conn).await else {
-            continue;
-        };
-        if let Err(e) = mail::send_member_joined(
-            &owner.email,
-            &user.email,
-            &org.name,
-            &org.uuid,
-            mail::JoinedWith::InviteLink,
-            !automatic,
-        )
+    }
+    finish_if_told(join, mail, conn).await
+}
+
+/// The family's owners to tell about `user`'s join: its confirmed owners,
+/// not the person who joined.
+async fn owners_to_tell(user: &User, org: &Organization, conn: &DbConn) -> Vec<UserId> {
+    Membership::find_by_org_and_type(&org.uuid, MembershipType::Owner, conn)
         .await
-        {
-            error!("Error sending the invite link's join email for {}: {e:#?}", org.name);
+        .into_iter()
+        .filter(|owner| owner.status == MembershipStatus::Confirmed as i32 && owner.user_uuid != user.uuid)
+        .map(|owner| owner.user_uuid)
+        .collect()
+}
+
+/// The emails to `owners` this try takes, at `now`, to send about the join:
+/// each owner's not sent yet, and not being sent by another try just now.
+async fn claim_notices(
+    join: &FamilyLinkJoin,
+    owners: &[UserId],
+    now: NaiveDateTime,
+    conn: &DbConn,
+) -> ApiResult<Vec<NoticeClaim>> {
+    let mut claimed = Vec::new();
+    for owner in owners {
+        if let Some(claim) = FamilyLinkJoin::claim_notice(&join.membership_uuid, owner, now, conn).await? {
+            claimed.push(claim);
         }
     }
+    Ok(claimed)
+}
+
+/// One owner's email about the join, as this try took it: looked at again
+/// just before it goes (`NoticeClaim::check`), then sent with `send` to
+/// their address now and noted, or let go so the person's next try takes it
+/// again. Nothing is sent once another try took it over (this one stalled),
+/// or to someone no longer one of the family's owners.
+async fn tell_one<F, Sending>(claim: &NoticeClaim, conn: &DbConn, send: F) -> EmptyResult
+where
+    F: FnOnce(String) -> Sending,
+    Sending: Future<Output = EmptyResult>,
+{
+    match claim.check(conn).await? {
+        BeforeSending::Send(address) => {
+            let delivered = send(address).await;
+            if let Err(e) = &delivered {
+                error!("Error sending the invite link's join email: {e:#?}");
+            }
+            noticed(claim, delivered.is_ok(), conn).await
+        }
+        BeforeSending::LetGo => claim.release(conn).await,
+        BeforeSending::NotOurs => Ok(()),
+    }
+}
+
+/// What became of this try's email: it went, and its owner is never emailed
+/// about the join again, or it didn't, and the person's next try emails them
+/// again. Either only while this try still holds it.
+async fn noticed(claim: &NoticeClaim, sent: bool, conn: &DbConn) -> EmptyResult {
+    if sent {
+        claim.sent(Utc::now().naive_utc(), conn).await
+    } else {
+        claim.release(conn).await
+    }
+}
+
+/// The join is done once each of the family's owners then has been told, by
+/// this try or another (or at once, where the server sends no email): trying
+/// again then changes nothing.
+async fn finish_if_told(join: &FamilyLinkJoin, mail: bool, conn: &DbConn) -> EmptyResult {
+    FamilyLinkJoin::complete_once_told(&join.membership_uuid, mail, Utc::now().naive_utc(), conn).await
 }
 
 /// For the list of who's waiting (keykeeper_joining.rs): a member who joined
@@ -726,7 +801,10 @@ mod tests {
     use super::*;
     use crate::db::{
         DbPool,
-        models::{Billed, FAMILY_PRESET, Msp, MspId, Plan, PlanName, PlanWrite, SetBy, Standing},
+        models::{
+            Billed, CollectionUser, FAMILY_PRESET, Msp, MspId, OrgPolicy, OrgPolicyType, Plan, PlanName, PlanWrite,
+            SetBy, Standing,
+        },
     };
 
     const TOKEN: &str = "dGhpcnR5LXR3byBieXRlcyBvZiBhIHRlc3QgdG9rZW4";
@@ -737,6 +815,11 @@ mod tests {
     fn now() -> NaiveDateTime {
         Utc::now().naive_utc()
     }
+
+    /// A family's limit as the route reads it, on a server that enforces
+    /// plans, and on one that doesn't.
+    const FAMILIES: FamilyLimit = FamilyLimit::plan(true);
+    const UNENFORCED: FamilyLimit = FamilyLimit::plan(false);
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let local = name.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
@@ -873,8 +956,8 @@ mod tests {
         }
 
         // Where plans are enforced: the plan's limit. None on a plan without
-        // one (no plan here, as in the Business trial every new organization
-        // starts with), and six once it's on Families.
+        // one (no plan here, or the Business trial an organization made the
+        // upstream way starts with), and six once it's on Families.
         assert_eq!(link_limit(true, &family, &conn).await, Some(None));
         set_plan(&family, PlanName::Business, &conn).await;
         assert_eq!(link_limit(true, &family, &conn).await, Some(None));
@@ -954,10 +1037,10 @@ mod tests {
         let mut joined = Vec::new();
         for n in 0..8 {
             let joiner = person(&format!("joiner{n}"), &conn).await;
-            assert_eq!(
-                join_family(&joiner, &org, &link, limit, Some(PROOF.to_owned()), now(), &conn).await.unwrap(),
-                Joined::New
-            );
+            assert!(matches!(
+                join_family(&joiner, &org, &link, UNENFORCED, Some(PROOF.to_owned()), now(), &conn).await.unwrap(),
+                Joined::New(_)
+            ));
             joined.push(joiner);
         }
         assert_eq!(Membership::people_counted(&org.uuid, &conn).await.unwrap(), 9);
@@ -1096,8 +1179,8 @@ mod tests {
         link.save(&conn).await.unwrap();
 
         let ben = person("Ben", &conn).await;
-        let joined = join_family(&ben, &org, &link, Some(6), Some(PROOF.to_owned()), now(), &conn).await.unwrap();
-        assert_eq!(joined, Joined::New);
+        let joined = join_family(&ben, &org, &link, FAMILIES, Some(PROOF.to_owned()), now(), &conn).await.unwrap();
+        assert!(matches!(joined, Joined::New(_)));
         let in_family = Membership::find_by_user_and_org(&ben.uuid, &org.uuid, &conn).await.unwrap();
         assert_eq!(in_family.status, MembershipStatus::Accepted as i32, "waiting for the family's key");
         assert_eq!(in_family.atype, MembershipType::User as i32);
@@ -1105,7 +1188,12 @@ mod tests {
         assert!(in_family.akey.is_empty(), "no key from the server");
         let recorded = FamilyLinkJoin::find(&in_family.uuid, &conn).await.unwrap();
         assert_eq!((recorded.proof.as_deref(), recorded.automatic), (Some(PROOF), true));
+        assert_eq!(recorded.collection_uuid.as_ref(), Some(&collection.uuid), "the folder it gave");
         assert!(CollectionUser::find_by_collection_and_user(&collection.uuid, &ben.uuid, &conn).await.is_some());
+        // Until the owners are told, trying again tells them.
+        assert_eq!(recorded.completed_at, None);
+        assert!(matches!(join_family(&ben, &org, &link, FAMILIES, None, now(), &conn).await.unwrap(), Joined::New(_)));
+        FamilyLinkJoin::complete_once_told(&in_family.uuid, false, now(), &conn).await.unwrap();
 
         // The list of who's waiting lets them in only while the link is live
         // and automatic, on a server that enforces plans.
@@ -1121,7 +1209,7 @@ mod tests {
 
         // Someone who joined while approval was one tap waits, even once it's automatic.
         let cleo = person("Cleo", &conn).await;
-        join_family(&cleo, &org, &link, Some(6), Some(PROOF.to_owned()), now(), &conn).await.unwrap();
+        join_family(&cleo, &org, &link, FAMILIES, Some(PROOF.to_owned()), now(), &conn).await.unwrap();
         link.automatic = true;
         link.save(&conn).await.unwrap();
         let cleo_member = Membership::find_by_user_and_org(&cleo.uuid, &org.uuid, &conn).await.unwrap();
@@ -1133,7 +1221,422 @@ mod tests {
         assert!(link_join_entry_on(true, &invited_member, now(), &conn).await.is_none());
 
         // Joining again changes nothing.
-        assert_eq!(join_family(&ben, &org, &link, Some(6), None, now(), &conn).await.unwrap(), Joined::Already);
+        assert!(matches!(join_family(&ben, &org, &link, FAMILIES, None, now(), &conn).await.unwrap(), Joined::Already));
+        assert_eq!(Membership::people_counted(&org.uuid, &conn).await.unwrap(), 4);
+    }
+
+    /// A family on Families with its owner Ana, a second owner Bo, and a
+    /// live link that gives Can edit in its shared folder.
+    async fn two_owners_and_a_folder(conn: &DbConn) -> (Organization, [User; 2], Collection, FamilyLink) {
+        let (org, ana) = family(true, conn).await;
+        let bo = person("Bo Rivera", conn).await;
+        member(&bo, &org, MembershipType::Owner, MembershipStatus::Confirmed, conn).await;
+        let collection = Collection::new(org.uuid.clone(), "2.family".to_owned(), None);
+        collection.save(conn).await.unwrap();
+        let mut link = FamilyLink::find(&org.uuid, conn).await.unwrap();
+        link.collection_uuid = Some(collection.uuid.clone());
+        link.save(conn).await.unwrap();
+        (org, [ana, bo], collection, link)
+    }
+
+    /// A join that stopped after its place (accepted), its record, and its
+    /// folder were written, before its owners were told (the server stopped).
+    async fn stopped_before_telling(user: &User, org: &Organization, link: &FamilyLink, conn: &DbConn) {
+        let mut half = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
+        half.atype = MembershipType::User as i32;
+        half.access_all = false;
+        half.status = MembershipStatus::Accepted as i32;
+        let record = FamilyLinkJoin {
+            membership_uuid: half.uuid.clone(),
+            org_uuid: org.uuid.clone(),
+            proof: Some(PROOF.to_owned()),
+            automatic: true,
+            joined_at: now(),
+            collection_uuid: link.collection_uuid.clone(),
+            completed_at: None,
+        };
+        let joiner = user.uuid.clone();
+        assert_eq!(
+            half.save_within_with(FAMILIES, conn, move |c| record.insert_in(&joiner, c)).await.unwrap(),
+            crate::db::models::FamilyWithin::Saved
+        );
+    }
+
+    /// The person's grants to the family's shared folders.
+    async fn folders_of(user: &User, org: &Organization, conn: &DbConn) -> Vec<CollectionId> {
+        let mut folders: Vec<CollectionId> =
+            CollectionUser::find_by_organization_and_user_uuid(&org.uuid, &user.uuid, conn)
+                .await
+                .into_iter()
+                .map(|grant| grant.collection_uuid)
+                .collect();
+        folders.sort_by_key(ToString::to_string);
+        folders
+    }
+
+    /// What one try of a join does after `join_family`, as `tell_owners`
+    /// does it where the server sends email, with each owner's email going
+    /// except to those in `fails`: the owners it emailed, by name.
+    async fn tell(
+        join: &FamilyLinkJoin,
+        user: &User,
+        org: &Organization,
+        fails: &[&UserId],
+        conn: &DbConn,
+    ) -> Vec<String> {
+        let owners = owners_to_tell(user, org, conn).await;
+        let mut emailed = Vec::new();
+        for claim in claim_notices(join, &owners, now(), conn).await.unwrap() {
+            let fails = fails.contains(&&claim.owner);
+            if deliver(&claim, fails, conn).await.is_some() {
+                emailed.push(name_of(&claim.owner, conn).await);
+            }
+        }
+        finish_if_told(join, true, conn).await.unwrap();
+        emailed.sort();
+        emailed
+    }
+
+    /// One owner's email as `tell_owners` sends it (`tell_one`), going unless
+    /// it `fails`: the address it was sent to, or None when nothing was sent.
+    async fn deliver(claim: &NoticeClaim, fails: bool, conn: &DbConn) -> Option<String> {
+        let mut to = None;
+        tell_one(claim, conn, |address| {
+            to = Some(address);
+            std::future::ready(if fails {
+                Err(crate::error::Error::new_msg("The mail server refused it"))
+            } else {
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        to
+    }
+
+    async fn name_of(user: &UserId, conn: &DbConn) -> String {
+        User::find_by_uuid(user, conn).await.unwrap().name
+    }
+
+    /// Whether the join is done.
+    async fn is_done(join: &FamilyLinkJoin, conn: &DbConn) -> bool {
+        FamilyLinkJoin::find(&join.membership_uuid, conn).await.unwrap().completed_at.is_some()
+    }
+
+    /// A join that stopped partway (the server stopped after the place, its
+    /// record, and its folder were written) is picked up where it stopped
+    /// when its person tries again: in the one place it took, with the one
+    /// folder it gave, and its owners told. An emailed invitation is never
+    /// taken for one.
+    #[rocket::async_test]
+    async fn a_join_that_stopped_partway_finishes_when_its_person_tries_again() {
+        let conn = DbPool::for_test().await;
+        let (org, _, collection, link) = two_owners_and_a_folder(&conn).await;
+
+        // Stopped after the place, the record, and the folder.
+        let dee = person("Dee", &conn).await;
+        stopped_before_telling(&dee, &org, &link, &conn).await;
+        assert_eq!(Membership::people_counted(&org.uuid, &conn).await.unwrap(), 3);
+        assert_eq!(folders_of(&dee, &org, &conn).await, vec![collection.uuid.clone()], "given with the place");
+        assert!(matches!(join_family(&dee, &org, &link, FAMILIES, None, now(), &conn).await.unwrap(), Joined::New(_)));
+        let in_family = Membership::find_by_user_and_org(&dee.uuid, &org.uuid, &conn).await.unwrap();
+        assert_eq!(in_family.status, MembershipStatus::Accepted as i32);
+        assert_eq!(folders_of(&dee, &org, &conn).await, vec![collection.uuid.clone()]);
+        assert_eq!(Membership::people_counted(&org.uuid, &conn).await.unwrap(), 3, "the one place it took");
+        assert_eq!(FamilyLinkJoin::for_org(&org.uuid, &conn).await.len(), 1);
+
+        // Stopped after accepting, before the owners were told: they're told
+        // when Eli tries again, and then it's done.
+        let eli = person("Eli", &conn).await;
+        let Joined::New(join) = join_family(&eli, &org, &link, FAMILIES, None, now(), &conn).await.unwrap() else {
+            panic!("a new join")
+        };
+        assert_eq!(tell(&join, &eli, &org, &[], &conn).await, ["Ana Rivera", "Bo Rivera"]);
+        assert!(FamilyLinkJoin::find(&join.membership_uuid, &conn).await.unwrap().completed_at.is_some());
+        assert!(matches!(join_family(&eli, &org, &link, FAMILIES, None, now(), &conn).await.unwrap(), Joined::Already));
+        assert_eq!(Membership::people_counted(&org.uuid, &conn).await.unwrap(), 4);
+    }
+
+    /// Ana's email about Dee's join goes, Bo's doesn't. Meanwhile an owner
+    /// takes Dee out of the link's folder and replaces the link with one for
+    /// another folder. Dee tries again: the folder isn't given back and the
+    /// new one isn't given, and only Bo is emailed, which finishes the join.
+    /// The owners then change the folders and the link again, and Dee's next
+    /// try changes nothing at all (decided by the owner, December 21, 2026).
+    #[rocket::async_test]
+    async fn a_join_never_gives_a_folder_twice_and_tells_only_who_wasnt_told() {
+        let conn = DbPool::for_test().await;
+        let (org, [ana, bo], collection, link) = two_owners_and_a_folder(&conn).await;
+        let dee = person("Dee", &conn).await;
+        let Joined::New(join) = join_family(&dee, &org, &link, FAMILIES, None, now(), &conn).await.unwrap() else {
+            panic!("a new join")
+        };
+        assert_eq!(tell(&join, &dee, &org, &[&bo.uuid], &conn).await, ["Ana Rivera", "Bo Rivera"]);
+        assert_eq!(FamilyLinkJoin::find(&join.membership_uuid, &conn).await.unwrap().completed_at, None);
+
+        CollectionUser::delete_all_by_user_and_org(&dee.uuid, &org.uuid, &conn).await.unwrap();
+        let other = Collection::new(org.uuid.clone(), "2.other".to_owned(), None);
+        other.save(&conn).await.unwrap();
+        let replaced = FamilyLink::new(
+            org.uuid.clone(),
+            OTHER,
+            SEALED.to_owned(),
+            true,
+            7,
+            ana.uuid.clone(),
+            Some(other.uuid.clone()),
+            now(),
+        );
+        replaced.save(&conn).await.unwrap();
+
+        let Joined::New(again) = join_family(&dee, &org, &replaced, FAMILIES, None, now(), &conn).await.unwrap() else {
+            panic!("not done yet")
+        };
+        assert_eq!(folders_of(&dee, &org, &conn).await, Vec::<CollectionId>::new(), "the owner's change stands");
+        assert_eq!(tell(&again, &dee, &org, &[], &conn).await, ["Bo Rivera"]);
+        assert!(FamilyLinkJoin::find(&join.membership_uuid, &conn).await.unwrap().completed_at.is_some());
+
+        // Done: the owners give the old folder back read-only and make yet
+        // another link; trying again changes nothing.
+        crate::db::models::keykeeper_folder_permissions::save_user(
+            &dee.uuid,
+            &collection.uuid,
+            &crate::db::models::keykeeper_folder_permissions::Grid::preset(true, false, false),
+            &conn,
+        )
+        .await
+        .unwrap();
+        let rows = conn.every_row().await;
+        assert!(matches!(
+            join_family(&dee, &org, &replaced, FAMILIES, None, now(), &conn).await.unwrap(),
+            Joined::Already
+        ));
+        assert!(matches!(join_family(&dee, &org, &link, FAMILIES, None, now(), &conn).await.unwrap(), Joined::Already));
+        assert_eq!(conn.every_row().await, rows, "nothing changed");
+        assert_eq!(Membership::people_counted(&org.uuid, &conn).await.unwrap(), 3);
+    }
+
+    /// A family's two owners' emails about Dee's join, as one try took them:
+    /// Ana's, and Bo's.
+    async fn emails_taken(
+        join: &FamilyLinkJoin,
+        dee: &User,
+        org: &Organization,
+        ana: &User,
+        at: NaiveDateTime,
+        conn: &DbConn,
+    ) -> (NoticeClaim, NoticeClaim) {
+        let owners = owners_to_tell(dee, org, conn).await;
+        let mut claims = claim_notices(join, &owners, at, conn).await.unwrap();
+        assert_eq!(claims.len(), 2, "both owners' emails");
+        claims.sort_by_key(|claim| claim.owner != ana.uuid);
+        let bos = claims.pop().unwrap();
+        (claims.pop().unwrap(), bos)
+    }
+
+    /// Between Ana's email and Bo's, taken together, the owners change: Bo
+    /// is made a member, and Cy an owner. Bo's email isn't sent, and is let
+    /// go, and the join isn't done while Cy, whom that try never knew of,
+    /// hasn't been told. The person's next try emails Cy alone, and it's
+    /// done. Before, Bo was emailed as an owner, and the join was done with
+    /// Cy never told.
+    #[rocket::async_test]
+    async fn an_owner_demoted_between_emails_gets_none_and_one_made_meanwhile_is_waited_for() {
+        let conn = DbPool::for_test().await;
+        let (org, [ana, bo], _, link) = two_owners_and_a_folder(&conn).await;
+        let dee = person("Dee", &conn).await;
+        let Joined::New(join) = join_family(&dee, &org, &link, FAMILIES, None, now(), &conn).await.unwrap() else {
+            panic!("a new join")
+        };
+        let (to_ana, to_bo) = emails_taken(&join, &dee, &org, &ana, now(), &conn).await;
+        assert_eq!(deliver(&to_ana, false, &conn).await, Some(ana.email.clone()));
+
+        let mut demoted = Membership::find_by_user_and_org(&bo.uuid, &org.uuid, &conn).await.unwrap();
+        demoted.atype = MembershipType::User as i32;
+        demoted.save(&conn).await.unwrap();
+        let cy = person("Cy Rivera", &conn).await;
+        member(&cy, &org, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+
+        assert_eq!(deliver(&to_bo, false, &conn).await, None, "no longer an owner");
+        finish_if_told(&join, true, &conn).await.unwrap();
+        assert!(!is_done(&join, &conn).await, "Cy hasn't been told");
+
+        assert_eq!(tell(&join, &dee, &org, &[], &conn).await, ["Cy Rivera"]);
+        assert!(is_done(&join, &conn).await);
+    }
+
+    /// Between Ana's email and Bo's, taken together, Bo changes his address:
+    /// his email goes to the new one. Before, it went to the address read
+    /// before the first was sent. Each email's Message-ID is the same every
+    /// time it goes to that owner, whichever try sends it, differs between
+    /// owners, and names neither the join nor the owner.
+    #[rocket::async_test]
+    async fn an_address_changed_between_emails_gets_the_email() {
+        let conn = DbPool::for_test().await;
+        let (org, [ana, bo], _, link) = two_owners_and_a_folder(&conn).await;
+        let dee = person("Dee", &conn).await;
+        let Joined::New(join) = join_family(&dee, &org, &link, FAMILIES, None, now(), &conn).await.unwrap() else {
+            panic!("a new join")
+        };
+        let (to_ana, to_bo) = emails_taken(&join, &dee, &org, &ana, now(), &conn).await;
+        assert_eq!(deliver(&to_ana, false, &conn).await, Some(ana.email.clone()));
+
+        let mut moved = User::find_by_uuid(&bo.uuid, &conn).await.unwrap();
+        let read = Credentials::of(&moved);
+        moved.email = format!("bo-new-{}@example.test", crate::util::get_uuid());
+        moved.save_from(&read, &conn).await.unwrap();
+        assert_eq!(User::find_by_uuid(&bo.uuid, &conn).await.unwrap().email, moved.email);
+        assert_eq!(deliver(&to_bo, false, &conn).await, Some(moved.email.clone()));
+        finish_if_told(&join, true, &conn).await.unwrap();
+        assert!(is_done(&join, &conn).await);
+
+        let another_try = NoticeClaim {
+            taken_at: now() + TimeDelta::hours(1),
+            ..to_bo.clone()
+        };
+        assert_eq!(another_try.delivery_id(), to_bo.delivery_id());
+        assert_ne!(to_ana.delivery_id(), to_bo.delivery_id());
+        for named in [join.membership_uuid.to_string(), bo.uuid.to_string()] {
+            assert!(!to_bo.delivery_id().contains(&named), "{named}");
+        }
+    }
+
+    /// A try that took both owners' emails sends Ana's and stalls before
+    /// Bo's. Within NOTICE_CLAIM_FOR the person's next try takes nothing;
+    /// past it, it takes Bo's over. The first then comes back: it sends
+    /// nothing, and neither letting Bo's go nor noting it sent touches the
+    /// newer try's hold, and its finish doesn't make the join done while Bo
+    /// hasn't heard. The newer try sends Bo's, with the same Message-ID, and
+    /// the join is done. Before, the first sent Bo's too, and its letting go
+    /// or noting removed or settled the newer try's hold.
+    async fn a_stalled_try_taken_over_sends_nothing_and_leaves_the_newer_hold(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let (org, [ana, bo], _, link) = two_owners_and_a_folder(&conn).await;
+        let dee = person("Dee", &conn).await;
+        let Joined::New(join) = join_family(&dee, &org, &link, FAMILIES, None, now(), &conn).await.unwrap() else {
+            panic!("a new join")
+        };
+        let (first, second) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+        let start = now();
+        let (to_ana, stale) = emails_taken(&join, &dee, &org, &ana, start, &first).await;
+        assert_eq!(deliver(&to_ana, false, &first).await, Some(ana.email.clone()));
+        finish_if_told(&join, true, &first).await.unwrap();
+        assert!(!is_done(&join, &first).await);
+
+        let owners = owners_to_tell(&dee, &org, &second).await;
+        assert!(claim_notices(&join, &owners, start + TimeDelta::minutes(9), &second).await.unwrap().is_empty());
+        let later = claim_notices(&join, &owners, start + TimeDelta::minutes(11), &second).await.unwrap();
+        assert_eq!(later.iter().map(|claim| &claim.owner).collect::<Vec<_>>(), [&bo.uuid]);
+        let newer = &later[0];
+
+        assert_eq!(stale.check(&first).await.unwrap(), BeforeSending::NotOurs);
+        assert_eq!(deliver(&stale, false, &first).await, None, "not the first's any more");
+        stale.release(&first).await.unwrap();
+        stale.sent(now(), &first).await.unwrap();
+        finish_if_told(&join, true, &first).await.unwrap();
+        assert!(!is_done(&join, &first).await, "Bo hasn't heard");
+        assert_eq!(newer.check(&second).await.unwrap(), BeforeSending::Send(bo.email.clone()));
+
+        assert_eq!(deliver(newer, false, &second).await, Some(bo.email.clone()));
+        assert_eq!(newer.delivery_id(), stale.delivery_id());
+        finish_if_told(&join, true, &second).await.unwrap();
+        assert!(is_done(&join, &second).await);
+        assert!(claim_notices(&join, &owners, start + TimeDelta::hours(1), &second).await.unwrap().is_empty());
+    }
+
+    crate::on_each_database!(
+        a_stalled_try_taken_over,
+        3,
+        a_stalled_try_taken_over_sends_nothing_and_leaves_the_newer_hold
+    );
+
+    /// A join that upstream's acceptance refuses (single organization, from
+    /// another organization Fay is in) takes back its place, with its record
+    /// and its folder: nothing of it is left.
+    #[rocket::async_test]
+    async fn a_refused_acceptance_takes_back_the_place_and_the_folder() {
+        let conn = DbPool::for_test().await;
+        let (org, _, _, link) = two_owners_and_a_folder(&conn).await;
+        let acme = organization("Acme", &conn).await;
+        OrgPolicy::new(acme.uuid.clone(), OrgPolicyType::SingleOrg, true, "{}".to_owned()).save(&conn).await.unwrap();
+        let fay = person("Fay", &conn).await;
+        member(&fay, &acme, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
+        let rows = conn.every_row().await;
+
+        let e = join_family(&fay, &org, &link, FAMILIES, None, now(), &conn).await.unwrap_err();
+        assert!(
+            e.message().starts_with("Cannot join because another organization policy forbids it"),
+            "{}",
+            e.message()
+        );
+        let mut after = conn.every_row().await;
+        // Only Fay's account's revision date moves.
+        after.remove("users");
+        let mut before = rows;
+        before.remove("users");
+        assert_eq!(after, before, "nothing of the join is left");
+    }
+
+    /// Two tries of one join at the same moment, after it stopped before its
+    /// owners were told (two tabs, or a retry while the first still ran): the
+    /// first takes both owners' emails, and hasn't committed when the second
+    /// comes to tell them. The second waits, and emails nobody. One member,
+    /// accepted, with the folder; each owner told once.
+    async fn two_tries_of_one_join_at_once(pool: DbPool) {
+        const FIRST_COMMITS: std::time::Duration = std::time::Duration::from_millis(300);
+        let conn = pool.get().await.unwrap();
+        let (org, _, collection, link) = two_owners_and_a_folder(&conn).await;
+        let dee = person("Dee", &conn).await;
+        stopped_before_telling(&dee, &org, &link, &conn).await;
+
+        let first = pool.another_request().await;
+        let Joined::New(join) = join_family(&dee, &org, &link, FAMILIES, None, now(), &first).await.unwrap() else {
+            panic!("an unfinished join")
+        };
+        let owners = owners_to_tell(&dee, &org, &first).await;
+        let first_claims = claim_notices(&join, &owners, now(), &first).await.unwrap();
+        let mut first_emails = Vec::new();
+        for claim in &first_claims {
+            first_emails.push(name_of(&claim.owner, &first).await);
+        }
+        first_emails.sort();
+        let committed = first.commit_after(FIRST_COMMITS);
+
+        let second = join_family(&dee, &org, &link, FAMILIES, None, now(), &conn).await;
+        committed.await.unwrap();
+        assert!(matches!(second, Ok(Joined::New(_))), "{:?}", second.map_err(|e| e.message().to_owned()));
+        let second_emails = tell(&join, &dee, &org, &[], &conn).await;
+
+        assert_eq!(first_emails, ["Ana Rivera", "Bo Rivera"]);
+        assert_eq!(second_emails, Vec::<String>::new(), "the first is emailing them");
+        let in_family = Membership::find_by_user_and_org(&dee.uuid, &org.uuid, &conn).await.expect("still in");
+        assert_eq!(in_family.status, MembershipStatus::Accepted as i32);
+        assert_eq!(folders_of(&dee, &org, &conn).await, vec![collection.uuid.clone()]);
+        assert_eq!(Membership::people_counted(&org.uuid, &conn).await.unwrap(), 3);
+
+        // The first's emails went: the join is done, and a third try changes nothing.
+        for claim in &first_claims {
+            assert!(deliver(claim, false, &conn).await.is_some());
+        }
+        finish_if_told(&join, true, &conn).await.unwrap();
+        assert!(matches!(join_family(&dee, &org, &link, FAMILIES, None, now(), &conn).await.unwrap(), Joined::Already));
+    }
+
+    crate::on_each_database!(two_tries_of_one_join, 3, two_tries_of_one_join_at_once);
+
+    /// Joins from before this was kept are done: the migration marks them so.
+    #[rocket::async_test]
+    async fn joins_from_before_are_done() {
+        let conn = DbPool::for_test().await;
+        let (org, _, _, link) = two_owners_and_a_folder(&conn).await;
+        let gil = person("Gil", &conn).await;
+        let Joined::New(join) = join_family(&gil, &org, &link, FAMILIES, None, now(), &conn).await.unwrap() else {
+            panic!("a new join")
+        };
+        conn.migrate_again_from("2026-12-21-234336").await;
+        let record = FamilyLinkJoin::find(&join.membership_uuid, &conn).await.unwrap();
+        assert_eq!(record.completed_at, Some(record.joined_at));
+        assert!(matches!(join_family(&gil, &org, &link, FAMILIES, None, now(), &conn).await.unwrap(), Joined::Already));
     }
 
     #[rocket::async_test]
@@ -1144,21 +1647,21 @@ mod tests {
 
         let invited = person("invited", &conn).await;
         member(&invited, &org, MembershipType::User, MembershipStatus::Invited, &conn).await;
-        let e = join_family(&invited, &org, &link, Some(6), None, now(), &conn).await.unwrap_err();
+        let e = join_family(&invited, &org, &link, FAMILIES, None, now(), &conn).await.unwrap_err();
         assert_eq!(e.message(), "You have an emailed invitation to Rivera family. Accept it from the email instead.");
 
         let revoked = person("revoked", &conn).await;
         member(&revoked, &org, MembershipType::User, MembershipStatus::Revoked, &conn).await;
-        let e = join_family(&revoked, &org, &link, Some(6), None, now(), &conn).await.unwrap_err();
+        let e = join_family(&revoked, &org, &link, FAMILIES, None, now(), &conn).await.unwrap_err();
         assert_eq!(e.message(), "Your access to Rivera family was turned off. Ask its owners.");
 
         // The owner and the invitation count: four more fit in six.
         for n in 0..4 {
             let joiner = person(&format!("joiner{n}"), &conn).await;
-            join_family(&joiner, &org, &link, Some(6), None, now(), &conn).await.unwrap();
+            join_family(&joiner, &org, &link, FAMILIES, None, now(), &conn).await.unwrap();
         }
         let seventh = person("seventh", &conn).await;
-        let e = join_family(&seventh, &org, &link, Some(6), None, now(), &conn).await.unwrap_err();
+        let e = join_family(&seventh, &org, &link, FAMILIES, None, now(), &conn).await.unwrap_err();
         assert_eq!(e.message(), "A Families plan covers 6 people, and this one has 6. Remove someone first.");
         assert!(Membership::find_by_user_and_org(&seventh.uuid, &org.uuid, &conn).await.is_none());
     }
@@ -1192,13 +1695,15 @@ mod tests {
                 let conn = pool.get().await.unwrap();
                 let org = Organization::find_by_uuid(&org, &conn).await.unwrap();
                 start.wait().await;
-                join_family(&joiner, &org, &link, Some(6), None, now(), &conn).await.map_err(|e| e.message().to_owned())
+                join_family(&joiner, &org, &link, FAMILIES, None, now(), &conn)
+                    .await
+                    .map_err(|e| e.message().to_owned())
             }));
         }
         let mut joined = 0;
         for task in tasks {
             match task.await.unwrap() {
-                Ok(Joined::New) => joined += 1,
+                Ok(Joined::New(_)) => joined += 1,
                 Ok(other) => panic!("{other:?}"),
                 Err(e) => {
                     assert_eq!(e, "A Families plan covers 6 people, and this one has 6. Remove someone first.");
@@ -1290,8 +1795,9 @@ mod tests {
         link.save(&conn).await.unwrap();
 
         for user in [&ex, &newcomer, &later] {
-            let joined = join_family(user, &org, &link, None, Some(PROOF.to_owned()), now(), &conn).await.unwrap();
-            assert_eq!(joined, Joined::New);
+            let joined =
+                join_family(user, &org, &link, UNENFORCED, Some(PROOF.to_owned()), now(), &conn).await.unwrap();
+            assert!(matches!(joined, Joined::New(_)));
         }
         let ex_member = Membership::find_by_user_and_org(&ex.uuid, &org.uuid, &conn).await.unwrap();
         assert!(!FamilyLinkJoin::find(&ex_member.uuid, &conn).await.unwrap().automatic, "recorded as one tap");
@@ -1389,8 +1895,9 @@ mod tests {
 
         const LATER: &str = "bGF0ZXItbGF0ZXItbGF0ZXItbGF0ZXItbGF0ZXItbGE=";
         for proof in [PROOF, LATER] {
-            let joined = join_family(&spouse, &org, &link, None, Some(proof.to_owned()), now(), &conn).await.unwrap();
-            assert_eq!(joined, Joined::Already);
+            let joined =
+                join_family(&spouse, &org, &link, UNENFORCED, Some(proof.to_owned()), now(), &conn).await.unwrap();
+            assert!(matches!(joined, Joined::Already));
         }
         let recorded = FamilyLinkJoin::find(&in_family.uuid, &conn).await.unwrap();
         assert_eq!(recorded.proof.as_deref(), Some(PROOF), "the first proof, never replaced");
@@ -1446,7 +1953,7 @@ mod tests {
             token: TOKEN.to_owned(),
         };
         let looked = sign_up_family_on(true, &link, now(), &conn).await.unwrap();
-        assert_eq!(looked.limit, Some(6));
+        assert_eq!(looked.org.uuid, org.uuid);
         // The last place goes before the sign-up is saved.
         member(&person("quicker", &conn).await, &org, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
         let late = User::new("late@example.test", None);
@@ -1646,28 +2153,20 @@ mod tests {
     #[rocket::async_test]
     async fn a_familys_trial_is_on_families_from_its_first_day() {
         let conn = DbPool::for_test().await;
-        let trial = |plan| PlanWrite {
-            plan,
-            free_until: Some(now() + TimeDelta::days(30)),
-            free_why: Some(crate::db::models::FreeWhy::Trial),
-            standing: Standing::None,
-            until: None,
-            renews: false,
-            billed: Billed::ByTheDay,
-        };
         let new_family = organization("Okafor family", &conn).await;
+        made_as(&new_family, FAMILY_PRESET, &conn).await;
         let whose = PlanOwner::Organization(new_family.uuid.clone());
-        Plan::set(&whose, trial(PlanName::Business), SetBy::Server, &conn).await.unwrap();
-        crate::db::models::families_from_the_first_day(&new_family.uuid, &conn).await.unwrap();
+        crate::db::models::start_trial_at(&whose, now(), 30, &conn).await.unwrap();
         let plan = plan_at(&whose, None, now(), &conn).await.unwrap();
         assert!(plan.is_family());
         assert_eq!((plan.people_limit(), plan.company_features()), (Some(6), false));
 
         let set_by_hand = organization("Set by the operator", &conn).await;
         set_plan(&set_by_hand, PlanName::Business, &conn).await;
-        crate::db::models::families_from_the_first_day(&set_by_hand.uuid, &conn).await.unwrap();
-        let plan = plan_at(&PlanOwner::Organization(set_by_hand.uuid.clone()), None, now(), &conn).await.unwrap();
-        assert!(!plan.is_family());
+        made_as(&set_by_hand, FAMILY_PRESET, &conn).await;
+        let whose = PlanOwner::Organization(set_by_hand.uuid.clone());
+        crate::db::models::start_trial_at(&whose, now(), 30, &conn).await.unwrap();
+        assert!(!plan_at(&whose, None, now(), &conn).await.unwrap().is_family());
     }
 
     /// The join page's question and joining are limited by address, as the
@@ -1786,7 +2285,7 @@ mod at_once {
                 let org = Organization::find_by_uuid(&org_id, &conn).await.unwrap();
                 let outsider = User::find_by_uuid(&outsider_id, &conn).await.unwrap();
                 start.wait().await;
-                join_family(&outsider, &org, &link, Some(6), None, Utc::now().naive_utc(), &conn)
+                join_family(&outsider, &org, &link, FamilyLimit::of(6), None, Utc::now().naive_utc(), &conn)
                     .await
                     .map_err(|e| e.message().to_owned())
             }));
@@ -1795,8 +2294,8 @@ mod at_once {
         for task in tasks {
             answers.push(task.await.unwrap());
         }
-        assert_eq!(answers.iter().filter(|a| a == &&Ok(Joined::New)).count(), 1, "{answers:?}");
-        assert!(answers.iter().all(|a| matches!(a, Ok(Joined::New | Joined::Already))), "{answers:?}");
+        assert_eq!(answers.iter().filter(|a| matches!(a, Ok(Joined::New(_)))).count(), 1, "{answers:?}");
+        assert!(answers.iter().all(|a| matches!(a, Ok(Joined::New(_) | Joined::Already))), "{answers:?}");
         let conn = pool.get().await.unwrap();
         assert_eq!(Membership::people_counted(&org.uuid, &conn).await.unwrap(), 2);
         let theirs: Vec<_> = Membership::find_by_org(&org.uuid, &conn)

@@ -17,6 +17,9 @@
 //   shared folders, groups, single sign-on link, membership, and the
 //   organization's record of it, holding the membership's row from its
 //   start, so an edit at the same moment comes wholly before or after it.
+// - An invitation a request made and takes back after its own later step
+//   failed is removed only while it's still as that request read it
+//   (`Membership::remove_unchanged`), so one accepted meanwhile stays.
 //
 // See DESIGN.md, "Key changes and imports: everything or nothing",
 // "Memberships and legacy contacts from an old copy" and "Removing someone
@@ -64,14 +67,14 @@ impl std::fmt::Display for Changed {
 
 impl std::error::Error for Changed {}
 
-fn changed() -> diesel::result::Error {
+pub(super) fn changed() -> diesel::result::Error {
     diesel::result::Error::QueryBuilderError(Box::new(Changed))
 }
 
 /// A save's answer: `changed_meanwhile` when the row wasn't as read, an ended
 /// session's when `check_signed_in` refused it, or `failed` for any other
 /// error.
-fn answer<T>(written: QueryResult<T>, changed_meanwhile: &str, failed: &str) -> ApiResult<T> {
+pub(super) fn answer<T>(written: QueryResult<T>, changed_meanwhile: &str, failed: &str) -> ApiResult<T> {
     match written {
         Err(diesel::result::Error::QueryBuilderError(e)) if e.is::<Changed>() => err!(changed_meanwhile),
         written => super::answer(written, failed),
@@ -177,7 +180,7 @@ pub enum MemberColumn {
 /// `FOR KEY SHARE`, the lock its rows' foreign keys take anyway, before the
 /// membership's row, as every transaction that locks an account takes it
 /// first. On SQLite the transaction holds the write lock already.
-fn lock_person(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+pub(super) fn lock_person(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
     match conn {
         #[cfg(postgresql)]
         DbConnInner::Postgresql(pg) => crate::db::schema::users::table
@@ -246,9 +249,7 @@ impl Membership {
         signed_in: bool,
         conn: &mut DbConnInner,
     ) -> QueryResult<()> {
-        if MemberRead::stored(&self.uuid, conn)?.as_ref() != Some(read) {
-            return Err(changed());
-        }
+        self.still_as_read(read, conn)?;
         // One statement for each column, from the copy; the others are left
         // as they're stored.
         let row = || users_organizations::table.filter(users_organizations::uuid.eq(&self.uuid));
@@ -278,6 +279,18 @@ impl Membership {
                     diesel::update(row()).set(users_organizations::external_id.eq(&self.external_id)).execute(conn)?
                 }
             };
+        }
+        Ok(())
+    }
+
+    /// Whether what decides the member's access is still `read`, compared
+    /// under the row's lock, inside a transaction the caller holds:
+    /// `Changed` otherwise, or when the row is gone, which `answer_saved`
+    /// answers. For a write that goes with the membership but isn't one of
+    /// its columns (a family's hold on a place, keykeeper_family_people).
+    pub(super) fn still_as_read(&self, read: &MemberRead, conn: &mut DbConnInner) -> QueryResult<()> {
+        if MemberRead::stored(&self.uuid, conn)?.as_ref() != Some(read) {
+            return Err(changed());
         }
         Ok(())
     }
@@ -440,6 +453,37 @@ impl Membership {
         })
         .await
         .map_res("Error removing user from organization")
+    }
+
+    /// Takes back an invitation a request made, after a later step of that
+    /// request failed (its email, or its acceptance with a family's link):
+    /// `remove`, but only while it's still pending and what decides the
+    /// member's access is still `read`, compared under the row's lock. One
+    /// accepted, revoked, or changed meanwhile (accepted from a resent email,
+    /// or by another try of the same join) stays. Answers whether it was
+    /// removed.
+    pub async fn remove_unchanged(&self, read: &MemberRead, conn: &DbConn) -> ApiResult<bool> {
+        let member = self;
+        let removed = conn
+            .run(move |conn| {
+                write_locked(
+                    conn,
+                    |conn| lock_for_removal(&member.user_uuid, &member.org_uuid, conn),
+                    |conn| {
+                        let stored = MemberRead::stored(&member.uuid, conn)?;
+                        if read.status != MembershipStatus::Invited as i32 || stored.as_ref() != Some(read) {
+                            return Ok(false);
+                        }
+                        member.delete_whole(None, conn)
+                    },
+                )
+            })
+            .await
+            .map_res("Error removing user from organization")?;
+        if removed {
+            self.after_removed(conn).await?;
+        }
+        Ok(removed)
     }
 
     /// `remove`'s writes, past its first locks: the membership's row

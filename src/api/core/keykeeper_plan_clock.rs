@@ -5,18 +5,21 @@
 // - organizations and MSPs with no plan get a trial (`run_clock`);
 // - when the clock moves a plan into another state (a trial ending, grace
 //   starting or ending), the people it reaches are sent the sync notice the
-//   apps already act on, once;
+//   apps already act on, once, noted only once it went, so a run that
+//   stopped before sending it leaves it to the next;
 // - when only an organization's own owners can open its shared items, 30
 //   days after its plan ended (PLAN_OWNERS_ONLY_DAYS), the same notice, once,
 //   so open devices drop its items then;
 // - owners get the reminders, once each: a trial ending in 7 days and in 1
-//   day, and for a renewing plan in grace, 3 days before grace ends and when
-//   it has. An MSP's go to its admins, and a person's Premium to them. Each
-//   says when only an organization's own owners would open its shared items.
+//   day, and for a renewing plan whose payment failed, when the provider says
+//   so, 3 days before grace ends, and when it has. An MSP's go to its admins,
+//   and a person's Premium to them. Each says when only an organization's own
+//   owners would open its shared items. Just before each goes, it's looked
+//   at again: a plan paid, an owner removed, or another run that took it
+//   over since sends nothing, and an address changed since gets it.
 //
 // What's due, and that nothing goes twice, is worked out in
-// `src/db/models/keykeeper_plan_clock.rs`. The words are here. "At the
-// failure" of a payment needs a payment provider, and isn't sent yet.
+// `src/db/models/keykeeper_plan_clock.rs`. The words are here.
 
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 
@@ -25,7 +28,7 @@ use crate::{
     api::notifications::WebSocketUsers,
     db::{
         DbConn, DbPool,
-        models::{DueReminder, FreeWhy, PlanName, PlanNotice, PlanOwner, Reminder, run_clock},
+        models::{BeforeSending, DueReminder, FreeWhy, PlanName, PlanOwner, Reminder, ReminderSend, run_clock},
     },
     mail,
 };
@@ -45,32 +48,53 @@ pub async fn plan_clock_job(pool: DbPool) {
 }
 
 async fn run(at: NaiveDateTime, conn: &DbConn, ws: &WebSocketUsers) {
-    let (changed, due) = match run_clock(at, conn).await {
+    // The run's own time, `at` and however long it has taken since.
+    let started = std::time::Instant::now();
+    let now = || at + TimeDelta::from_std(started.elapsed()).unwrap_or_default();
+    let (notices, due) = match run_clock(at, conn).await {
         Ok(found) => found,
         Err(e) => {
             error!("The plans' clock couldn't run: {e:#?}");
             return;
         }
     };
-    for whose in &changed {
-        tell_people_to_sync(whose, conn, ws).await;
+    for notice in &notices {
+        tell_people_to_sync(&notice.whose, conn, ws).await;
+        // Noted only now that it went, so a run that stopped before sending
+        // it leaves it to the next run.
+        if let Err(e) = notice.sent(now(), conn).await {
+            error!("That the sync notice for the plan of {} went couldn't be noted: {e:#?}", notice.whose);
+        }
     }
     let grace_days = CONFIG.plan_grace_days();
     for reminder in due {
         let (subject, paragraphs) = words(&reminder, grace_days);
-        let mut reached = false;
-        for address in &reminder.to {
-            match mail::send_plan_reminder(address, &subject, &paragraphs).await {
-                Ok(()) => reached = true,
-                Err(e) => warn!("A plan's reminder couldn't be sent to {address}: {e:#?}"),
+        // Taken to send before it went, so it never goes twice, and looked at
+        // again just before it goes. Each one that went is marked so; one
+        // that didn't, or that isn't due to that person any more, is let go
+        // and tried again at the next run while it's still due, and so is one
+        // this run never got to. Its Message-ID is the same each time it's
+        // sent to that person.
+        for to in &reminder.to {
+            let noted = match ReminderSend::check(&reminder, &to.user, now(), grace_days, conn).await {
+                Ok(BeforeSending::Send(address)) => {
+                    let id = reminder.delivery_id(&to.user);
+                    match mail::send_plan_reminder(&address, &subject, &paragraphs, &id).await {
+                        Ok(()) => ReminderSend::sent(&reminder, &to.user, now(), conn).await,
+                        Err(e) => {
+                            warn!("A plan's reminder couldn't be sent to {address}: {e:#?}");
+                            ReminderSend::release(&reminder, &to.user, conn).await
+                        }
+                    }
+                }
+                Ok(BeforeSending::LetGo) => ReminderSend::release(&reminder, &to.user, conn).await,
+                Ok(BeforeSending::NotOurs) => Ok(()),
+                // Left taken: a later run takes it again once `CLAIM_FOR` has passed.
+                Err(e) => Err(e),
+            };
+            if let Err(e) = noted {
+                error!("Whether a plan's reminder went to {} couldn't be checked or noted: {e:#?}", to.email);
             }
-        }
-        // Noted as sent before it went, so it never goes twice. One that
-        // reached nobody is tried again at the next run while it's due.
-        if !reached
-            && let Err(e) = PlanNotice::forget(&reminder.plan_uuid, reminder.reminder, reminder.about, conn).await
-        {
-            error!("A plan's reminder that wasn't sent couldn't be forgotten, so it won't be tried again: {e:#?}");
         }
     }
 }
@@ -194,6 +218,34 @@ fn words(due: &DueReminder, grace_days: i64) -> (String, Vec<String>) {
                 ],
             )
         }
+        Reminder::PaymentFailed => {
+            let paid = due.row.until.map(|until| moment(&until)).unwrap_or_default();
+            let (subject, first) = if person {
+                (
+                    "The payment for your PassBundle Premium didn't go through".to_owned(),
+                    format!(
+                        "The payment for your Premium didn't go through. It was paid through {paid}. Everything keeps working until {}, and Premium ends then unless it's paid.",
+                        moment(ends)
+                    ),
+                )
+            } else {
+                (
+                    format!("The payment for {name}'s PassBundle plan didn't go through"),
+                    format!(
+                        "The payment for {name}'s PassBundle plan didn't go through. It was paid through {paid}. Everything keeps working until {}, and the plan ends then unless it's paid.",
+                        moment(ends)
+                    ),
+                )
+            };
+            (
+                subject,
+                vec![
+                    first,
+                    what_stops(&due.whose, due.row.name(), name, true),
+                    what_keeps(&due.whose, name, &owners_only),
+                ],
+            )
+        }
         Reminder::GraceThreeDays => {
             let paid = due.row.until.map(|until| moment(&until)).unwrap_or_default();
             let (subject, first) = if person {
@@ -223,11 +275,18 @@ fn words(due: &DueReminder, grace_days: i64) -> (String, Vec<String>) {
             )
         }
         Reminder::GraceEnded => {
+            // Its grace ran out; or the provider gave up on the payment, and
+            // the row says when it ended and no longer renews.
+            let after_grace = if due.row.renews {
+                format!(", {grace_days} days after it was due")
+            } else {
+                String::new()
+            };
             let (subject, first) = if person {
                 (
                     "Your PassBundle Premium has ended".to_owned(),
                     format!(
-                        "Your Premium ended on {}, {grace_days} days after it was due, because its payment didn't come through.",
+                        "Your Premium ended on {}{after_grace}, because its payment didn't come through.",
                         moment(ends)
                     ),
                 )
@@ -235,7 +294,7 @@ fn words(due: &DueReminder, grace_days: i64) -> (String, Vec<String>) {
                 (
                     format!("{name}'s PassBundle plan has ended"),
                     format!(
-                        "{name}'s PassBundle plan ended on {}, {grace_days} days after it was due, because its payment didn't come through.",
+                        "{name}'s PassBundle plan ended on {}{after_grace}, because its payment didn't come through.",
                         moment(ends)
                     ),
                 )
@@ -298,7 +357,11 @@ mod tests {
             row,
             name: name.map(str::to_owned),
             clients: 3,
-            to: vec!["owner@example.test".to_owned()],
+            to: vec![crate::db::models::Recipient {
+                user: "owner".to_owned().into(),
+                email: "owner@example.test".to_owned(),
+            }],
+            taken_at: noon(),
         }
     }
 
@@ -407,11 +470,51 @@ mod tests {
         );
 
         let msp = PlanOwner::Msp("northwind".to_owned().into());
-        let (subject, paragraphs) = words(&due(msp, Some("Northwind IT"), Reminder::GraceEnded, paid), 14);
+        let (subject, paragraphs) = words(&due(msp, Some("Northwind IT"), Reminder::GraceEnded, paid.clone()), 14);
         assert_eq!(subject, "Northwind IT's PassBundle plan has ended");
         assert_eq!(
             paragraphs[1],
             "Nothing new can be added to Northwind IT's clients now: no new people, shared items, shared folders, groups, or attachments, and Northwind IT can't take on new clients or invite staff. Premium features your staff and your clients' people had through Northwind IT have stopped too."
+        );
+
+        // Ended when the provider gave up on the payment: the row says when,
+        // and no longer renews.
+        let gave_up = Plan {
+            until: Some(noon() + TimeDelta::days(5)),
+            renews: false,
+            ..paid
+        };
+        let ended = DueReminder {
+            about: noon() + TimeDelta::days(5),
+            ..due(acme(), Some("Acme"), Reminder::GraceEnded, gave_up)
+        };
+        assert_eq!(
+            words(&ended, 14).1[0],
+            "Acme's PassBundle plan ended on Saturday, March 6, 2027, at 12:00 PM UTC, because its payment didn't come through."
+        );
+    }
+
+    /// The email at the failure, once the provider has said the payment
+    /// failed: when it was paid through, and when it ends unless it's paid.
+    #[test]
+    fn a_failed_payment_says_so_at_once() {
+        let paid = row(None, Some(noon()));
+        let (subject, paragraphs) = words(&due(acme(), Some("Acme"), Reminder::PaymentFailed, paid.clone()), 14);
+        assert_eq!(subject, "The payment for Acme's PassBundle plan didn't go through");
+        assert_eq!(
+            paragraphs,
+            vec![
+                "The payment for Acme's PassBundle plan didn't go through. It was paid through Monday, March 1, 2027, at 12:00 PM UTC. Everything keeps working until Monday, March 15, 2027, at 12:00 PM UTC, and the plan ends then unless it's paid.",
+                "After that, nothing new can be added to Acme: no new people, shared items, shared folders, groups, or attachments. Premium features its members have through Acme stop too.",
+                "Nothing is deleted. Everyone in Acme can still sign in, and open, change, export, and delete everything in it until Wednesday, April 14, 2027, at 12:00 PM UTC. After that, until it's paid for, only its own owners can open its shared items, and they can always export them.",
+            ]
+        );
+        let ana = PlanOwner::User("ana".to_owned().into());
+        let (subject, paragraphs) = words(&due(ana, None, Reminder::PaymentFailed, paid), 14);
+        assert_eq!(subject, "The payment for your PassBundle Premium didn't go through");
+        assert_eq!(
+            paragraphs[0],
+            "The payment for your Premium didn't go through. It was paid through Monday, March 1, 2027, at 12:00 PM UTC. Everything keeps working until Monday, March 15, 2027, at 12:00 PM UTC, and Premium ends then unless it's paid."
         );
     }
 

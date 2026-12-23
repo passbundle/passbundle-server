@@ -5,7 +5,8 @@
 //   (`msp_client_seats`), the seats of each organization with a Business plan
 //   of its own. While it's an MSP's client its seats are the MSP's, so its own
 //   reading that day is 0: on any day an organization's seats are its MSP's
-//   or its own, never both.
+//   or its own, never both. Both are written together, in one transaction
+//   (`keykeeper_msp_seats::record_day`).
 // - `plan_invoices`: one row for each plan billed by the day and each month,
 //   ever. It's written, with the figures the server worked out, before the
 //   provider is asked for the invoice, and completed with the provider's id
@@ -15,17 +16,15 @@
 // Only the seats job and `src/keykeeper_billing` call this, and only where
 // PLANS_ENFORCED and BILLING_PROVIDER are both set.
 
-use std::collections::HashSet;
-
 use chrono::NaiveDateTime;
 use diesel::prelude::*;
 use serde_json::Value;
 
 use crate::{
-    api::{ApiResult, EmptyResult},
+    api::ApiResult,
     db::{
         DbConn,
-        keykeeper_schema::{msp_clients, org_seats, plan_invoices, plans},
+        keykeeper_schema::{org_seats, plan_invoices, plans},
     },
     error::MapResult,
     util::format_date,
@@ -49,10 +48,11 @@ pub struct OrgSeats {
 }
 
 impl OrgSeats {
-    /// Records a day's readings, each replacing that organization's earlier
-    /// reading of the same day, so a day keeps its last reading, as the MSP
-    /// clients' readings do.
-    pub async fn record(rows: Vec<Self>, conn: &DbConn) -> EmptyResult {
+    /// Records readings of one side only, each replacing that organization's
+    /// earlier reading of the same day. Only tests write one side alone: the
+    /// daily job writes both at once (`keykeeper_msp_seats::record_day`).
+    #[cfg(test)]
+    pub async fn record(rows: Vec<Self>, conn: &DbConn) -> crate::api::EmptyResult {
         if rows.is_empty() {
             return Ok(());
         }
@@ -92,33 +92,31 @@ impl OrgSeats {
 }
 
 /// The organizations the seats job reads each day: each with a Business plan
-/// of its own, and whether an MSP's pool covers it now, when its seats are the
-/// MSP's and its own reading is 0. A client that pays directly has its own
-/// plan (DESIGN.md, "Who pays for a client"), so it's read as its own.
-pub async fn business_orgs_of_their_own(conn: &DbConn) -> ApiResult<Vec<(OrganizationId, bool)>> {
-    conn.run(move |conn| {
-        let orgs = plans::table
-            .filter(plans::plan.eq(PlanName::Business.as_str()))
-            .filter(plans::org_uuid.is_not_null())
-            .select(plans::org_uuid.assume_not_null())
-            .load::<OrganizationId>(conn)?;
-        let clients: HashSet<OrganizationId> = msp_clients::table
-            .filter(msp_clients::client_pays.eq(false))
-            .select(msp_clients::org_uuid)
-            .load::<OrganizationId>(conn)?
-            .into_iter()
-            .collect();
-        Ok::<_, diesel::result::Error>(
-            orgs.into_iter()
-                .map(|org| {
-                    let client = clients.contains(&org);
-                    (org, client)
-                })
-                .collect(),
-        )
-    })
-    .await
-    .map_res("Error loading the organizations billed on their own")
+/// of its own, and whether an MSP's pool covers it, as `payers` has it (the
+/// job's one reading of who pays), when its seats are the MSP's and its own
+/// reading is 0. A client that pays directly has its own plan (DESIGN.md,
+/// "Who pays for a client"), so it's read as its own.
+pub async fn business_orgs_of_their_own(
+    payers: &super::Payers,
+    conn: &DbConn,
+) -> ApiResult<Vec<(OrganizationId, bool)>> {
+    let orgs = conn
+        .run(move |conn| {
+            plans::table
+                .filter(plans::plan.eq(PlanName::Business.as_str()))
+                .filter(plans::org_uuid.is_not_null())
+                .select(plans::org_uuid.assume_not_null())
+                .load::<OrganizationId>(conn)
+        })
+        .await
+        .map_res("Error loading the organizations billed on their own")?;
+    Ok(orgs
+        .into_iter()
+        .map(|org| {
+            let client = payers.pooled(&org);
+            (org, client)
+        })
+        .collect())
 }
 
 /// The plans billed by the day through `provider`: an MSP's pool, or a

@@ -75,7 +75,8 @@ pub use self::favorite::Favorite;
 pub use self::folder::{Folder, FolderCipher, FolderId};
 pub use self::group::{CollectionGroup, Group, GroupId, GroupUser};
 pub use self::keykeeper_billing::{
-    BillingCustomer, BillingEvent, ProviderAnswer, plans_a_provider_set, write_provider_answer,
+    BillingCustomer, BillingDeletion, BillingEvent, Checkout as BillingCheckout, FirstPage, PaidAndEnded,
+    ProviderAnswer, plans_a_provider_set, write_provider_answer,
 };
 pub use self::keykeeper_browser_autofill::{BrowserAutofillMode, OrgBrowserAutofill};
 #[cfg(test)]
@@ -90,11 +91,11 @@ pub use self::keykeeper_event_streaming::{
 };
 // Keykeeper: a family's invite link (`src/api/core/keykeeper_family_link.rs`).
 pub use self::keykeeper_family_link::{
-    FAMILY_LINK_DAYS, FamilyLink, FamilyLinkJoin, LegacyContactSuggestion, families_from_the_first_day,
-    valid_family_link_token, valid_sealed_settings,
+    FAMILY_LINK_DAYS, FamilyLink, FamilyLinkJoin, LegacyContactSuggestion, NoticeClaim, valid_family_link_token,
+    valid_sealed_settings,
 };
 // Keykeeper: a family's people limit, counted (`src/api/core/keykeeper_plan_limits.rs`).
-pub use self::keykeeper_family_people::Within as FamilyWithin;
+pub use self::keykeeper_family_people::{Limit as FamilyLimit, Within as FamilyWithin};
 pub use self::keykeeper_install_tokens::{
     StoredToken, init_install_token_key, open_install_token, token_hash, upgrade_install_tokens,
 };
@@ -118,12 +119,14 @@ pub use self::keykeeper_msp_link::{
     rollback as rollback_write, shown_link_code,
 };
 pub use self::keykeeper_msp_own_company::MspOwnCompany;
-pub use self::keykeeper_msp_seats::ClientSeats;
+pub use self::keykeeper_msp_seats::{ClientSeats, Payers};
 pub use self::keykeeper_new_device::{KnownDeviceToken, NewDeviceCheck, SessionsEnded};
 pub use self::keykeeper_offboarding::RemovedMember;
 // Keykeeper: an item's files, never lost or left half made
 // (`src/db/models/keykeeper_attachment_uploads.rs`).
-pub use self::keykeeper_attachment_uploads::{UPLOAD_TIME, UnfinishedUpload};
+pub use self::keykeeper_attachment_uploads::{
+    Claim, Settled, StorageOwner, StorageRoom, UPLOAD_TIME, UnfinishedUpload,
+};
 pub use self::keykeeper_orgs::{FAMILY_PRESET, OrgSetup};
 // Keykeeper: asking again before a passkey sign-in
 // (`src/api/core/keykeeper_passkey_ask_again.rs`).
@@ -132,8 +135,8 @@ pub use self::keykeeper_passkey_ask_again::{
 };
 pub use self::keykeeper_password_change::OrgPasswordChange;
 pub use self::keykeeper_plans::{
-    Billed, FreeWhy, Plan, PlanName, PlanNow, PlanOwner, PlanState, PlanWrite, SetBy, Standing, Terms, may_manage_plan,
-    not_enforced_json, people_a_plan_reaches, plan_at, put_on_organization, shared_items_closed_to,
+    Billed, FreeWhy, Plan, PlanName, PlanNow, PlanOwner, PlanState, PlanWrite, SetBy, Standing, Terms, adding_to,
+    may_manage_plan, not_enforced_json, people_a_plan_reaches, plan_at, put_on_organization, shared_items_closed_to,
 };
 // Keykeeper: no save puts back an older copy's key, password, or stamp
 // (`src/db/models/keykeeper_stale_saves.rs`).
@@ -145,18 +148,22 @@ pub use self::keykeeper_stale_saves::{
 // Keykeeper: no save of a membership or a legacy contact puts back an older
 // copy's status, type, or row (`src/db/models/keykeeper_stale_memberships.rs`).
 #[cfg(test)]
-pub use self::keykeeper_stale_memberships::{CONTACT_CHANGED, MEMBERSHIP_CHANGED};
+pub use self::keykeeper_stale_memberships::CONTACT_CHANGED;
 pub use self::keykeeper_stale_memberships::{
-    ContactColumn, ContactRead, GrantsRemoved, MemberColumn, MemberEdit, MemberRead, RemovalRecord, RoleChange,
+    ContactColumn, ContactRead, GrantsRemoved, MEMBERSHIP_CHANGED, MemberColumn, MemberEdit, MemberRead, RemovalRecord,
+    RoleChange,
 };
 // Keykeeper: the trial clock and the reminders (`src/api/core/keykeeper_plan_clock.rs`).
 pub use self::keykeeper_plan_clock::{
-    DueReminder, PlanNotice, Reminder, after_leaving_msp, run_clock, start_trial_at, start_trial_now,
+    BeforeSending, DueReminder, Reminder, ReminderSend, after_leaving_msp, run_clock, start_trial_at, start_trial_now,
 };
+// The reminders' words are tested with a recipient of their own.
+#[cfg(test)]
+pub use self::keykeeper_plan_clock::Recipient;
 // Keykeeper: invoices by the day (`src/keykeeper_billing/invoices.rs`).
 pub use self::keykeeper_plan_invoices::{OrgSeats, PlanInvoice, business_orgs_of_their_own, plans_billed_by_the_day};
 // Keykeeper: what the plan limits ask (`src/api/core/keykeeper_plan_limits.rs`).
-pub use self::keykeeper_plans::{PersonGets, what_a_person_gets};
+pub use self::keykeeper_plans::{PersonGets, plan_at_in, what_a_person_gets, what_a_person_gets_in};
 pub use self::keykeeper_push::{MAX_PUSH_ENDPOINTS_PER_ACCOUNT, PushEndpoint};
 pub use self::keykeeper_scim::{
     ScimGroup, ScimPerson, ScimToken, ScimUser, looks_like_scim_token, managed_by_directory, remove_group_member,

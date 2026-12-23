@@ -93,6 +93,12 @@ impl OrgSetup {
         .await
     }
 
+    /// `insert`, in a transaction the caller holds: the organization's own,
+    /// so a family is a family from the moment it exists.
+    pub fn insert_in(&self, conn: &mut crate::db::DbConnInner) -> QueryResult<()> {
+        diesel::insert_into(org_setups::table).values(self).execute(conn).map(drop)
+    }
+
     pub async fn insert(&self, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
             diesel::insert_into(org_setups::table).values(self).execute(conn).map_res("Error saving organization setup")

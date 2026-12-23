@@ -15,9 +15,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::{Event, InvoiceLine, PayPage, Provider, Secret, Unreachable, loopback_url, plain_id, signature};
+use super::{
+    Bought, Event, InvoiceLine, NotMade, PageState, PayPage, Provider, Secret, StandingRead, Unreachable, loopback_url,
+    plain_id, signature,
+};
 use crate::{
-    db::models::{Billed, PlanName, PlanOwner, ProviderAnswer, Standing},
+    db::models::{Billed, PaidAndEnded, PlanName, PlanOwner, ProviderAnswer, Standing},
     http_client::get_reqwest_client_builder,
 };
 
@@ -98,6 +101,36 @@ impl Standin {
         }
     }
 
+    /// Keykeeper: `call`, for a call that makes something: a refusal (a 4xx
+    /// other than a timeout, a conflict, or too many requests) made nothing.
+    async fn make(&self, path: &[&str], body: Value) -> Result<Value, NotMade> {
+        let response = CLIENT
+            .request(Method::POST, self.url(path)?)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.api_key.expose()))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                warn!("The stand-in payment provider couldn't be reached: {}", e.without_url());
+                NotMade::Unreachable
+            })?;
+        let status = response.status();
+        if status == StatusCode::OK {
+            return response.json::<Value>().await.map_err(|_| {
+                warn!("The stand-in payment provider's answer wasn't JSON.");
+                NotMade::Unreachable
+            });
+        }
+        warn!("The stand-in payment provider answered {status}.");
+        if status.is_client_error()
+            && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS)
+        {
+            Err(NotMade::Refused)
+        } else {
+            Err(NotMade::Unreachable)
+        }
+    }
+
     /// A string field of an answer, as an id.
     fn id(answer: &Value, field: &str) -> Result<String, Unreachable> {
         match answer[field].as_str() {
@@ -128,13 +161,38 @@ struct StandingBody {
     renews: Option<bool>,
     billed: Option<String>,
     subscription: Option<String>,
+    /// Keykeeper: whether something can still charge the customer; when not
+    /// said, whether something is paid now.
+    #[serde(default)]
+    collectible: Option<bool>,
+    /// Keykeeper: the renewal's payment failed.
+    #[serde(default)]
+    failed: bool,
+    /// Keykeeper: with nothing paid now, the moment a plan that was paid for
+    /// stopped being in effect (`plan` names it).
+    #[serde(default)]
+    ended: Option<String>,
+    /// Keykeeper: what it holds that's over for good (canceled, or a first
+    /// payment that never came), by its ids.
+    #[serde(default, rename = "overForGood")]
+    over_for_good: Vec<String>,
+    /// Keykeeper: what's still collecting its first payment, by its ids.
+    #[serde(default, rename = "underWay")]
+    under_way: Vec<String>,
 }
 
 impl StandingBody {
     /// The answer, or Unreachable when it can't be read whole.
-    fn answer(self) -> Result<Option<ProviderAnswer>, Unreachable> {
+    fn answer(self) -> Result<StandingRead, Unreachable> {
+        let over_for_good: Vec<String> = self.over_for_good.into_iter().filter(|id| plain_id(id)).collect();
+        let under_way: Vec<String> = self.under_way.into_iter().filter(|id| plain_id(id)).collect();
         let Some(plan) = self.plan else {
-            return Ok(None);
+            return Ok(StandingRead {
+                answer: None,
+                collectible: self.collectible.unwrap_or(false),
+                over_for_good,
+                under_way,
+            });
         };
         let until = match self.until {
             Some(until) => Some(crate::util::parse_date(&until).ok_or(Unreachable)?),
@@ -149,7 +207,22 @@ impl StandingBody {
             self.subscription,
         )
         .ok_or(Unreachable)?;
-        Ok(Some(answer))
+        let plan = answer.plan;
+        let ended = match self.ended {
+            Some(at) => Some(PaidAndEnded {
+                plan,
+                at: crate::util::parse_date(&at).ok_or(Unreachable)?,
+                subscription: answer.subscription.clone(),
+            }),
+            None => None,
+        };
+        let paid = answer.standing != Standing::None;
+        Ok(StandingRead {
+            answer: Some(answer.failed(self.failed).ended(ended)),
+            collectible: self.collectible.unwrap_or(paid),
+            over_for_good,
+            under_way,
+        })
     }
 }
 
@@ -182,13 +255,45 @@ impl Provider for Standin {
         plan: PlanName,
         customer: Option<&str>,
         back: &str,
-    ) -> Result<PayPage, Unreachable> {
-        let body = json!({ "whose": Self::whose(whose), "plan": plan.as_str(), "customer": customer, "back": back });
-        let answer = self.call(Method::POST, &["pay"], Some(body)).await?.ok_or(Unreachable)?;
+        attempt: &str,
+    ) -> Result<PayPage, NotMade> {
+        let body = json!({
+            "whose": Self::whose(whose),
+            "plan": plan.as_str(),
+            "customer": customer,
+            "back": back,
+            "attempt": attempt,
+        });
+        let answer = self.make(&["pay"], body).await?;
         Ok(PayPage {
             url: answer["url"].as_str().ok_or(Unreachable)?.to_owned(),
             customer: Self::id(&answer, "customer")?,
+            session: Self::id(&answer, "session").ok(),
+            expires_at: answer["expiresAt"].as_str().and_then(crate::util::parse_date),
         })
+    }
+
+    async fn expire_page(&self, session: &str) -> Result<(), Unreachable> {
+        let body = json!({ "session": session });
+        self.call(Method::POST, &["expire"], Some(body)).await.map(|_| ())
+    }
+
+    async fn page_state(&self, session: &str) -> Result<PageState, Unreachable> {
+        let body = json!({ "session": session });
+        let answer = self.call(Method::POST, &["page"], Some(body)).await?.ok_or(Unreachable)?;
+        match answer["state"].as_str() {
+            Some("open") => Ok(PageState::Open),
+            // A pool's page puts a card on file; any other starts what it names.
+            Some("complete") if answer["mode"].as_str() == Some("setup") => Ok(PageState::Complete(Bought::Card)),
+            Some("complete") => Ok(PageState::Complete(
+                answer["subscription"]
+                    .as_str()
+                    .filter(|id| plain_id(id))
+                    .map_or(Bought::Unnamed, |id| Bought::Subscription(id.to_owned())),
+            )),
+            Some("expired") => Ok(PageState::Expired),
+            _ => Err(Unreachable),
+        }
     }
 
     async fn manage_page(&self, customer: &str, back: &str) -> Result<String, Unreachable> {
@@ -235,9 +340,9 @@ impl Provider for Standin {
     }
 
     /// Whatever the stand-in says, which a test sets, for anyone's plan.
-    async fn standing(&self, customer: &str, _whose: &PlanOwner) -> Result<Option<ProviderAnswer>, Unreachable> {
+    async fn standing(&self, customer: &str, _whose: &PlanOwner) -> Result<StandingRead, Unreachable> {
         let Some(answer) = self.call(Method::GET, &["customers", customer], None).await? else {
-            return Ok(None);
+            return Ok(StandingRead::of(None));
         };
         let read =
             serde_json::from_value::<StandingBody>(answer).map_err(|_| Unreachable).and_then(StandingBody::answer);
@@ -265,7 +370,10 @@ mod tests {
     }
 
     fn standing(value: Value) -> Result<Option<ProviderAnswer>, Unreachable> {
-        serde_json::from_value::<StandingBody>(value).map_err(|_| Unreachable).and_then(StandingBody::answer)
+        serde_json::from_value::<StandingBody>(value)
+            .map_err(|_| Unreachable)
+            .and_then(StandingBody::answer)
+            .map(|read| read.answer)
     }
 
     #[test]

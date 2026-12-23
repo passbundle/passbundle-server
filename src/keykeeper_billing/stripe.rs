@@ -62,12 +62,12 @@ use serde_json::Value;
 use url::Url;
 
 use super::{
-    Event, InvoiceLine, PayPage, Provider, Secret, Unreachable,
+    Bought, Event, InvoiceLine, NotMade, PageState, PayPage, Provider, Secret, StandingRead, Unreachable,
     invoices::{CURRENCY, month_period},
     loopback_url, plain_id, signature,
 };
 use crate::{
-    db::models::{Billed, PlanName, PlanOwner, ProviderAnswer, Standing},
+    db::models::{Billed, PaidAndEnded, PlanName, PlanOwner, ProviderAnswer, Standing},
     http_client::get_reqwest_client_builder,
 };
 
@@ -403,8 +403,13 @@ impl Stripe {
     /// every status, after `after`.
     fn subscriptions(customer: &str, after: Option<&str>) -> Call {
         let mut call = Call::new(Method::GET, &["v1", "subscriptions"], "reading a customer's subscriptions");
-        call.query =
-            vec![("customer", customer.to_owned()), ("status", "all".to_owned()), ("limit", PAGE_SIZE.to_owned())];
+        call.query = vec![
+            ("customer", customer.to_owned()),
+            ("status", "all".to_owned()),
+            ("limit", PAGE_SIZE.to_owned()),
+            // Keykeeper: whether a subscription that's over was paid for.
+            ("expand[]", "data.latest_invoice".to_owned()),
+        ];
         if let Some(after) = after {
             call.query.push(("starting_after", after.to_owned()));
         }
@@ -464,6 +469,41 @@ impl Stripe {
             warn!("Stripe answered {status} while {what}.");
         }
         Err(Unreachable)
+    }
+
+    /// Keykeeper: `send`, for a call that makes something: Stripe's refusal
+    /// (a 4xx other than a timeout, a conflict, too many requests, or an
+    /// idempotency key used another way, which means a first asking made
+    /// something) made nothing.
+    async fn make<T: DeserializeOwned>(&self, call: &Call) -> Result<T, NotMade> {
+        let what = call.what;
+        let response = self.request(call)?.send().await.map_err(|e| {
+            warn!("Stripe couldn't be reached while {what}: {}", e.without_url());
+            NotMade::Unreachable
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            return response.json::<T>().await.map_err(|_| {
+                warn!("Stripe's answer while {what} couldn't be read.");
+                NotMade::Unreachable
+            });
+        }
+        if matches!(status.as_u16(), 401 | 403) {
+            error!(
+                "Stripe refused the server's key ({status}) while {what}. Check BILLING_API_KEY and the permissions deploy/README.md (\"Plans\") lists for it."
+            );
+        } else {
+            warn!("Stripe answered {status} while {what}.");
+        }
+        let kind = response.json::<ErrorBody>().await.ok().and_then(|body| body.error.kind);
+        if status.is_client_error()
+            && !matches!(status.as_u16(), 408 | 409 | 429)
+            && kind.as_deref() != Some("idempotency_error")
+        {
+            Err(NotMade::Refused)
+        } else {
+            Err(NotMade::Unreachable)
+        }
     }
 
     /// Every subscription the customer has, in every status.
@@ -628,7 +668,12 @@ fn setup_card(sessions: &[SessionRead], customer: &str) -> Setup {
         }
         card.get("id").and_then(Value::as_str).filter(|id| plain_id(id)).map(str::to_owned)
     };
-    setups.into_iter().find_map(saved).map_or(Setup::CardGone, Setup::Card)
+    // Keykeeper: only the latest setup that succeeded says which card: one
+    // removed since is gone, and an older card is never put back in its
+    // place without the payer choosing it again (DESIGN.md, "Stripe, the first provider").
+    let succeeded =
+        |session: &&SessionRead| session.setup_intent.get("status").and_then(Value::as_str) == Some("succeeded");
+    setups.into_iter().find(succeeded).and_then(saved).map_or(Setup::CardGone, Setup::Card)
 }
 
 /// The parts of a customer the adapter reads.
@@ -737,7 +782,10 @@ fn read_pool(plan: PlanName, card: bool, invoices: &[InvoiceRead]) -> Result<Pro
         }
     }
     match first_failed {
-        Some(at) => ProviderAnswer::new(plan, Standing::Until, Some(moment(Some(at))?), true, Billed::ByTheDay, None),
+        // Keykeeper: an invoice Stripe tried to charge and couldn't is its
+        // word that a payment failed.
+        Some(at) => ProviderAnswer::new(plan, Standing::Until, Some(moment(Some(at))?), true, Billed::ByTheDay, None)
+            .map(|answer| answer.failed(true)),
         None if card => ProviderAnswer::new(plan, Standing::Open, None, true, Billed::ByTheDay, None),
         None => ProviderAnswer::new(plan, Standing::None, None, false, Billed::ByTheDay, None),
     }
@@ -754,6 +802,32 @@ struct Made {
 #[derive(Deserialize)]
 struct Session {
     url: Option<String>,
+    /// Keykeeper: a Checkout Session's id, and when it expires.
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+    /// `open`, `complete`, or `expired`.
+    #[serde(default)]
+    status: Option<String>,
+    /// Keykeeper: the subscription a Checkout Session made, once complete, and
+    /// its mode: `setup` puts a card on file and buys nothing.
+    #[serde(default)]
+    subscription: Value,
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+/// Keykeeper: the part of Stripe's error the adapter reads: its type.
+#[derive(Deserialize)]
+struct ErrorBody {
+    error: ErrorPart,
+}
+
+#[derive(Deserialize)]
+struct ErrorPart {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
 }
 
 /// One page of a list.
@@ -781,6 +855,35 @@ struct Subscription {
     #[serde(default)]
     metadata: HashMap<String, Value>,
     items: List<Item>,
+    /// Keykeeper: when it stopped, for one that's over.
+    #[serde(default)]
+    ended_at: Option<i64>,
+    /// Keykeeper: its latest invoice, expanded: whether it was paid.
+    #[serde(default)]
+    latest_invoice: Value,
+}
+
+impl Subscription {
+    /// Keykeeper: whether its latest invoice was paid, with money: a
+    /// subscription that's over and was paid for, refunded or not, against
+    /// one whose first payment never came.
+    fn paid_for(&self) -> bool {
+        self.latest_invoice.get("status").and_then(Value::as_str) == Some("paid")
+            && self.latest_invoice.get("amount_paid").and_then(Value::as_i64).is_some_and(|paid| paid > 0)
+    }
+
+    /// Keykeeper: whether it can still charge the customer: anything but
+    /// over for good.
+    fn collectible(&self) -> bool {
+        !matches!(self.status.as_str(), "canceled" | "incomplete_expired")
+    }
+
+    /// Keykeeper: over for good: canceled, or its first payment never came
+    /// (`incomplete_expired`). Stripe never charges or starts one again,
+    /// whatever its invoices say (paid, refunded, $0, part paid, or none).
+    fn over_for_good(&self) -> bool {
+        !self.collectible()
+    }
 }
 
 /// A subscription's item: its price, and its period, which is on the item
@@ -831,6 +934,9 @@ struct Read {
     answer: Option<ProviderAnswer>,
     /// How many subscriptions are in effect: more than one is someone paying twice.
     in_effect: usize,
+    /// Keykeeper: whether any of them can still charge the customer, whatever
+    /// the answer, or with none.
+    collectible: bool,
 }
 
 /// Which plan a subscription is for, and the item that says so: by its
@@ -877,6 +983,8 @@ fn read_standing(subscriptions: &[Subscription], prices: &Prices) -> Result<Read
     let mut best: Option<((bool, NaiveDateTime), ProviderAnswer)> = None;
     let mut in_effect = 0;
     let mut latest_over: Option<(i64, ProviderAnswer)> = None;
+    let mut latest_paid_end: Option<(i64, PaidAndEnded)> = None;
+    let collectible = subscriptions.iter().any(Subscription::collectible);
     for subscription in subscriptions {
         let Some(status) = Status::parse(&subscription.status) else {
             warn!(
@@ -914,16 +1022,34 @@ fn read_standing(subscriptions: &[Subscription], prices: &Prices) -> Result<Read
                     Billed::Prepaid,
                     Some(subscription.id.clone()),
                 )
-                .ok_or(Unreachable)?;
+                .ok_or(Unreachable)?
+                .failed(status == Status::PastDue);
                 let rank = (status == Status::Good, until);
                 if best.as_ref().is_none_or(|(best, _)| rank > *best) {
                     best = Some((rank, answer));
                 }
             }
             Status::Over => {
-                let Some((plan, _)) = plan_of(subscription, prices) else {
+                let Some((plan, item)) = plan_of(subscription, prices) else {
                     continue;
                 };
+                // Keykeeper: paid for and over, refunded or canceled early: the
+                // moment it stopped, no later than its period's end. The latest
+                // such end is kept apart from the latest attempt that's over, so
+                // a newer attempt that never took a payment can't hide it.
+                if let (true, Some(ended)) = (subscription.paid_for(), subscription.ended_at)
+                    && latest_paid_end.as_ref().is_none_or(|(created, _)| subscription.created > *created)
+                {
+                    let at = moment(Some(item.current_period_end.map_or(ended, |end| end.min(ended))))?;
+                    latest_paid_end = Some((
+                        subscription.created,
+                        PaidAndEnded {
+                            plan,
+                            at,
+                            subscription: Some(subscription.id.clone()),
+                        },
+                    ));
+                }
                 if latest_over.as_ref().is_none_or(|(created, _)| subscription.created > *created) {
                     let answer = ProviderAnswer::new(
                         plan,
@@ -939,10 +1065,48 @@ fn read_standing(subscriptions: &[Subscription], prices: &Prices) -> Result<Read
             }
         }
     }
+    let ended = latest_paid_end.map(|(_, ended)| ended);
     Ok(Read {
-        answer: best.map(|(_, answer)| answer).or(latest_over.map(|(_, answer)| answer)),
+        answer: best.map(|(_, answer)| answer).or(latest_over.map(|(_, answer)| answer.ended(ended))),
         in_effect,
+        collectible,
     })
+}
+
+/// Keykeeper: the subscriptions still collecting their first payment
+/// (`incomplete`: a bank debit clearing, or a card waiting on its holder),
+/// which end as paid (`active`) or as never paid (`incomplete_expired`): no
+/// clock settles a page on one of them.
+fn first_payments_under_way(subscriptions: &[Subscription]) -> Vec<String> {
+    subscriptions
+        .iter()
+        .filter(|subscription| subscription.status == "incomplete" && plain_id(&subscription.id))
+        .map(|subscription| subscription.id.clone())
+        .collect()
+}
+
+/// Keykeeper: the standing from the subscriptions (`read`) and, with none in
+/// effect, from a pool's card on file (`pool`). A card on file, or an invoice
+/// on it that failed, is the plan billed by the day. A pool with nothing on
+/// file now (its card removed) says nothing about a plan paid for and over
+/// since, so the subscriptions' answer stands when it proves one: its paid
+/// end is the plan's end. Whether anything can still charge them goes with
+/// whichever answer is given, and on its own when there's none (a first
+/// payment still under way).
+fn with_pool(read: Read, pool: Option<ProviderAnswer>) -> StandingRead {
+    let (answer, collectible) = match pool {
+        Some(pool) if pool.standing != Standing::None => (Some(pool), true),
+        Some(pool) if read.answer.as_ref().is_none_or(|answer| answer.ended.is_none()) => {
+            (Some(pool), read.collectible)
+        }
+        _ => (read.answer, read.collectible),
+    };
+    StandingRead {
+        answer,
+        collectible,
+        over_for_good: Vec::new(),
+        under_way: Vec::new(),
+    }
 }
 
 /// The parts of an event the adapter reads: its id, its mode, and the object
@@ -1002,23 +1166,60 @@ impl Provider for Stripe {
         plan: PlanName,
         customer: Option<&str>,
         back: &str,
-    ) -> Result<PayPage, Unreachable> {
+        attempt: &str,
+    ) -> Result<PayPage, NotMade> {
         let customer = if let Some(customer) = customer {
             customer.to_owned()
         } else {
-            let made: Made = self.send(&Self::new_customer(whose)).await?;
+            let mut call = Self::new_customer(whose);
+            call.idempotency = Some(format!("passbundle-customer-{attempt}"));
+            let made: Made = self.make(&call).await?;
             made.id
         };
         if !plain_id(&customer) {
             warn!("Stripe's answer while making a customer had no usable id.");
-            return Err(Unreachable);
+            return Err(NotMade::Unreachable);
         }
-        let call = self.checkout(whose, plan, &customer, back).ok_or(Unreachable)?;
-        let session: Session = self.send(&call).await?;
+        let mut call = self.checkout(whose, plan, &customer, back).ok_or(Unreachable)?;
+        // Keykeeper: one page for one attempt, however often it's asked for
+        // (DESIGN.md, "One page to pay at a time").
+        call.idempotency = Some(format!("passbundle-checkout-{attempt}"));
+        let session: Session = self.make(&call).await?;
         Ok(PayPage {
             url: session.url.ok_or(Unreachable)?,
             customer,
+            session: session.id.filter(|id| plain_id(id)),
+            expires_at: session.expires_at.and_then(|at| moment(Some(at)).ok()),
         })
+    }
+
+    /// `POST /v1/checkout/sessions/<id>/expire`. A session that's complete or
+    /// expired already can't be expired, which Stripe answers with an error;
+    /// whether anything was paid on it is the subscriptions' to say.
+    async fn expire_page(&self, session: &str) -> Result<(), Unreachable> {
+        if !plain_id(session) {
+            return Err(Unreachable);
+        }
+        let call =
+            Call::new(Method::POST, &["v1", "checkout", "sessions", session, "expire"], "expiring a Checkout Session");
+        self.send::<Session>(&call).await.map(drop)
+    }
+
+    async fn page_state(&self, session: &str) -> Result<PageState, Unreachable> {
+        if !plain_id(session) {
+            return Err(Unreachable);
+        }
+        let call = Call::new(Method::GET, &["v1", "checkout", "sessions", session], "reading a Checkout Session");
+        let read: Session = self.send(&call).await?;
+        match read.status.as_deref() {
+            Some("open") => Ok(PageState::Open),
+            Some("complete") if read.mode.as_deref() == Some("setup") => Ok(PageState::Complete(Bought::Card)),
+            Some("complete") => {
+                Ok(PageState::Complete(id_of(&read.subscription).map_or(Bought::Unnamed, Bought::Subscription)))
+            }
+            Some("expired") => Ok(PageState::Expired),
+            _ => Err(Unreachable),
+        }
     }
 
     async fn manage_page(&self, customer: &str, back: &str) -> Result<String, Unreachable> {
@@ -1082,7 +1283,7 @@ impl Provider for Stripe {
     /// plan billed by the day; and otherwise the latest subscription that's
     /// over says the plan is over. A pool's card is read whether or not
     /// billing by the day is on now, so turning it off ends no plan.
-    async fn standing(&self, customer: &str, whose: &PlanOwner) -> Result<Option<ProviderAnswer>, Unreachable> {
+    async fn standing(&self, customer: &str, whose: &PlanOwner) -> Result<StandingRead, Unreachable> {
         let subscriptions = self.all_subscriptions(customer).await?;
         let read = read_standing(&subscriptions, &self.prices)?;
         if read.in_effect > 1 {
@@ -1096,13 +1297,18 @@ impl Provider for Stripe {
             PlanOwner::Organization(_) => Some(PlanName::Business),
             PlanOwner::User(_) => None,
         };
-        if read.in_effect == 0
-            && let Some(plan) = by_the_day
-            && let Some(answer) = self.pool_standing(customer, plan).await?
-        {
-            return Ok(Some(answer));
-        }
-        Ok(read.answer)
+        let pool = match by_the_day {
+            Some(plan) if read.in_effect == 0 => self.pool_standing(customer, plan).await?,
+            _ => None,
+        };
+        let mut standing = with_pool(read, pool);
+        standing.over_for_good = subscriptions
+            .iter()
+            .filter(|subscription| subscription.over_for_good() && plain_id(&subscription.id))
+            .map(|subscription| subscription.id.clone())
+            .collect();
+        standing.under_way = first_payments_under_way(&subscriptions);
+        Ok(standing)
     }
 
     async fn cancel(&self, customer: &str) -> Result<usize, Unreachable> {
@@ -1410,8 +1616,11 @@ mod tests {
         ProviderAnswer::new(PlanName::Msp, Standing::Open, None, true, Billed::ByTheDay, None)
     }
 
+    /// Good through a failed attempt at an invoice: the provider's word
+    /// that a payment failed.
     fn until(at_seconds: i64) -> Option<ProviderAnswer> {
         ProviderAnswer::new(PlanName::Msp, Standing::Until, Some(at(at_seconds)), true, Billed::ByTheDay, None)
+            .map(|answer| answer.failed(true))
     }
 
     /// Standing for a pool, by DESIGN.md's table: a default card and no
@@ -1497,11 +1706,20 @@ mod tests {
             ]),
             Setup::Card("pm_new".to_owned())
         );
-        // Removed from the customer since: an older card that's still theirs, or none.
+        // Removed from the customer since: gone, even with an older card of
+        // theirs still there, which is never put back without their choice.
         assert_eq!(
             setups(vec![
                 session("cs_1", NOW - DAY, "setup", intent("succeeded", "pm_old", json!("cus_9"))),
                 session("cs_2", NOW, "setup", intent("succeeded", "pm_new", Value::Null)),
+            ]),
+            Setup::CardGone
+        );
+        // A later setup that didn't succeed leaves the latest one that did.
+        assert_eq!(
+            setups(vec![
+                session("cs_1", NOW - DAY, "setup", intent("succeeded", "pm_old", json!("cus_9"))),
+                session("cs_2", NOW, "setup", intent("requires_payment_method", "pm_new", json!("cus_9"))),
             ]),
             Setup::Card("pm_old".to_owned())
         );
@@ -1584,7 +1802,12 @@ mod tests {
         assert_eq!((first.method.clone(), first.path.join("/")), (Method::GET, "v1/subscriptions".to_owned()));
         assert_eq!(
             first.query,
-            vec![("customer", "cus_9".to_owned()), ("status", "all".to_owned()), ("limit", "100".to_owned())]
+            vec![
+                ("customer", "cus_9".to_owned()),
+                ("status", "all".to_owned()),
+                ("limit", "100".to_owned()),
+                ("expand[]", "data.latest_invoice".to_owned()),
+            ]
         );
         assert!(first.form.is_empty());
         let next = Stripe::subscriptions("cus_9", Some("sub_7"));
@@ -1633,7 +1856,7 @@ mod tests {
         let list = s.request(&Stripe::subscriptions("cus_9", Some("sub_7"))).unwrap().build().unwrap();
         assert_eq!(
             list.url().as_str(),
-            "http://127.0.0.1:8128/v1/subscriptions?customer=cus_9&status=all&limit=100&starting_after=sub_7"
+            "http://127.0.0.1:8128/v1/subscriptions?customer=cus_9&status=all&limit=100&expand%5B%5D=data.latest_invoice&starting_after=sub_7"
         );
         assert!(list.body().is_none());
         assert_eq!(list.headers()["Stripe-Version"], VERSION);
@@ -1703,6 +1926,236 @@ mod tests {
         ProviderAnswer::new(plan, Standing::None, None, false, Billed::Prepaid, Some(id.to_owned()))
     }
 
+    /// A subscription that's over and was paid for (refunded and canceled,
+    /// or canceled early) says when it stopped, no later than its period's
+    /// end, so the server learns of the payment even if this is the first it
+    /// hears; one whose first payment never came says nothing of the kind.
+    /// Past due, unpaid, paused, and a first payment under way can all still
+    /// charge, so nobody gets a second subscription beside them.
+    #[test]
+    fn a_plan_paid_for_and_over_says_when_it_stopped() {
+        let start = NOW - 10 * DAY;
+        let end = start + 365 * DAY;
+        let over_with = |invoice: Value, ended: i64| {
+            let mut sub = subscription("sub_1", "canceled", PREMIUM, start, end);
+            sub["ended_at"] = json!(ended);
+            sub["latest_invoice"] = invoice;
+            read(vec![sub])
+        };
+        let paid_invoice = json!({ "id": "in_1", "object": "invoice", "status": "paid", "amount_paid": 1000 });
+        // Refunded and canceled on its second day.
+        let refunded = over_with(paid_invoice.clone(), start + DAY).unwrap().answer.unwrap();
+        assert_eq!(
+            refunded.ended,
+            Some(PaidAndEnded {
+                plan: PlanName::Premium,
+                at: at(start + DAY),
+                subscription: Some("sub_1".to_owned()),
+            })
+        );
+        assert!(!over_with(json!({ "status": "paid", "amount_paid": 1000 }), start + DAY).unwrap().collectible);
+        // Ended after its period: no later than the period's end.
+        let late = over_with(paid_invoice, end + 5 * DAY).unwrap().answer.unwrap();
+        assert_eq!(late.ended.map(|ended| ended.at), Some(at(end)));
+        // Never paid for, or nothing taken: no plan to end.
+        for invoice in [
+            json!({ "id": "in_1", "object": "invoice", "status": "open", "amount_paid": 0 }),
+            json!({ "id": "in_1", "object": "invoice", "status": "void", "amount_paid": 0 }),
+            json!({ "id": "in_1", "object": "invoice", "status": "paid", "amount_paid": 0 }),
+            json!("in_1"),
+            Value::Null,
+        ] {
+            assert_eq!(over_with(invoice.clone(), start + DAY).unwrap().answer.unwrap().ended, None, "{invoice}");
+        }
+        // A first payment under way beside a plan that's over: it can charge.
+        let mut over = subscription("sub_1", "canceled", PREMIUM, start, end);
+        over["ended_at"] = json!(start + DAY);
+        let read_both = read(vec![over, subscription("sub_2", "incomplete", PREMIUM, NOW, NOW + 365 * DAY)]).unwrap();
+        assert!(read_both.collectible);
+        // A paid year refunded, and a newer attempt that never took a payment,
+        // in either order: the paid year's end is still said.
+        let mut paid_year = subscription("sub_paid", "canceled", FAMILIES, start, end);
+        paid_year["metadata"] = json!({ "plan": "families" });
+        paid_year["ended_at"] = json!(start + 2 * DAY);
+        paid_year["latest_invoice"] = json!({ "status": "paid", "amount_paid": 9900 });
+        let mut attempt =
+            subscription("sub_try", "incomplete_expired", FAMILIES, start + 5 * DAY, start + 5 * DAY + 365 * DAY);
+        attempt["metadata"] = json!({ "plan": "families" });
+        attempt["ended_at"] = json!(start + 6 * DAY);
+        attempt["latest_invoice"] = json!({ "status": "void", "amount_paid": 0 });
+        for pair in [vec![paid_year.clone(), attempt.clone()], vec![attempt.clone(), paid_year.clone()]] {
+            let read = read(pair).unwrap();
+            assert_eq!(read.answer.as_ref().map(|answer| answer.subscription.as_deref()), Some(Some("sub_try")));
+            assert_eq!(
+                read.answer.unwrap().ended,
+                Some(PaidAndEnded {
+                    plan: PlanName::Families,
+                    at: at(start + 2 * DAY),
+                    subscription: Some("sub_paid".to_owned()),
+                })
+            );
+            assert!(!read.collectible);
+        }
+        // The attempt alone: no paid end.
+        assert_eq!(read(vec![attempt]).unwrap().answer.unwrap().ended, None);
+    }
+
+    /// A former Business customer whose card on file was removed, then paid
+    /// for Families and was refunded: the pool's nothing on file never hides
+    /// the paid year's end, with or without a newer attempt that never took a
+    /// payment, however often it's read; a live card is still Business.
+    #[test]
+    fn a_removed_card_never_hides_a_paid_end() {
+        let start = NOW - 10 * DAY;
+        let end = start + 365 * DAY;
+        let mut paid_year = subscription("sub_paid", "canceled", FAMILIES, start, end);
+        paid_year["metadata"] = json!({ "plan": "families" });
+        paid_year["ended_at"] = json!(start + 3 * DAY);
+        paid_year["latest_invoice"] = json!({ "status": "paid", "amount_paid": 9900 });
+        let mut attempt =
+            subscription("sub_try", "incomplete_expired", FAMILIES, start + 5 * DAY, start + 5 * DAY + 365 * DAY);
+        attempt["metadata"] = json!({ "plan": "families" });
+        attempt["ended_at"] = json!(start + 6 * DAY);
+        attempt["latest_invoice"] = json!({ "status": "void", "amount_paid": 0 });
+        let removed = || read_pool(PlanName::Business, false, &[]).ok();
+        let paid_end = PaidAndEnded {
+            plan: PlanName::Families,
+            at: at(start + 3 * DAY),
+            subscription: Some("sub_paid".to_owned()),
+        };
+        for subscriptions in [
+            vec![paid_year.clone()],
+            vec![paid_year.clone(), attempt.clone()],
+            vec![attempt.clone(), paid_year.clone()],
+        ] {
+            for _ in 0..2 {
+                let standing = with_pool(read(subscriptions.clone()).unwrap(), removed());
+                let answer = standing.answer.unwrap();
+                assert_eq!(answer.plan, PlanName::Families);
+                assert_eq!(answer.standing, Standing::None);
+                assert!(!answer.failed);
+                assert_eq!(answer.ended, Some(paid_end.clone()));
+                assert!(!standing.collectible);
+            }
+        }
+        // Nothing paid and over: the pool's answer, Business with nothing on file.
+        let none = with_pool(read(vec![attempt.clone()]).unwrap(), removed());
+        assert_eq!(
+            none.answer.map(|answer| (answer.plan, answer.standing)),
+            Some((PlanName::Business, Standing::None))
+        );
+        // A live card on file is Business billed by the day, and can charge.
+        let live = with_pool(read(vec![paid_year, attempt]).unwrap(), read_pool(PlanName::Business, true, &[]).ok());
+        assert!(live.collectible);
+        assert_eq!(
+            live.answer.map(|answer| (answer.plan, answer.standing, answer.billed)),
+            Some((PlanName::Business, Standing::Open, Billed::ByTheDay))
+        );
+        // No pool at all: the subscriptions' answer.
+        assert_eq!(
+            with_pool(read(vec![]).unwrap(), None),
+            StandingRead {
+                answer: None,
+                collectible: false,
+                over_for_good: Vec::new(),
+                under_way: Vec::new()
+            }
+        );
+    }
+
+    /// A page's purchase is settled on its subscription's own state: over
+    /// for good (canceled, or a first payment that never came) is done with,
+    /// however it was paid: refunded and superseded by a card on file or a
+    /// newer subscription, paid with nothing taken (a credit or a coupon),
+    /// part paid, or ended on a renewal or a change. A first payment still
+    /// under way, or one in effect, isn't.
+    #[test]
+    fn a_purchase_over_for_good_is_done_with_however_it_was_paid() {
+        use super::super::{Bought, Payment, payment_on};
+        use crate::db::models::BillingCheckout;
+
+        let start = NOW - 10 * DAY;
+        let end = start + 365 * DAY;
+        let page = BillingCheckout {
+            provider: "stripe".to_owned(),
+            customer: "cus_9".to_owned(),
+            plan: "families".to_owned(),
+            attempt: "att_1".to_owned(),
+            session: Some("cs_1".to_owned()),
+            url: Some("https://checkout.stripe.test/c/pay/cs_1".to_owned()),
+            created_at: at(start - 60),
+            expires_at: at(start + DAY),
+            payer_gone_at: None,
+            looked_at: None,
+        };
+        let bought = Bought::Subscription("sub_1".to_owned());
+        let standing_of = |subs: Vec<Value>, pool: Option<ProviderAnswer>| {
+            let parsed: Vec<Subscription> = subs.into_iter().map(|v| serde_json::from_value(v).unwrap()).collect();
+            let mut standing = with_pool(read_standing(&parsed, &prices()).unwrap(), pool);
+            standing.over_for_good =
+                parsed.iter().filter(|s| s.over_for_good() && plain_id(&s.id)).map(|s| s.id.clone()).collect();
+            standing
+        };
+        let families = |id: &str, status: &str, from: i64, invoice: Value| {
+            let mut sub = subscription(id, status, FAMILIES, from, from + 365 * DAY);
+            sub["metadata"] = json!({ "plan": "families" });
+            sub["ended_at"] = json!(from + DAY);
+            sub["latest_invoice"] = invoice;
+            sub
+        };
+        let paid = json!({ "status": "paid", "amount_paid": 9900, "billing_reason": "subscription_create" });
+
+        // Paid, refunded and canceled, and a live card on file since: done.
+        let refunded = families("sub_1", "canceled", start, paid.clone());
+        let card = standing_of(vec![refunded.clone()], read_pool(PlanName::Business, true, &[]).ok());
+        assert!(card.collectible);
+        assert_eq!(payment_on(&page, &bought, &card), Payment::Done);
+        // And a newer subscription paid and canceled since: done.
+        let newer = families("sub_2", "canceled", start + 2 * DAY, paid.clone());
+        let two = standing_of(vec![refunded.clone(), newer], None);
+        assert!(!two.collectible);
+        assert_eq!(payment_on(&page, &bought, &two), Payment::Done);
+        // And a newer one in effect since: done (that one is theirs to manage).
+        let mut active = subscription("sub_3", "active", FAMILIES, start + 2 * DAY, end + 2 * DAY);
+        active["metadata"] = json!({ "plan": "families" });
+        let live = standing_of(vec![refunded, active], None);
+        assert!(live.collectible);
+        assert_eq!(payment_on(&page, &bought, &live), Payment::Done);
+        // One canceled subscription however its invoice went: $0 paid (a credit
+        // or a coupon), part paid, a renewal's or a change's, or none read.
+        for invoice in [
+            json!({ "status": "paid", "amount_paid": 0, "billing_reason": "subscription_create" }),
+            json!({ "status": "open", "amount_paid": 500, "billing_reason": "subscription_create" }),
+            json!({ "status": "void", "amount_paid": 0, "billing_reason": "subscription_update" }),
+            json!({ "status": "void", "amount_paid": 0, "billing_reason": "subscription_cycle" }),
+            json!({ "status": "void", "amount_paid": 0, "billing_reason": "subscription_create" }),
+            Value::Null,
+        ] {
+            let single = standing_of(vec![families("sub_1", "canceled", start, invoice.clone())], None);
+            assert!(!single.collectible, "{invoice}");
+            assert_eq!(payment_on(&page, &bought, &single), Payment::Done, "{invoice}");
+        }
+        // A first payment that never came: done.
+        let expired = standing_of(vec![families("sub_1", "incomplete_expired", start, Value::Null)], None);
+        assert_eq!(payment_on(&page, &bought, &expired), Payment::Done);
+        // Still under way: not yet. In effect: it shows.
+        let under_way = standing_of(vec![families("sub_1", "incomplete", start, Value::Null)], None);
+        assert!(under_way.collectible);
+        assert_eq!(payment_on(&page, &bought, &under_way), Payment::NotYet);
+        let parsed: Vec<Subscription> = serde_json::from_value(Value::Array(vec![
+            families("sub_1", "incomplete", start, Value::Null),
+            families("sub_2", "incomplete_expired", start, Value::Null),
+            families("sub_3", "canceled", start, Value::Null),
+        ]))
+        .unwrap();
+        assert_eq!(first_payments_under_way(&parsed), vec!["sub_1".to_owned()]);
+        let mut in_effect = subscription("sub_1", "active", FAMILIES, start, end);
+        in_effect["metadata"] = json!({ "plan": "families" });
+        assert_eq!(payment_on(&page, &bought, &standing_of(vec![in_effect], None)), Payment::Shows);
+        // Nothing read of it yet: not yet.
+        assert_eq!(payment_on(&page, &bought, &standing_of(vec![], None)), Payment::NotYet);
+    }
+
     /// Every status a subscription can have, by DESIGN.md's table.
     #[test]
     fn each_status_read_by_the_designs_table() {
@@ -1715,36 +2168,55 @@ mod tests {
                 one(status),
                 Ok(Read {
                     answer: paid(PlanName::Premium, end, true, "sub_1"),
-                    in_effect: 1
+                    in_effect: 1,
+                    collectible: true,
                 }),
                 "{status}"
             );
         }
-        // Past due: good through the last period paid, which ended when this one started.
+        // Past due: good through the last period paid, which ended when this
+        // one started, and the renewal's payment failed.
         assert_eq!(
             one("past_due"),
             Ok(Read {
-                answer: paid(PlanName::Premium, start, true, "sub_1"),
-                in_effect: 1
+                answer: paid(PlanName::Premium, start, true, "sub_1").map(|answer| answer.failed(true)),
+                in_effect: 1,
+                collectible: true,
             })
         );
-        // Over.
-        for status in ["canceled", "unpaid", "incomplete_expired", "paused"] {
+        // Over, and over for good: nothing can charge them.
+        for status in ["canceled", "incomplete_expired"] {
             assert_eq!(
                 one(status),
                 Ok(Read {
                     answer: over(PlanName::Premium, "sub_1"),
-                    in_effect: 0
+                    in_effect: 0,
+                    collectible: false,
                 }),
                 "{status}"
             );
         }
-        // A first payment that never finished: nothing yet.
+        // Over for now, and it can still charge them: unpaid (its invoices
+        // can still be paid) and paused (it can resume).
+        for status in ["unpaid", "paused"] {
+            assert_eq!(
+                one(status),
+                Ok(Read {
+                    answer: over(PlanName::Premium, "sub_1"),
+                    in_effect: 0,
+                    collectible: true,
+                }),
+                "{status}"
+            );
+        }
+        // A first payment still under way: nothing paid yet, and it can still
+        // charge them.
         assert_eq!(
             one("incomplete"),
             Ok(Read {
                 answer: None,
-                in_effect: 0
+                in_effect: 0,
+                collectible: true,
             })
         );
         // No subscriptions at all: nothing.
@@ -1752,7 +2224,8 @@ mod tests {
             read(vec![]),
             Ok(Read {
                 answer: None,
-                in_effect: 0
+                in_effect: 0,
+                collectible: false,
             })
         );
         // A status this code doesn't know is no answer, so the last one stands.
@@ -1778,9 +2251,13 @@ mod tests {
         );
         on_a_date["cancel_at"] = json!(end + DAY);
         assert_eq!(read(vec![on_a_date]).unwrap().answer, paid(PlanName::Premium, end, false, "sub_1"));
-        // Past due and canceled: through the last period paid, with no grace.
+        // Past due and canceled: through the last period paid, with no grace,
+        // and its payment failed.
         at_end["status"] = json!("past_due");
-        assert_eq!(read(vec![at_end]).unwrap().answer, paid(PlanName::Premium, start, false, "sub_1"));
+        assert_eq!(
+            read(vec![at_end]).unwrap().answer,
+            paid(PlanName::Premium, start, false, "sub_1").map(|answer| answer.failed(true))
+        );
     }
 
     #[test]
@@ -1805,7 +2282,8 @@ mod tests {
             read(vec![renamed]),
             Ok(Read {
                 answer: None,
-                in_effect: 0
+                in_effect: 0,
+                collectible: false,
             })
         );
         // An item with no period can't say how long it's paid for.
@@ -1849,7 +2327,9 @@ mod tests {
             subscription("sub_last", "unpaid", FAMILIES, start - year, start),
         ])
         .unwrap();
+        // Unpaid can still be paid, so it can still charge them.
         assert_eq!(ended.answer, over(PlanName::Families, "sub_last"));
+        assert!(ended.collectible);
         // One status this code doesn't know spoils the lot.
         assert_eq!(
             read(vec![

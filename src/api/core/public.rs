@@ -84,6 +84,12 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
     let family = !ended && !crate::api::core::keykeeper_plan_limits::company_features_on(&org_id, &conn).await?;
     let ended = ended || family;
     let mut refused = false;
+    // Keykeeper: the plan's own refusal of someone added or restored, counted
+    // with the plan read under the organization's lock (a family's limit, or
+    // six while a payment for Families is under way), as every other way in
+    // is: the import does everything else, and then says why.
+    let mut held_out: Option<crate::error::Error> = None;
+    let counted = crate::api::core::keykeeper_plan_limits::Needs::CompanyFeatures;
 
     // Like upstream, the import never removes Owners, so it doesn't revoke or restore them either.
     for user_data in &data.members {
@@ -118,8 +124,14 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
             }
             // Keykeeper: restored, they may come under two-step login for admins.
             let watch = crate::api::core::keykeeper_two_step::Watch::user(&member.user_uuid, &conn).await?;
+            // Its external id first, on its own, then the restore, counted.
+            let read = if member.set_external_id(Some(user_data.external_id.clone())) {
+                member.save_from(&read, &changed_columns(false, true), &conn).await?;
+                MemberRead::of(&member, &conn).await?
+            } else {
+                read
+            };
             let mut restored = member.atype != MembershipType::Owner && member.restore();
-            let ext_modified = member.set_external_id(Some(user_data.external_id.clone()));
             // Enforce org policies as every other restore path does.
             // If the user is not allowed, we revoke again and continue so the external_id is still updated.
             if restored && let Err(e) = OrgPolicy::check_user_allowed(&member, "restore", &conn).await {
@@ -127,10 +139,19 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
                 member.revoke();
                 restored = false;
             }
-            if restored || ext_modified {
-                member.save_from(&read, &changed_columns(restored, ext_modified), &conn).await?;
-            }
             if restored {
+                // Keykeeper: counted with the plan read under the
+                // organization's lock, as every other restore is.
+                if let Err(e) =
+                    crate::api::core::keykeeper_plan_limits::save_counted_from(&member, &read, counted, &conn, |_| {
+                        Ok(())
+                    })
+                    .await
+                {
+                    held_out.get_or_insert(e);
+                    watch.settle(&conn).await?;
+                    continue;
+                }
                 offboarding::after_restore(&member, offboarding::By::Directory, &conn).await?;
             }
             watch.settle(&conn).await?;
@@ -172,7 +193,15 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
             new_member.atype = MembershipType::User as i32;
             new_member.status = member_status;
 
-            new_member.save(&conn).await?;
+            // Keykeeper: counted, as every other way in; refused, nothing of
+            // this person is left (the account made for them goes too).
+            if let Err(e) = crate::api::core::keykeeper_plan_limits::save_counted(&new_member, counted, &conn).await {
+                if user_created {
+                    user.delete(&conn).await?;
+                }
+                held_out.get_or_insert(e);
+                continue;
+            }
             // Keykeeper: joined at once without email, so not by them.
             if member_status == MembershipStatus::Accepted as i32 {
                 crate::api::core::keykeeper_two_step::accepted_without_them(vec![new_member.uuid.clone()], &conn)
@@ -261,6 +290,9 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
         }
     }
 
+    if let Some(e) = held_out {
+        return Err(e);
+    }
     if refused && family {
         err!(crate::api::core::keykeeper_plan_limits::BUSINESS_PLAN)
     }

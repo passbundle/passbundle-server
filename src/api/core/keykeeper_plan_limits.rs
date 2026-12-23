@@ -11,7 +11,8 @@
 // purge its items, or read them for a script, ask `shared_items_closed`.
 // And a family's two limits: its people, counted at every way in
 // (`refuse_if_family_full`, `save_counted`), and the company features it
-// doesn't have (`refuse_company_feature`).
+// doesn't have (`refuse_company_feature`, and for the directory's ways in,
+// again with the count, `Needs::CompanyFeatures`).
 //
 // Only adding is checked. Downloading and deleting never look at a plan, so
 // nothing here is called from those routes: a file attached while a plan was
@@ -40,8 +41,9 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         models::{
-            Attachment, Cipher, FamilyWithin, MemberColumn, MemberRead, Membership, MspId, Organization,
-            OrganizationId, PersonGets, PlanOwner, PlanState, Terms, UserId, plan_at, what_a_person_gets,
+            Attachment, Cipher, FamilyLimit, FamilyWithin, MemberColumn, MemberRead, Membership, MspId, Organization,
+            OrganizationId, PersonGets, PlanNow, PlanOwner, PlanState, RevokedUntilAccepted, StorageOwner, StorageRoom,
+            Terms, UserId, plan_at, plan_at_in, what_a_person_gets, what_a_person_gets_in,
         },
     },
 };
@@ -178,11 +180,90 @@ struct Caps {
     organization_kb: Option<i64>,
 }
 
+/// Whether plans are enforced for files and for the counted writes
+/// (PLANS_ENFORCED).
+#[cfg(not(test))]
+fn enforced() -> bool {
+    CONFIG.plans_enforced()
+}
+
+/// The servers that tests run on don't enforce plans, so a test of the
+/// upload routes, or of a counted write, says they are for what it runs
+/// (`ENFORCED_IN_TEST`).
+#[cfg(test)]
+fn enforced() -> bool {
+    ENFORCED_IN_TEST.try_with(|enforced| *enforced).unwrap_or_else(|_| CONFIG.plans_enforced())
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Plans enforced for files and the counted writes, in what a test runs
+    /// with `ENFORCED_IN_TEST.scope(true, ...)`, and in nothing else at once.
+    pub(super) static ENFORCED_IN_TEST: bool;
+}
+
 /// Premium's features, as the one function answers: through the person's own
 /// plan, a seat in an organization whose plan is in effect, or an MSP's
 /// staff.
 fn has_premium(gets: &PersonGets) -> bool {
     gets.premium || gets.premium_from_organization
+}
+
+/// What a person's plans give for their own items' files.
+fn persons_allowance(gets: &PersonGets, terms: &Terms) -> Allowance {
+    if has_premium(gets) {
+        Allowance::Gb(gets.own.storage_gb(terms).unwrap_or(0))
+    } else {
+        Allowance::NoPlan
+    }
+}
+
+/// What an organization's plan gives for its shared items' files.
+fn organizations_allowance(plan: &PlanNow, terms: &Terms) -> Allowance {
+    match plan.state {
+        None => Allowance::NoPlan,
+        Some(PlanState::Ended) => Allowance::Ended,
+        Some(_) => Allowance::Gb(plan.storage_gb(terms).unwrap_or(0)),
+    }
+}
+
+/// Whose storage the files of `cipher` count toward, the operator's cap on
+/// it, and the organization's name for its sentences (None for a person's
+/// own item).
+async fn storage_of(
+    cipher: &Cipher,
+    caps: Caps,
+    conn: &DbConn,
+) -> ApiResult<(StorageOwner, Option<i64>, Option<String>)> {
+    if let Some(user) = &cipher.user_uuid {
+        Ok((StorageOwner::User(user.clone()), caps.person_kb, None))
+    } else if let Some(org) = &cipher.organization_uuid {
+        let name =
+            Organization::find_by_uuid(org, conn).await.map_or_else(|| "This organization".to_owned(), |o| o.name);
+        Ok((StorageOwner::Organization(org.clone()), caps.organization_kb, Some(name)))
+    } else {
+        err!("Cipher is neither owned by a user nor an organization")
+    }
+}
+
+/// What the plan of whoever owns `cipher` gives for files at `at`: whose
+/// storage it counts toward, the allowance, the operator's cap on it, and the
+/// organization's name for its sentences (None for a person's own item).
+async fn allowance_at(
+    cipher: &Cipher,
+    at: NaiveDateTime,
+    caps: Caps,
+    conn: &DbConn,
+) -> ApiResult<(StorageOwner, Allowance, Option<i64>, Option<String>)> {
+    let terms = Terms::from_config();
+    let (owner, cap_kb, name) = storage_of(cipher, caps, conn).await?;
+    let allowance = match &owner {
+        StorageOwner::User(user) => persons_allowance(&what_a_person_gets(user, at, conn).await?, &terms),
+        StorageOwner::Organization(org) => {
+            organizations_allowance(&plan_at(&PlanOwner::Organization(org.clone()), None, at, conn).await?, &terms)
+        }
+    };
+    Ok((owner, allowance, cap_kb, name))
 }
 
 /// The attachment check, handed the time and the caps.
@@ -194,34 +275,61 @@ async fn attachment_fits_at(
     caps: Caps,
     conn: &DbConn,
 ) -> EmptyResult {
-    let terms = Terms::from_config();
-    if let Some(user) = &cipher.user_uuid {
-        let gets = what_a_person_gets(user, at, conn).await?;
-        let allowance = if has_premium(&gets) {
-            Allowance::Gb(gets.own.storage_gb(&terms).unwrap_or(0))
-        } else {
-            Allowance::NoPlan
-        };
-        let used = Attachment::size_by_user(user, conn).await;
-        if let Err(why) = fits(allowance, caps.person_kb, used, credit, size) {
-            err!(why.sentence(None))
-        }
-    } else if let Some(org) = &cipher.organization_uuid {
-        let plan = plan_at(&PlanOwner::Organization(org.clone()), None, at, conn).await?;
-        let allowance = match plan.state {
-            None => Allowance::NoPlan,
-            Some(PlanState::Ended) => Allowance::Ended,
-            Some(_) => Allowance::Gb(plan.storage_gb(&terms).unwrap_or(0)),
-        };
-        let used = Attachment::size_by_org(org, conn).await;
-        if let Err(why) = fits(allowance, caps.organization_kb, used, credit, size) {
-            let name = Organization::find_by_uuid(org, conn).await.map(|org| org.name);
-            err!(why.sentence(Some(name.as_deref().unwrap_or("This organization"))))
-        }
-    } else {
-        err!("Cipher is neither owned by a user nor an organization")
+    let (owner, allowance, cap_kb, name) = allowance_at(cipher, at, caps, conn).await?;
+    let used = match &owner {
+        StorageOwner::User(user) => Attachment::size_by_user(user, conn).await,
+        StorageOwner::Organization(org) => Attachment::size_by_org(org, conn).await,
+    };
+    if let Err(why) = fits(allowance, cap_kb, used, credit, size) {
+        err!(why.sentence(name.as_deref()))
     }
     Ok(())
+}
+
+/// Where plans are enforced, the room for files of whoever owns `cipher`,
+/// for the write that adds a file's row, or adds to what one counts, to check
+/// under the owner's lock with what the owner keeps then and the plan as it
+/// is then (`StorageRoom`, `attachment_fits_now`). None where plans aren't
+/// enforced, with nothing looked up.
+pub async fn attachment_room(cipher: &Cipher, conn: &DbConn) -> ApiResult<Option<StorageRoom>> {
+    if !enforced() {
+        return Ok(None);
+    }
+    let caps = Caps {
+        person_kb: CONFIG.user_attachment_limit(),
+        organization_kb: CONFIG.org_attachment_limit(),
+    };
+    let (owner, cap_kb, name) = storage_of(cipher, caps, conn).await?;
+    Ok(Some(StorageRoom {
+        owner,
+        cap_kb,
+        name,
+    }))
+}
+
+/// The check `attachment_must_fit` makes, made again by the write that adds
+/// a file's row, or adds to what one counts, in its transaction, once it
+/// holds the owner's storage lock (`StorageRoom`): with what the owner keeps
+/// then (`kept`, of which `credit` is this same file's already), and the plan
+/// read again then, on that transaction, so a plan that changed since the
+/// request looked (a family's pool that shrank as someone left, or a plan
+/// that ended) is the one it's held to. The sentence that refuses `size`
+/// bytes, if they don't fit.
+pub(crate) fn attachment_fits_now(
+    room: &StorageRoom,
+    kept: i64,
+    credit: i64,
+    size: i64,
+    conn: &mut DbConnInner,
+) -> QueryResult<Result<(), String>> {
+    let (terms, at) = (Terms::from_config(), Utc::now().naive_utc());
+    let allowance = match &room.owner {
+        StorageOwner::User(user) => persons_allowance(&what_a_person_gets_in(conn, user, at, &terms)?, &terms),
+        StorageOwner::Organization(org) => {
+            organizations_allowance(&plan_at_in(conn, &PlanOwner::Organization(org.clone()), at, &terms)?, &terms)
+        }
+    };
+    Ok(fits(allowance, room.cap_kb, kept, credit, size).map_err(|why| why.sentence(room.name.as_deref())))
 }
 
 /// Refuses a file of `size` bytes that the plan of whoever owns `cipher`
@@ -233,7 +341,7 @@ async fn attachment_fits_at(
 /// (`attachment_size_limit` in `ciphers.rs`), which runs after it either way,
 /// decides as it always has.
 pub async fn attachment_must_fit(cipher: &Cipher, size: i64, credit: i64, conn: &DbConn) -> EmptyResult {
-    if !CONFIG.plans_enforced() {
+    if !enforced() {
         return Ok(());
     }
     let caps = Caps {
@@ -320,11 +428,29 @@ pub(super) fn family_full(limit: i64, has: i64) -> String {
 /// None for no limit. Where plans aren't enforced, None, with nothing looked
 /// up.
 async fn people_limit(org: &OrganizationId, conn: &DbConn) -> ApiResult<Option<i64>> {
+    Ok(people_limit_why(org, conn).await?.0)
+}
+
+/// `people_limit`, and whether it's a family's only because a payment for
+/// Families is under way (`adding_to`).
+async fn people_limit_why(org: &OrganizationId, conn: &DbConn) -> ApiResult<(Option<i64>, bool)> {
     if !CONFIG.plans_enforced() {
-        return Ok(None);
+        return Ok((None, false));
     }
-    let plan = plan_at(&PlanOwner::Organization(org.clone()), None, Utc::now().naive_utc(), conn).await?;
-    Ok(plan.people_limit())
+    let org = org.clone();
+    let adding = conn
+        .run(move |conn| crate::db::models::adding_to(conn, &org, true))
+        .await
+        .map_err(|e| crate::error::Error::new("Error working out a family's limit", e.to_string()))?;
+    Ok((adding.limit, adding.pending))
+}
+
+/// The sentence for an organization held to a family's limit because a
+/// payment for Families is under way: why, and what to do.
+pub(super) fn families_pending(limit: i64, has: i64) -> String {
+    format!(
+        "A payment for Families is under way, and Families covers {limit} people: this organization has {has}. Remove someone first, or wait until the payment is settled."
+    )
 }
 
 /// Refuses `adding` more people to a family that has no room for them, before
@@ -335,31 +461,68 @@ async fn people_limit(org: &OrganizationId, conn: &DbConn) -> ApiResult<Option<i
 /// The write that adds or restores someone counts again under a lock
 /// (`save_counted`). Where plans aren't enforced, nothing is looked up.
 pub async fn refuse_if_family_full(org: &OrganizationId, adding: i64, conn: &DbConn) -> EmptyResult {
-    let Some(limit) = people_limit(org, conn).await? else {
+    let (Some(limit), pending) = people_limit_why(org, conn).await? else {
         return Ok(());
     };
     let has = Membership::people_counted(org, conn).await?;
     if has.saturating_add(adding) > limit {
+        if pending {
+            err!(families_pending(limit, has))
+        }
         err!(family_full(limit, has))
     }
     Ok(())
 }
 
-/// Saves a membership on a way into an organization: invited, or restored.
-/// For a family, the count and the write are one locked transaction
-/// (`Membership::save_within`), so invitations at once can't both take the
-/// last place. For anyone else, and wherever plans aren't enforced, it's
-/// `save`, as it always was.
-pub async fn save_counted(member: &Membership, conn: &DbConn) -> EmptyResult {
-    let Some(limit) = people_limit(&member.org_uuid, conn).await? else {
-        return member.save(conn).await;
-    };
-    match member.save_within(limit, conn).await? {
-        FamilyWithin::Saved => Ok(()),
-        FamilyWithin::Full {
-            has,
-        } => err!(family_full(limit, has)),
+/// What a counted write needs of the plan it reads with its count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Needs {
+    /// A place, in a plan that hasn't ended: an invitation, a join, an owner's
+    /// or admin's restore.
+    Place,
+    /// A place, and the company features too: the directory's adds and
+    /// restores, since provisioning is one of them. A plan paid for as
+    /// Families while the directory's request waited refuses it with the
+    /// sentence the directory's own check gives (`BUSINESS_PLAN`).
+    CompanyFeatures,
+}
+
+impl Needs {
+    /// The limit a counted write is held to, where plans are enforced.
+    const fn limit(self) -> FamilyLimit {
+        match self {
+            Self::Place => FamilyLimit::plan(true),
+            Self::CompanyFeatures => FamilyLimit::company_feature(true),
+        }
     }
+}
+
+/// Saves a membership on a way into an organization: invited, or restored.
+/// Where plans are enforced, the plan is read, the people counted, and the
+/// membership written in one locked transaction (`Membership::save_within`,
+/// `FamilyLimit::plan`), so invitations at once can't both take a family's
+/// last place, and one that waited while the plan was paid for as Families,
+/// or ended, is held to that plan, and to what it `needs` of it. Wherever
+/// plans aren't enforced it's `save`, as it always was.
+pub async fn save_counted(member: &Membership, needs: Needs, conn: &DbConn) -> EmptyResult {
+    if !enforced() {
+        return member.save(conn).await;
+    }
+    within(member.save_within(needs.limit(), conn).await?)
+}
+
+/// `save_counted`, for a new membership of someone signed in, joining with
+/// the install command (`Membership::add_signed_in_within`), a company
+/// feature: refused with the plan's sentence, with nothing written.
+pub async fn add_counted(
+    member: &Membership,
+    signed_in: Option<&crate::db::models::SignedIn>,
+    conn: &DbConn,
+) -> EmptyResult {
+    if !enforced() {
+        return member.add_signed_in(signed_in, conn).await;
+    }
+    within(member.add_signed_in_within(signed_in, Needs::CompanyFeatures.limit(), conn).await?)
 }
 
 /// `save_counted`, for a restore of a membership its request read as `read`:
@@ -368,17 +531,48 @@ pub async fn save_counted(member: &Membership, conn: &DbConn) -> EmptyResult {
 pub async fn save_counted_from(
     member: &Membership,
     read: &MemberRead,
+    needs: Needs,
     conn: &DbConn,
     also: impl FnOnce(&mut DbConnInner) -> QueryResult<()> + Send,
 ) -> EmptyResult {
-    let Some(limit) = people_limit(&member.org_uuid, conn).await? else {
+    if !enforced() {
         return member.save_from_with(read, &[MemberColumn::Status], None, conn, also).await;
-    };
-    match member.save_within_from(limit, read, conn, also).await? {
+    }
+    within(member.save_within_from(needs.limit(), read, conn, also).await?)
+}
+
+/// Holds a revoked member's place until they accept their role, for a restore
+/// that waits for them (keykeeper_two_step, `restore_waits_for_them`) and read
+/// their membership as `read`: counted under the same lock as every other way
+/// in (`Membership::hold_within`), held to what the restore `needs` of the
+/// plan, and only while what decides the member's access is still `read`, so
+/// an owner's revoke meanwhile isn't undone. Where plans aren't enforced,
+/// compared the same way, with nothing counted.
+pub async fn hold_counted(member: &Membership, read: &MemberRead, needs: Needs, conn: &DbConn) -> EmptyResult {
+    if !enforced() {
+        let id = member.uuid.clone();
+        return member.save_from_with(read, &[], None, conn, |c| RevokedUntilAccepted::hold_in(&id, c)).await;
+    }
+    within(member.hold_within(needs.limit(), read, conn).await?)
+}
+
+/// A counted write's answer, as the route's: a family's sentence when it was
+/// full, with the plan's figure (every Families plan covers the same), the
+/// ended plan's, and the Business plan's for a company feature a family
+/// doesn't have.
+pub(super) fn within(within: FamilyWithin) -> EmptyResult {
+    match within {
         FamilyWithin::Saved => Ok(()),
         FamilyWithin::Full {
             has,
-        } => err!(family_full(limit, has)),
+            pending: false,
+        } => err!(family_full(CONFIG.plan_families_people(), has)),
+        FamilyWithin::Full {
+            has,
+            pending: true,
+        } => err!(families_pending(CONFIG.plan_families_people(), has)),
+        FamilyWithin::Ended => err!(ORGANIZATION_ENDED),
+        FamilyWithin::NoCompanyFeatures => err!(BUSINESS_PLAN),
     }
 }
 
@@ -979,6 +1173,57 @@ mod database_tests {
             says("Rivera family's 5 GB for attachments is full. Delete some to make room.")
         );
     }
+
+    /// A family's storage is its people's, 1 GB each and never less than
+    /// 5 GB, and the write that adds a file's row reads it again, in its
+    /// transaction: the sixth person leaving after the upload was checked
+    /// (6 GB to 5 GB) is seen there, and the file is refused with the figure
+    /// the family has then, with nothing written. With them back, it fits.
+    async fn a_family_that_shrank_since_the_check_holds_the_file_to_its_storage_then(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let family = organization("Rivera family", &conn).await;
+        let mut people = Vec::new();
+        for n in 0..6 {
+            let rivera = person(&format!("rivera-{n}"), &conn).await;
+            join(&rivera, &family, MembershipStatus::Confirmed, &conn).await;
+            people.push(rivera);
+        }
+        let now = Utc::now().naive_utc();
+        set(PlanOwner::Organization(family.uuid.clone()), paid(PlanName::Families, now + TimeDelta::days(30)), &conn)
+            .await;
+        let item = shared_item(&family, &conn).await;
+        attached(&item, 5 * GB, &conn).await;
+
+        // Six people: 6 GB, so half a GB more fits.
+        assert_eq!(
+            attachment_fits_at(&item, GB / 2, 0, now, NO_CAPS, &conn).await.map_err(|e| e.message().to_owned()),
+            Ok(())
+        );
+        let room = ENFORCED_IN_TEST.scope(true, attachment_room(&item, &conn)).await.unwrap().expect("plans enforced");
+        let sixth = Membership::find_by_user_and_org(&people[5].uuid, &family.uuid, &conn).await.unwrap();
+        sixth.delete(&conn).await.unwrap();
+
+        let file = Attachment::new(
+            crate::crypto::generate_attachment_id(),
+            item.uuid.clone(),
+            "2.name".to_owned(),
+            GB / 2,
+            Some("2.key".to_owned()),
+        );
+        let refused = file.save_new_within(None, Some(&room), &conn).await.map_err(|e| e.message().to_owned());
+        assert_eq!(refused, Err("Rivera family's 5 GB for attachments is full. Delete some to make room.".to_owned()));
+        assert_eq!(Attachment::size_by_org(&family.uuid, &conn).await, 5 * GB);
+
+        join(&people[5], &family, MembershipStatus::Confirmed, &conn).await;
+        file.save_new_within(None, Some(&room), &conn).await.unwrap();
+        assert_eq!(Attachment::size_by_org(&family.uuid, &conn).await, 5 * GB + GB / 2);
+    }
+
+    crate::on_each_database!(
+        a_family_that_shrank,
+        1,
+        a_family_that_shrank_since_the_check_holds_the_file_to_its_storage_then
+    );
 
     /// A plan that can't be read is the server's ordinary error: never Free,
     /// and never Premium.

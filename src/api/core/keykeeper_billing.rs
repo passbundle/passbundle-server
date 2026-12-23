@@ -36,7 +36,8 @@ use crate::{
         },
     },
     keykeeper_billing::{
-        Billing, Looked, Provider, back_to_plan, billing, look, look_for_webhook, manage_page, may_look_now, pay_page,
+        Billing, Looked, Provider, back_to_plan, billing, look, look_for_webhook, manage_page_for, may_look_now,
+        pay_page,
     },
 };
 
@@ -225,7 +226,16 @@ async fn pay(data: Json<PayData>, headers: Headers, conn: DbConn) -> JsonResult 
             "Ask to pay for a plan this can have: premium for a person, families or business for an organization, msp for an MSP"
         )
     };
-    let url = pay_page(billing, &whose, plan, &back_to_plan(&whose), &conn).await?;
+    // Keykeeper: Families is for six people. A family with more, from its
+    // Business trial, makes room first: nobody is removed for it, and it
+    // can't buy six places while it keeps seven (decided by the owner,
+    // December 21, 2026). The page to pay holds it to six, counted under the
+    // lock every way in takes, from the moment the page is made until the
+    // payment is resolved (`pay_page`).
+    // Keykeeper: the provider can be slow, and who pays can change meanwhile
+    // (an owner removed, a pool now covering it). Asked again before anything
+    // is handed over, with the lock still held (`pay_page`).
+    let url = pay_page(billing, &whose, plan, &back_to_plan(&whose), &headers.user.uuid, &conn).await?;
     Ok(Json(json!({ "url": url })))
 }
 
@@ -236,7 +246,8 @@ async fn manage(data: Json<WhoseData>, headers: Headers, conn: DbConn) -> JsonRe
     let data = data.into_inner();
     let whose = whose_plan(&headers.user.uuid, data.organization, data.msp)?;
     let billing = payable(&headers.user.uuid, &whose, &conn).await?;
-    let Some(url) = manage_page(billing, &whose, &back_to_plan(&whose), &conn).await? else {
+    // Keykeeper: asked again, for the same reason as a page to pay.
+    let Some(url) = manage_page_for(billing, &whose, &back_to_plan(&whose), &headers.user.uuid, &conn).await? else {
         err!("Nothing has been paid for this plan yet, so there's nothing to manage.")
     };
     Ok(Json(json!({ "url": url })))
@@ -259,6 +270,9 @@ async fn look_now(data: Json<WhoseData>, headers: Headers, conn: DbConn) -> Json
     {
         info!("The plan of {whose} was asked about, and the payment provider couldn't be reached.");
     }
+    // Keykeeper: asked again after the provider's wait, as for a page to pay:
+    // someone who no longer manages the plan gets what anyone else gets.
+    payable(asker, &whose, &conn).await?;
     let plan = plan_at(&whose, Some(asker), Utc::now().naive_utc(), &conn).await?;
     Ok(Json(plan.to_json(&Terms::from_config())))
 }
@@ -273,6 +287,8 @@ async fn invoices(organization: Option<String>, msp: Option<String>, headers: He
     payable(asker, &whose, &conn).await?;
     let invoices: Vec<serde_json::Value> =
         PlanInvoice::of(&whose, &conn).await?.iter().map(PlanInvoice::to_json).collect();
+    // Keykeeper: asked again before the history is handed over.
+    payable(asker, &whose, &conn).await?;
     Ok(Json(json!({ "invoices": invoices })))
 }
 

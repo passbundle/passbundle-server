@@ -1,12 +1,14 @@
 // Keykeeper: an item's files are never lost or left half made. Every request
 // that adds a file writes it first and saves its row after, or, for a v2
-// upload, whose row the first of its two requests saved, deletes the row
-// with any refusal or failure of the second; and the old way to move a file
-// into an organization writes the new file before it replaces the old one's
-// row. Whatever stops partway leaves, at worst, a file no row names, which
-// nothing lists, counts, or opens. A daily job deletes the row of a v2 file
-// that never came. See DESIGN.md, "An item's files: never lost or left half
-// made", in the meta repo.
+// upload, whose row the first of its two requests saved, takes the file to
+// write, the row counting its size, before any of it is written, and deletes
+// the row with any refusal or failure of the second; and the old way to move
+// a file into an organization writes the new file before it replaces the old
+// one's row. Whatever stops partway leaves, at worst, a file no row names,
+// which nothing lists, counts, or opens, or a v2 file whose row counts it as
+// it's meant to be. A daily job deletes the row of a v2 file that never
+// came, or came only in part. See DESIGN.md, "An item's files: never lost or
+// left half made", in the meta repo.
 
 use chrono::{NaiveDateTime, Utc};
 use rocket::{fs::TempFile, serde::json::Json};
@@ -18,7 +20,10 @@ use crate::{
     crypto,
     db::{
         DbConn, DbPool,
-        models::{Attachment, AttachmentId, Cipher, CipherId, EventType, SignedIn, UPLOAD_TIME, UnfinishedUpload},
+        models::{
+            Attachment, AttachmentId, Cipher, CipherId, Claim, EventType, Settled, SignedIn, StorageRoom, UPLOAD_TIME,
+            UnfinishedUpload,
+        },
     },
 };
 
@@ -29,6 +34,10 @@ use super::{
 
 /// An upload to a file that's there already, or whose upload was cancelled.
 pub const UPLOADED_ALREADY: &str = "This file was uploaded already.";
+
+/// Another try of an upload, while the first one writes the file, or after a
+/// server that stopped then.
+pub const BEING_UPLOADED: &str = "This file is being uploaded already.";
 
 /// An upload by someone who didn't ask for the file's row.
 pub const NOT_YOUR_UPLOAD: &str = "Only the person who added this file can upload it.";
@@ -46,12 +55,19 @@ async fn forget_file(path: &str) {
 }
 
 /// A v2 file's upload, the second of its two requests: the row the first
-/// saved (`post_attachment_v2`, with `save_unfinished`) waits for this file.
+/// saved (`post_attachment_v2`, with `save_unfinished_within`) waits for this file.
 /// Only for a file whose upload hasn't finished, from whoever asked for its
 /// row, so a file that's there is never written over and no one else's
-/// request can cancel it. Then every refusal or failure deletes the row and
+/// request can cancel it. Before any of the file is written, the upload
+/// takes it to write (`claim_upload`), and its row takes the file's size:
+/// where plans are enforced, a file bigger than its row was asked for only
+/// if the plan has room for it then. Only one upload of a file takes it, so
+/// another try of the same upload is refused, and its refusal leaves the
+/// first one's as it is. Then every refusal or failure deletes the row and
 /// whatever of the file was written (`cancel`), and the row stops waiting
-/// only once the file is written.
+/// once the file is written (`finish_upload`). A server that stops after
+/// the file is written leaves the row counting it as it is, for the daily
+/// job (`sweep`).
 pub(super) async fn upload(
     mut attachment: Attachment,
     cipher_id: &CipherId,
@@ -69,9 +85,17 @@ pub(super) async fn upload(
         _ => err!(UPLOADED_ALREADY),
     }
     let credit = attachment.file_size;
+    let mut claimed = false;
     let saved = async {
         // Its row counts toward storage already, as the size it was asked for.
         let (cipher, _) = check_upload(Some(&mut attachment), credit, cipher_id, &data, headers, conn).await?;
+        let room = super::keykeeper_plan_limits::attachment_room(&cipher, conn).await?;
+        match attachment.claim_upload(room.as_ref(), conn).await? {
+            Claim::Taken => claimed = true,
+            Claim::TakenAlready => err!(BEING_UPLOADED),
+            Claim::Ended => err!(UPLOADED_ALREADY),
+            Claim::RowGone => err!(DELETED_MEANWHILE),
+        }
         let path = attachment.get_file_path();
         if let Err(e) = storage::write(&path, data.data).await {
             forget_file(&path).await;
@@ -85,17 +109,18 @@ pub(super) async fn upload(
     }
     .await;
     if saved.is_err() {
-        cancel(&attachment, headers, conn, nt).await;
+        cancel(&attachment, claimed, headers, conn, nt).await;
     }
     saved
 }
 
 /// After a refused or failed v2 upload: its row goes, with whatever of the
-/// file was written, and the item's people's apps are told. If the database
-/// can't delete it now, it stays for the daily job, which keeps it if its
-/// file is there.
-async fn cancel(attachment: &Attachment, headers: &Headers, conn: &DbConn, nt: &Notify<'_>) {
-    match attachment.cancel_upload(conn).await {
+/// file was written, and the item's people's apps are told. Only by the
+/// upload that took the file to write (`claimed`), or, before any did, by
+/// any refused one. If the database can't delete it now, it stays for the
+/// daily job, which keeps it only if its file is there whole.
+async fn cancel(attachment: &Attachment, claimed: bool, headers: &Headers, conn: &DbConn, nt: &Notify<'_>) {
+    match attachment.cancel_upload(claimed, conn).await {
         Ok(true) => {
             forget_file(&attachment.get_file_path()).await;
             if let Some(cipher) = Cipher::find_by_uuid(&attachment.cipher_uuid, conn).await {
@@ -121,12 +146,14 @@ async fn cancel(attachment: &Attachment, headers: &Headers, conn: &DbConn, nt: &
 }
 
 /// A file in one request (legacy): the file first, then its row. A row that
-/// can't be saved (a session that has ended, a database error) takes the
-/// file with it.
+/// can't be saved (a session that has ended, a database error, or, where
+/// plans are enforced, no room left in `room` once other files were saved
+/// meanwhile) takes the file with it.
 pub(super) async fn write_then_save(
     attachment: &Attachment,
     file: TempFile<'_>,
     signed_in: Option<&SignedIn>,
+    room: Option<StorageRoom>,
     conn: &DbConn,
 ) -> EmptyResult {
     let path = attachment.get_file_path();
@@ -134,7 +161,7 @@ pub(super) async fn write_then_save(
         forget_file(&path).await;
         return Err(e);
     }
-    if let Err(e) = attachment.save_signed_in(signed_in, conn).await {
+    if let Err(e) = attachment.save_new_within(signed_in, room.as_ref(), conn).await {
         forget_file(&path).await;
         return Err(e);
     }
@@ -146,11 +173,13 @@ pub(super) async fn write_then_save(
 /// file again, encrypted with the organization's key, in place of the old
 /// one. Every check of the delete and the upload this used to be, in their
 /// order, then the new file, written under its own name, then its row in
-/// place of the old one in one transaction, and only then the old file. A
-/// refusal or a failure at any step before the rows are saved leaves the old
-/// file and its row as they were, and deletes whatever of the new file was
-/// written. If the old file can't be deleted after, the share is saved, and
-/// the old file stays as an extra file no row names.
+/// place of the old one in one transaction (where plans are enforced, a new
+/// file bigger than the old one only if the plan has room for it then), and
+/// only then the old file. A refusal or a failure at any step before the
+/// rows are saved leaves the old file and its row as they were, and deletes
+/// whatever of the new file was written. If the old file can't be deleted
+/// after, the share is saved, and the old file stays as an extra file no row
+/// names.
 pub(super) async fn share(
     cipher_id: CipherId,
     attachment_id: AttachmentId,
@@ -172,8 +201,10 @@ pub(super) async fn share(
         err!("Cipher cannot be deleted by user")
     }
     // The new file takes the old one's place, so the old one's size is room
-    // it has, where plans are enforced and by the server's own limits.
+    // it has, where plans are enforced and by the server's own limits, here
+    // and, by the plan, again when the rows are saved (`room`).
     let (cipher, size) = check_upload(None, old.file_size, &cipher_id, &data, headers, conn).await?;
+    let room = super::keykeeper_plan_limits::attachment_room(&cipher, conn).await?;
     // SAFETY: This value is only stored in the database and is not used to access the file system.
     // As a result, the conditions specified by Rocket [0] are met and this is safe to use.
     // [0]: https://docs.rs/rocket/latest/rocket/fs/struct.FileName.html#-danger-
@@ -192,7 +223,7 @@ pub(super) async fn share(
     // A personal item's new file is from its owner's session, as any new file
     // of it (keykeeper_stale_saves).
     let signed_in = cipher.organization_uuid.is_none().then(|| SignedIn::of(&headers.user));
-    match new.replace(&old.id, signed_in.as_ref(), conn).await {
+    match new.replace(&old.id, signed_in.as_ref(), room.as_ref(), conn).await {
         Ok(true) => {}
         Ok(false) => {
             forget_file(&path).await;
@@ -243,9 +274,9 @@ pub(super) async fn deleted_already(
 /// What the daily job did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Swept {
-    /// Rows of files that never came, deleted.
+    /// Rows of files that never came, or came only in part, deleted.
     pub deleted: usize,
-    /// Rows whose file is there after all, kept.
+    /// Rows whose file is there whole after all, kept.
     pub kept: usize,
     /// Cancellations a day old, and notes of rows deleted otherwise, forgotten.
     pub forgotten: usize,
@@ -253,7 +284,7 @@ pub struct Swept {
 
 /// The daily job (UNFINISHED_UPLOADS_SCHEDULE): deletes the row of each v2
 /// file whose upload began more than a day ago (`UPLOAD_TIME`) and whose
-/// file isn't in storage. See `sweep`.
+/// file isn't in storage whole. See `sweep`.
 pub async fn unfinished_uploads_job(pool: DbPool) {
     debug!("Looking for files whose upload never finished");
     let Ok(conn) = pool.get().await else {
@@ -271,11 +302,15 @@ pub async fn unfinished_uploads_job(pool: DbPool) {
 }
 
 /// The daily job's work at `now`. It looks at each file a v2 upload began
-/// before `now - UPLOAD_TIME`, in storage as downloads read it
-/// (`storage::is_there`):
+/// (asked for, and took to write if it did) before `now - UPLOAD_TIME`, in
+/// storage as downloads read it (`storage::size_of`):
 ///
-/// - There: its upload finished after all (only the note's removal failed),
-///   so the row stays, and stops waiting.
+/// - There, the size its row counts, which its upload set before it wrote
+///   any of it: the file is whole, and its upload stopped after it was
+///   written (the server stopped, or the database failed as it finished).
+///   The row stays, and stops waiting.
+/// - There, any other size: the file was left half made (the server stopped
+///   while it was being written). Its row goes, and then the file.
 /// - Not there: its row is deleted, if its upload still hasn't finished.
 /// - Storage answers anything else (it can't be reached, or refuses): the job
 ///   stops, and deletes nothing more.
@@ -291,7 +326,8 @@ pub(super) async fn sweep(now: NaiveDateTime, conn: &DbConn) -> ApiResult<Swept>
         if note.cancelled_at.is_some() || !row_is_there {
             note.forget(conn).await?;
             swept.forgotten += 1;
-        } else {
+        } else if note.claimed_at.is_none_or(|taken| taken < before) {
+            // Not a file an upload began to write in the last day.
             waiting.push(note);
         }
     }
@@ -301,10 +337,21 @@ pub(super) async fn sweep(now: NaiveDateTime, conn: &DbConn) -> ApiResult<Swept>
 
     for note in waiting {
         let path = format!("{}/{}", note.cipher_uuid, note.attachment_id);
-        if storage::is_there(&path).await? {
-            note.forget(conn).await?;
-            swept.kept += 1;
-        } else if note.delete_row(before, conn).await? {
+        let deleted = match storage::size_of(&path).await? {
+            Some(size) => match note.settle(size, before, conn).await? {
+                Settled::Kept => {
+                    swept.kept += 1;
+                    false
+                }
+                Settled::Deleted => {
+                    forget_file(&path).await;
+                    true
+                }
+                Settled::Untouched => false,
+            },
+            None => note.delete_row(before, conn).await?,
+        };
+        if deleted {
             swept.deleted += 1;
             if let Some(cipher) = Cipher::find_by_uuid(&note.cipher_uuid, conn).await {
                 cipher.update_users_revision(conn).await;
@@ -327,7 +374,10 @@ pub mod storage {
     pub async fn write(path: &str, data: rocket::fs::TempFile<'_>) -> Result<(), Error> {
         #[cfg(test)]
         stand_in::check(stand_in::Step::Write, path).await?;
-        crate::util::save_temp_file(&PathType::Attachments, path, data, true).await
+        crate::util::save_temp_file(&PathType::Attachments, path, data, true).await?;
+        #[cfg(test)]
+        stand_in::check(stand_in::Step::Written, path).await?;
+        Ok(())
     }
 
     /// Deletes a file. One that isn't there is deleted already.
@@ -341,16 +391,16 @@ pub mod storage {
         }
     }
 
-    /// Whether the file is there. `Ok(false)` only when storage answers that
-    /// it isn't; anything else it answers (a folder it can't read, a bucket
-    /// that doesn't answer or refuses) is an error.
-    pub async fn is_there(path: &str) -> Result<bool, Error> {
+    /// The file's size in bytes, if it's there. `Ok(None)` only when storage
+    /// answers that it isn't; anything else it answers (a folder it can't
+    /// read, a bucket that doesn't answer or refuses) is an error.
+    pub async fn size_of(path: &str) -> Result<Option<u64>, Error> {
         #[cfg(test)]
         stand_in::looks(path)?;
         let operator = CONFIG.opendal_operator_for_path_type(&PathType::Attachments)?;
         match operator.stat(path).await {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(false),
+            Ok(file) => Ok(Some(file.content_length())),
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
@@ -374,6 +424,8 @@ pub mod storage {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum Step {
             Write,
+            /// Just after a file is written whole, before the write answers.
+            Written,
             Delete,
             Look,
         }

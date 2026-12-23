@@ -174,17 +174,24 @@ async fn create_organization(headers: Headers, data: Json<CreateOrgData>, conn: 
     owner.status = MembershipStatus::Confirmed as i32;
     let collection = Collection::new(org.uuid.clone(), data.collection_name, None);
 
-    // Keykeeper: only if no organization has its id.
-    org.insert_new(&conn).await?;
+    // Keykeeper: only if no organization has its id. A family is remembered
+    // as one in the same transaction, with no install command and no
+    // collection for people who join (the family invite link names its own),
+    // so whatever finds it with no plan (the plans' clock, a sync), even if
+    // its making stops here, gives it Families' trial, never Business's.
+    if family {
+        let setup = OrgSetup::new(org.uuid.clone(), Some(FAMILY_PRESET.to_owned()), None, false)?;
+        org.insert_new_with(&conn, move |c| setup.insert_in(c)).await?;
+    } else {
+        org.insert_new(&conn).await?;
+    }
     owner.save(&conn).await?;
     collection.save(&conn).await?;
     // Keykeeper: its trial starts now, where plans are enforced (DESIGN.md,
-    // "The trial clock"). A family's is on Families: six people and no
-    // company features from its first day ("Made as a family").
+    // "The trial clock"): Families' for a family, so six people and no
+    // company features from its first day ("Made as a family"), Business's
+    // otherwise.
     crate::db::models::start_trial_now(&crate::db::models::PlanOwner::Organization(org.uuid.clone()), &conn).await?;
-    if family {
-        crate::db::models::families_from_the_first_day(&org.uuid, &conn).await?;
-    }
     if business {
         if let Some(admins) = admins_collection {
             Collection::new(org.uuid.clone(), admins, None).save(&conn).await?;
@@ -193,11 +200,6 @@ async fn create_organization(headers: Headers, data: Json<CreateOrgData>, conn: 
         OrgSetup::new(org.uuid.clone(), Some(BUSINESS_PRESET.to_owned()), Some(collection.uuid.clone()), true)?
             .insert(&conn)
             .await?;
-    }
-    if family {
-        // Remembered, with no install command and no collection for people
-        // who join: the family invite link names its own.
-        OrgSetup::new(org.uuid.clone(), Some(FAMILY_PRESET.to_owned()), None, false)?.insert(&conn).await?;
     }
     Ok(Json(org.to_json()))
 }

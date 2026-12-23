@@ -233,7 +233,10 @@ impl UnacceptedMembership {
 pub struct RevokedUntilAccepted;
 
 impl RevokedUntilAccepted {
-    /// Records that this membership is revoked until its person accepts it.
+    /// Records that this membership is revoked until its person accepts it,
+    /// for tests: the server writes a hold only with a save of the
+    /// membership compared with what its request read (`hold_in`).
+    #[cfg(test)]
     pub async fn hold(id: &MembershipId, conn: &DbConn) -> EmptyResult {
         let id = id.clone();
         conn.run(move |conn| Self::hold_in(&id, conn))
