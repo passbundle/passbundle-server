@@ -85,7 +85,8 @@ pub(super) async fn new_contact_keys(
         let Some(saved) = existing.iter_mut().find(|ea| ea.uuid == id) else {
             err!("Emergency access doesn't exist or is not owned by the user")
         };
-        let _ = conn;
+        let grantee = grantee_of(saved, conn).await;
+        contact_key(&key, grantee.as_ref())?;
         saved.key_encrypted = Some(key);
     }
     Ok(())
