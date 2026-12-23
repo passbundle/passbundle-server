@@ -713,6 +713,12 @@ pub struct RecoveryRequest {
     pub released_token_hash: Option<String>,
     pub reminder_reserved_at: Option<NaiveDateTime>,
     pub reminder_sent_at: Option<NaiveDateTime>,
+    /// A finished recovery a signed-in device may still answer with "This
+    /// wasn't me" (keykeeper_recovery_sign_ins, `not_me_for_recovery`): set
+    /// as it finishes, after its own end of the account's sessions, and
+    /// cleared when they end again (`close_not_me_answers`), since every
+    /// device, its own too, was signed out then.
+    pub not_me_open: bool,
 }
 
 /// A new master password waiting with its request (D47.5), as a password
@@ -842,6 +848,7 @@ impl RecoveryRequest {
             released_token_hash: None,
             reminder_reserved_at: None,
             reminder_sent_at: None,
+            not_me_open: false,
         }
     }
 

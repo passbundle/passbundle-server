@@ -428,20 +428,34 @@ fn wasnt_me(user: &UserId, device: &DeviceId, now: NaiveDateTime, conn: &mut DbC
     })
 }
 
+/// What "This wasn't me" from a signed-in device found for a recovery.
+pub enum RecoveredNotMe {
+    /// Not one of the account's recoveries a signed-in device may answer:
+    /// nothing happened.
+    NotAnswerable,
+    /// One the account's sessions ended after (a new master password, a key
+    /// change, another recovery, "Deauthorize sessions"): its device was
+    /// signed out then, with every other, and nothing happened now.
+    SessionsEndedSince,
+    /// Answered: the recovery, and what it ended.
+    Answered(Box<RecoveryRequest>, Ended),
+}
+
 /// "This wasn't me" from a session of the account on `caller`, for the
 /// recovery `id` its sign-in told of (`KeykeeperRecovered`): one of the
-/// account's own recoveries, finished in the last 90 days on another device.
-/// It does what the email's link does about that recovery's device
-/// (`wasnt_me`), under the same locks, in one transaction, and uses nothing
-/// up, so asked again it does the same again. None for any other request,
-/// and then nothing happens. Gives back the recovery, and what it ended.
+/// account's own recoveries, finished in the last 90 days on another device,
+/// with no end of the account's sessions since (`not_me_open`), as its
+/// email's link has none. It does what the email's link does about that
+/// recovery's device (`wasnt_me`), under the same locks, in one transaction,
+/// and uses nothing up, so asked again it does the same again. For any other
+/// request nothing happens.
 pub async fn not_me_for_recovery(
     user: &UserId,
     id: &str,
     caller: &DeviceId,
     now: NaiveDateTime,
     conn: &DbConn,
-) -> ApiResult<Option<(RecoveryRequest, Ended)>> {
+) -> ApiResult<RecoveredNotMe> {
     let (owner, id, caller) = (user.clone(), id.to_owned(), caller.clone());
     RecoveryRequest::account_locked(user, conn, move |conn| {
         let since = now - TimeDelta::days(ENDED_DAYS);
@@ -453,13 +467,16 @@ pub async fn not_me_for_recovery(
                 && r.device_uuid.as_ref().is_some_and(|device| *device != caller)
         };
         let Some(request) = RecoveryRequest::read(&id, conn)?.filter(answerable) else {
-            return Ok(None);
+            return Ok(RecoveredNotMe::NotAnswerable);
         };
         let Some(device) = request.device_uuid.clone() else {
-            return Ok(None);
+            return Ok(RecoveredNotMe::NotAnswerable);
         };
+        if !request.not_me_open {
+            return Ok(RecoveredNotMe::SessionsEndedSince);
+        }
         let ended = wasnt_me(&owner, &device, now, conn)?;
-        Ok(Some((request, ended)))
+        Ok(RecoveredNotMe::Answered(Box::new(request), ended))
     })
     .await
 }
@@ -1031,6 +1048,32 @@ pub fn end_not_me_links(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()
     .set(keykeeper_recovery_requests::cancel_token_hash.eq(None::<String>))
     .execute(conn)
     .map(drop)
+}
+
+/// The account's sessions ended, in the caller's transaction: no recovery
+/// that finished before can be answered with "This wasn't me" from a
+/// signed-in device any more (`not_me_for_recovery`), since every device was
+/// signed out then, the recovery's own too. A recovery that finishes in the
+/// same transaction opens its own answer after this (`open_not_me_answer`).
+pub fn close_not_me_answers(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+    diesel::update(
+        keykeeper_recovery_requests::table
+            .filter(keykeeper_recovery_requests::user_uuid.eq(user))
+            .filter(keykeeper_recovery_requests::not_me_open.eq(true)),
+    )
+    .set(keykeeper_recovery_requests::not_me_open.eq(false))
+    .execute(conn)
+    .map(drop)
+}
+
+/// The recovery `request` just finished, after its own end of the account's
+/// sessions in the caller's transaction: a signed-in device may answer it
+/// with "This wasn't me" until they end again (`close_not_me_answers`).
+pub(super) fn open_not_me_answer(request: &str, conn: &mut DbConnInner) -> QueryResult<()> {
+    diesel::update(keykeeper_recovery_requests::table.filter(keykeeper_recovery_requests::uuid.eq(request)))
+        .set(keykeeper_recovery_requests::not_me_open.eq(true))
+        .execute(conn)
+        .map(drop)
 }
 
 /// Signs `device` out of the account, in the caller's transaction, which holds

@@ -30,8 +30,8 @@ use crate::{
             Device, DeviceId, User, UserId,
             keykeeper_recovery::{RequestKind, RequestSecondStep},
             keykeeper_recovery_sign_ins::{
-                DeviceSession, KeptSignIn, NotMeLink, NotMeToken, SIGN_IN_HISTORY_DAYS, SignInHow, SignInRecord,
-                not_me_for_recovery,
+                DeviceSession, KeptSignIn, NotMeLink, NotMeToken, RecoveredNotMe, SIGN_IN_HISTORY_DAYS, SignInHow,
+                SignInRecord, not_me_for_recovery,
             },
             keykeeper_recovery_steps::Ended,
         },
@@ -53,6 +53,9 @@ const NOT_SIGNED_IN: &str = "That device isn't signed in to your account.";
 /// One answer for any request but a recovery a signed-in device may answer
 /// with "This wasn't me".
 const NOT_ANSWERABLE: &str = "That recovery isn't one this can answer.";
+/// A recovery the account's sessions ended after: its device was signed out
+/// then, as every device was, and its email's link ended with them.
+const SESSIONS_ENDED_SINCE: &str = "Every device was signed out after this recovery, that one too, so This wasn't me has nothing left to do here. If a device you don't know is signed in now, sign it out in Sign-in history.";
 
 /// What a sign-in showed besides how it got in: the second step it passed,
 /// where it's one that counts, and for one with another device's approval,
@@ -300,7 +303,12 @@ async fn told_not_me(user: &UserId, device: &str, ended: &Ended, conn: &DbConn) 
 /// recovery's device, from any session of the account, and from no recovery
 /// session, which the guard takes no token of. Only for one of the account's
 /// recoveries that finished in the last 90 days on another device than the
-/// session's; the same 404 for any other id, which changes nothing. It uses
+/// session's; the same 404 for any other id, which changes nothing. Once the
+/// account's sessions have ended since (a new master password, a key change,
+/// another recovery, "Deauthorize sessions"), it's refused with what
+/// happened, and changes nothing: that device was signed out then, as every
+/// device was, and the recovery's email link ended with them. Answering again
+/// would only ask for yet another new master password. Until then it uses
 /// nothing up: asked again, it does the same again. `newPasswordSet` says
 /// whether the recovery set a new master password, as every kind but a lost
 /// second step does, so the person can't be asked for the current one.
@@ -308,8 +316,10 @@ async fn told_not_me(user: &UserId, device: &str, ended: &Ended, conn: &DbConn) 
 async fn recovered_not_me(id: &str, headers: Headers, conn: DbConn) -> JsonResult {
     let now = Utc::now().naive_utc();
     let user = &headers.user.uuid;
-    let Some((request, ended)) = not_me_for_recovery(user, id, &headers.device.uuid, now, &conn).await? else {
-        err_code!(NOT_ANSWERABLE, 404)
+    let (request, ended) = match not_me_for_recovery(user, id, &headers.device.uuid, now, &conn).await? {
+        RecoveredNotMe::Answered(request, ended) => (request, ended),
+        RecoveredNotMe::SessionsEndedSince => err!(SESSIONS_ENDED_SINCE),
+        RecoveredNotMe::NotAnswerable => err_code!(NOT_ANSWERABLE, 404),
     };
     let name = request.device_name.as_deref().unwrap_or_default();
     let device = describe_device(request.device_type.unwrap_or(-1), name);

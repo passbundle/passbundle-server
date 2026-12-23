@@ -233,6 +233,9 @@ pub async fn put_in_sign_in(answer: &mut Value, user: &User, conn: &DbConn) {
             "Device": notices::device_of(request),
             "DeviceIdentifier": request.device_uuid,
             "At": format_date(&at),
+            // Whether this device may answer it with "This wasn't me": not
+            // once the account's sessions ended after it.
+            "MayAnswer": request.not_me_open,
         });
     }
 }

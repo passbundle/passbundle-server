@@ -249,6 +249,9 @@ async fn recent_json(request: &RecoveryRequest, since: NaiveDateTime, conn: &DbC
         "location": keykeeper_location::describe(&request.ip),
         "canceledBy": canceled_by_json(request, conn).await,
         "afterRelease": request.released_at.is_some(),
+        // A finished recovery a signed-in device may still answer with "This
+        // wasn't me": none the account's sessions ended after.
+        "mayAnswer": what == "finished" && request.not_me_open,
         "object": "keykeeperRecoveryEnded",
     }))
 }
@@ -346,8 +349,10 @@ async fn cancel_link_of(data: &LinkData, ip: &ClientIp, conn: &DbConn) -> ApiRes
 
 /// What the cancel email's page says before it asks: what the link would
 /// cancel, a way back or a delete, the device that started it (none for a
-/// delete), and when its wait started and ends. It changes nothing, and the
-/// link still works after.
+/// delete), when its wait started and ends, and whether the link can cancel
+/// it (`mayCancel`): not one an organization's policy started or took over,
+/// which only the policy cancels, so the page says so instead of asking. It
+/// changes nothing, and the link still works after.
 #[post("/keykeeper/recovery/cancel-by-email/about", data = "<data>")]
 pub(super) async fn cancel_by_email_about(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult {
     let request = cancel_link_of(&data, &ip, &conn).await?;
@@ -356,6 +361,7 @@ pub(super) async fn cancel_by_email_about(data: Json<LinkData>, ip: ClientIp, co
         "device": device_of(&request),
         "startedAt": request.started_at.as_ref().map(format_date),
         "endsAt": request.ends_at.as_ref().map(format_date),
+        "mayCancel": !request.cancel_refused(CANCELED_BY_EMAIL_LINK),
         "object": "keykeeperCancelLink",
     })))
 }

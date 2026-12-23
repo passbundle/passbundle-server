@@ -337,6 +337,26 @@ pub fn forget_user(user: &UserId) {
     STORE.forget_user(user);
 }
 
+/// For other modules' tests: a tab of `user` on `device` keeps a reload key,
+/// as `keep` does at a real unlock.
+#[cfg(test)]
+pub(in crate::api::core) fn keep_for_test(user: &UserId, device: &DeviceId, tab: &str) {
+    let slot = Slot {
+        user: user.clone(),
+        device: device.clone(),
+        tab: tab.to_owned(),
+    };
+    let key = Zeroizing::new(vec![7; KEY_LEN].into_boxed_slice());
+    let now = Instant::now();
+    assert!(STORE.keep(slot, key, crypto::sha256_hex(b"cookie"), None, Duration::from_secs(900), now));
+}
+
+/// For other modules' tests: whether a tab's reload key is still kept.
+#[cfg(test)]
+pub(in crate::api::core) fn kept_for_test(tab: &str) -> bool {
+    STORE.has_tab(tab, Instant::now())
+}
+
 type Limiter<K> = RateLimiter<K, DashMapStateStore<K>, DefaultClock>;
 
 /// Each tab's calls: a check-in twice a minute, and reloads now and then.

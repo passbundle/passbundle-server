@@ -39,7 +39,7 @@ use super::{
         RequestState, StateChange, StateChanged, Strict, WaitChange, WaitHours, Waits, canceled_by_device,
         lock_request,
     },
-    keykeeper_recovery_sign_ins::{NotMeToken, SignInRecord, end_device, end_not_me_links},
+    keykeeper_recovery_sign_ins::{NotMeToken, SignInRecord, end_device, end_not_me_links, open_not_me_answer},
     keykeeper_stale_saves::{ACCOUNT_CHANGED, lock_account, still_signed_in, write_account},
     sso_hash,
 };
@@ -880,6 +880,7 @@ impl RecoveryRequest {
             AccountRecovery::password_was_changed(&user.uuid, conn)?;
             diesel::insert_into(keykeeper_sign_in_history::table).values(&sign_in).execute(conn)?;
             diesel::insert_into(keykeeper_not_me_tokens::table).values(&not_me).execute(conn)?;
+            open_not_me_answer(&request, conn)?;
             let canceled = cancel_open(&user.uuid, CANCELED_BY_PASSWORD_CHANGE, |_| true, now, conn)?;
             Ok(Finished::Done {
                 canceled,
@@ -945,6 +946,7 @@ impl RecoveryRequest {
             diesel::update(users::table.filter(users::uuid.eq(&owner)))
                 .set((users::security_stamp.eq(get_uuid()), users::updated_at.eq(now)))
                 .execute(conn)?;
+            open_not_me_answer(&id, conn)?;
             Ok(Finished::Done {
                 canceled: Vec::new(),
             })

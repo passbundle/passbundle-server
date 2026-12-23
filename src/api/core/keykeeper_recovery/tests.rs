@@ -466,6 +466,10 @@ async fn the_way_back_with_a_code(pool: DbPool) {
     let code_now = RecoveryCode::find(&ana.uuid, &conn).await.unwrap().unwrap();
     assert!(code_now.proof_matches(&wrong) && !code_now.proof_matches(&proof));
     assert_eq!(state(&kept, &conn).await, Some(RequestState::Done));
+    // A signed-in device may answer it with "This wasn't me", until the
+    // account's sessions end again.
+    assert!(RecoveryRequest::find(&kept.uuid, &conn).await.unwrap().unwrap().not_me_open);
+    assert_eq!(done["KeykeeperRecovered"]["MayAnswer"], true);
     assert_eq!(state(&other, &conn).await, Some(RequestState::Canceled), "a new master password cancels the rest");
     let history = SignInRecord::find_by_user(&ana.uuid, &conn).await.unwrap();
     assert!(history.iter().any(|s| s.device_uuid == device && SignInHow::parse(&s.how) == Some(SignInHow::Recovery)));
@@ -970,6 +974,7 @@ async fn a_lost_second_step(pool: DbPool) {
     assert_eq!(saved.security_stamp, ana.security_stamp, "the sign-in is on the account as it is now");
     assert_ne!(laptop.refresh_token, refresh);
     assert_eq!(state(&lost, &conn).await, Some(RequestState::Done));
+    assert!(RecoveryRequest::find(&lost.uuid, &conn).await.unwrap().unwrap().not_me_open, "This wasn't me answers it");
     // Once.
     let again = lost_second_step(&back, &mut ana, &mut laptop, &ip(), &conn).await.unwrap_err();
     assert_eq!(again.message(), ENDED);
@@ -1397,6 +1402,7 @@ async fn what_a_cancel_link_is_about(pool: DbPool) {
             "device": "Web vault in Firefox",
             "startedAt": format_date(&code.started_at.unwrap()),
             "endsAt": format_date(&code.ends_at.unwrap()),
+            "mayCancel": true,
             "object": "keykeeperCancelLink",
         })
     );
@@ -1419,6 +1425,46 @@ async fn what_a_cancel_link_is_about(pool: DbPool) {
 }
 
 crate::on_each_database!(cancel_link_about, 1, what_a_cancel_link_is_about);
+
+/// Someone's own request to turn Strict off, that an organization's policy
+/// took over since, can't be canceled from its email's link any more: only
+/// the policy cancels it. So the cancel email's page learns that before it
+/// asks (`mayCancel`, true for every other request), and Cancel refuses it
+/// with the policy's own sentence, changing nothing.
+async fn a_cancel_link_to_a_policys_request(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    org.save(&conn).await.unwrap();
+    let ben = account("ben@example.test", None, &conn).await;
+    member_of(&ben, &org, MembershipType::User, &conn).await;
+    let now = Utc::now().naive_utc();
+    AccountRecovery::turn_strict_on(&ben.uuid, false, "laptop", now, &conn).await.unwrap();
+    let headers = signed_in(&ben, "laptop", &conn).await;
+    start_turning_off(&ben, RequestKind::StrictOff, &headers, &conn).await.unwrap();
+    let mut own = open_of(&ben, RequestKind::StrictOff, &conn).await.remove(0);
+    own.cancel_token_hash = Some(sso_hash("strict-off-link"));
+    set_cancel_link(&own, &conn).await;
+    drop(conn);
+    let about = follow!(cancel_by_email_about, "strict-off-link", pool).unwrap().into_inner();
+    assert_eq!((&about["kind"], &about["mayCancel"]), (&json!("strict-off"), &json!(true)), "her own");
+
+    let conn = pool.get().await.unwrap();
+    let mut policy = OrgPolicy::new(org.uuid.clone(), OrgPolicyType::Strict, true, r#"{"strict":"off"}"#.to_owned());
+    policy.save(&conn).await.unwrap();
+    apply_strict_policies(&conn).await;
+    let taken = open_of(&ben, RequestKind::StrictOff, &conn).await;
+    assert_eq!((&taken[0].uuid, taken[0].started_by_policy), (&own.uuid, true), "the policy's now");
+    let before = conn.every_row().await;
+    drop(conn);
+    let about = follow!(cancel_by_email_about, "strict-off-link", pool).unwrap().into_inner();
+    assert_eq!((&about["kind"], &about["mayCancel"]), (&json!("strict-off"), &json!(false)));
+    let (status, body) = refused(follow!(cancel_by_email, "strict-off-link", pool));
+    let policy_refused = crate::db::models::keykeeper_recovery::POLICY_CANCEL_REFUSED;
+    assert_eq!((status, body["message"].as_str()), (400, Some(policy_refused)));
+    assert_eq!(pool.get().await.unwrap().every_row().await, before, "nothing changes");
+}
+
+crate::on_each_database!(cancel_link_policy, 1, a_cancel_link_to_a_policys_request);
 
 crate::on_each_database!(mailbox_alone, 1, the_mailbox_alone_signs_nobody_out);
 

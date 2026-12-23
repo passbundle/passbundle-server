@@ -211,6 +211,7 @@ async fn a_new_password_after_the_wait(pool: DbPool) {
     assert!(!row.must_change_password && row.signing_key == Some(signer.public_key()));
     let done = RecoveryRequest::find(&request.uuid, &conn).await.unwrap().unwrap();
     assert_eq!((done.state(), done.new_password), (Some(RequestState::Done), None), "its values are gone");
+    assert!(done.not_me_open, "a signed-in device may answer it with This wasn't me");
     assert_eq!(state(&other, &conn).await, Some(RequestState::Canceled));
     // Once.
     let before = conn.every_row().await;
