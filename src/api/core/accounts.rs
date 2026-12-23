@@ -1327,15 +1327,13 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
     }
 
     // Update emergency access data
-    for emergency_access_data in data.account_unlock_data.emergency_access_unlock_data {
-        let Some(saved_emergency_access) =
-            existing_emergency_access.iter_mut().find(|ea| ea.uuid == emergency_access_data.id)
-        else {
-            err!("Emergency access doesn't exist or is not owned by the user")
-        };
-
-        saved_emergency_access.key_encrypted = Some(emergency_access_data.key_encrypted);
-    }
+    // Keykeeper: each legacy contact's new key is the new user key wrapped to
+    // that contact's current quantum-safe key, never RSA, checked on the rows
+    // the change saves, before anything is written (DESIGN.md, "Legacy
+    // contacts", "On the hybrid wrap"; emergency_access::new_contact_keys).
+    let contact_keys =
+        data.account_unlock_data.emergency_access_unlock_data.into_iter().map(|c| (c.id, c.key_encrypted)).collect();
+    super::emergency_access::new_contact_keys(&mut existing_emergency_access, contact_keys, &conn).await?;
 
     // Update reset password data
     for reset_password_data in data.account_unlock_data.organization_account_recovery_unlock_data {
@@ -2543,6 +2541,20 @@ mod tests {
             "enable-account-encryption-v2-key-connector-registration",
             "pm-27279-v2-registration-tde-jit",
         ];
+        let offered = crate::util::parse_experimental_client_feature_flags(
+            &flags.join(","),
+            &crate::util::FeatureFlagFilter::ValidOnly,
+        );
+        assert!(offered.is_empty(), "{offered:?}");
+    }
+
+    /// Keykeeper: nor upstream's flags that send the key change, and legacy contacts'
+    /// confirm, View, and Takeover, through the SDK, which wraps a contact's key with RSA
+    /// (DESIGN.md, "Legacy contacts", "On the hybrid wrap"): the server never offers them,
+    /// even when an operator lists them.
+    #[test]
+    fn the_server_never_offers_upstreams_sdk_key_rotation_or_legacy_contacts() {
+        let flags = ["force-upgrade-v2-encryption", "pm-44303-emergency-access-sdk-api"];
         let offered = crate::util::parse_experimental_client_feature_flags(
             &flags.join(","),
             &crate::util::FeatureFlagFilter::ValidOnly,

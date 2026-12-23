@@ -412,6 +412,12 @@
       "refusal": "rsa"
     },
     {
+      "name": "type 5 (RSA-OAEP with SHA-256 and a MAC)",
+      "wrap": "5.Xm4XouIUnJj3n0Sojgn2s1BqmYk+CEdmamGvV5h7rBqkIKnB4x8hfmgOX40AFSGV8m2jvw2mmR7uh8ACoNW7yAFSYdPCBFIl1/33aFqgwQ3vlqsM5F704Zp1lV7/PeHT5QjoJDdBW42scG8ve1WqzzjQSEJgGAmuojaG5jjoHdjnyp9MlDpPBxqUDPdvOfusc8JhPoJ51pmu1LvWPkoiZkihq5kHRHfNnwr5nK6F9eyutde2RjinL/r/rnU5v8qBOkQgjyipI0aKi+QoJn/UU/N14vqUUVPuVFoz8q+oEuojYXQJeQF0KsyBuRcppncq36FBYLS9T5CzLmlrKpRGGg==|AAAA",
+      "taken": false,
+      "refusal": "rsa"
+    },
+    {
       "name": "type 6 (RSA-OAEP with SHA-1 and a MAC)",
       "wrap": "6.Xm4XouIUnJj3n0Sojgn2s1BqmYk+CEdmamGvV5h7rBqkIKnB4x8hfmgOX40AFSGV8m2jvw2mmR7uh8ACoNW7yAFSYdPCBFIl1/33aFqgwQ3vlqsM5F704Zp1lV7/PeHT5QjoJDdBW42scG8ve1WqzzjQSEJgGAmuojaG5jjoHdjnyp9MlDpPBxqUDPdvOfusc8JhPoJ51pmu1LvWPkoiZkihq5kHRHfNnwr5nK6F9eyutde2RjinL/r/rnU5v8qBOkQgjyipI0aKi+QoJn/UU/N14vqUUVPuVFoz8q+oEuojYXQJeQF0KsyBuRcppncq36FBYLS9T5CzLmlrKpRGGg==|AAAA",
       "taken": false,
