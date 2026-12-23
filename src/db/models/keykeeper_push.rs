@@ -186,7 +186,7 @@ mod race_tests {
     async fn two_devices_register_at_once(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mut ana = User::new("ana@example.test", None);
-        ana.save(&conn).await.unwrap();
+        ana.create(&conn).await.unwrap();
         for n in 1..MAX_PUSH_ENDPOINTS_PER_ACCOUNT {
             endpoint(&ana, n, &conn).await.save(&conn).await.unwrap();
         }

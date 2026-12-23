@@ -386,6 +386,63 @@ impl ScriptRead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{
+        DbPool,
+        models::{Cipher, Organization},
+    };
+
+    /// A refresh puts a newer copy under the grant as it is. It never changes
+    /// which fields the grant copies, and never brings back a grant that was
+    /// taken away while an app was making the copy.
+    async fn a_refresh_only_replaces_the_copy(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let mut item = Cipher::new(2, "2.bmFtZQ==|bmFtZQ==|bWFj".to_owned());
+        item.organization_uuid = Some(org.uuid.clone());
+        item.save(&conn).await.unwrap();
+        let now = Utc::now().naive_utc();
+        let token = ScriptToken {
+            uuid: get_uuid(),
+            org_uuid: org.uuid.clone(),
+            name: "Backups".to_owned(),
+            created_by: UserId::from(get_uuid()),
+            created_at: now,
+            expires_at: now + chrono::TimeDelta::days(1),
+            revoked_at: None,
+            auth_hash: "hash".to_owned(),
+            networks: "[]".to_owned(),
+            sealed_key: "sealed key".to_owned(),
+            last_used_at: None,
+            last_used_ip: None,
+        };
+        token.insert(&conn).await.unwrap();
+        let grant = |copy: &str, spec: &str| ScriptGrant {
+            token_uuid: token.uuid.clone(),
+            cipher_uuid: item.uuid.clone(),
+            copy: copy.to_owned(),
+            revision: format!("revision of {copy}"),
+            sealed_spec: spec.to_owned(),
+        };
+        let kept = async || {
+            ScriptGrant::find(&token.uuid, &item.uuid, &conn).await.map(|g| (g.copy, g.revision, g.sealed_spec))
+        };
+        let is = |copy: &str, spec: &str| Some((copy.to_owned(), format!("revision of {copy}"), spec.to_owned()));
+
+        let (add, refresh) = (GrantWrite::Add, GrantWrite::Refresh);
+        assert_eq!(grant("first", "username").write(add, 100, &conn).await.unwrap(), GrantWritten::Saved);
+        assert_eq!(grant("second", "username").write(refresh, 100, &conn).await.unwrap(), GrantWritten::Saved);
+        assert_eq!(kept().await, is("second", "username"));
+        let changed = grant("third", "username and password").write(refresh, 100, &conn).await.unwrap();
+        assert_eq!(changed, GrantWritten::NotGranted);
+        assert_eq!(kept().await, is("second", "username"));
+
+        ScriptGrant::delete(&token.uuid, &item.uuid, &conn).await.unwrap();
+        assert_eq!(grant("fourth", "username").write(refresh, 100, &conn).await.unwrap(), GrantWritten::NotGranted);
+        assert_eq!(kept().await, None);
+    }
+
+    crate::on_each_database!(refreshing_a_copy, 1, a_refresh_only_replaces_the_copy);
 
     #[test]
     fn reads_networks_as_ranges_or_single_addresses() {

@@ -21,7 +21,7 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         keykeeper_schema::{family_link_joins, revoked_until_accepted},
-        schema::{invitations, users_organizations},
+        schema::{invitations, users, users_organizations},
         write_locked,
     },
     error::MapResult,
@@ -207,7 +207,7 @@ impl Membership {
     pub async fn sign_up_within(
         &self,
         user: &User,
-        read: &Credentials,
+        read: Option<&Credentials>,
         join: &FamilyLinkJoin,
         limit: Option<i64>,
         also: impl FnOnce(&User, &mut DbConnInner) -> QueryResult<()> + Send,
@@ -216,7 +216,7 @@ impl Membership {
         if !crate::util::is_valid_email(&user.email) {
             err!(format!("User email {} is not a valid email address", user.email.escape_debug()))
         }
-        let (member, read) = (self, read.clone());
+        let (member, read) = (self, read.cloned());
         let within = conn
             .run(move |conn| {
                 write_locked(
@@ -235,11 +235,18 @@ impl Membership {
                                 ));
                             }
                         }
-                        // A new account, or an address someone invited, with
-                        // no account yet: as `User::save_from` writes it, with
-                        // what the sign-up carries besides (`also`: its
-                        // recovery code, or Strict).
-                        super::keykeeper_stale_saves::write_account(user, &read, conn)?;
+                        // A new account is added, never over one that's there
+                        // (as `User::create_with` adds it); an address someone
+                        // invited, with no account yet, is set up as
+                        // `User::save_from` writes it, only while it's still as
+                        // read. Then what the sign-up carries besides (`also`:
+                        // its recovery code, or Strict).
+                        match &read {
+                            None => {
+                                diesel::insert_into(users::table).values(user).execute(conn)?;
+                            }
+                            Some(read) => super::keykeeper_stale_saves::write_account(user, read, conn)?,
+                        }
                         also(user, conn)?;
                         let taken = diesel::delete(invitations::table.filter(invitations::email.eq(&user.email)))
                             .execute(conn)?;
@@ -273,7 +280,7 @@ impl Membership {
 /// A family's count's lock on PostgreSQL: the organization's row, `FOR
 /// UPDATE`, as `save_within` takes it. On SQLite the transaction holds the
 /// write lock already.
-fn lock_organization(org: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<()> {
+pub(super) fn lock_organization(org: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<()> {
     match conn {
         #[cfg(postgresql)]
         DbConnInner::Postgresql(pg) => {
@@ -303,7 +310,7 @@ mod tests {
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 

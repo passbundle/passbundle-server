@@ -13,7 +13,7 @@ use data_encoding::{BASE64, BASE64URL_NOPAD};
 use diesel::prelude::*;
 
 use crate::{
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     db::{
         DbConn,
         keykeeper_schema::{
@@ -746,12 +746,14 @@ impl SsoAuthRow {
         .await
     }
 
-    /// Ends the sign-in: its code never works again.
-    pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
+    /// Ends the sign-in: its code never works again. False if another request
+    /// ended it first, so only one ever signs in with it.
+    pub async fn delete(&self, conn: &DbConn) -> ApiResult<bool> {
         let hash = self.state_hash.clone();
         conn.run(move |conn| {
             diesel::delete(keykeeper_sso_auth::table.filter(keykeeper_sso_auth::state_hash.eq(hash)))
                 .execute(conn)
+                .map(|deleted| deleted == 1)
                 .map_res("Error ending a sign-in")
         })
         .await

@@ -486,10 +486,26 @@ impl MspStaff {
     }
 
     pub async fn insert(&self, conn: &DbConn) -> EmptyResult {
-        conn.run(move |conn| {
-            diesel::insert_into(msp_staff::table).values(self).execute(conn).map_res("Error adding MSP staff")
-        })
-        .await
+        let user = self.user_uuid.clone();
+        let result = conn
+            .run(move |conn| {
+                let people = super::keykeeper_recovery_helpers::Affected::Helper(&user).before(conn)?;
+                crate::db::write_locked(
+                    conn,
+                    |conn| super::keykeeper_recovery_helpers::lock_helper(&user, &people, conn),
+                    |conn| {
+                        diesel::insert_into(msp_staff::table).values(self).execute(conn)?;
+                        super::keykeeper_recovery_helpers::clear_all_for_user_in(&user, true, true, conn)
+                    },
+                )
+            })
+            .await;
+        let changed = super::keykeeper_recovery_helpers::helper_result(result, "Error adding MSP staff")?;
+        if !changed.is_empty() {
+            crate::api::core::keykeeper_recovery_helpers::notify_msp_staff_joined(&self.user_uuid, &changed, conn)
+                .await;
+        }
+        Ok(())
     }
 
     pub async fn set_role(&mut self, role: MspRole, conn: &DbConn) -> EmptyResult {
@@ -567,14 +583,16 @@ impl MspStaff {
     /// DESIGN.md, "MSP staff and account recovery". A database error counts
     /// as staff, so the check fails closed.
     pub async fn is_staff_anywhere(user_uuid: &UserId, conn: &DbConn) -> bool {
-        conn.run(move |conn| {
-            msp_staff::table
-                .filter(msp_staff::user_uuid.eq(user_uuid))
-                .count()
-                .get_result::<i64>(conn)
-                .map_or(true, |n| n > 0)
-        })
-        .await
+        conn.run(move |conn| Self::staff_in(user_uuid, conn)).await
+    }
+
+    /// The same check inside a transaction that saves a helper.
+    pub(super) fn staff_in(user_uuid: &UserId, conn: &mut DbConnInner) -> bool {
+        msp_staff::table
+            .filter(msp_staff::user_uuid.eq(user_uuid))
+            .count()
+            .get_result::<i64>(conn)
+            .map_or(true, |n| n > 0)
     }
 }
 
@@ -699,10 +717,28 @@ impl MspClient {
     }
 
     pub async fn insert(&self, conn: &DbConn) -> EmptyResult {
-        conn.run(move |conn| {
-            diesel::insert_into(msp_clients::table).values(self).execute(conn).map_res("Error adding MSP client")
-        })
-        .await
+        let result = conn
+            .run(|conn| {
+                let people = super::keykeeper_recovery_helpers::Affected::Family(&self.org_uuid).before(conn)?;
+                crate::db::write_locked(
+                    conn,
+                    |conn| super::keykeeper_recovery_helpers::lock_family(&self.org_uuid, people, &[], conn),
+                    |conn| self.insert_locked(conn),
+                )
+            })
+            .await;
+        let ended = super::keykeeper_recovery_helpers::helper_result(result, "Error adding MSP client")?;
+        crate::api::core::keykeeper_recovery_helpers::notify_family_ended(&self.org_uuid, &ended, conn).await;
+        Ok(())
+    }
+
+    /// Linking holds the organization's lock and sends notices after its commit.
+    pub(crate) fn insert_locked(
+        &self,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<super::keykeeper_recovery_helpers::Removed> {
+        diesel::insert_into(msp_clients::table).values(self).execute(conn)?;
+        super::keykeeper_recovery_helpers::end_family_in(&self.org_uuid, conn)
     }
 
     /// Ends the MSP's relationship with this client, including technicians'

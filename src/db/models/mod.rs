@@ -39,6 +39,7 @@ mod keykeeper_push;
 // the sign-in history (keykeeper_recovery_sign_ins.rs), and resets from a
 // device that still unlocks (keykeeper_recovery_resets.rs).
 pub mod keykeeper_recovery;
+pub mod keykeeper_recovery_helpers;
 pub mod keykeeper_recovery_resets;
 pub mod keykeeper_recovery_sign_ins;
 pub mod keykeeper_recovery_steps;
@@ -138,7 +139,7 @@ pub use self::keykeeper_plans::{
 // Keykeeper: no save puts back an older copy's key, password, or stamp
 // (`src/db/models/keykeeper_stale_saves.rs`).
 #[cfg(test)]
-pub use self::keykeeper_stale_saves::{ACCOUNT_CHANGED, SESSION_ENDED};
+pub use self::keykeeper_stale_saves::{ACCOUNT_CHANGED, ACCOUNT_GONE, SESSION_ENDED};
 pub use self::keykeeper_stale_saves::{
     Credentials, SignedIn, answer, check_signed_in, save_deleted_at, write_signed_in,
 };

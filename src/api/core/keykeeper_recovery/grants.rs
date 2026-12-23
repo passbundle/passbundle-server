@@ -67,6 +67,8 @@ pub struct GrantFields<'a> {
     pub proof: Option<&'a str>,
     /// `keykeeperRecoveryId`, `keykeeperRecoveryToken`: the request, and the
     /// asking device's token for it.
+    pub request_key: Option<&'a str>,
+    pub commitment: Option<&'a str>,
     pub request_id: Option<&'a str>,
     pub request_token: Option<&'a str>,
     /// `keykeeperRecoveryEmailCode`: its code by email.
@@ -141,12 +143,18 @@ fn waiting_stage(request: &RecoveryRequest, token: Option<&str>) -> JsonResult {
     if let Some(token) = token {
         recovery["token"] = json!(token);
     }
-    stage("Your request is waiting. Come back to this device when its wait ends.", &recovery, "Recovery: waiting")
+    let message = if request.kind() == Some(RequestKind::Helper) && request.approved_at.is_none() {
+        "Call one of your helpers and ask them to open PassBundle."
+    } else {
+        "Your request is waiting. Come back to this device when its wait ends."
+    };
+    stage(message, &recovery, "Recovery: waiting")
 }
 
 /// What a device is told of a request it can't go on with.
 fn why_ended(request: &RecoveryRequest) -> &'static str {
     match (request.state(), request.canceled_by.as_deref()) {
+        (Some(RequestState::Canceled), Some(crate::db::models::keykeeper_recovery_helpers::requests::DENIED)) => ENDED,
         (Some(RequestState::Canceled), Some(CANCELED_BY_NO_EMAIL)) => EMAIL_STOPPED,
         (Some(RequestState::Canceled), _) => CANCELED,
         _ => ENDED,
@@ -198,7 +206,7 @@ async fn send_code(
         ip: &request.ip,
         at: &now,
     };
-    if let Err(e) = mail::send_recovery_notice(&user.email, &notice).await {
+    if let Err(e) = notices::deliver(&user.email, &notice).await {
         error!("Error sending a recovery request's code by email: {e:#?}");
         // Only this code: one sent since stays good.
         RecoveryRequest::email_code_not_sent(&request.uuid, sso_hash(code), conn).await?;
@@ -416,6 +424,12 @@ async fn no_rule_covers(user: &UserId, conn: &DbConn) -> EmptyResult {
 /// here to use instead, such as an admin whose only one is Duo, goes on: they
 /// set one up at their next sign-in.
 pub(super) async fn may_still_skip(request: &RecoveryRequest, conn: &DbConn) -> EmptyResult {
+    if request.kind() == Some(RequestKind::Helper) {
+        if !matches!(request.second_step(), Some(RequestSecondStep::SecurityKey | RequestSecondStep::Authenticator)) {
+            no_rule_covers(&request.user_uuid, conn).await?;
+        }
+        return Ok(());
+    }
     if !request.ends_two_step() || second_steps(&request.user_uuid, conn).await.counting.is_empty() {
         return Ok(());
     }
@@ -458,7 +472,7 @@ async fn pass_second_step(
     };
     if let Err(wrong) = checked {
         let ended = RecoveryRequest::second_step_wrong(&request.uuid, now, conn).await?;
-        if nth == 1 {
+        if nth == 1 && request.kind() == Some(RequestKind::Code) {
             let device = notices::device_of(request);
             let notice = RecoveryNotice::WrongSecondStep {
                 device: device.as_deref().unwrap_or("a device"),
@@ -708,12 +722,16 @@ pub(super) struct StatusData {
 #[post("/keykeeper/recovery/requests/<id>/status", data = "<data>")]
 pub(super) async fn status(id: &str, data: Json<StatusData>, ip: ClientIp, conn: DbConn) -> JsonResult {
     ratelimit::check_limit_new_device_status(&ip.ip)?;
+    if Pending::find(id, &data.token, &conn).await?.is_some() {
+        return Ok(Json(json!({"id":id,"kind":"helper","stage":"email","startedAt":null,"endsAt":null,"message":null,
+            "serverDate": format_date(&Utc::now().naive_utc()),"object":"keykeeperRecoveryStatus"})));
+    }
     let Some(request) = RecoveryRequest::find(id, &conn).await?.filter(|r| r.token_matches(&data.token)) else {
         err_code!(ENDED, 404)
     };
     ratelimit::check_limit_recovery_call(RecoveryCall::Status, &request.uuid)?;
     let open = request.state().is_some_and(RequestState::is_open);
-    Ok(Json(json!({
+    let mut body = json!({
         "id": request.uuid,
         "kind": request.kind,
         "stage": request.state,
@@ -722,5 +740,242 @@ pub(super) async fn status(id: &str, data: Json<StatusData>, ip: ClientIp, conn:
         "message": (!open).then(|| why_ended(&request)),
         "serverDate": format_date(&Utc::now().naive_utc()),
         "object": "keykeeperRecoveryStatus",
-    })))
+    });
+    if let Some((round, who)) = HelperRequest::status(id, &conn).await? {
+        body["round"] = json!(round.round);
+        body["roundEnded"] = json!(round.is_over(Utc::now().naive_utc()));
+        body["approved"] = json!(request.approved_at.is_some());
+        if let Some((helper, hash)) = who {
+            body["entryId"] = json!(round.entry_uuid);
+            body["helperNonce"] = json!(round.helper_nonce);
+            body["personId"] = json!(request.user_uuid);
+            body["personKeySha256"] = json!(hash);
+            body["helperId"] = json!(helper);
+            body["handle"] = json!(round.handle);
+        }
+    }
+    Ok(Json(body))
+}
+
+// A helper's grant always starts with email, even on an account without
+// two-step login. Until that works, only the email itself may differ.
+use crate::{
+    api::core::keykeeper_recovery_helpers::{self as helpers, seal},
+    db::models::keykeeper_recovery_helpers::{
+        Email, EmailStep, Entry, HelperRequest, INVALID_ID, Pending, requests::NO_HALVES,
+    },
+    keykeeper_hybrid,
+};
+
+fn helper_email_stage(id: &str, token: &str, until: NaiveDateTime) -> JsonResult {
+    stage(
+        "Enter the code we sent to your email.",
+        &json!({"id":id,"token":token,"kind":"helper","stage":"email",
+        "expiresAt":format_date(&until)}),
+        "Recovery: a code by email was sent",
+    )
+}
+
+fn stamp(user: &User) -> String {
+    sso_hash(&format!("{}\0{}", user.email, user.security_stamp))
+}
+
+async fn send_first(user: Option<User>, step: Pending, code: String, conn: &DbConn) -> EmptyResult {
+    let no_helpers = !Entry::for_person(&step.user, conn).await?.iter().any(|e| e.status == "confirmed");
+    // Keep SMTP latency and delivery errors out of the answer.
+    let send = async move {
+        if let Some(user) = user.filter(|u| u.enabled && stamp(u) == step.stamp) {
+            let device = crate::api::core::keykeeper_new_device::describe_device(step.atype, &step.name);
+            notices::send(
+                &user.email,
+                &RecoveryNotice::HelperCode {
+                    code: &code,
+                    device: &device,
+                    ip: &step.ip,
+                    at: &Utc::now().naive_utc(),
+                    no_helpers,
+                },
+            )
+            .await;
+        }
+    };
+    #[cfg(test)]
+    send.await;
+    #[cfg(not(test))]
+    tokio::spawn(send);
+    Ok(())
+}
+
+pub(in crate::api::core) fn helper_email_code(user: Option<&User>) -> String {
+    if user.is_some() {
+        crypto::generate_email_token(EMAIL_CODE_DIGITS)
+    } else {
+        sso_random()
+    }
+}
+
+pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn) -> JsonResult {
+    if !sends_email() {
+        err!(NO_EMAIL)
+    }
+    let key = seal::key()?;
+    ratelimit::check_limit_recovery(&ip.ip)?;
+    let asking = AskingDevice::of(fields)?;
+    if fields.device_type.is_none() || asking.name.trim().is_empty() {
+        err!("device_type and device_name cannot be blank")
+    }
+    let Some(id) = fields.request_id.filter(|id| keykeeper_hybrid::organization_id(id).is_ok()) else {
+        err!(INVALID_ID)
+    };
+    let now = Utc::now().naive_utc();
+    let Some(token) = fields.request_token else {
+        let (Some(username), Some(public), Some(commitment)) =
+            (fields.username.map(str::trim).filter(|s| !s.is_empty()), fields.request_key, fields.commitment)
+        else {
+            err!("username, keykeeperRecoveryRequestKey and keykeeperRecoveryCommitment cannot be blank")
+        };
+        keykeeper_hybrid::public_key(public).map_err(crate::Error::new_msg)?;
+        helpers::check_32(commitment.into())?;
+        ratelimit::check_limit_recovery_account(username, &ip.ip)?;
+        let user = User::find_by_mail(username, conn).await;
+        let nobody = UserId::from(sso_hash(&username.to_lowercase()));
+        let user_id = user.as_ref().map_or(nobody, |u| u.uuid.clone());
+        ratelimit::check_limit_recovery_email(&user_id, &ip.ip)?;
+        let token = sso_random();
+        let code = helper_email_code(user.as_ref());
+        let email = Email::new(&code, now);
+        let until = email.until;
+        let step = Pending {
+            user: user_id,
+            stamp: user.as_ref().map_or_else(|| sso_hash(username), stamp),
+            device: asking.id,
+            name: asking.name,
+            atype: asking.atype,
+            ip: ip.ip.to_string(),
+            token_hash: sso_hash(&token),
+            email,
+        };
+        step.reserve(id, public.into(), commitment.into(), conn).await?;
+        send_first(user, step, code, conn).await?;
+        return helper_email_stage(id, &token, until);
+    };
+    let entered = fields.email_code.map(str::trim).filter(|code| !code.is_empty());
+    let request = if let Some(step) = Pending::find(id, token, conn).await? {
+        if step.device != asking.id || step.atype != asking.atype {
+            err!(ENDED)
+        }
+        ratelimit::check_limit_recovery_call(RecoveryCall::Step, id)?;
+        let Some(code) = entered else {
+            ratelimit::check_limit_recovery_email(&step.user, &ip.ip)?;
+            let user = User::find_by_uuid(&step.user, conn).await;
+            let code = helper_email_code(user.as_ref());
+            let email = Email::new(&code, now);
+            let until = email.until;
+            Pending::enter(id, token, EmailStep::Send(email), conn).await?;
+            send_first(user, step, code, conn).await?;
+            return helper_email_stage(id, token, until);
+        };
+        Pending::enter(id, token, EmailStep::Enter(code), conn).await?.ok_or_else(|| crate::Error::new_msg(ENDED))?
+    } else {
+        own_request(id, token, RequestKind::Helper, &asking, conn).await?
+    };
+    let Some(user) = User::find_by_uuid(&request.user_uuid, conn).await.filter(|u| u.enabled) else {
+        err!(ENDED)
+    };
+    if Strict::of(&user.uuid, conn).await?.on {
+        err!(STRICT_REFUSED)
+    }
+    if AccountRecovery::find(&user.uuid, conn).await?.and_then(|a| a.signing_key).is_none() {
+        err!(NO_SIGNING_KEY)
+    }
+    match request.state() {
+        Some(RequestState::SecondStep) => {
+            if !Entry::for_person(&user.uuid, conn).await?.iter().any(Entry::ready) {
+                err!(NO_HALVES)
+            }
+            if RecoveryAttempts::misses_on(&user.uuid, now, conn).await? >= MAX_SECOND_STEP_MISSES_PER_DAY {
+                err_code!(SECOND_STEP_TOO_OFTEN, 429)
+            }
+            let steps = second_steps(&user.uuid, conn).await;
+            let step = if steps.counting.is_empty() || fields.lost_second_step() {
+                no_rule_covers(&user.uuid, conn).await?;
+                if steps.none() {
+                    RequestSecondStep::NoTwoStep
+                } else {
+                    RequestSecondStep::NotCounted
+                }
+            } else {
+                pass_second_step(&user, &request, fields, ip, conn).await?
+            };
+            let cancel = sso_random();
+            let (started, canceled) = HelperRequest::start(&request, step, sso_hash(&cancel), conn).await?;
+            let row = wait_started(&user, started, &cancel, STRICT_REFUSED, conn).await?;
+            let device = notices::device_of(&row).unwrap_or_else(|| "another device".to_owned());
+            notices::canceled(&user.email, &canceled, mail::CanceledBy::Superseded(&device), None).await;
+            helpers::requests::prompt(&user, &row, conn).await?;
+            waiting_stage(&row, None)
+        }
+        Some(RequestState::Waiting | RequestState::Released) => {
+            super::clock::catch_up(now, conn).await?;
+            let Some(request) = RecoveryRequest::find(id, conn).await? else {
+                err!(ENDED)
+            };
+            if !matches!(request.state(), Some(RequestState::Waiting | RequestState::Released)) {
+                err!(why_ended(&request))
+            }
+            if request.state() == Some(RequestState::Waiting)
+                && (request.approved_at.is_none() || request.ends_at.is_none_or(|end| end > now))
+            {
+                return waiting_stage(&request, None);
+            }
+            may_still_skip(&request, conn).await?;
+            let cancel = sso_random();
+            let Some(code) = entered else {
+                ratelimit::check_limit_recovery_email(&user.uuid, &ip.ip)?;
+                let code = crypto::generate_email_token(EMAIL_CODE_DIGITS);
+                let email = Email::new(&code, now);
+                let until = email.until;
+                HelperRequest::release(&request, EmailStep::Send(email), sso_hash(&cancel), key, conn).await?;
+                send_code(&user, &request, &code, now, conn).await?;
+                return helper_email_stage(id, token, until);
+            };
+            let Some(released) =
+                HelperRequest::release(&request, EmailStep::Enter(code), sso_hash(&cancel), key, conn).await?
+            else {
+                err!(ENDED)
+            };
+            let mut body = json!({"KeykeeperRecoverySession":released.token,"expires_in":(released.session.expires_at-now).num_seconds(),
+                "KeykeeperRecovery":{"kind":"session","challenge":released.session.challenge}});
+            // What the new master password has to meet, as a password
+            // sign-in's answer carries it: the asking device isn't signed in,
+            // and may come back for a fresh session to finish later.
+            body["MasterPasswordPolicy"] = identity_master_password_policy(&user, conn).await;
+            if let Some(mut values) = released.values {
+                let device = notices::device_of(&released.row);
+                notices::tell(
+                    &user,
+                    &RecoveryNotice::Released {
+                        kind: RequestKind::Helper,
+                        device: device.as_deref().unwrap_or("a device"),
+                        ip: &ip.ip.to_string(),
+                        at: &now,
+                        cancel_token: &cancel,
+                    },
+                    conn,
+                )
+                .await;
+                values["challenge"] = json!(released.session.challenge);
+                body["KeykeeperRecovery"] = values;
+                body["UserId"] = json!(user.uuid);
+                body["PrivateKey"] = json!(user.private_key);
+                body["KeykeeperKemPrivateKey"] = json!(user.keykeeper_kem_private_key);
+                body["Kdf"] = json!(user.client_kdf_type);
+                body["KdfIterations"] = json!(user.client_kdf_iter);
+                body["KdfMemory"] = json!(user.client_kdf_memory);
+                body["KdfParallelism"] = json!(user.client_kdf_parallelism);
+            }
+            Ok(Json(body))
+        }
+        _ => err!(why_ended(&request)),
+    }
 }

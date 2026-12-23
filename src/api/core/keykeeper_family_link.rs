@@ -493,7 +493,7 @@ async fn sign_up_family_on(
 /// join (`join_family`), and until then it waits for a tap.
 pub async fn sign_up(
     user: &User,
-    read: &Credentials,
+    read: Option<&Credentials>,
     family: SignUpFamily,
     writes: super::keykeeper_recovery::SignUpWrites,
     conn: &DbConn,
@@ -742,7 +742,7 @@ mod tests {
         let local = name.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
         let mut user = User::new(&format!("{local}-{}@example.test", crate::util::get_uuid()), None);
         user.name = name.to_owned();
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 
@@ -1276,7 +1276,7 @@ mod tests {
             let mut user = User::new(&format!("{name}-{}@example.test", crate::util::get_uuid()), None);
             user.name = name.to_owned();
             user.public_key = Some(format!("{name}-pub"));
-            user.save(&conn).await.unwrap();
+            user.create(&conn).await.unwrap();
             user
         };
         let (ex, newcomer, later) = (keyed("ex-member").await, keyed("newcomer").await, keyed("later-removed").await);
@@ -1420,7 +1420,7 @@ mod tests {
         assert!(User::find_by_mail("wrong@example.test", &conn).await.is_none());
 
         let mut invited = User::new("invited@example.test", None);
-        invited.save(&conn).await.unwrap();
+        invited.create(&conn).await.unwrap();
         member(&invited, &org, MembershipType::User, MembershipStatus::Invited, &conn).await;
         assert_eq!(
             register("invited@example.test", TOKEN).await,
@@ -1455,7 +1455,7 @@ mod tests {
             super::super::keykeeper_recovery::SignUp::Neither,
         )
         .unwrap();
-        let e = sign_up(&late, &Credentials::of(&late), looked, writes, &conn).await.unwrap_err();
+        let e = sign_up(&late, None, looked, writes, &conn).await.unwrap_err();
         assert_eq!(e.message(), "A Families plan covers 6 people, and this one has 6. Remove someone first.");
         assert!(User::find_by_mail("late@example.test", &conn).await.is_none());
         // And a look at a full family refuses first.
@@ -1484,7 +1484,7 @@ mod tests {
         // Removed, left, and revoked: each puts the link on one tap.
         for how in ["removed", "left", "revoked"] {
             let mut user = User::new(&format!("{how}@example.test"), None);
-            user.save(&conn).await.unwrap();
+            user.create(&conn).await.unwrap();
             member(&user, &org, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
             let in_family = Membership::find_by_user_and_org(&user.uuid, &org.uuid, &conn).await.unwrap();
             match how {
@@ -1513,7 +1513,7 @@ mod tests {
         // Someone removed signs up with another address and the kept link:
         // the link waits for a tap.
         let mut evan = User::new("evan@example.test", None);
-        evan.save(&conn).await.unwrap();
+        evan.create(&conn).await.unwrap();
         member(&evan, &org, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
         let removed = Membership::find_by_user_and_org(&evan.uuid, &org.uuid, &conn).await.unwrap();
         removed.remove(Some(crate::db::models::RemovalRecord::Removed(None)), &conn).await.unwrap();
@@ -1560,7 +1560,7 @@ mod tests {
             ("worker@acme.example.test", &work, MembershipType::User),
         ] {
             let mut invited = User::new(email, None);
-            invited.save(&conn).await.unwrap();
+            invited.create(&conn).await.unwrap();
             let mut place = Membership::new(invited.uuid.clone(), org.uuid.clone(), None);
             place.atype = atype as i32;
             place.status = MembershipStatus::Invited as i32;
@@ -1611,7 +1611,7 @@ mod tests {
         // As inviting by email leaves it on a server that sends no email.
         crate::db::models::Invitation::new("sofia-invited@example.test").save(&conn).await.unwrap();
         let mut invited = User::new("sofia-invited@example.test", None);
-        invited.save(&conn).await.unwrap();
+        invited.create(&conn).await.unwrap();
         member(&invited, &org, MembershipType::Owner, MembershipStatus::Invited, &conn).await;
         let refused = crate::api::core::accounts::register(
             sign_up_with_link("sofia-invited@example.test", &org.uuid, TOKEN),
@@ -1628,7 +1628,7 @@ mod tests {
         // the link once it's saved.
         crate::db::models::Invitation::new("operator-invited@example.test").save(&conn).await.unwrap();
         let mut skeleton = User::new("operator-invited@example.test", None);
-        skeleton.save(&conn).await.unwrap();
+        skeleton.create(&conn).await.unwrap();
         crate::api::core::accounts::register(
             sign_up_with_link("operator-invited@example.test", &org.uuid, TOKEN),
             pool.get().await.unwrap(),
@@ -1720,7 +1720,7 @@ mod at_once {
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}-{}@example.test", crate::util::get_uuid()), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 
@@ -1844,7 +1844,7 @@ mod at_once {
                             super::super::keykeeper_recovery::SignUp::Neither,
                         )
                         .unwrap();
-                        sign_up(&user, &Credentials::of(&user), family, writes, &conn).await
+                        sign_up(&user, None, family, writes, &conn).await
                     }
                     Err(e) => Err(e),
                 }

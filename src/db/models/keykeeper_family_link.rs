@@ -350,7 +350,7 @@ mod tests {
         let org = Organization::new("Rivera family".to_owned(), "owner@example.test", None, None);
         org.save(conn).await.unwrap();
         let mut owner = User::new(&format!("owner-{}@example.test", crate::util::get_uuid()), None);
-        owner.save(conn).await.unwrap();
+        owner.create(conn).await.unwrap();
         (org, owner)
     }
 
@@ -488,7 +488,7 @@ mod race_tests {
         let org = Organization::new("The Garcias".to_owned(), "billing@example.test", None, None);
         org.save(&conn).await.unwrap();
         let mut ana = User::new("ana@example.test", None);
-        ana.save(&conn).await.unwrap();
+        ana.create(&conn).await.unwrap();
         let now = chrono::Utc::now().naive_utc();
         let link = |token: &str| {
             FamilyLink::new(

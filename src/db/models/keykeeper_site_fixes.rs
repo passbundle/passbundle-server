@@ -795,7 +795,7 @@ mod record_tests {
         let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
         let mut ana = User::new("ana@example.test", None);
-        ana.save(&conn).await.unwrap();
+        ana.create(&conn).await.unwrap();
         let field = FixField {
             id: "custno".into(),
             ..FixField::default()
@@ -832,9 +832,9 @@ mod race_tests {
         init_reporter_key(b"keykeeper site fix tests");
         let conn = pool.get().await.unwrap();
         let mut ana = User::new("ana@example.test", None);
-        ana.save(&conn).await.unwrap();
+        ana.create(&conn).await.unwrap();
         let mut ben = User::new("ben@example.test", None);
-        ben.save(&conn).await.unwrap();
+        ben.create(&conn).await.unwrap();
         let field = FixField {
             id: "custno".into(),
             ..FixField::default()

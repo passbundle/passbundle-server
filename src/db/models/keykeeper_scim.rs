@@ -498,7 +498,7 @@ mod tests {
 
     async fn confirmed(name: &str, atype: MembershipType, org: &OrganizationId, conn: &DbConn) -> Membership {
         let mut user = User::new(&format!("{name}@example.test"), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         let mut member = Membership::new(user.uuid.clone(), org.clone(), None);
         member.atype = atype as i32;
         member.status = super::super::MembershipStatus::Confirmed as i32;
@@ -611,7 +611,7 @@ mod race_tests {
         let org = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
         org.save(&conn).await.unwrap();
         let mut user = User::new("dana@example.test", None);
-        user.save(&conn).await.unwrap();
+        user.create(&conn).await.unwrap();
         let member = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
         member.save(&conn).await.unwrap();
         let row = |external: &str| {

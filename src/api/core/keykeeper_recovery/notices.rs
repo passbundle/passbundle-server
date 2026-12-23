@@ -210,6 +210,10 @@ async fn canceled_by_json(request: &RecoveryRequest, conn: &DbConn) -> Value {
         return Value::Null;
     };
     let cause = [
+        crate::db::models::keykeeper_recovery_helpers::HELPERS_OFF,
+        crate::db::models::keykeeper_recovery_helpers::CANCELED_BY_HELPER_CHANGE,
+        crate::db::models::keykeeper_recovery_helpers::requests::DENIED,
+        crate::db::models::keykeeper_recovery_helpers::SUPERSEDED,
         CANCELED_BY_EMAIL_LINK,
         CANCELED_BY_SIGN_OUT,
         CANCELED_BY_KEY_CHANGE,
@@ -239,7 +243,7 @@ async fn recent_json(request: &RecoveryRequest, since: NaiveDateTime, conn: &DbC
         _ if request.second_step_misses > 0 => ("wrong-second-step", recent(Some(request.created_at))?),
         _ => return None,
     };
-    Some(json!({
+    let mut body = json!({
         "id": request.uuid,
         "kind": request.kind,
         "what": what,
@@ -250,7 +254,11 @@ async fn recent_json(request: &RecoveryRequest, since: NaiveDateTime, conn: &DbC
         "canceledBy": canceled_by_json(request, conn).await,
         "afterRelease": request.released_at.is_some(),
         "object": "keykeeperRecoveryEnded",
-    }))
+    });
+    if request.canceled_by.as_deref() == Some(crate::db::models::keykeeper_recovery_helpers::requests::DENIED) {
+        body["message"] = json!(crate::api::core::keykeeper_recovery_helpers::requests::WARNING);
+    }
+    Some(body)
 }
 
 /// What's waiting on the account, for the prompt on every signed-in device
@@ -266,25 +274,35 @@ async fn waiting(headers: Headers, conn: DbConn) -> JsonResult {
     } else {
         None
     };
-    let open: Vec<Value> = requests
-        .iter()
-        .filter(|r| matches!(r.state(), Some(RequestState::Waiting | RequestState::Released)))
-        .map(|r| request_json(r, &headers.device.uuid, policy.as_deref()))
-        .collect();
+    let mut open = Vec::new();
+    for row in requests.iter().filter(|r| matches!(r.state(), Some(RequestState::Waiting | RequestState::Released))) {
+        let mut body = request_json(row, &headers.device.uuid, policy.as_deref());
+        if matches!(row.kind(), Some(RequestKind::Helper | RequestKind::Code | RequestKind::SecondStep))
+            && let Some(helper) =
+                crate::db::models::keykeeper_recovery_helpers::HelperRequest::opener(&row.uuid, &conn).await?
+            && let Some(helper) = User::find_by_uuid(&helper, &conn).await
+        {
+            body["message"] =
+                json!(crate::api::core::keykeeper_recovery_helpers::requests::update(helper.display_name(), row));
+        }
+        open.push(body);
+    }
     let mut recent = Vec::new();
     for request in &requests {
         recent.extend(recent_json(request, now - TimeDelta::days(RECENT_DAYS), &conn).await);
     }
     let waits = Waits::of(user, &conn).await?;
-    let email_stopped = !CONFIG.mail_enabled()
+    let email_stopped = !super::sends_email()
         && AccountRecovery::find(user, &conn).await?.is_some_and(|a| a.server_sent_email == Some(true))
-        && email_stopped_for(&requests);
+        && (email_stopped_for(&requests)
+            || crate::db::models::keykeeper_recovery_helpers::Entry::has_any(user, &conn).await);
     Ok(Json(json!({
         "data": open,
         "recent": recent,
         "waits": {
             "code": wait_json(&waits.code, now),
             "secondStep": wait_json(&waits.second_step, now),
+            "helper": wait_json(&waits.helper, now),
         },
         "notice": email_stopped.then_some(EMAIL_STOPPED),
         "locationSource": keykeeper_location::attribution(),

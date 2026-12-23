@@ -476,6 +476,9 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         _ => None,
     };
 
+    // Keykeeper: whether this makes the account, or finishes one an invitation
+    // made (keykeeper_stale_saves: `create` or `save_from`).
+    let mut new_account = false;
     let mut user = match SsoUser::find_by_mail(&email, &conn).await {
         Some((user, sso_user)) => {
             // An account that an identity provider is linked to gets its master password after logging in with SSO
@@ -518,6 +521,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             // of other signup restrictions.
             // Keykeeper: with a family's link, never taken before its place is.
             if family.is_some() || Invitation::take(&email, &conn).await || CONFIG.is_signup_allowed(&email) {
+                new_account = true;
                 User::new(&email, None)
             } else {
                 err!("Registration not allowed or user already exists")
@@ -571,16 +575,18 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     }
 
     // Keykeeper: with a personal account's recovery code, or Strict, which its
-    // sign-up carries, in the same transaction (keykeeper_recovery::sign_up).
-    // With a family's invite link, the account, its place in the family, and
-    // those are saved together, or none of them is.
+    // sign-up carries, in the same transaction (keykeeper_recovery::sign_up):
+    // a new account is added, and one an invitation made is set up only if
+    // it's still as read. With a family's invite link, the account, its place
+    // in the family, and those are saved together, or none of them is.
+    let read = (!new_account).then_some(&read);
     match family {
         Some(family) => {
             user.updated_at = Utc::now().naive_utc();
             let writes = super::keykeeper_recovery::SignUpWrites::of(&user, recovery)?;
-            super::keykeeper_family_link::sign_up(&user, &read, family, writes, &conn).await?;
+            super::keykeeper_family_link::sign_up(&user, read, family, writes, &conn).await?;
         }
-        None => super::keykeeper_recovery::sign_up(&mut user, &read, recovery, &conn).await?,
+        None => super::keykeeper_recovery::sign_up(&mut user, read, recovery, &conn).await?,
     }
 
     // accept any open emergency access invitations
@@ -2595,10 +2601,10 @@ mod tests {
         let pool = DbPool::for_test_pool();
         let conn = pool.get().await.unwrap();
         let mut invited = User::new("invited-kdf@example.test", None);
-        invited.save(&conn).await.unwrap();
+        invited.create(&conn).await.unwrap();
         let mut sso = User::new("sso-only-kdf@example.test", Some("From the provider".to_owned()));
         sso.verified_at = Some(Utc::now().naive_utc());
-        sso.save(&conn).await.unwrap();
+        sso.create(&conn).await.unwrap();
         // The test's pool has one connection, which each prelogin takes.
         drop(conn);
         for email in [&invited.email, &sso.email] {
@@ -2725,7 +2731,7 @@ mod tests {
         let mut user = User::new(email, None).with_pbkdf2();
         user.password_iterations = 1_000;
         user.set_password(hash, Some("2.key".to_owned()), false, None, conn).await.unwrap();
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 
@@ -2816,7 +2822,7 @@ mod tests {
         org.save(&conn).await.unwrap();
         for (email, canceled) in [("canceled-org@example.test", true), ("invited-org@example.test", false)] {
             let mut invited = User::new(email, None);
-            invited.save(&conn).await.unwrap();
+            invited.create(&conn).await.unwrap();
             let mut member = Membership::new(invited.uuid.clone(), org.uuid.clone(), None);
             member.status = crate::db::models::MembershipStatus::Invited as i32;
             member.save(&conn).await.unwrap();
@@ -2845,7 +2851,7 @@ mod tests {
         // The operator's invitation from the admin page, which has no
         // membership, as it's sent where the server sends email.
         let mut invited = User::new("operator-invited@example.test", None);
-        invited.save(&conn).await.unwrap();
+        invited.create(&conn).await.unwrap();
         let fake = crate::api::admin::FAKE_ADMIN_UUID.to_owned();
         let claims = crate::auth::generate_invite_claims(
             invited.uuid.clone(),
@@ -2863,7 +2869,7 @@ mod tests {
         let grantor = account("grantor-canceled@example.test", "hash", &conn).await;
         for (email, canceled) in [("canceled-contact@example.test", true), ("invited-contact@example.test", false)] {
             let mut invited = User::new(email, None);
-            invited.save(&conn).await.unwrap();
+            invited.create(&conn).await.unwrap();
             let mut contact = EmergencyAccess::new(
                 grantor.uuid.clone(),
                 email.to_owned(),
@@ -2964,7 +2970,7 @@ mod tests {
         let pool = DbPool::for_test_pool();
         let conn = pool.get().await.unwrap();
         let mut sso = User::new("sso@example.test", None);
-        sso.save(&conn).await.unwrap();
+        sso.create(&conn).await.unwrap();
 
         let refused = post_set_password(first_password(599_999), headers(&sso.uuid, &conn).await, conn).await;
         assert_eq!(refusal(refused), TOO_FEW);
@@ -3137,7 +3143,7 @@ mod tests {
         let conn = pool.get().await.unwrap();
         let email = "canceled-operator@example.test";
         let mut invited = User::new(email, None);
-        invited.save(&conn).await.unwrap();
+        invited.create(&conn).await.unwrap();
         let fake = crate::api::admin::FAKE_ADMIN_UUID.to_owned();
         let claims = crate::auth::generate_invite_claims(
             invited.uuid.clone(),
@@ -3152,7 +3158,7 @@ mod tests {
         invited.delete(&conn).await.unwrap();
         // A place another invitation keeps for the address since.
         let mut later = User::new(email, None);
-        later.save(&conn).await.unwrap();
+        later.create(&conn).await.unwrap();
 
         let answer = register(invited_sign_up(email, &token), pool.get().await.unwrap()).await;
         assert_eq!(refusal(answer), INVITATION_CANCELED);
@@ -3260,7 +3266,7 @@ mod tests {
         let mut ivy = User::new("ivy@example.test", None);
         ivy.keykeeper_kem_public_key = Some(stand_in::public_key("ivy"));
         ivy.keykeeper_kem_private_key = Some(stand_in::private_form("ivy"));
-        ivy.save(&conn).await.unwrap();
+        ivy.create(&conn).await.unwrap();
         let profile = profile(headers(&ivy.uuid, &conn).await, conn).await.into_inner();
         assert_eq!(profile["keykeeperKemPublicKey"], stand_in::public_key("ivy"));
         assert_eq!(profile["keykeeperKemPrivateKey"], stand_in::private_form("ivy"));
@@ -3274,7 +3280,7 @@ mod tests {
         let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
         let mut sso = User::new("sso-kem@example.test", None);
-        sso.save(&conn).await.unwrap();
+        sso.create(&conn).await.unwrap();
         let (public, private) = (stand_in::public_key("sso"), stand_in::private_form("sso"));
         for (kem, why) in broken_pairs(&public, &private) {
             let mut data = json!({
@@ -3397,7 +3403,7 @@ mod tests {
         let mut ann = User::new("ann-kem@example.test", None);
         ann.public_key = Some("public-key".to_owned());
         ann.keykeeper_kem_public_key = Some(stand_in::public_key("ann"));
-        ann.save(&conn).await.unwrap();
+        ann.create(&conn).await.unwrap();
         let reader = account("reader-kem@example.test", "hash", &conn).await;
         let served = get_public_keys(ann.uuid.clone(), headers(&reader.uuid, &conn).await, conn).await.unwrap();
         assert_eq!(served.into_inner()["keykeeperKemPublicKey"], stand_in::public_key("ann"));

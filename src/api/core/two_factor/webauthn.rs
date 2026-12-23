@@ -708,7 +708,7 @@ mod tests {
         crate::auth::signing_key_for_tests();
         let conn = pool.get().await.unwrap();
         let mut user = User::new("last-key@example.test", None);
-        user.save(&conn).await.unwrap();
+        user.create(&conn).await.unwrap();
         let key = TestKey::new();
         TwoFactor::new(user.uuid.clone(), TwoFactorType::Webauthn, key.kept()).save(&conn).await.unwrap();
         let headers = async || Headers {

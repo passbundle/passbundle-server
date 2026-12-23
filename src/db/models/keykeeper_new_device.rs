@@ -274,7 +274,7 @@ mod race_tests {
     async fn two_tokens_at_once(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mut ana = User::new("ana@example.test", None);
-        ana.save(&conn).await.unwrap();
+        ana.create(&conn).await.unwrap();
         let laptop = DeviceId::from("laptop".to_owned());
         let now = chrono::Utc::now().naive_utc();
 
