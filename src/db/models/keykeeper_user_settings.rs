@@ -142,7 +142,7 @@ mod race_tests {
     async fn two_first_saves_at_once(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mut ana = User::new("ana@example.test", None);
-        ana.save(&conn).await.unwrap();
+        ana.create(&conn).await.unwrap();
 
         let other = pool.another_request().await;
         UserSettings::save(&ana.uuid, None, FIRST, &other).await.unwrap();

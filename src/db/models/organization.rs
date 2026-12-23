@@ -1327,7 +1327,7 @@ mod tests {
 
     async fn join(name: &str, org: &Organization, custom_role: bool, conn: &DbConn) -> Membership {
         let mut user = User::new(&format!("{name}@example.test"), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         let mut member = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
         member.status = MembershipStatus::Confirmed as i32;
         member.save(conn).await.unwrap();

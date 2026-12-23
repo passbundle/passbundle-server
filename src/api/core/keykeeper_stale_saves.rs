@@ -104,7 +104,7 @@ mod reproductions {
         user.set_password("old-hash", Some("old:user-key".to_owned()), false, None, conn).await.unwrap();
         user.private_key = Some("old:private-key".to_owned());
         user.public_key = Some("public-key".to_owned());
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         let mut laptop = device(&user);
         laptop.refresh_token = "old:refresh-token".to_owned();
         laptop.save(false, conn).await.unwrap();
@@ -485,7 +485,7 @@ mod reproductions {
         let mut mia = User::new("mia-keys@example.test", None);
         mia.password_iterations = 1_000;
         mia.set_password("old-hash", Some("old:user-key".to_owned()), false, None, &conn).await.unwrap();
-        mia.save(&conn).await.unwrap();
+        mia.create(&conn).await.unwrap();
         let keys = |mark: &str| {
             json!({
                 "encryptedPrivateKey": format!("{mark}:private-key"),
@@ -516,7 +516,7 @@ mod reproductions {
     async fn a_first_password_is_never_replaced(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mut invited = User::new("invited-first@example.test", None);
-        invited.save(&conn).await.unwrap();
+        invited.create(&conn).await.unwrap();
         let first_password = |mark: &str| {
             json!({
                 "kdf": 0, "kdfIterations": 600_000, "key": format!("{mark}:user-key"),
@@ -977,7 +977,7 @@ mod checks {
     async fn a_first_single_sign_on_keeps_a_first_password(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mut invited = User::new("invited@example.test", None);
-        invited.save(&conn).await.unwrap();
+        invited.create(&conn).await.unwrap();
         let mut sso = User::find_by_uuid(&invited.uuid, &conn).await.unwrap();
         let data = json!({
             "kdf": 0, "kdfIterations": 600_000, "key": "first:user-key", "masterPasswordHash": "first-hash",
@@ -1056,6 +1056,50 @@ mod checks {
     }
 
     crate::on_each_database!(a_save_reading_its_own_copy, 3, a_save_that_reads_in_its_own_request);
+
+    /// An account deleted between a request's read and its save stays
+    /// deleted: a password change, an admin's change, and a plain save from
+    /// the older copy each save nothing and say so, and the address can make
+    /// a new account afterwards.
+    async fn a_deleted_account_stays_deleted(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let email = format!("deleted-{}@example.test", crate::util::get_uuid());
+        let mut made = User::new(&email, None).with_pbkdf2();
+        // Fewer of the server's own rounds than its default, to keep it quick.
+        made.password_iterations = 1_000;
+        made.set_password("first-hash", Some("first:user-key".to_owned()), true, None, &conn).await.unwrap();
+        made.create(&conn).await.unwrap();
+        let gone = Err((400, crate::db::models::ACCOUNT_GONE.to_owned()));
+        for what in ["a password change", "an admin enables it"] {
+            // The request reads the account, and it's deleted before the save.
+            let mut copy = User::find_by_mail(&email, &conn).await.unwrap();
+            let read = Credentials::of(&copy);
+            copy.delete(&conn).await.unwrap();
+            let saved = match what {
+                "a password change" => {
+                    copy.set_password("new-hash", Some("new:user-key".to_owned()), true, None, &conn).await.unwrap();
+                    answer(copy.save_from(&read, &conn).await)
+                }
+                _ => {
+                    copy.enabled = true;
+                    answer(copy.save(&conn).await)
+                }
+            };
+            assert_eq!(saved, gone, "{what}");
+            assert!(User::find_by_uuid(&copy.uuid, &conn).await.is_none(), "{what}");
+            assert!(User::find_by_mail(&email, &conn).await.is_none(), "{what}");
+            // A new account at the same address is a new account.
+            let mut again = User::new(&email, None).with_pbkdf2();
+            again.create(&conn).await.unwrap();
+            assert_ne!(again.uuid, copy.uuid);
+            assert_eq!(User::find_by_mail(&email, &conn).await.unwrap().uuid, again.uuid);
+        }
+        // Adding never writes over an account that's there.
+        let mut twin = User::new(&email, None).with_pbkdf2();
+        assert!(twin.create(&conn).await.is_err());
+    }
+
+    crate::on_each_database!(a_deleted_account, 2, a_deleted_account_stays_deleted);
 
     /// The save `what` makes of her account, from a copy read before another
     /// request changed it, as the code makes it.

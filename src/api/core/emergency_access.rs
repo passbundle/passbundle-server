@@ -365,7 +365,7 @@ async fn send_invite(
             }
 
             let mut user = User::new(&email, None);
-            user.save(&conn).await?;
+            user.create(&conn).await?;
             (user, true)
         }
         Some(user) if user.password_hash.is_empty() => (user, true),
@@ -1139,7 +1139,7 @@ mod keykeeper_tests {
         let mut user = User::new(email, None).with_pbkdf2();
         user.password_iterations = 1_000;
         user.set_password(hash, Some("2.key".to_owned()), false, None, conn).await.unwrap();
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 

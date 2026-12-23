@@ -296,7 +296,7 @@ mod tests {
         let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
         org.save(conn).await.unwrap();
         let mut tech = User::new("tech@example.test", None);
-        tech.save(conn).await.unwrap();
+        tech.create(conn).await.unwrap();
         let msp = Msp::new("Acme Dental IT".to_owned());
         msp.insert(conn).await.unwrap();
         (org.uuid, tech.uuid, msp.uuid)
@@ -370,7 +370,7 @@ mod lock_order {
         let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
         org.save(&conn).await.unwrap();
         let mut tech = User::new("tech@example.test", None);
-        tech.save(&conn).await.unwrap();
+        tech.create(&conn).await.unwrap();
         let msp = Msp::new("Acme Dental IT".to_owned());
         msp.insert(&conn).await.unwrap();
 
@@ -476,7 +476,7 @@ mod kept_records {
         let org = Organization::new("Rivera family".to_owned(), "billing@example.test", None, None);
         org.save(&conn).await.unwrap();
         let mut evan = User::new("evan@example.test", None);
-        evan.save(&conn).await.unwrap();
+        evan.create(&conn).await.unwrap();
         let mut member = Membership::new(evan.uuid.clone(), org.uuid.clone(), None);
         member.status = MembershipStatus::Confirmed as i32;
         member.save(&conn).await.unwrap();
@@ -485,11 +485,11 @@ mod kept_records {
         evan.delete(&conn).await.unwrap();
 
         let mut again = User::new("Evan@Example.test", None);
-        again.save(&conn).await.unwrap();
+        again.create(&conn).await.unwrap();
         assert!(RemovedMember::exists(&org.uuid, &again.uuid, &conn).await, "the same address");
         assert_eq!(RemovedMember::try_find(&org.uuid, &again.uuid, &conn).await.unwrap().unwrap().user_uuid, gone);
         let mut someone = User::new("someone-else@example.test", None);
-        someone.save(&conn).await.unwrap();
+        someone.create(&conn).await.unwrap();
         assert!(!RemovedMember::exists(&org.uuid, &someone.uuid, &conn).await);
 
         RemovedMember::clear(&org.uuid, &again.uuid, &conn).await.unwrap();

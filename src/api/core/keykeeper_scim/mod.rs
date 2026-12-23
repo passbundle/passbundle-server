@@ -775,7 +775,7 @@ async fn invite(caller: &ScimCaller, email: &str, conn: &DbConn) -> Result<Membe
                 Invitation::new(email).save(conn).await?;
             }
             let mut user = User::new(email, None);
-            user.save(conn).await?;
+            user.create(conn).await?;
             created = Some(user.uuid.clone());
             user
         }

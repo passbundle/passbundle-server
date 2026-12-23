@@ -50,7 +50,7 @@ use crate::{
     },
     auth::Headers,
     db::{
-        DbConn,
+        DbConn, DbConnInner,
         models::{
             Credentials, Device, DeviceId, SignedIn, TwoFactor, TwoFactorType, User, UserId,
             keykeeper_recovery::{
@@ -274,13 +274,19 @@ impl SignUp {
     }
 }
 
-/// Makes a personal account (`User::save_from`), with what its sign-up
-/// carried, in one transaction: someone whose sign-up went through has the
-/// recovery code they wrote down, or is set to Strict, and one that didn't
-/// left no account behind.
-pub async fn sign_up(user: &mut User, read: &Credentials, recovery: SignUp, conn: &DbConn) -> EmptyResult {
+/// Makes a personal account, with what its sign-up carried, in one
+/// transaction: someone whose sign-up went through has the recovery code they
+/// wrote down, or is set to Strict, and one that didn't left no account
+/// behind. A new account is added (`User::create_with`); one an invitation
+/// made, as `read` was, is set up (`User::save_with`), never brought back if
+/// it was deleted meanwhile.
+pub async fn sign_up(user: &mut User, read: Option<&Credentials>, recovery: SignUp, conn: &DbConn) -> EmptyResult {
     let writes = SignUpWrites::of(user, recovery)?;
-    user.save_with(read, true, conn, move |user, conn| writes.write(user, conn)).await
+    let also = move |user: &User, conn: &mut DbConnInner| writes.write(user, conn);
+    match read {
+        Some(read) => user.save_with(read, true, conn, also).await,
+        None => user.create_with(conn, also).await,
+    }
 }
 
 /// What a sign-up writes besides the account, in the account's transaction:
@@ -318,7 +324,7 @@ impl SignUpWrites {
     }
 
     /// The writes, once the account is.
-    pub fn write(self, user: &User, conn: &mut crate::db::DbConnInner) -> diesel::QueryResult<()> {
+    pub fn write(self, user: &User, conn: &mut DbConnInner) -> diesel::QueryResult<()> {
         match (self.recovery, self.code) {
             (SignUp::Strict, _) => {
                 AccountRecovery::turn_strict_on_locked(&user.uuid, false, "sign-up", self.now, conn).map(drop)

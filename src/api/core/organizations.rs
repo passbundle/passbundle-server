@@ -1427,7 +1427,7 @@ async fn send_invite(
                 }
 
                 let mut new_user = User::new(email, None);
-                new_user.save(&conn).await?;
+                new_user.create(&conn).await?;
                 user_created = true;
                 new_user
             }
@@ -4323,7 +4323,7 @@ mod keykeeper_tests {
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 
@@ -4553,7 +4553,7 @@ mod keykeeper_tests {
     async fn person_with_key(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
         user.keykeeper_kem_public_key = Some(crate::keykeeper_hybrid::stand_in::public_key(name));
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 

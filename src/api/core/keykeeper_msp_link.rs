@@ -535,7 +535,7 @@ mod tests {
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
         user.public_key = Some(format!("public-key-{name}"));
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 

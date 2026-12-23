@@ -367,7 +367,7 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
 
             let mut user = User::new(&user_infos.email, user_infos.user_name.clone());
             user.verified_at = Some(now);
-            user.save(conn).await?;
+            user.create(conn).await?;
 
             let device = get_device_for_session(&data, conn, &user).await?;
 
@@ -1970,7 +1970,7 @@ mod keykeeper_tests {
         user.password_iterations = 1_000;
         user.set_password("cGFzc3dvcmQ=", Some("2.key".to_owned()), false, None, conn).await.unwrap();
         user.private_key = Some("2.private-key".to_owned());
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         let data = ConnectData {
             username: Some(email.to_owned()),
             password: Some("cGFzc3dvcmQ=".to_owned()),
@@ -2090,7 +2090,7 @@ mod keykeeper_tests {
             user.password_iterations = 1_000;
             user.set_password("cGFzc3dvcmQ=", Some("2.key".to_owned()), false, None, &conn).await.unwrap();
             user.private_key = Some("2.private-key".to_owned());
-            user.save(&conn).await.unwrap();
+            user.create(&conn).await.unwrap();
             if with_second_step {
                 let method = TwoFactor::new(user.uuid.clone(), TwoFactorType::Authenticator, SECRET.to_owned());
                 method.save(&conn).await.unwrap();
@@ -2290,7 +2290,7 @@ mod keykeeper_tests {
         let v: Value = serde_json::from_str(VECTORS).unwrap();
         let code = &v["twoStep"]["codes"][0];
         let mut user = User::new("only-a-passkey@example.test", None);
-        user.save(&conn).await.unwrap();
+        user.create(&conn).await.unwrap();
         user.save_recovery_code(code["stored"].as_str().map(str::to_owned), false, &conn).await.unwrap();
         for (kind, data) in [(TwoFactorType::Authenticator, SECRET), (TwoFactorType::Webauthn, r#"[{"id":1}]"#)] {
             TwoFactor::new(user.uuid.clone(), kind, data.to_owned()).save(&conn).await.unwrap();

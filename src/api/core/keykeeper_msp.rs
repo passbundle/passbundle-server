@@ -771,7 +771,7 @@ async fn invite_client_owner(org: &Organization, email: &str, headers: &Headers,
             Invitation::new(email).save(conn).await?;
         }
         let mut user = User::new(email, None);
-        user.save(conn).await?;
+        user.create(conn).await?;
         user
     };
     // Joining at once may bring them under two-step login for admins.
@@ -1724,7 +1724,7 @@ mod tests {
         let msp = Msp::new("Northwind IT".to_owned());
         msp.insert(&conn).await.unwrap();
         let mut mia = User::new("mia@northwind.test", None);
-        mia.save(&conn).await.unwrap();
+        mia.create(&conn).await.unwrap();
         MspStaff::new(msp.uuid.clone(), mia.uuid.clone(), MspRole::Admin).insert(&conn).await.unwrap();
         let (invite, _) =
             MspInvite::new(msp.uuid.clone(), "tech@northwind.test", MspRole::Technician, None, "mia@northwind.test");
