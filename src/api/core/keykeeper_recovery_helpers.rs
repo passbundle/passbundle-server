@@ -307,7 +307,7 @@ async fn name_helper(data: Json<Invitation>, headers: Headers, method: SignInMet
     if !is_valid_email(&email) || email == headers.user.email {
         err!("Enter someone else's email.")
     }
-    crate::ratelimit::check_limit_recovery_email(&headers.user.uuid, &headers.ip.ip)?;
+    crate::ratelimit::check_limit_helper_invitation(&headers.user.uuid)?;
     let entry = Entry::invite(actor, email.clone(), &conn).await?;
     notices::send(
         &email,

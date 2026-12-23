@@ -610,10 +610,12 @@ async fn limit_invitations_test(pool: DbPool) {
             SENDS_EMAIL.scope(true, async {
                 let db = pool.get().await.unwrap();
                 let ana = account("ana-rate@example.test", None, &db).await;
+                let cy = account("cy-rate@example.test", None, &db).await;
                 let email = "ben-rate@example.test";
-                let invite = async |last| {
+                // Each from a network of its own: the limit is the account's.
+                let invite = async |net| {
                     let mut headers = app(&ana, "phone", &db).await;
-                    headers.ip.ip = std::net::Ipv4Addr::new(192, 0, 2, last).into();
+                    headers.ip.ip = std::net::Ipv4Addr::new(198, 51, net, 7).into();
                     name_helper(
                         Json(Invitation {
                             email: email.into(),
@@ -624,13 +626,19 @@ async fn limit_invitations_test(pool: DbPool) {
                     )
                     .await
                 };
-                for i in 1..=5 {
-                    invite(i).await.unwrap();
+                for net in 1..=10 {
+                    invite(net).await.unwrap();
                 }
-                says(invite(6).await, "Too many codes by email were asked for.");
-                assert_eq!(sent(email).len(), 5);
-                name(&ana, email, &pool).await.unwrap();
-                assert_eq!(sent(email).len(), 6);
+                says(invite(11).await, "Too many invitations were sent.");
+                assert_eq!(sent(email).len(), 10);
+                // Naming helpers leaves the account's own codes by email alone.
+                let ip = std::net::Ipv4Addr::new(198, 51, 1, 7).into();
+                for _ in 0..5 {
+                    crate::ratelimit::check_limit_recovery_email(&ana.uuid, &ip).unwrap();
+                }
+                // And someone else still invites the same person.
+                name(&cy, email, &pool).await.unwrap();
+                assert_eq!(sent(email).len(), 11);
             }),
         )
         .await;
