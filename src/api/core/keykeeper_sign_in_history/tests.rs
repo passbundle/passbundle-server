@@ -1111,3 +1111,151 @@ async fn not_me_ends_setup_and_link_sessions(pool: DbPool) {
 }
 
 crate::on_each_database!(not_me_setup, 2, not_me_ends_setup_and_link_sessions);
+
+/// A sign-in with the master password on device `id`, as the token endpoint
+/// saves it: the device the account knows by that identifier gets a new
+/// refresh token, and the sign-in's session is kept with its row. Gives back
+/// the tokens the sign-in answers with.
+async fn signs_in_with_password(user: &User, id: &str, conn: &DbConn) -> crate::auth::AuthTokens {
+    let id = DeviceId::from(id.to_owned());
+    let mut device = match Device::find_by_uuid_and_user(&id, &user.uuid, conn).await {
+        Some(device) => device,
+        None => Device::new(id, user.uuid.clone(), "firefox".to_owned(), 10),
+    };
+    device.refresh_token = Device::generate_refresh_token();
+    let kept = KeptSignIn {
+        sign_in: SignInRecord::new(&user.uuid, &device, SignInHow::Password, ADDRESS, Utc::now().naive_utc()),
+        not_me: None,
+        approved_by: None,
+    };
+    device.save_signed_in(user, Some(kept), conn).await.unwrap();
+    crate::auth::AuthTokens::new(&device, user, AuthMethod::Password, Some("web".to_owned()))
+}
+
+/// Whether a session's access token is still taken.
+async fn taken(tokens: &crate::auth::AuthTokens, conn: &DbConn) -> bool {
+    crate::auth::session_goes_on(&tokens.access_claims, conn).await
+}
+
+/// The tokens a refresh of this session answers with, if it's refreshed.
+async fn refreshed(tokens: &crate::auth::AuthTokens, conn: &DbConn) -> Option<crate::auth::AuthTokens> {
+    crate::auth::refresh_tokens(&ip(), &tokens.refresh_token(), Some("web".to_owned()), conn).await.ok().map(|(_, t)| t)
+}
+
+/// Two tabs of the web vault in one browser are one device: the second
+/// tab's sign-in starts a session of its own and leaves the first tab's as it
+/// was. Each tab's token is taken, each refreshes, and a refresh goes on with
+/// its own session, never the other tab's. The device is listed once.
+async fn a_second_sign_in_keeps_the_first(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let first = signs_in_with_password(&ana, "browser", &conn).await;
+    let second = signs_in_with_password(&ana, "browser", &conn).await;
+    assert_ne!(first.access_claims.keykeeper_session, second.access_claims.keykeeper_session);
+    for (tab, tokens) in [("first", &first), ("second", &second)] {
+        assert!(taken(tokens, &conn).await, "the {tab} tab's token");
+        let again = refreshed(tokens, &conn).await.unwrap_or_else(|| panic!("the {tab} tab refreshes"));
+        assert_eq!(again.access_claims.keykeeper_session, tokens.access_claims.keykeeper_session, "{tab}");
+        assert_eq!(again.refresh_claims.device_token, tokens.refresh_claims.device_token, "{tab}");
+        assert!(taken(&again, &conn).await, "the {tab} tab's refreshed token");
+        assert!(refreshed(&again, &conn).await.is_some(), "the {tab} tab refreshes again");
+    }
+    assert!(taken(&first, &conn).await && taken(&second, &conn).await, "neither refresh ended the other");
+    let shown = sign_ins(session(&ana, "laptop", &conn).await, pool.get().await.unwrap()).await.unwrap().into_inner();
+    let browsers = shown["signedIn"].as_array().unwrap().iter().filter(|d| d["deviceIdentifier"] == "browser").count();
+    assert_eq!(browsers, 1, "one device, listed once");
+}
+
+crate::on_each_database!(second_sign_in, 2, a_second_sign_in_keeps_the_first);
+
+/// What ends a device's sessions ends every one of them: neither tab's token
+/// is taken after it, and neither refreshes. "This wasn't me" for one tab's
+/// sign-in ends the other tab's too, since the device is in doubt; "Sign out
+/// this device", "Deauthorize sessions", and a new master password end both.
+async fn every_session_of_a_device_ends_together(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    for how in ["not me", "sign out", "deauthorize", "new master password"] {
+        let ana = account(&format!("ana-{}@example.test", how.replace(' ', "-")), None, &conn).await;
+        let first = signs_in_with_password(&ana, "browser", &conn).await;
+        let second = signs_in_with_password(&ana, "browser", &conn).await;
+        let other = signs_in_with_password(&ana, "phone", &conn).await;
+        let browser =
+            Device::find_by_uuid_and_user(&DeviceId::from("browser".to_owned()), &ana.uuid, &conn).await.unwrap();
+        match how {
+            "not me" => {
+                let token = signed_in_at(&ana, &browser, SignInHow::Password, Utc::now().naive_utc(), &conn).await;
+                not_me(link(&token), ip(), pool.get().await.unwrap()).await.unwrap();
+            }
+            "sign out" => {
+                let phone = session(&ana, "phone", &conn).await;
+                sign_out(browser.uuid.clone(), phone, pool.get().await.unwrap()).await.unwrap();
+            }
+            _ => {
+                let mut user = User::find_by_uuid(&ana.uuid, &conn).await.unwrap();
+                if how == "deauthorize" {
+                    user.end_sessions_now(&conn).await.unwrap();
+                } else {
+                    let read = crate::db::models::Credentials::of(&user);
+                    user.set_password("a new hash", Some("2.a new key".to_owned()), true, None, &conn).await.unwrap();
+                    user.save_from(&read, &conn).await.unwrap();
+                }
+            }
+        }
+        for (tab, tokens) in [("first", &first), ("second", &second)] {
+            assert!(!taken(tokens, &conn).await, "{how}: the {tab} tab's token");
+            assert!(refreshed(tokens, &conn).await.is_none(), "{how}: the {tab} tab's refresh");
+        }
+        let phone_goes_on = matches!(how, "not me" | "sign out");
+        assert_eq!(taken(&other, &conn).await, phone_goes_on, "{how}: another device");
+        assert_eq!(refreshed(&other, &conn).await.is_some(), phone_goes_on, "{how}: another device's refresh");
+    }
+}
+
+crate::on_each_database!(ends_together, 2, every_session_of_a_device_ends_together);
+
+/// A device keeps at most 10 sign-in sessions: the 11th sign-in ends the one
+/// that started first, whose token isn't taken and which doesn't refresh,
+/// and the other 10 go on. An API key's session isn't one of them.
+async fn ten_sign_in_sessions_a_device(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let mut sessions = Vec::new();
+    for _ in 0..10 {
+        sessions.push(signs_in_with_password(&ana, "browser", &conn).await);
+    }
+    let mut read =
+        Device::find_by_uuid_and_user(&DeviceId::from("browser".to_owned()), &ana.uuid, &conn).await.unwrap();
+    let by_key = read.save_api_key_signed_in(&ana, None, &conn).await.unwrap();
+    for tokens in &sessions {
+        assert!(taken(tokens, &conn).await, "ten go on");
+    }
+    let eleventh = signs_in_with_password(&ana, "browser", &conn).await;
+    assert!(!taken(&sessions[0], &conn).await, "the first ended");
+    assert!(refreshed(&sessions[0], &conn).await.is_none(), "and doesn't refresh");
+    for tokens in sessions[1..].iter().chain([&eleventh]) {
+        assert!(taken(tokens, &conn).await);
+        assert!(refreshed(tokens, &conn).await.is_some());
+    }
+    let (user, device) = (ana.uuid.clone(), read.uuid.clone());
+    let kinds: Vec<String> = conn
+        .run(move |conn| {
+            use crate::db::keykeeper_schema::keykeeper_device_sessions as sessions;
+            sessions::table
+                .filter(sessions::user_uuid.eq(user))
+                .filter(sessions::device_uuid.eq(device))
+                .select(sessions::kind)
+                .load(conn)
+                .unwrap()
+        })
+        .await;
+    assert_eq!(kinds.iter().filter(|k| *k == "refresh").count(), 10);
+    assert_eq!(kinds.iter().filter(|k| *k == "api-key").count(), 1, "the API key's session stays");
+    let mut by_key_token = crate::auth::LoginJwtClaims::default(&read, &ana, &AuthMethod::UserApiKey, None);
+    by_key_token.keykeeper_session = Some(by_key);
+    assert!(crate::auth::session_goes_on(&by_key_token, &conn).await);
+}
+
+crate::on_each_database!(ten_a_device, 2, ten_sign_in_sessions_a_device);

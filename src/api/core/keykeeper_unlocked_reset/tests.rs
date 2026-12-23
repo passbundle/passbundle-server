@@ -526,6 +526,37 @@ async fn only_while_its_session_lasts(pool: DbPool) {
 
 crate::on_each_database!(session_lasts, 2, only_while_its_session_lasts);
 
+/// Another sign-in on the device that started it (a second tab of the web
+/// vault, the same device) leaves the session it came from as it was: it's
+/// saved at its end. Signing that device out still ends it.
+async fn a_second_tab_keeps_it(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    for (email, signed_out) in [("a@example.test", false), ("b@example.test", true)] {
+        let user = account(email, Some(&signer), &conn).await;
+        let request = started(&user, &signer, "laptop", &pool, &conn).await;
+        let laptop = DeviceId::from("laptop".to_owned());
+        let mut second_tab = Device::find_by_uuid_and_user(&laptop, &user.uuid, &conn).await.unwrap();
+        second_tab.refresh_token = Device::generate_refresh_token();
+        second_tab.save_signed_in(&fresh(&user, &conn).await, None, &conn).await.unwrap();
+        if signed_out {
+            super::super::keykeeper_recovery::sign_device_out(&user, &laptop, &conn).await.unwrap();
+        }
+        end_wait(&request.uuid, &conn).await;
+        run_clock(&conn).await;
+        let ended = RecoveryRequest::find(&request.uuid, &conn).await.unwrap().unwrap();
+        let expected = if signed_out {
+            RequestState::Canceled
+        } else {
+            RequestState::Done
+        };
+        assert_eq!(ended.state(), Some(expected), "signed out: {signed_out}");
+        assert_eq!(old_password_works(&user, &conn).await, signed_out);
+    }
+}
+
+crate::on_each_database!(second_tab, 2, a_second_tab_keeps_it);
+
 /// Its end and a Cancel at the same moment: the second waits for the first on
 /// the account's locks, and finds it canceled, so nothing is saved.
 async fn its_end_and_a_cancel_at_once(pool: DbPool) {
