@@ -78,7 +78,8 @@ fn data(signer: &Signer, user: &UserId, challenge: &str) -> ResetData {
 
 async fn send(user: &User, device: &str, data: ResetData, pool: &DbPool, conn: &DbConn) -> JsonResult {
     let headers = session(user, device, conn).await;
-    without_current(Json(data), headers, by_password(), pool.get().await.unwrap()).await
+    let by = SignInMethod::on(AuthMethod::Password, &headers.device);
+    without_current(Json(data), headers, by, pool.get().await.unwrap()).await
 }
 
 /// A reset from `device` that waits.
@@ -603,6 +604,11 @@ async fn no_wait_and_this_wasnt_me(pool: DbPool) {
     let higher = Some(WaitHours::try_from(72_i64).unwrap());
     Waits::change(&SignedIn::of(&ana), higher, None, long_ago, &conn).await.unwrap();
     let ana = fresh(&ana, &conn).await;
+    // The first one ended every session: the laptop signs in again.
+    let mut laptop =
+        Device::find_by_uuid_and_user(&DeviceId::from("laptop".to_owned()), &ana.uuid, &conn).await.unwrap();
+    laptop.refresh_token = Device::generate_refresh_token();
+    laptop.save_signed_in(&ana, None, &conn).await.unwrap();
     let request = started(&ana, &signer, "laptop", &pool, &conn).await;
     let first_link = request.cancel_token_hash.clone().unwrap();
     end_wait(&request.uuid, &conn).await;

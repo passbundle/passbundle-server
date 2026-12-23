@@ -1,0 +1,1 @@
+DROP INDEX keykeeper_device_sessions_hash;

@@ -767,11 +767,12 @@ async fn every_device_signed_in_now(pool: DbPool) {
             .await
             .unwrap();
     }
+    // A session that ended has no row.
     let ended = session(&ana, "old-tablet", &conn).await.device;
     let (id, user) = (ended.uuid.clone(), ana.uuid.clone());
     conn.run(move |conn| {
-        diesel::update(devices::table.filter(devices::uuid.eq(id)).filter(devices::user_uuid.eq(user)))
-            .set(devices::refresh_token.eq("another refresh token"))
+        use crate::db::keykeeper_schema::keykeeper_device_sessions as sessions;
+        diesel::delete(sessions::table.filter(sessions::device_uuid.eq(id)).filter(sessions::user_uuid.eq(user)))
             .execute(conn)
             .unwrap()
     })
