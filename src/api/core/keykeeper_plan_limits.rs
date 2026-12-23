@@ -511,6 +511,20 @@ pub async fn save_counted(member: &Membership, needs: Needs, conn: &DbConn) -> E
     within(member.save_within(needs.limit(), conn).await?)
 }
 
+/// `save_counted`, for a new membership of someone signed in, joining with
+/// the install command (`Membership::add_signed_in_within`), a company
+/// feature: refused with the plan's sentence, with nothing written.
+pub async fn add_counted(
+    member: &Membership,
+    signed_in: Option<&crate::db::models::SignedIn>,
+    conn: &DbConn,
+) -> EmptyResult {
+    if !enforced() {
+        return member.add_signed_in(signed_in, conn).await;
+    }
+    within(member.add_signed_in_within(signed_in, Needs::CompanyFeatures.limit(), conn).await?)
+}
+
 /// `save_counted`, for a restore of a membership its request read as `read`:
 /// its status alone, only if what decides the member's access is still
 /// `read`, with `also` in the same transaction (keykeeper_stale_memberships).

@@ -848,10 +848,18 @@ fn write_answer(
                 && !answer.failed
                 && answer.until.is_some_and(|until| until <= at)
         });
+        // Keykeeper: whether a subscription the provider names is one the
+        // plan's row doesn't already know of: one it recorded before (a year
+        // paid for before an MSP covered it, say) is nothing new.
+        let new_to_row = |subscription: &Option<String>| {
+            old.as_ref().is_none_or(|row| subscription.is_none() || *subscription != row.provider_subscription)
+        };
         // A plan paid for and ended, for a row it may be written over: a trial
-        // the server gave, or none. A plan the operator set stands.
-        let ended_over_server_row =
-            ended_paid.clone().filter(|_| old.as_ref().is_none_or(|row| row.set_by == SetBy::Server.as_str()));
+        // the server gave, or none, and only for a payment the row didn't know
+        // of. A plan the operator set stands.
+        let ended_over_server_row = ended_paid.clone().filter(|paid| {
+            old.as_ref().is_none_or(|row| row.set_by == SetBy::Server.as_str()) && new_to_row(&paid.subscription)
+        });
         let (plan, standing, until, renews, billed, subscription) = match (paid, &old, ended_over_server_row) {
             (Some(answer), _, _) => (
                 answer.plan.as_str().to_owned(),
@@ -948,6 +956,11 @@ fn write_answer(
         // places for a page to pay ends only with that page, once its own
         // payment is matched: `keykeeper_billing::settle_open_page`.)
         let families_paid = plan == PlanName::Families.as_str() && (paid.is_some() || ended_paid.is_some());
+        // Keykeeper: and that payment one the row didn't know of, so a trial
+        // given after it (the 30 days a client gets when it leaves its MSP)
+        // isn't ended by a year paid for before.
+        let new_payment = paid.is_some_and(|paid| new_to_row(&paid.subscription))
+            || ended_paid.as_ref().is_some_and(|paid| new_to_row(&paid.subscription));
         let Some(row) = old else {
             let (user_uuid, org_uuid, msp_uuid) = owner_columns(whose);
             diesel::insert_into(plans::table)
@@ -978,7 +991,7 @@ fn write_answer(
         // never comes back if the year ends early, even when the first the
         // server hears of the payment is that it was refused back; an offer
         // stays (DESIGN.md, "Learning who has paid").
-        let ends_trial = families_paid && row.free_why.as_deref() == Some(FreeWhy::Trial.as_str());
+        let ends_trial = families_paid && new_payment && row.free_why.as_deref() == Some(FreeWhy::Trial.as_str());
         if ends_trial {
             diesel::update(plans::table.filter(plans::uuid.eq(&row.uuid)))
                 .set((plans::free_until.eq(None::<NaiveDateTime>), plans::free_why.eq(None::<String>)))

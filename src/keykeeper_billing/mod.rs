@@ -114,12 +114,15 @@ pub struct PayPage {
 /// is over for good (`over_for_good`: canceled, or a first payment that never
 /// came), which can't charge anyone again, however it was or wasn't paid.
 /// A page whose purchase is one of them is done with: any paid end it had is
-/// in the answer.
+/// in the answer. And the ids of what's still collecting its first payment
+/// (`under_way`: Stripe's `incomplete`, which ends as paid, or as
+/// `incomplete_expired`), which no clock settles.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StandingRead {
     pub answer: Option<ProviderAnswer>,
     pub collectible: bool,
     pub over_for_good: Vec<String>,
+    pub under_way: Vec<String>,
 }
 
 impl StandingRead {
@@ -130,6 +133,7 @@ impl StandingRead {
             answer,
             collectible,
             over_for_good: Vec::new(),
+            under_way: Vec::new(),
         }
     }
 }
@@ -713,17 +717,20 @@ fn payment_on(page: &BillingCheckout, bought: &Bought, read: &StandingRead) -> P
 }
 
 /// Keykeeper: how long a completed page waits for what it bought to show
-/// while the provider answers: past it, what the provider says then settles
-/// it (`settled`), so no page and no hold waits forever.
+/// while the provider answers, where the provider says nothing of it at all:
+/// past it, what the provider says then settles it (`settled`). A purchase
+/// the provider names as still collecting its first payment waits for its
+/// final answer instead (paid, or over for good), however long that takes.
 const COMPLETE_SETTLES_WITHIN: TimeDelta = TimeDelta::days(3);
 
 /// Keykeeper: `payment_on`, for a page completed at least
-/// `COMPLETE_SETTLES_WITHIN` ago settled on what the provider says now:
-/// theirs to manage if something can still charge them, and done with if
-/// nothing can.
+/// `COMPLETE_SETTLES_WITHIN` ago whose purchase the provider doesn't name as
+/// still under way, settled on what the provider says now: theirs to manage
+/// if something can still charge them, and done with if nothing can.
 fn settled(page: &BillingCheckout, bought: &Bought, read: &StandingRead, now: NaiveDateTime) -> Payment {
+    let under_way = matches!(bought, Bought::Subscription(id) if read.under_way.contains(id));
     match payment_on(page, bought, read) {
-        Payment::NotYet if now - page.created_at > COMPLETE_SETTLES_WITHIN => {
+        Payment::NotYet if !under_way && now - page.created_at > COMPLETE_SETTLES_WITHIN => {
             if read.collectible {
                 Payment::Shows
             } else {
@@ -808,9 +815,16 @@ pub async fn look_at_customer(billing: &Billing, customer: &str, conn: &DbConn) 
 
 /// `look_at_customer`, with `ONE_AT_A_TIME` held.
 async fn look_at_customer_held(billing: &Billing, customer: &str, conn: &DbConn) -> Looked {
+    // Keykeeper: a customer whose payer is being deleted, or was: whatever
+    // they paid for since is canceled, never looked at as a plan, even while
+    // the rest of the deletion is still under way.
+    let gone = matches!(
+        BillingCheckout::of(billing.name, customer, conn).await,
+        Ok(Some(ref note)) if note.payer_gone_at.is_some()
+    );
     match BillingCustomer::whose(billing.name, customer, conn).await {
-        Ok(Some(whose)) => look_held(billing, &whose, customer, conn).await,
-        Ok(None) => {
+        Ok(Some(whose)) if !gone => look_held(billing, &whose, customer, conn).await,
+        Ok(_) => {
             // Keykeeper: a customer whose payer was deleted: whatever they
             // paid for since is canceled.
             if let Ok(Some(gone)) = BillingCheckout::of(billing.name, customer, conn).await
@@ -827,7 +841,7 @@ async fn look_at_customer_held(billing: &Billing, customer: &str, conn: &DbConn)
                 }
             }
             info!(
-                "A webhook from the payment provider was about a customer this server doesn't know, and was dropped."
+                "A webhook from the payment provider was about a customer whose payer is gone, or one this server doesn't know, and was dropped."
             );
             if let Err(e) = BillingEvent::answered(billing.name, customer, Utc::now().naive_utc(), conn).await {
                 warn!("Couldn't drop the webhooks about a customer this server doesn't know: {e:#?}");
@@ -1012,7 +1026,7 @@ pub async fn pay_page(
     conn: &DbConn,
 ) -> ApiResult<String> {
     let _one = ONE_AT_A_TIME.lock().await;
-    let made = pay_page_held(billing, whose, plan, back, conn).await;
+    let made = pay_page_held(billing, whose, plan, back, asker, conn).await;
     if !may_pay(asker, whose, conn).await {
         if let Ok(PaidPage {
             attempt: Some(attempt),
@@ -1064,8 +1078,15 @@ async fn pay_page_held(
     whose: &PlanOwner,
     plan: PlanName,
     back: &str,
+    asker: &UserId,
     conn: &DbConn,
 ) -> ApiResult<PaidPage> {
+    // Keykeeper: whoever asked may still pay once their turn came, or nothing
+    // is done for them; and again below, once the provider has been read,
+    // before this request changes any page or hold.
+    if !may_pay(asker, whose, conn).await {
+        err_code!("Plan not found", rocket::http::Status::NotFound.code)
+    }
     // Keykeeper: nothing opens for an account or an organization that's being
     // deleted (`cancel_at_provider`).
     if BillingDeletion::marked(whose, conn).await? {
@@ -1133,6 +1154,9 @@ async fn pay_page_held(
                 state => open = Some((page, state)),
             }
         }
+    }
+    if !may_pay(asker, whose, conn).await {
+        err_code!("Plan not found", rocket::http::Status::NotFound.code)
     }
     // Someone who pays already gets the page to manage it, whatever they
     // asked for; a plan the provider doesn't take yet is refused here.
@@ -1268,11 +1292,11 @@ async fn pay_page_held(
             }
             FirstPage::retire(billing.name, whose, attempt, conn).await
         };
-        let asked = billing.provider().pay_page(whose, plan, known.as_deref(), back, &attempt).await;
-        let usable = asked.as_ref().is_ok_and(|page| {
+        let reply = billing.provider().pay_page(whose, plan, known.as_deref(), back, &attempt).await;
+        let usable = reply.as_ref().is_ok_and(|page| {
             plain_id(&page.customer) && web_page(&page.url) && page.session.as_deref().is_none_or(plain_id)
         });
-        let page = match asked {
+        let page = match reply {
             Ok(page) if usable => page,
             Ok(_) => {
                 error!("The payment provider's page to pay for the plan of {whose} couldn't be used.");
@@ -1699,6 +1723,22 @@ mod tests {
         assert_eq!(settled(&old, &bought, &under_way, now), Payment::Shows);
         // Exactly that old: still waiting.
         assert_eq!(settled(&page(COMPLETE_SETTLES_WITHIN), &bought, &nothing, now), Payment::NotYet);
+        // Its own first payment named as still under way (a bank debit
+        // clearing): it waits for the final answer, however old the page.
+        let clearing = StandingRead {
+            collectible: true,
+            under_way: vec!["sub_1".to_owned()],
+            ..StandingRead::of(None)
+        };
+        assert_eq!(settled(&old, &bought, &clearing, now), Payment::NotYet);
+        assert_eq!(settled(&page(TimeDelta::days(30)), &bought, &clearing, now), Payment::NotYet);
+        // Another purchase under way says nothing of this one.
+        let another = StandingRead {
+            collectible: true,
+            under_way: vec!["sub_2".to_owned()],
+            ..StandingRead::of(None)
+        };
+        assert_eq!(settled(&old, &bought, &another, now), Payment::Shows);
     }
 
     #[test]

@@ -237,6 +237,70 @@ impl Membership {
         Ok(within)
     }
 
+    /// Keykeeper: `add_signed_in` (keykeeper_stale_memberships), counted: a
+    /// new membership for someone signed in (their session checked as
+    /// `add_signed_in` checks it, and written only while it's new), on a way
+    /// into an organization held to `limit`. The person's lock, then the
+    /// organization's, as every way in takes them; the plan, the count and
+    /// the write in that one transaction. Nothing is written when refused.
+    pub async fn add_signed_in_within(
+        &self,
+        signed_in: Option<&super::SignedIn>,
+        limit: impl Into<Limit>,
+        conn: &DbConn,
+    ) -> ApiResult<Within> {
+        let limit = limit.into();
+        let member = self;
+        let within = conn
+            .run(move |conn| {
+                write_locked(
+                    conn,
+                    |conn| {
+                        match signed_in {
+                            Some(signed_in) => super::check_signed_in(signed_in, conn)?,
+                            None => keykeeper_stale_memberships::lock_person(&member.user_uuid, conn)?,
+                        }
+                        lock_organization(&member.org_uuid, conn)
+                    },
+                    |conn| {
+                        let (limit, pending) = match read_limit(limit, &member.org_uuid, conn)? {
+                            Ok(read) => read,
+                            Err(refused) => return Ok(refused),
+                        };
+                        let there = users_organizations::table
+                            .filter(users_organizations::uuid.eq(&member.uuid))
+                            .count()
+                            .get_result::<i64>(conn)?;
+                        if there > 0 {
+                            return Err(keykeeper_stale_memberships::changed());
+                        }
+                        if let Some(limit) = limit {
+                            let held = held!(conn)?;
+                            let everyone = everyone!(conn, &member.org_uuid, &held)?;
+                            if everyone.saturating_add(1) > limit {
+                                return Ok(Within::Full {
+                                    has: everyone,
+                                    pending,
+                                });
+                            }
+                        }
+                        diesel::insert_into(users_organizations::table).values(member).execute(conn)?;
+                        Ok(Within::Saved)
+                    },
+                )
+            })
+            .await;
+        let within = keykeeper_stale_memberships::answer(
+            within,
+            keykeeper_stale_memberships::MEMBERSHIP_CHANGED,
+            "Error adding user to organization",
+        )?;
+        if within == Within::Saved {
+            self.after_saved(conn).await?;
+        }
+        Ok(within)
+    }
+
     /// Holds a revoked member's place until they accept their role
     /// (RevokedUntilAccepted), for a restore that waits for them and read
     /// their membership as `read`: the hold counts as soon as it's written,

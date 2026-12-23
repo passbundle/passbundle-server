@@ -1073,6 +1073,18 @@ fn read_standing(subscriptions: &[Subscription], prices: &Prices) -> Result<Read
     })
 }
 
+/// Keykeeper: the subscriptions still collecting their first payment
+/// (`incomplete`: a bank debit clearing, or a card waiting on its holder),
+/// which end as paid (`active`) or as never paid (`incomplete_expired`): no
+/// clock settles a page on one of them.
+fn first_payments_under_way(subscriptions: &[Subscription]) -> Vec<String> {
+    subscriptions
+        .iter()
+        .filter(|subscription| subscription.status == "incomplete" && plain_id(&subscription.id))
+        .map(|subscription| subscription.id.clone())
+        .collect()
+}
+
 /// Keykeeper: the standing from the subscriptions (`read`) and, with none in
 /// effect, from a pool's card on file (`pool`). A card on file, or an invoice
 /// on it that failed, is the plan billed by the day. A pool with nothing on
@@ -1093,6 +1105,7 @@ fn with_pool(read: Read, pool: Option<ProviderAnswer>) -> StandingRead {
         answer,
         collectible,
         over_for_good: Vec::new(),
+        under_way: Vec::new(),
     }
 }
 
@@ -1294,6 +1307,7 @@ impl Provider for Stripe {
             .filter(|subscription| subscription.over_for_good() && plain_id(&subscription.id))
             .map(|subscription| subscription.id.clone())
             .collect();
+        standing.under_way = first_payments_under_way(&subscriptions);
         Ok(standing)
     }
 
@@ -2043,7 +2057,8 @@ mod tests {
             StandingRead {
                 answer: None,
                 collectible: false,
-                over_for_good: Vec::new()
+                over_for_good: Vec::new(),
+                under_way: Vec::new()
             }
         );
     }
@@ -2127,6 +2142,13 @@ mod tests {
         let under_way = standing_of(vec![families("sub_1", "incomplete", start, Value::Null)], None);
         assert!(under_way.collectible);
         assert_eq!(payment_on(&page, &bought, &under_way), Payment::NotYet);
+        let parsed: Vec<Subscription> = serde_json::from_value(Value::Array(vec![
+            families("sub_1", "incomplete", start, Value::Null),
+            families("sub_2", "incomplete_expired", start, Value::Null),
+            families("sub_3", "canceled", start, Value::Null),
+        ]))
+        .unwrap();
+        assert_eq!(first_payments_under_way(&parsed), vec!["sub_1".to_owned()]);
         let mut in_effect = subscription("sub_1", "active", FAMILIES, start, end);
         in_effect["metadata"] = json!({ "plan": "families" });
         assert_eq!(payment_on(&page, &bought, &standing_of(vec![in_effect], None)), Payment::Shows);

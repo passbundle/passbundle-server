@@ -221,10 +221,13 @@ pub(super) fn left_msp(conn: &mut DbConnInner, org: &OrganizationId, at: NaiveDa
         // Keykeeper: a plan the provider set stays the provider's, so the
         // billing job keeps asking about it and its answers keep counting:
         // the trial is added beside what it says, never in its place
-        // (DESIGN.md, "Learning who has paid").
+        // (DESIGN.md, "Learning who has paid"). A plan the operator set stays
+        // the operator's.
         Some(row) => {
             let set_by = if row.set_by == SetBy::Provider.as_str() {
                 SetBy::Provider
+            } else if row.set_by == SetBy::Operator.as_str() {
+                SetBy::Operator
             } else {
                 SetBy::Server
             };
@@ -1354,7 +1357,8 @@ mod database_tests {
         assert_eq!(row.state_at(until - second(), GRACE), PlanState::Trial);
         assert_eq!(row.state_at(until, GRACE), PlanState::Ended);
 
-        // A row of its own that ended long ago: 30 days on it.
+        // A row of its own that ended long ago: 30 days on it, still the
+        // operator's.
         let old = PlanWrite {
             plan: PlanName::Business,
             free_until: None,
@@ -1370,7 +1374,7 @@ mod database_tests {
         let row = row_of(&of_org(&ended), &conn).await.unwrap();
         assert_eq!(
             (row.free_until, row.free_why.as_deref(), row.set_by.as_str()),
-            (Some(until), Some("trial"), "server")
+            (Some(until), Some("trial"), "operator")
         );
         assert_eq!(row.until, Some(left - days(400)));
         assert_eq!(row.state_at(left, GRACE), PlanState::Trial);
@@ -1444,6 +1448,100 @@ mod database_tests {
         let row = row_of(&whose, &conn).await.unwrap();
         assert_eq!(row.state_at(left + days(2), GRACE), PlanState::Trial);
         assert_eq!(row.state_at(left + days(30), GRACE), PlanState::Ended);
+    }
+
+    /// A client that leaves its MSP keeps its 30 days, and its people their
+    /// shared items, whatever the provider says of a Families year it paid
+    /// for before: one over 60 days ago, or one still in effect for three
+    /// more days. Only a payment the plan didn't know of ends a trial. An
+    /// operator's plan stays the operator's.
+    #[rocket::async_test]
+    async fn leaving_an_msp_after_an_earlier_families_year_keeps_its_30_days() {
+        use crate::db::models::{PaidAndEnded, ProviderAnswer, write_provider_answer};
+        let conn = DbPool::for_test().await;
+        let left = noon();
+        let families = |standing: Standing, until: Option<NaiveDateTime>, renews: bool| {
+            ProviderAnswer::new(
+                PlanName::Families,
+                standing,
+                until,
+                renews,
+                Billed::Prepaid,
+                Some("sub_old".to_owned()),
+            )
+            .unwrap()
+        };
+
+        // A year over 60 days ago: the 30 days stay, and so do its people's
+        // shared items, read after read.
+        let shop = organization("Families Shop", &conn).await;
+        let member = person("shop-member", &conn).await;
+        let mut place = Membership::new(member.uuid.clone(), shop.uuid.clone(), None);
+        place.status = MembershipStatus::Confirmed as i32;
+        place.save(&conn).await.unwrap();
+        let whose = of_org(&shop);
+        let over = families(Standing::None, None, false).ended(Some(PaidAndEnded {
+            plan: PlanName::Families,
+            at: left - days(60),
+            subscription: Some("sub_old".to_owned()),
+        }));
+        write_provider_answer(&whose, "stripe", "cus_shop", Some(&over), left - days(60), &conn).await.unwrap();
+        let id = shop.uuid.clone();
+        conn.run(move |conn| left_msp(conn, &id, left, 30)).await.unwrap();
+        for at in [left + TimeDelta::minutes(5), left + days(1)] {
+            write_provider_answer(&whose, "stripe", "cus_shop", Some(&over), at, &conn).await.unwrap();
+            let row = row_of(&whose, &conn).await.unwrap();
+            assert_eq!(row.free_until, Some(left + days(30)), "{at}");
+            assert_eq!(row.state_at(left + days(1), GRACE), PlanState::Trial, "{at}");
+            let plan = super::super::plan_at(&whose, Some(&member.uuid), left + days(1), &conn).await.unwrap();
+            assert!(plan.shared_items_open, "{at}");
+        }
+
+        // A year still in effect for three more days: the 30 days stay.
+        let still = organization("Families Still", &conn).await;
+        let whose = of_org(&still);
+        let ending = families(Standing::Until, Some(left + days(3)), false);
+        write_provider_answer(&whose, "stripe", "cus_still", Some(&ending), left - days(300), &conn).await.unwrap();
+        let id = still.uuid.clone();
+        conn.run(move |conn| left_msp(conn, &id, left, 30)).await.unwrap();
+        write_provider_answer(&whose, "stripe", "cus_still", Some(&ending), left + TimeDelta::minutes(5), &conn)
+            .await
+            .unwrap();
+        let row = row_of(&whose, &conn).await.unwrap();
+        assert_eq!(row.free_until, Some(left + days(30)));
+        assert_eq!(row.state_at(left + days(10), GRACE), PlanState::Trial);
+
+        // A payment for Families made after leaving ends the trial, as paying
+        // during any trial does.
+        let paid = ProviderAnswer::new(
+            PlanName::Families,
+            Standing::Until,
+            Some(left + days(365)),
+            true,
+            Billed::Prepaid,
+            Some("sub_new".to_owned()),
+        )
+        .unwrap();
+        write_provider_answer(&whose, "stripe", "cus_still", Some(&paid), left + days(2), &conn).await.unwrap();
+        let row = row_of(&whose, &conn).await.unwrap();
+        assert_eq!((row.free_until, row.free_why), (None, None));
+
+        // An operator's plan stays the operator's when its client leaves.
+        let set = organization("Operator Set", &conn).await;
+        let whose = of_org(&set);
+        let write = PlanWrite {
+            plan: PlanName::Business,
+            free_until: None,
+            free_why: None,
+            standing: Standing::Until,
+            until: Some(left + days(5)),
+            renews: false,
+            billed: Billed::ByTheDay,
+        };
+        Plan::set(&whose, write, SetBy::Operator, &conn).await.unwrap();
+        let id = set.uuid.clone();
+        conn.run(move |conn| left_msp(conn, &id, left, 30)).await.unwrap();
+        assert_eq!(row_of(&whose, &conn).await.unwrap().set_by, "operator");
     }
 
     /// A client leaving its MSP has its 30 days written in a transaction that

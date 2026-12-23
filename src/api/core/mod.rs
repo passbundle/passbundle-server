@@ -473,7 +473,10 @@ async fn accept_org_invite_as(
     ];
     match &read {
         Some(read) => member.save_from_with(read, &columns, signed_in.as_ref(), conn, |_| Ok(())).await?,
-        None => member.add_signed_in(signed_in.as_ref(), conn).await?,
+        // Keykeeper: someone nobody invited, joining with the install
+        // command (a company feature): counted with the plan read under the
+        // organization's lock, as every way in is.
+        None => keykeeper_plan_limits::add_counted(&member, signed_in.as_ref(), conn).await?,
     }
     watch.settle(conn).await?;
 

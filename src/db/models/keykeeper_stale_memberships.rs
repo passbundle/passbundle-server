@@ -67,14 +67,14 @@ impl std::fmt::Display for Changed {
 
 impl std::error::Error for Changed {}
 
-fn changed() -> diesel::result::Error {
+pub(super) fn changed() -> diesel::result::Error {
     diesel::result::Error::QueryBuilderError(Box::new(Changed))
 }
 
 /// A save's answer: `changed_meanwhile` when the row wasn't as read, an ended
 /// session's when `check_signed_in` refused it, or `failed` for any other
 /// error.
-fn answer<T>(written: QueryResult<T>, changed_meanwhile: &str, failed: &str) -> ApiResult<T> {
+pub(super) fn answer<T>(written: QueryResult<T>, changed_meanwhile: &str, failed: &str) -> ApiResult<T> {
     match written {
         Err(diesel::result::Error::QueryBuilderError(e)) if e.is::<Changed>() => err!(changed_meanwhile),
         written => super::answer(written, failed),
@@ -180,7 +180,7 @@ pub enum MemberColumn {
 /// `FOR KEY SHARE`, the lock its rows' foreign keys take anyway, before the
 /// membership's row, as every transaction that locks an account takes it
 /// first. On SQLite the transaction holds the write lock already.
-fn lock_person(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+pub(super) fn lock_person(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
     match conn {
         #[cfg(postgresql)]
         DbConnInner::Postgresql(pg) => crate::db::schema::users::table
