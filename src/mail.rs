@@ -784,9 +784,31 @@ fn new_device_check_text(
 /// and where, and what to do if it wasn't the person. The words are all here,
 /// so a notice reads the same whichever route sends it (keykeeper_recovery,
 /// keykeeper_sign_in_history, and keykeeper_unlocked_reset).
-#[allow(dead_code, reason = "Helpers, the second part, send the rest (DESIGN.md, \"Two parts\")")]
 #[derive(Clone, Copy, Debug)]
 pub enum RecoveryNotice<'a> {
+    HelperCode {
+        code: &'a str,
+        device: &'a str,
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+        no_helpers: bool,
+    },
+    HelperAsked {
+        message: &'a str,
+        device: Option<&'a str>,
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+    },
+    HelperInvitation {
+        person: &'a str,
+        entry: &'a str,
+    },
+    HelperKeyAdded {
+        device: &'a str,
+    },
+    HelperChanged {
+        message: &'a str,
+    },
     /// A request's code by email: 8 digits, good for 10 minutes.
     EmailCode {
         kind: RequestKind,
@@ -918,12 +940,15 @@ pub enum RecoveryNotice<'a> {
 }
 
 /// Why a request was canceled.
-#[allow(dead_code, reason = "Helpers, the second part, send the rest (DESIGN.md, \"Two parts\")")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanceledBy<'a> {
     /// From a session on this device.
     Device(&'a str),
     EmailLink,
+    HelpersOff,
+    HelperChange,
+    /// A new request for help, started from this device, took its place.
+    Superseded(&'a str),
     KeyChange,
     /// The recovery code it used was replaced or turned off.
     NewCode,
@@ -937,7 +962,6 @@ pub enum CanceledBy<'a> {
 }
 
 /// One of an account's waits.
-#[allow(dead_code, reason = "Helpers, the second part, send the rest (DESIGN.md, \"Two parts\")")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitName {
     Code,
@@ -953,7 +977,7 @@ pub async fn send_recovery_notice(address: &str, notice: &RecoveryNotice<'_>) ->
 
 const RECOVERY_DATE_FORMAT: &str = "%A, %B %_d, %Y at %r %Z";
 
-fn recovery_date(dt: &NaiveDateTime) -> String {
+pub(crate) fn recovery_date(dt: &NaiveDateTime) -> String {
     crate::util::format_naive_datetime_local(dt, RECOVERY_DATE_FORMAT)
 }
 
@@ -1049,6 +1073,35 @@ const IF_NOT_YOU_CHANGE_PASSWORD: &str = "If this wasn't you, change your master
 
 fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
     match *notice {
+        RecoveryNotice::HelperAsked { message, device, ip, at } => {
+            let words = NoticeWords::new("Someone asked for your help getting back into PassBundle").says(message);
+            if device.is_some() {
+                words.seen_from(device, ip, at)
+            } else {
+                words
+            }
+        }
+        RecoveryNotice::HelperCode { code, device, ip, at, no_helpers } => {
+            let words = recovery_notice_words(&RecoveryNotice::EmailCode {
+                kind: RequestKind::Helper,
+                code,
+                device,
+                ip,
+                at,
+            });
+            if no_helpers {
+                words.then("Your account has no helpers. Use your recovery code instead, or add a helper once you're back in.")
+            } else {
+                words
+            }
+        }
+        RecoveryNotice::HelperInvitation { person, entry } => NoticeWords::new("An invitation to help someone get back into PassBundle")
+            .says(format!("{person} wants you as a helper. If {person} is ever locked out of PassBundle, you'd approve getting back in from your own device when {person} asks, and you'd never see {person}'s passwords. You'll need the PassBundle app or browser extension: helping happens only there, and PassBundle shows the number you read to {person} only there, never on a web page."))
+            .link("Create a PassBundle account", "signup", entry)
+            .then("When you're added as a helper, PassBundle shows the number you read out only in its app and extension."),
+        RecoveryNotice::HelperKeyAdded { device } => NoticeWords::new("A helper key was added")
+            .says(format!("A helper key was added for {device}. If that wasn't you, remove it.")),
+        RecoveryNotice::HelperChanged { message } => NoticeWords::new("A change to your PassBundle helpers").says(message),
         RecoveryNotice::EmailCode {
             kind,
             code,
@@ -1298,7 +1351,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 }
                 RequestKind::StrictOff => (
                     "Strict is off for your PassBundle account",
-                    "Strict is off for your PassBundle account. Nothing comes back by itself: your next unlock offers a new recovery code.".to_owned(),
+                    "Strict is off for your PassBundle account. Nothing comes back by itself: your next unlock offers a new recovery code, and helpers can be named again.".to_owned(),
                 ),
                 RequestKind::PasskeyOnlyOff => (
                     "Only a passkey or security key is off for your PassBundle account",
@@ -1344,6 +1397,13 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             let why = match by {
                 CanceledBy::Device(device) => format!("It was canceled from {device}."),
                 CanceledBy::EmailLink => "It was canceled with the link in our email.".to_owned(),
+                CanceledBy::Superseded(device) => format!(
+                    "It was canceled because a new request to get back in with a helper was started from {device}. \
+                     If that wasn't you, someone may have your email: cancel the new request with the link in our \
+                     email about it, then change your email's password."
+                ),
+                CanceledBy::HelpersOff => "It was canceled because helpers are off on this server.".to_owned(),
+                CanceledBy::HelperChange => "It was canceled because the helper who approved it can no longer help.".to_owned(),
                 CanceledBy::KeyChange => "It was canceled because your encryption key was changed.".to_owned(),
                 CanceledBy::NewCode => {
                     "It was canceled because the recovery code it used was replaced or turned off.".to_owned()
@@ -1431,7 +1491,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             device,
         } => NoticeWords::new("Your recovery code was turned off")
             .says(format!(
-                "Your PassBundle account's recovery code was turned off on {device}. Without a recovery code, a forgotten master password can only be recovered from a device that still unlocks, or not at all."
+                "Your PassBundle account's recovery code was turned off on {device}. Without a recovery code, a forgotten master password can only be recovered from a device that still unlocks, or with a helper, or not at all."
             ))
             .then(IF_NOT_YOU_CHANGE_PASSWORD),
         RecoveryNotice::CodeStopped => NoticeWords::new("Your recovery code stopped working")
@@ -1910,6 +1970,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn keykeeper_recovery_helpers_mail() {
+        let invite = RecoveryNotice::HelperInvitation {
+            person: "Ana",
+            entry: "entry",
+        };
+        let (_, html, text) = recovery_notice_text(&invite, &location_fields).unwrap();
+        for body in [html, text] {
+            assert!(body.contains("Ana wants you as a helper."));
+            assert!(body.contains("never on a web page."));
+            assert!(body.contains("/#/signup?t=entry"));
+        }
+        let added = RecoveryNotice::HelperKeyAdded {
+            device: "Pixel",
+        };
+        let (_, html, text) = recovery_notice_text(&added, &location_fields).unwrap();
+        assert!(html.contains("A helper key was added for Pixel."));
+        assert!(text.contains("A helper key was added for Pixel. If that wasn't you, remove it."));
+    }
+
     /// The notices of getting back in (DESIGN.md, "Notices and Cancel"):
     /// each renders, says what the design says where it gives the words,
     /// names the device and where it came from, and links to the web vault's
@@ -1989,6 +2069,8 @@ mod tests {
                 CanceledBy::NotMe,
                 CanceledBy::SignOut,
                 CanceledBy::Policy,
+                CanceledBy::HelperChange,
+                CanceledBy::Superseded("Chrome on Windows"),
             ] {
                 notices.push(RecoveryNotice::Canceled {
                     kind,
@@ -2113,7 +2195,7 @@ mod tests {
             "It was canceled after that device received your vault's key. Change your encryption key to lock it out.",
             "That wasn't me: sign that device out: ",
             "This wasn't me: cancel it: ",
-            "Without a recovery code, a forgotten master password can only be recovered from a device that still unlocks, or not at all.",
+            "Without a recovery code, a forgotten master password can only be recovered from a device that still unlocks, or with a helper, or not at all.",
             "Your master password was changed on Web vault in Firefox without the old one.",
             "* Device: Web vault in Firefox",
             "12345678",
@@ -2142,10 +2224,9 @@ mod tests {
         ] {
             assert!(all.contains(said), "no notice says {said:?}");
         }
-        // Until helpers ship, nothing offers one where it can't be used.
         let turned_off =
             &texts[notices.iter().position(|n| matches!(n, RecoveryNotice::CodeTurnedOff { .. })).unwrap()];
-        assert!(!turned_off.contains("helper"), "{turned_off}");
+        assert!(turned_off.contains("or with a helper, or not at all."), "{turned_off}");
     }
 
     /// Where a new device's sign-in comes from, in its emails: the place

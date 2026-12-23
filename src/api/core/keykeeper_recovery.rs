@@ -21,8 +21,10 @@ mod deleting;
 // three too.
 pub(super) mod finishing;
 mod grants;
+#[cfg(test)]
+pub(super) use grants::helper_email_code;
 pub(super) mod notices;
-mod settings;
+pub(super) mod settings;
 pub(super) mod signing;
 #[cfg(test)]
 pub(super) mod tests;
@@ -36,7 +38,7 @@ pub(in crate::api::core) use self::settings::check_strict_policy;
 pub use self::{
     clock::recovery_job,
     deleting::{LINK_ENDED, delete_link_followed, deleting, send_delete_link},
-    grants::{GrantFields, code_grant, lost_second_step},
+    grants::{GrantFields, code_grant, helper_grant, lost_second_step},
     settings::apply_strict_policies,
 };
 pub use crate::db::models::keykeeper_recovery::{CANCELED_BY_EMAIL_CHANGE, CANCELED_BY_PASSWORD_CHANGE};
@@ -48,7 +50,7 @@ use crate::{
     },
     auth::Headers,
     db::{
-        DbConn,
+        DbConn, DbConnInner,
         models::{
             Credentials, Device, DeviceId, SignedIn, TwoFactor, TwoFactorType, User, UserId,
             keykeeper_recovery::{
@@ -75,19 +77,19 @@ pub fn routes() -> Vec<Route> {
 /// The one answer to a recovery code that isn't right, an account without
 /// one, an account set to Strict, and an email with no account.
 const NOT_RIGHT: &str = "That recovery code isn't right.";
-const NO_SIGNING_KEY: &str = "This account can't be recovered with its code yet. It needs one unlock with its master password in an up-to-date PassBundle app first.";
-pub(super) const STRICT_REFUSED: &str = "This account is set to Strict, so this way back is off.";
+pub(crate) const NO_SIGNING_KEY: &str = "This account can't be recovered with its code yet. It needs one unlock with its master password in an up-to-date PassBundle app first.";
+pub(super) use crate::db::models::keykeeper_recovery::STRICT_REFUSED;
 const NO_CODE_UNDER_STRICT: &str = "This account is set to Strict, so it has no recovery code.";
 const NOT_A_CODE: &str = "That isn't a recovery code this server can keep. Update the app, then try again.";
 const CANCELED: &str = "This was canceled from one of your devices or your email.";
 const ENDED: &str = "This request has ended. Start again.";
 const SECOND_STEP_TOO_OFTEN: &str = "Too many wrong second steps. Try again tomorrow.";
-const NO_EMAIL: &str = "This server can't send email, so these ways back aren't available here. Use your recovery code, or ask whoever runs this server to set up email.";
+pub(super) const NO_EMAIL: &str = "This server can't send email, so these ways back aren't available here. Use your recovery code, or ask whoever runs this server to set up email.";
 /// What an account whose request needed email is told once it stops.
-const EMAIL_STOPPED: &str = "This server stopped sending email, so recovering a lost second step is off until it does. Your recovery code still works.";
+const EMAIL_STOPPED: &str = "This server stopped sending email, so helpers and recovering a lost second step are off until it does. Your recovery code still works.";
 /// What the admin page says at the top of every page, and the log at start,
 /// while email isn't set up (R5, M11).
-pub const EMAIL_NOT_SET_UP: &str = "Email isn't set up, so account recovery is limited. Nobody can recover a lost second step, and the recovery code works without its emailed code. Set up email (the SMTP settings) to turn these on.";
+pub const EMAIL_NOT_SET_UP: &str = "Email isn't set up, so account recovery is limited. Nobody can name or ask a helper or recover a lost second step, and the recovery code works without its emailed code. Set up email (the SMTP settings) to turn these on.";
 /// What deleting the last passkey says while Strict's tick is on.
 pub const LAST_KEY_STAYS: &str = "Only a passkey or security key is on, so your last one can't be removed. Turn that off first in Settings, Getting back in, which takes 7 days.";
 /// What signing in with a personal API key says then.
@@ -97,7 +99,7 @@ pub const NO_TWO_STEP_CODE: &str = "Only a passkey or security key is on, so the
 
 /// Whether this server sends email, which some ways back rest on (R5). A unit
 /// test's sends none, unless the test says it does.
-fn sends_email() -> bool {
+pub(super) fn sends_email() -> bool {
     #[cfg(test)]
     if let Ok(sends) = tests::SENDS_EMAIL.try_with(|sends| *sends) {
         return sends;
@@ -272,13 +274,19 @@ impl SignUp {
     }
 }
 
-/// Makes a personal account (`User::save_from`), with what its sign-up
-/// carried, in one transaction: someone whose sign-up went through has the
-/// recovery code they wrote down, or is set to Strict, and one that didn't
-/// left no account behind.
-pub async fn sign_up(user: &mut User, read: &Credentials, recovery: SignUp, conn: &DbConn) -> EmptyResult {
+/// Makes a personal account, with what its sign-up carried, in one
+/// transaction: someone whose sign-up went through has the recovery code they
+/// wrote down, or is set to Strict, and one that didn't left no account
+/// behind. A new account is added (`User::create_with`); one an invitation
+/// made, as `read` was, is set up (`User::save_with`), never brought back if
+/// it was deleted meanwhile.
+pub async fn sign_up(user: &mut User, read: Option<&Credentials>, recovery: SignUp, conn: &DbConn) -> EmptyResult {
     let writes = SignUpWrites::of(user, recovery)?;
-    user.save_with(read, true, conn, move |user, conn| writes.write(user, conn)).await
+    let also = move |user: &User, conn: &mut DbConnInner| writes.write(user, conn);
+    match read {
+        Some(read) => user.save_with(read, true, conn, also).await,
+        None => user.create_with(conn, also).await,
+    }
 }
 
 /// What a sign-up writes besides the account, in the account's transaction:
@@ -316,7 +324,7 @@ impl SignUpWrites {
     }
 
     /// The writes, once the account is.
-    pub fn write(self, user: &User, conn: &mut crate::db::DbConnInner) -> diesel::QueryResult<()> {
+    pub fn write(self, user: &User, conn: &mut DbConnInner) -> diesel::QueryResult<()> {
         match (self.recovery, self.code) {
             (SignUp::Strict, _) => {
                 AccountRecovery::turn_strict_on_locked(&user.uuid, false, "sign-up", self.now, conn).map(drop)
@@ -362,6 +370,8 @@ pub struct KeyChangeData {
     signing_key: Option<String>,
     challenge: Option<String>,
     signature: Option<String>,
+    helper_list: Option<String>,
+    helper_list_counter: Option<i64>,
 }
 
 /// Checks what a key change carries for getting back in, before anything of
@@ -389,9 +399,18 @@ pub async fn key_change(data: &KeyChangeData, headers: &Headers, conn: &DbConn) 
         }
         _ => err!("The new key that confirms recoveries has to come with its challenge and signature."),
     };
+    let helper_list = match (&data.helper_list, data.helper_list_counter) {
+        (None, None) => None,
+        (Some(sealed), Some(counter)) => Some(crate::db::models::keykeeper_recovery_helpers::List {
+            sealed: crate::api::core::keykeeper_recovery_helpers::type_two(sealed.clone())?,
+            counter,
+        }),
+        _ => err!("Your helper list and its counter have to come together."),
+    };
     Ok(KeyChangeRecovery {
         code,
         signing_key,
+        helper_list,
     })
 }
 

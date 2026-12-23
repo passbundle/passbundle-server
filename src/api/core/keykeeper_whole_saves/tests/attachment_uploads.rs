@@ -617,6 +617,13 @@ async fn the_migration_deletes_links_to_another_organizations_folder(pool: DbPoo
     crate::auth::signing_key_for_tests();
     let conn = pool.get().await.unwrap();
     let mia = mia("links", &conn).await;
+    // Keykeeper: Kin's quantum-safe key (for her legacy contact) is in a
+    // column a later migration adds, which running them again drops: this
+    // is of the links alone.
+    let mut kin = User::find_by_mail(&format!("kin-{}@example.test", mia.who), &conn).await.unwrap();
+    let read = Credentials::of(&kin);
+    kin.keykeeper_kem_public_key = None;
+    kin.save_from(&read, &conn).await.unwrap();
     let (_, team) = shared_item(&mia, &conn).await;
     // Beta, where Mia moved her bank login after a refused move into Acme's
     // Team, and Zoe, in both, who reaches Team but nothing of Beta's.

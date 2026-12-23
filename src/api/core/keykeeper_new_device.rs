@@ -929,7 +929,7 @@ mod tests {
     async fn after_deauthorize_sessions_a_sign_in_isnt_the_accounts_first(pool: crate::db::DbPool) {
         let conn = pool.get().await.unwrap();
         let mut sofia = User::new("sofia@example.test", None);
-        sofia.save(&conn).await.unwrap();
+        sofia.create(&conn).await.unwrap();
         assert!(!signed_in(&sofia.uuid, &conn).await, "a new account");
         // A sign-in held by the check makes a device that hasn't finished one.
         let mut held = Device::new(DeviceId::from("held".to_owned()), sofia.uuid.clone(), "chrome".into(), 9);
@@ -959,7 +959,7 @@ mod tests {
     ) {
         let conn = pool.get().await.unwrap();
         let mut dan = User::new("dan@example.test", None);
-        dan.save(&conn).await.unwrap();
+        dan.create(&conn).await.unwrap();
         // Signed in with two-step login, so no device token; then two-step
         // login off, and "Deauthorize sessions".
         finished(&dan, "laptop", &conn).await;
@@ -977,7 +977,7 @@ mod tests {
     async fn a_new_stamp_before_any_sign_in_leaves_the_first_sign_in_the_first(pool: crate::db::DbPool) {
         let conn = pool.get().await.unwrap();
         let mut maria = User::new("maria@example.test", None);
-        maria.save(&conn).await.unwrap();
+        maria.create(&conn).await.unwrap();
         // Her invitation is accepted with a new stamp, before she has signed
         // in anywhere; a sign-in held by the check doesn't count either.
         let mut held = Device::new(DeviceId::from("held".to_owned()), maria.uuid.clone(), "chrome".into(), 9);
@@ -995,7 +995,7 @@ mod tests {
     async fn a_device_signed_out_by_a_new_stamp_approves_again_only_once_signed_in_again(pool: crate::db::DbPool) {
         let conn = pool.get().await.unwrap();
         let mut dan = User::new("dan@example.test", None);
-        dan.save(&conn).await.unwrap();
+        dan.create(&conn).await.unwrap();
         let laptop = finished(&dan, "laptop", &conn).await;
         let now = Utc::now().naive_utc();
         assert_eq!(SessionsEnded::last(&dan.uuid, &conn).await, None);
@@ -1023,7 +1023,7 @@ mod tests {
         use crate::db::models::keykeeper_recovery::RecoveryRequest;
         let conn = pool.get().await.unwrap();
         let mut ana = User::new("ana@example.test", None);
-        ana.save(&conn).await.unwrap();
+        ana.create(&conn).await.unwrap();
         let laptop = finished(&ana, "laptop", &conn).await;
         KnownDeviceToken::issue(&ana.uuid, &laptop.uuid, Utc::now().naive_utc(), &conn).await;
         RecoveryRequest::sign_device_out(&ana.uuid, &laptop.uuid, None, Utc::now().naive_utc(), &conn).await.unwrap();

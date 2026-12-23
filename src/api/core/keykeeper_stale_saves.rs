@@ -104,7 +104,7 @@ mod reproductions {
         user.set_password("old-hash", Some("old:user-key".to_owned()), false, None, conn).await.unwrap();
         user.private_key = Some("old:private-key".to_owned());
         user.public_key = Some("public-key".to_owned());
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         let mut laptop = device(&user);
         laptop.refresh_token = "old:refresh-token".to_owned();
         laptop.save(false, conn).await.unwrap();
@@ -118,6 +118,20 @@ mod reproductions {
         item.data = json!({"field": name}).to_string();
         CipherVersion::save_item(&mut item, History::Saved, &by.uuid, conn).await.unwrap();
         item
+    }
+
+    /// Keykeeper: a legacy contact's quantum-safe public key, for the person
+    /// named `name`, which keys of hers are wrapped to (DESIGN.md, "Legacy
+    /// contacts", "On the hybrid wrap").
+    pub(super) fn contact_public_key(name: &str) -> String {
+        crate::keykeeper_hybrid::stand_in::public_key(name)
+    }
+
+    /// Her user key wrapped to the legacy contact `name`, marked as the other
+    /// values here are ("new:", "stale:"), in the form the server takes.
+    pub(super) fn contact_key(name: &str, mark: &str) -> String {
+        use crate::keykeeper_hybrid::{Purpose, stand_in};
+        stand_in::wrap_marked(&contact_public_key(name), Purpose::LegacyContact, mark)
     }
 
     async fn contact(grantor: &User, grantee: &User, status: EmergencyAccessStatus, conn: &DbConn) -> EmergencyAccess {
@@ -156,8 +170,15 @@ mod reproductions {
         // Answers with an item's files sign their links.
         crate::auth::signing_key_for_tests();
         let mia = person(&format!("mia-{who}"), conn).await;
-        let kin = person(&format!("kin-{who}"), conn).await;
-        let newcomer = person(&format!("newcomer-{who}"), conn).await;
+        let mut kin = person(&format!("kin-{who}"), conn).await;
+        let mut newcomer = person(&format!("newcomer-{who}"), conn).await;
+        // Keykeeper: her legacy contacts have quantum-safe keys, which hers
+        // are wrapped to.
+        for contact in [&mut kin, &mut newcomer] {
+            let read = crate::db::models::Credentials::of(contact);
+            contact.keykeeper_kem_public_key = Some(contact_public_key(contact.email.split('@').next().unwrap()));
+            contact.save_from(&read, conn).await.unwrap();
+        }
         let acme = Organization::new("Acme".to_owned(), "billing@example.test", None, None);
         acme.save(conn).await.unwrap();
         let mut in_acme = Membership::new(mia.uuid.clone(), acme.uuid.clone(), None);
@@ -219,7 +240,9 @@ mod reproductions {
                     "masterKeyAuthenticationHash": "new-hash",
                     "masterKeyEncryptedUserKey": "new:user-key",
                 },
-                "emergencyAccessUnlockData": [{"id": kit.legacy.uuid, "keyEncrypted": "new:legacy"}],
+                "emergencyAccessUnlockData": [
+                    {"id": kit.legacy.uuid, "keyEncrypted": contact_key(&format!("kin-{}", kit.who), "new:legacy")},
+                ],
                 "organizationAccountRecoveryUnlockData": [
                     {"organizationId": kit.acme.uuid, "resetPasswordKey": "new:recovery"},
                 ],
@@ -462,7 +485,7 @@ mod reproductions {
         let mut mia = User::new("mia-keys@example.test", None);
         mia.password_iterations = 1_000;
         mia.set_password("old-hash", Some("old:user-key".to_owned()), false, None, &conn).await.unwrap();
-        mia.save(&conn).await.unwrap();
+        mia.create(&conn).await.unwrap();
         let keys = |mark: &str| {
             json!({
                 "encryptedPrivateKey": format!("{mark}:private-key"),
@@ -493,7 +516,7 @@ mod reproductions {
     async fn a_first_password_is_never_replaced(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mut invited = User::new("invited-first@example.test", None);
-        invited.save(&conn).await.unwrap();
+        invited.create(&conn).await.unwrap();
         let first_password = |mark: &str| {
             json!({
                 "kdf": 0, "kdfIterations": 600_000, "key": format!("{mark}:user-key"),
@@ -551,11 +574,17 @@ mod reproductions {
         let legacy =
             EmergencyAccess::find_by_uuid_and_grantor_uuid(&kit.legacy.uuid, &kit.mia.uuid, &conn).await.unwrap();
         let initiated = EmergencyAccessStatus::RecoveryInitiated as i32 == legacy.status;
+        // Keykeeper: her contact's key is a wrap, which can't carry "new:";
+        // the one the key change sent stands for it.
+        let legacy_key = match legacy.key_encrypted {
+            Some(key) if key == contact_key(&format!("kin-{}", kit.who), "new:legacy") => "new:legacy".to_owned(),
+            other => other.unwrap_or_default(),
+        };
         let stored_send = Send::find_by_uuid(&kit.send.uuid, &conn).await.unwrap();
         let stored_folder = Folder::find_by_uuid_and_user(&kit.folder.uuid, &kit.mia.uuid, &conn).await.unwrap();
         let saved = [
             ("an admin's change of her role", member.atype == 1, member.reset_password_key.unwrap_or_default()),
-            ("her contact's request", initiated, legacy.key_encrypted.unwrap_or_default()),
+            ("her contact's request", initiated, legacy_key),
             ("the Send's password removed", stored_send.disabled, stored_send.akey),
             ("the Send's copy", true, send.akey),
             ("the folder", true, stored_folder.name),
@@ -623,12 +652,14 @@ mod reproductions {
                 answered(post_attachment_v2(kit.item.uuid.clone(), data, session, conn, nt()).await)
             }
             "a legacy contact confirmed" => {
-                let data = json(json!({"key": "stale:legacy"}));
+                let key = contact_key(&format!("newcomer-{}", kit.who), "stale:legacy");
+                let data = json(json!({"key": key}));
                 let signed_in = SignInMethod::master_password();
                 answered(confirm_emergency_access(kit.waiting.uuid.clone(), data, session, signed_in, conn).await)
             }
             "a legacy contact's new key" => {
-                let data = json(json!({"type": 1, "waitTimeDays": 7, "keyEncrypted": "stale:legacy"}));
+                let key = contact_key(&format!("kin-{}", kit.who), "stale:legacy");
+                let data = json(json!({"type": 1, "waitTimeDays": 7, "keyEncrypted": key}));
                 let signed_in = SignInMethod::master_password();
                 answered(post_emergency_access(kit.legacy.uuid.clone(), data, session, signed_in, conn).await)
             }
@@ -946,7 +977,7 @@ mod checks {
     async fn a_first_single_sign_on_keeps_a_first_password(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mut invited = User::new("invited@example.test", None);
-        invited.save(&conn).await.unwrap();
+        invited.create(&conn).await.unwrap();
         let mut sso = User::find_by_uuid(&invited.uuid, &conn).await.unwrap();
         let data = json!({
             "kdf": 0, "kdfIterations": 600_000, "key": "first:user-key", "masterPasswordHash": "first-hash",
@@ -1025,6 +1056,50 @@ mod checks {
     }
 
     crate::on_each_database!(a_save_reading_its_own_copy, 3, a_save_that_reads_in_its_own_request);
+
+    /// An account deleted between a request's read and its save stays
+    /// deleted: a password change, an admin's change, and a plain save from
+    /// the older copy each save nothing and say so, and the address can make
+    /// a new account afterwards.
+    async fn a_deleted_account_stays_deleted(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let email = format!("deleted-{}@example.test", crate::util::get_uuid());
+        let mut made = User::new(&email, None).with_pbkdf2();
+        // Fewer of the server's own rounds than its default, to keep it quick.
+        made.password_iterations = 1_000;
+        made.set_password("first-hash", Some("first:user-key".to_owned()), true, None, &conn).await.unwrap();
+        made.create(&conn).await.unwrap();
+        let gone = Err((400, crate::db::models::ACCOUNT_GONE.to_owned()));
+        for what in ["a password change", "an admin enables it"] {
+            // The request reads the account, and it's deleted before the save.
+            let mut copy = User::find_by_mail(&email, &conn).await.unwrap();
+            let read = Credentials::of(&copy);
+            copy.delete(&conn).await.unwrap();
+            let saved = match what {
+                "a password change" => {
+                    copy.set_password("new-hash", Some("new:user-key".to_owned()), true, None, &conn).await.unwrap();
+                    answer(copy.save_from(&read, &conn).await)
+                }
+                _ => {
+                    copy.enabled = true;
+                    answer(copy.save(&conn).await)
+                }
+            };
+            assert_eq!(saved, gone, "{what}");
+            assert!(User::find_by_uuid(&copy.uuid, &conn).await.is_none(), "{what}");
+            assert!(User::find_by_mail(&email, &conn).await.is_none(), "{what}");
+            // A new account at the same address is a new account.
+            let mut again = User::new(&email, None).with_pbkdf2();
+            again.create(&conn).await.unwrap();
+            assert_ne!(again.uuid, copy.uuid);
+            assert_eq!(User::find_by_mail(&email, &conn).await.unwrap().uuid, again.uuid);
+        }
+        // Adding never writes over an account that's there.
+        let mut twin = User::new(&email, None).with_pbkdf2();
+        assert!(twin.create(&conn).await.is_err());
+    }
+
+    crate::on_each_database!(a_deleted_account, 2, a_deleted_account_stays_deleted);
 
     /// The save `what` makes of her account, from a copy read before another
     /// request changed it, as the code makes it.
@@ -1267,6 +1342,14 @@ mod checks {
                 let (changed_key, written) = (change.await.unwrap(), written.await.unwrap());
                 let what = format!("{what}, try {n}");
                 match (&changed_key, &written) {
+                    // A sign-in's approval that comes after the key change finds
+                    // its request gone with the account's sessions (end_ways_in)
+                    // or its own session over: refused either way, nothing kept.
+                    (Ok(()), Err(_)) if what.starts_with("a sign-in approved") => assert!(
+                        written == ended()
+                            || written == Err((404, "This sign-in request has expired or was answered".to_owned())),
+                        "{what}: {written:?}"
+                    ),
                     (Ok(()), Err(_)) => assert_eq!(written, ended(), "{what}"),
                     (Err((400, message)), Ok(())) => assert!(
                         [CHANGED_MEANWHILE, "All existing ciphers must be included in the rotation"]

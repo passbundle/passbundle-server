@@ -439,6 +439,9 @@ impl User {
             }
         }
 
+        // Keykeeper: helper entries go both ways first: it can refuse (a
+        // helped person changed as it read them), so before the provider is told.
+        crate::api::core::keykeeper_recovery_helpers::before_account_deleted(self, conn).await?;
         // Keykeeper: what a payment provider bills this account for is canceled
         // there first, so nobody is charged for an account that's gone. A
         // provider that can't be reached is logged for the operator and never

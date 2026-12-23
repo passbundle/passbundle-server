@@ -174,18 +174,23 @@ impl FamilyLink {
         (link.matches(token) && link.is_live(now)).then_some(link)
     }
 
-    /// Saves it: a new link, a replaced one, or a change.
+    /// Saves it: a new link, a replaced one, or a change, in one statement
+    /// (ON CONFLICT DO UPDATE, every column, an empty one too), so someone
+    /// joining with the link at that moment never finds the family without
+    /// one, and two saves at once never meet.
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
-            diesel::delete(family_links::table.filter(family_links::org_uuid.eq(&self.org_uuid)))
-                .execute(conn)
-                .map(|_| ())
-                .map_res("Error saving the invite link")?;
-            diesel::insert_into(family_links::table)
-                .values(self)
-                .execute(conn)
-                .map(|_| ())
-                .map_res("Error saving the invite link")
+            crate::on_its_database!(
+                conn,
+                diesel::insert_into(family_links::table)
+                    .values(self)
+                    .on_conflict(family_links::org_uuid)
+                    .do_update()
+                    .set(self)
+                    .execute(conn)
+            )
+            .map(|_| ())
+            .map_res("Error saving the invite link")
         })
         .await
     }
@@ -345,7 +350,7 @@ mod tests {
         let org = Organization::new("Rivera family".to_owned(), "owner@example.test", None, None);
         org.save(conn).await.unwrap();
         let mut owner = User::new(&format!("owner-{}@example.test", crate::util::get_uuid()), None);
-        owner.save(conn).await.unwrap();
+        owner.create(conn).await.unwrap();
         (org, owner)
     }
 
@@ -456,4 +461,65 @@ mod tests {
         LegacyContactSuggestion::dismiss(&owner.uuid, at(1), &conn).await.unwrap();
         assert!(LegacyContactSuggestion::dismissed(&owner.uuid, &conn).await);
     }
+}
+
+/// Saving a family's invite link while it fails partway, or while another
+/// request saves it.
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use crate::db::{
+        DbPool,
+        models::{Organization, User},
+    };
+
+    /// How long the other request takes to commit its save: far longer than
+    /// a save takes, and far less than SQLite's busy timeout (5 seconds).
+    const ANOTHER_SAVE: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// A save of the family's link that fails partway leaves the link there
+    /// was, so someone joining with it meanwhile isn't turned away; before,
+    /// the old link was deleted first and the new one never written. A link
+    /// turned off keeps every column empty that was. And two saves at once go
+    /// one after the other, the second saved over the first, instead of the
+    /// second failing on the first's key.
+    async fn a_save_never_leaves_the_family_without_its_link(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("The Garcias".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let mut ana = User::new("ana@example.test", None);
+        ana.create(&conn).await.unwrap();
+        let now = chrono::Utc::now().naive_utc();
+        let link = |token: &str| {
+            FamilyLink::new(
+                org.uuid.clone(),
+                token,
+                "2.c2VhbGVk|c2VhbGVk|bWFj".to_owned(),
+                false,
+                7,
+                ana.uuid.clone(),
+                None,
+                now,
+            )
+        };
+        link("first").save(&conn).await.unwrap();
+
+        conn.make_writes_fail("INSERT ON family_links").await;
+        assert!(link("second").save(&conn).await.is_err());
+        conn.writes_work_again("INSERT ON family_links").await;
+        assert!(FamilyLink::find(&org.uuid, &conn).await.expect("the link there was").matches("first"));
+
+        let other = pool.another_request().await;
+        link("second").save(&other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let mut off = link("third");
+        off.turn_off("2.b2Zm|b2Zm|bWFj".to_owned());
+        let saved = off.save(&conn).await;
+        committed.await.unwrap();
+        saved.map_err(|e| e.message().to_owned()).expect("the second save waits for the first, and is saved");
+        let kept = FamilyLink::find(&org.uuid, &conn).await.expect("the family's link");
+        assert_eq!((kept.token_hash, kept.expires_at, kept.automatic), (None, None, false), "turned off, every column");
+    }
+
+    crate::on_each_database!(a_save_keeps_the_link, 2, a_save_never_leaves_the_family_without_its_link);
 }
