@@ -118,7 +118,7 @@ pub async fn started(user: &User, request: &RecoveryRequest, cancel_token: &str,
     };
     tell(user, &notice, conn).await;
     #[cfg(test)]
-    super::tests::while_starting(conn).await;
+    super::tests::while_starting(user, conn).await;
 }
 
 /// A recovery is about to be saved: the email and every device hear of it
@@ -203,7 +203,7 @@ fn request_json(request: &RecoveryRequest, this_device: &DeviceId, policy: Optio
 }
 
 /// Who or what canceled a request, for the account's devices.
-async fn canceled_by_json(request: &RecoveryRequest, conn: &DbConn) -> Value {
+pub(in crate::api::core) async fn canceled_by_json(request: &RecoveryRequest, conn: &DbConn) -> Value {
     if let Some(device) = request.canceling_device() {
         let device = Device::find_by_uuid_and_user(&device, &request.user_uuid, conn).await;
         return json!({ "by": "device", "device": device.map(|d| describe_device(d.atype, &d.name)) });

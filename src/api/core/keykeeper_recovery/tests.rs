@@ -62,9 +62,20 @@ tokio::task_local! {
     /// A request the test cancels from the email while its finish is being
     /// told (`notices::finishing`).
     static CANCEL_WHILE_FINISHING: String;
-    /// The scheduled job runs, this long after now, while a request's start
-    /// is being told (`notices::started`), as the server's own job may.
-    pub static CLOCK_WHILE_STARTING: TimeDelta;
+    /// What happens elsewhere while a request's start is being told
+    /// (`notices::started`).
+    pub static WHILE_STARTING: WhileStarting;
+}
+
+/// What a test has happen while a request's start is being told.
+#[derive(Clone, Copy)]
+pub enum WhileStarting {
+    /// The scheduled job runs, this long after now, as the server's own job
+    /// may.
+    Clock(TimeDelta),
+    /// Another device ends every session of the account ("Deauthorize
+    /// sessions").
+    EndSessions,
 }
 
 /// What a test's server handed to the mail service, by address.
@@ -90,11 +101,13 @@ pub async fn while_finishing(request: &str, conn: &DbConn) {
     }
 }
 
-/// Runs the scheduled job while a request's start is being told, if the test
-/// asked for it (`CLOCK_WHILE_STARTING`).
-pub async fn while_starting(conn: &DbConn) {
-    if let Ok(later) = CLOCK_WHILE_STARTING.try_with(|later| *later) {
-        Box::pin(clock::run(Utc::now().naive_utc() + later, conn)).await;
+/// Has what the test asked for happen while `user`'s request's start is
+/// being told (`WHILE_STARTING`).
+pub async fn while_starting(user: &User, conn: &DbConn) {
+    match WHILE_STARTING.try_with(|what| *what) {
+        Ok(WhileStarting::Clock(later)) => Box::pin(clock::run(Utc::now().naive_utc() + later, conn)).await,
+        Ok(WhileStarting::EndSessions) => fresh(user, conn).await.end_sessions_now(conn).await.unwrap(),
+        Err(_) => {}
     }
 }
 
