@@ -361,7 +361,7 @@ fn reveal(n: i32) -> Ask {
     }
 }
 
-crate::on_each_database!(email_and_policy, 1, email_test);
+crate::on_each_database!(email_and_policy, 2, email_test);
 async fn email_test(pool: DbPool) {
     seal::TEST_KEY
         .scope(
@@ -421,7 +421,7 @@ async fn email_test(pool: DbPool) {
         .await;
 }
 
-crate::on_each_database!(second_steps, 1, steps_test);
+crate::on_each_database!(second_steps, 2, steps_test);
 async fn steps_test(pool: DbPool) {
     seal::TEST_KEY
         .scope(
@@ -535,7 +535,7 @@ async fn steps_test(pool: DbPool) {
         .await;
 }
 
-crate::on_each_database!(takeover_and_check_in, 1, rounds_test);
+crate::on_each_database!(takeover_and_check_in, 2, rounds_test);
 async fn rounds_test(pool: DbPool) {
     seal::TEST_KEY
         .scope(
@@ -646,7 +646,7 @@ async fn rounds_test(pool: DbPool) {
         .await;
 }
 
-crate::on_each_database!(walked_away, 1, walked_away_test);
+crate::on_each_database!(walked_away, 2, walked_away_test);
 async fn walked_away_test(pool: DbPool) {
     seal::TEST_KEY
         .scope(
@@ -671,7 +671,7 @@ async fn walked_away_test(pool: DbPool) {
         .await;
 }
 
-crate::on_each_database!(helper_finish, 1, finish_test);
+crate::on_each_database!(helper_finish, 2, finish_test);
 async fn finish_test(pool: DbPool) {
     crate::auth::signing_key_for_tests();
     seal::TEST_KEY
@@ -821,7 +821,7 @@ async fn finish_test(pool: DbPool) {
         .await;
 }
 
-crate::on_each_database!(another_wait, 1, another_wait_test);
+crate::on_each_database!(another_wait, 2, another_wait_test);
 async fn another_wait_test(pool: DbPool) {
     seal::TEST_KEY
         .scope(
@@ -885,6 +885,348 @@ async fn another_wait_test(pool: DbPool) {
                     }
                 }
             }),
+        )
+        .await;
+}
+
+use crate::db::keykeeper_schema::keykeeper_helper_requests as relays;
+
+async fn set_end(ask: &Asking, hours: i64, db: &DbConn) {
+    db.run(|conn| {
+        diesel::update(relays::table.find(&ask.id))
+            .set(relays::expires_at.eq(Utc::now().naive_utc() + TimeDelta::hours(hours)))
+            .execute(conn)
+    })
+    .await
+    .unwrap();
+}
+
+crate::on_each_database!(renew_round_or_expire, 2, renew_round_or_expire_test);
+async fn renew_round_or_expire_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(true, async {
+                let db = pool.get().await.unwrap();
+                let ana = person("new-round", &Signer::new(), &db).await;
+                let ben = confirmed(&ana, "new-round", &db).await;
+                let mut ask = Asking::new(&ana.email);
+                let row = ask.wait(&db).await;
+                ask.help(&ben, 1, open(), &db).await.unwrap();
+                let handle = HelperRequest::status(&ask.id, &db).await.unwrap().unwrap().0.handle.unwrap();
+                ask.ask(Ask::Drop(handle), &db).await.unwrap();
+                let next = || Ask::Commit {
+                    round: 2,
+                    commitment: commit(&ask.id, 2),
+                };
+                set_end(&ask, 0, &db).await;
+                says(ask.ask(next(), &db).await, relay::ENDED);
+                set_end(&ask, 1, &db).await;
+                let before = Utc::now().naive_utc();
+                ask.ask(next(), &db).await.unwrap();
+                let end = db
+                    .run(|conn| {
+                        relays::table
+                            .find(&ask.id)
+                            .select(relays::expires_at)
+                            .first::<Option<chrono::NaiveDateTime>>(conn)
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(end >= before + TimeDelta::hours(relay::UNOPENED_HOURS));
+                set_end(&ask, 0, &db).await;
+                Asking::new(&ana.email).wait(&db).await;
+                assert_eq!(state(&row, &db).await, Some(RequestState::Expired));
+            }),
+        )
+        .await;
+}
+
+crate::on_each_database!(attach_after_outage, 2, attach_after_outage_test);
+async fn attach_after_outage_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(true, async {
+                let db = pool.get().await.unwrap();
+                let ana = person("outage", &Signer::new(), &db).await;
+                confirmed(&ana, "outage", &db).await;
+                let row = waiting(&ana, RequestKind::Code, None, &db).await;
+                let token = get_uuid();
+                let now = Utc::now().naive_utc();
+                db.run(|conn| {
+                    diesel::update(parents::table.find(&row.uuid))
+                        .set((
+                            parents::token_hash.eq(crate::db::models::sso_hash(&token)),
+                            parents::started_at.eq(now - TimeDelta::hours(8)),
+                            parents::ends_at.eq(now - TimeDelta::hours(1)),
+                        ))
+                        .execute(conn)
+                })
+                .await
+                .unwrap();
+                let key = public("request");
+                let commitment = commit(&row.uuid, 1);
+                says(
+                    HelperRequest::ask(
+                        &row.uuid,
+                        &token,
+                        Ask::Attach {
+                            public_key: key.into(),
+                            commitment: commitment.clone(),
+                        },
+                        &db,
+                    )
+                    .await,
+                    relay::ENDED,
+                );
+                recovery::clock::catch_up(now - TimeDelta::hours(5), &db).await.unwrap();
+                let data =
+                    serde_json::from_value(json!({"token":token,"requestKey":key,"commitment":commitment})).unwrap();
+                super::super::requests::ask_request(&row.uuid, Json(data), ip(), pool.get().await.unwrap())
+                    .await
+                    .unwrap();
+                let moved = RecoveryRequest::find(&row.uuid, &db).await.unwrap().unwrap();
+                assert!(moved.ends_at.unwrap() > now);
+            }),
+        )
+        .await;
+}
+
+crate::on_each_database!(pending_account_gone, 2, pending_account_gone_test);
+async fn pending_account_gone_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(true, async {
+                let db = pool.get().await.unwrap();
+                let ana = account("pending-gone@example.test", None, &db).await;
+                let mut ask = Asking::new(&ana.email);
+                ask.start(&db).await;
+                let code = ask.emailed();
+                ana.delete(&db).await.unwrap();
+                says(ask.enter(&code, &db).await, relay::ENDED);
+            }),
+        )
+        .await;
+}
+
+#[test]
+fn no_account_uses_a_random_secret() {
+    let value = recovery::helper_email_code(None);
+    assert_eq!(data_encoding::BASE64URL_NOPAD.decode(value.as_bytes()).unwrap().len(), 32);
+    assert_ne!(value, recovery::helper_email_code(None));
+}
+
+async fn approved(tag: &str, db: &DbConn) -> (User, Asking, RecoveryRequest) {
+    let ana = person(tag, &Signer::new(), db).await;
+    let ben = confirmed(&ana, tag, db).await;
+    let mut ask = Asking::new(&ana.email);
+    ask.wait(db).await;
+    ask.help(&ben, 1, open(), db).await.unwrap();
+    ask.ask(reveal(1), db).await.unwrap();
+    let row = ask.help(&ben, 1, Help::Approve(Some(text(&V["handOff"], "wrap").into())), db).await.unwrap();
+    end_wait(&ask.id, db).await;
+    (ana, ask, row)
+}
+
+crate::on_each_database!(release_email_expires, 2, release_email_expires_test);
+async fn release_email_expires_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(
+                true,
+                MAIL_WORKS.scope(true, async {
+                    let db = pool.get().await.unwrap();
+                    let (_, ask, _) = approved("resend", &db).await;
+                    let send = async || helper_grant(&ask.fields(), &ip(), &db).await;
+                    for _ in 0..3 {
+                        assert_eq!(refused(send().await).1["KeykeeperRecovery"]["stage"], "email");
+                    }
+                    says(send().await, "A code was sent three times already.");
+                    db.run(|conn| {
+                        diesel::update(parents::table.find(&ask.id))
+                            .set(parents::email_code_expires_at.eq(Utc::now().naive_utc()))
+                            .execute(conn)
+                    })
+                    .await
+                    .unwrap();
+                    says(ask.enter(&ask.emailed(), &db).await, "That code can't be used anymore.");
+                    assert_eq!(refused(send().await).1["KeykeeperRecovery"]["stage"], "email");
+                    assert_eq!(RecoveryRequest::find(&ask.id, &db).await.unwrap().unwrap().email_code_sends, 1);
+                    ask.enter(&ask.emailed(), &db).await.unwrap();
+                }),
+            ),
+        )
+        .await;
+}
+
+crate::on_each_database!(lost_seal_cancels, 2, lost_seal_cancels_test);
+async fn lost_seal_cancels_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(
+                true,
+                MAIL_WORKS.scope(true, async {
+                    let db = pool.get().await.unwrap();
+                    let (ana, ask, row) = approved("lost-seal", &db).await;
+                    assert_eq!(
+                        refused(helper_grant(&ask.fields(), &ip(), &db).await).1["KeykeeperRecovery"]["stage"],
+                        "email"
+                    );
+                    let released = ask.enter(&ask.emailed(), &db).await.unwrap();
+                    let token = text(&released, "KeykeeperRecoverySession");
+                    let code = waiting(&ana, RequestKind::Code, None, &db).await;
+                    let other = waiting(&ana, RequestKind::SecondStep, None, &db).await;
+                    db.run(|conn| {
+                        diesel::update(parents::table.find(&code.uuid))
+                            .set(parents::approved_by.eq(&row.approved_by))
+                            .execute(conn)
+                    })
+                    .await
+                    .unwrap();
+                    Entry::check_seal_key(&seal::for_test(&[18; 32]), &db).await.unwrap();
+                    for canceled in [&row, &code] {
+                        assert_eq!(state(canceled, &db).await, Some(RequestState::Canceled));
+                    }
+                    assert_eq!(state(&other, &db).await, Some(RequestState::Waiting));
+                    assert!(RecoverySession::find(token, Utc::now().naive_utc(), &db).await.unwrap().is_none());
+                    let entry = Entry::for_person(&ana.uuid, &db).await.unwrap().remove(0);
+                    assert!(entry.needs_new_halves && entry.helper_half_wrap.is_none() && entry.key_wrap.is_none());
+                    assert_eq!(
+                        sent(&ana.email)
+                            .iter()
+                            .filter(|s| s.contains("Canceled") && s.contains("HelperChange"))
+                            .count(),
+                        2
+                    );
+                }),
+            ),
+        )
+        .await;
+}
+
+crate::on_each_database!(helpers_off, 2, helpers_off_test);
+async fn helpers_off_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            None,
+            SENDS_EMAIL.scope(true, async {
+                let db = pool.get().await.unwrap();
+                let ana = account("helpers-off@example.test", None, &db).await;
+                let row = waiting(&ana, RequestKind::Helper, None, &db).await;
+                let code = waiting(&ana, RequestKind::Code, None, &db).await;
+                recovery::clock::run(Utc::now().naive_utc(), &db).await;
+                assert_eq!(state(&row, &db).await, Some(RequestState::Canceled));
+                assert_eq!(state(&code, &db).await, Some(RequestState::Waiting));
+                assert!(sent(&ana.email).iter().any(|s| s.contains("Canceled") && s.contains("HelpersOff")));
+            }),
+        )
+        .await;
+}
+
+crate::on_each_database!(family_request_checks, 2, family_request_checks_test);
+async fn family_request_checks_test(pool: DbPool) {
+    use crate::db::{
+        keykeeper_schema::msp_clients,
+        models::{MspClient, init_install_token_key},
+        schema::users_organizations as members,
+    };
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(
+                true,
+                MAIL_WORKS.scope(true, async {
+                    let db = pool.get().await.unwrap();
+                    let signer = Signer::new();
+                    let ana = person("still-family", &signer, &db).await;
+                    let ben = account("ben-still-family@example.test", None, &db).await;
+                    let org = family::family("Rivera Family", &ben, &db).await;
+                    member_of(&ana, &org, MembershipType::User, &db).await;
+                    register(&ben, "phone", Some(PASSWORD), &pool).await.unwrap();
+                    let entry =
+                        Entry::add_family(SignedIn::of(&ana), &org.uuid, &ben.uuid, "phone", &db).await.unwrap();
+                    family::confirm(&ana, &ben, &entry.uuid, &db).await;
+                    let ben = (ben, entry.uuid);
+                    let mut ask = Asking::new(&ana.email);
+                    let row = ask.wait(&db).await;
+                    // Change the underlying rows directly to exercise the checks on an existing entry.
+                    let role = async |role: MembershipType| {
+                        db.run(|conn| {
+                            diesel::update(
+                                members::table
+                                    .filter(members::org_uuid.eq(&org.uuid))
+                                    .filter(members::user_uuid.eq(&ben.0.uuid)),
+                            )
+                            .set(members::atype.eq(role as i32))
+                            .execute(conn)
+                        })
+                        .await
+                        .unwrap();
+                    };
+                    role(MembershipType::Admin).await;
+                    says(ask.help(&ben, 1, open(), &db).await, CHANGED);
+                    role(MembershipType::Owner).await;
+                    ask.help(&ben, 1, open(), &db).await.unwrap();
+                    ask.ask(reveal(1), &db).await.unwrap();
+                    init_install_token_key(b"keykeeper msp link tests");
+                    let msp = Msp::new("Rivera".into());
+                    msp.insert(&db).await.unwrap();
+                    let client = MspClient::new(org.uuid.clone(), msp.uuid, None, None).unwrap();
+                    db.run(|conn| diesel::insert_into(msp_clients::table).values(&client).execute(conn)).await.unwrap();
+                    let approve = || Help::Approve(Some(text(&V["handOff"], "wrap").into()));
+                    says(ask.help(&ben, 1, approve(), &db).await, CHANGED);
+                    db.run(|conn| diesel::delete(msp_clients::table.find(&org.uuid)).execute(conn)).await.unwrap();
+                    ask.help(&ben, 1, approve(), &db).await.unwrap();
+                    end_wait(&ask.id, &db).await;
+                    assert_eq!(
+                        refused(helper_grant(&ask.fields(), &ip(), &db).await).1["KeykeeperRecovery"]["stage"],
+                        "email"
+                    );
+                    let emailed = ask.emailed();
+                    role(MembershipType::Admin).await;
+                    says(ask.enter(&emailed, &db).await, CHANGED);
+                    assert_eq!(state(&row, &db).await, Some(RequestState::Waiting));
+                    role(MembershipType::Owner).await;
+                    let released = ask.enter(&emailed, &db).await.unwrap();
+                    let token = text(&released, "KeykeeperRecoverySession");
+                    role(MembershipType::Admin).await;
+                    let mut pair = confirmation(1, true).into_inner().pair;
+                    pair.server_half = BASE64.encode(&[91; 64]);
+                    pair.approval_key = BASE64.encode(&[34; 32]);
+                    let key = code(2).2;
+                    let hash = recovery::signing::NewValues {
+                        request_id: &ask.id,
+                        master_password_hash: NEW_PASSWORD,
+                        key: &key,
+                        kdf: "1:6:64:4",
+                        code_proof_hash: "",
+                        code_wrap: "",
+                    }
+                    .with_halves(pair.values());
+                    let signature =
+                        signer.sign("finish", &ana.uuid, text(&released["KeykeeperRecovery"], "challenge"), &hash);
+                    let data = serde_json::from_value(json!({
+                        "masterPasswordHash": NEW_PASSWORD,
+                        "key": key,
+                        "kdf": {"kdfType": 1, "iterations": 6, "memory": 64, "parallelism": 4},
+                        "signature": signature,
+                        "helperHalfWrap": pair.helper_half_wrap,
+                        "serverHalf": pair.server_half,
+                        "approvalKey": pair.approval_key,
+                        "keyWrap": pair.key_wrap,
+                        "clientId": "web",
+                    }))
+                    .unwrap();
+                    says(recovery::finishing::finish_with(token, &data, &ip(), &db).await, CHANGED);
+                    assert_eq!(state(&row, &db).await, Some(RequestState::Released));
+                    assert!(RecoverySession::find(token, Utc::now().naive_utc(), &db).await.unwrap().is_some());
+                }),
+            ),
         )
         .await;
 }

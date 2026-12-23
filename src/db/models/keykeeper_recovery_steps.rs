@@ -39,7 +39,7 @@ use super::{
         RequestState, StateChange, StateChanged, Strict, WaitChange, WaitHours, Waits, canceled_by_device,
         lock_request,
     },
-    keykeeper_recovery_helpers::{Entry, Halves, HelperRequest, List, Removed, refuse},
+    keykeeper_recovery_helpers::{Entry, FamilyPlans, Halves, HelperRequest, List, Removed, refuse},
     keykeeper_recovery_sign_ins::{NotMeToken, SignInRecord, end_device, end_not_me_links},
     keykeeper_stale_saves::{ACCOUNT_CHANGED, lock_account, still_signed_in, write_account},
     sso_hash,
@@ -391,7 +391,7 @@ impl RecoveryRequest {
         conn: &DbConn,
         step: impl FnOnce(&mut DbConnInner) -> QueryResult<T> + Send,
     ) -> ApiResult<T> {
-        Self::account_locked_as(user, None, conn, step).await
+        Self::account_locked_as(user, None, false, conn, step).await
     }
 
     /// `account_locked`, for a session's change: only while its stamp is still
@@ -400,15 +400,22 @@ impl RecoveryRequest {
     async fn account_locked_as<T: Send + 'static>(
         user: &UserId,
         signed_in: Option<&SignedIn>,
+        ends_help: bool,
         conn: &DbConn,
         step: impl FnOnce(&mut DbConnInner) -> QueryResult<T> + Send,
     ) -> ApiResult<T> {
         let (user, signed_in) = (user.clone(), signed_in.cloned());
         let done: QueryResult<T> = conn
             .run(move |conn| {
+                let people = ends_help
+                    .then(|| super::keykeeper_recovery_helpers::Affected::Helper(&user).before(conn))
+                    .transpose()?;
                 write_locked(
                     conn,
                     |conn| {
+                        if let Some(people) = people {
+                            return super::keykeeper_recovery_helpers::lock_helper(&user, &people, conn);
+                        }
                         lock_open_requests(&user, conn)?;
                         lock_account(&user, conn)
                     },
@@ -745,7 +752,7 @@ impl RecoveryRequest {
         conn: &DbConn,
     ) -> ApiResult<Started> {
         let user = self.user_uuid.clone();
-        Self::account_locked_as(&user, Some(signed_in), conn, move |conn| {
+        Self::account_locked_as(&user, Some(signed_in), false, conn, move |conn| {
             self.start_now_locked(cancel_token_hash, now, conn)
         })
         .await
@@ -871,6 +878,13 @@ impl RecoveryRequest {
     /// ends in, and the request done: all of it, or nothing. Every other
     /// request of the account is canceled, as at any new master password.
     pub async fn finish_recovery(finish: Finish, now: NaiveDateTime, conn: &DbConn) -> ApiResult<Finished> {
+        let plans = match &finish.replacement {
+            Replacement::Helper {
+                halves,
+                ..
+            } => FamilyPlans::for_entries(&[&halves.entry_id], conn).await?,
+            Replacement::Code(_) => FamilyPlans::default(),
+        };
         let user = finish.user.uuid.clone();
         Self::account_locked(&user, conn, move |conn| {
             let Finish {
@@ -921,6 +935,7 @@ impl RecoveryRequest {
                         return Err(refuse("This account changed. Start again."));
                     }
                     let mut entry = Entry::read(&halves.entry_id, conn)?;
+                    entry.check_family(&plans, conn)?;
                     if entry.person_uuid != user.uuid || !entry.ready() {
                         return Err(refuse("This helper changed. Check again."));
                     }
@@ -1541,7 +1556,7 @@ impl AccountRecovery {
         conn: &DbConn,
     ) -> ApiResult<StrictTurnedOn> {
         let (owner, by) = (user.clone(), by.to_owned());
-        let turned = RecoveryRequest::account_locked_as(user, signed_in, conn, move |conn| {
+        let turned = RecoveryRequest::account_locked_as(user, signed_in, true, conn, move |conn| {
             Self::turn_strict_on_locked(&owner, passkey_only, &by, now, conn)
         })
         .await?;
@@ -1751,10 +1766,10 @@ pub fn at_key_change(
         }
     }
     if let Some(list) = recovery.helper_list {
-        if strict {
-            return Err(NotFound);
-        }
         list.write_at_key_change(user, conn)?;
+    } else {
+        use crate::db::keykeeper_schema::keykeeper_account_recovery as account;
+        diesel::update(account::table.find(user)).set(account::helper_list.eq(None::<String>)).execute(conn)?;
     }
     super::keykeeper_recovery_helpers::clear_person_halves_at_key_change(user, conn)?;
     match recovery.signing_key {

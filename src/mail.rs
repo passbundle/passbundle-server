@@ -964,6 +964,7 @@ pub enum CanceledBy<'a> {
     /// From a session on this device.
     Device(&'a str),
     EmailLink,
+    HelpersOff,
     HelperChange,
     Superseded,
     KeyChange,
@@ -1415,6 +1416,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 CanceledBy::Device(device) => format!("It was canceled from {device}."),
                 CanceledBy::EmailLink => "It was canceled with the link in our email.".to_owned(),
                 CanceledBy::Superseded => "It was canceled because you asked a helper again.".to_owned(),
+                CanceledBy::HelpersOff => "It was canceled because helpers are off on this server.".to_owned(),
                 CanceledBy::HelperChange => "It was canceled because the helper who approved it can no longer help from that device.".to_owned(),
                 CanceledBy::KeyChange => "It was canceled because your encryption key was changed.".to_owned(),
                 CanceledBy::NewCode => {

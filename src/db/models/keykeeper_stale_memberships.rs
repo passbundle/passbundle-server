@@ -41,7 +41,7 @@ use crate::{
 use super::{
     CollectionId, EmergencyAccess, GroupId, MemberHealth, Membership, MembershipId, MembershipStatus, MembershipType,
     MspId, OrganizationId, RemovedMember, SignedIn, User, UserId, keykeeper_folder_permissions::Grid,
-    keykeeper_roles::CustomPermissions, keykeeper_stale_saves::lock_row,
+    keykeeper_recovery_helpers::Affected, keykeeper_roles::CustomPermissions, keykeeper_stale_saves::lock_row,
 };
 
 /// A membership changed between its request's read and its save.
@@ -173,11 +173,11 @@ pub enum MemberColumn {
     ExternalId,
 }
 
-/// The first lock of a membership's save on PostgreSQL: its person's account,
+/// A membership save locks its person after any affected requests. It takes
 /// `FOR KEY SHARE`, the lock its rows' foreign keys take anyway, before the
 /// membership's row, as every transaction that locks an account takes it
 /// first. On SQLite the transaction holds the write lock already.
-fn lock_person(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+pub(super) fn lock_person(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
     match conn {
         #[cfg(postgresql)]
         DbConnInner::Postgresql(pg) => crate::db::schema::users::table
@@ -207,7 +207,7 @@ pub enum RemovalRecord {
     WithMsp(MspId),
 }
 
-/// A removal's first locks on PostgreSQL, before the membership's row: the
+/// A removal's locks after open requests and before the membership row: the
 /// member's account, `FOR KEY SHARE`, as a save of the membership takes it,
 /// and then the organization's row, `FOR KEY SHARE`, the lock its record's
 /// foreign key takes anyway. Taken before the membership, so nothing that
@@ -304,25 +304,38 @@ impl Membership {
         also: impl FnOnce(&mut DbConnInner) -> QueryResult<()> + Send,
     ) -> EmptyResult {
         let member = self;
-        let owner_ending = (columns.contains(&MemberColumn::Type)
+        let member_ending = columns.contains(&MemberColumn::Status)
+            && read.status == MembershipStatus::Confirmed as i32
+            && member.status != MembershipStatus::Confirmed as i32;
+        let owner_ending = columns.contains(&MemberColumn::Type)
             && read.atype == MembershipType::Owner as i32
-            && member.atype != MembershipType::Owner as i32)
-            || (columns.contains(&MemberColumn::Status)
-                && read.atype == MembershipType::Owner as i32
-                && read.status == MembershipStatus::Confirmed as i32
-                && member.status != MembershipStatus::Confirmed as i32);
+            && member.atype != MembershipType::Owner as i32;
         let written = conn
             .run(move |conn| {
+                let people = (member_ending || owner_ending)
+                    .then(|| Affected::Membership(&member.org_uuid, &member.user_uuid).before(conn))
+                    .transpose()?;
                 write_locked(
                     conn,
-                    |conn| match signed_in {
-                        Some(signed_in) => super::check_signed_in(signed_in, conn),
-                        None => lock_person(&member.user_uuid, conn),
+                    |conn| {
+                        if let Some(people) = people {
+                            member.lock_family_change(signed_in, &people, conn)
+                        } else if let Some(session) = signed_in {
+                            super::check_signed_in(session, conn)
+                        } else {
+                            lock_person(&member.user_uuid, conn)
+                        }
                     },
                     |conn| {
                         member.write_from(read, columns, signed_in.is_some(), conn)?;
                         also(conn)?;
-                        if owner_ending {
+                        if member_ending {
+                            super::keykeeper_recovery_helpers::end_family_membership_in(
+                                &member.org_uuid,
+                                &member.user_uuid,
+                                conn,
+                            )
+                        } else if owner_ending {
                             super::keykeeper_recovery_helpers::end_family_owner_in(
                                 &member.org_uuid,
                                 &member.user_uuid,
@@ -336,7 +349,15 @@ impl Membership {
             })
             .await;
         let ended = answer(written, MEMBERSHIP_CHANGED, "Error saving a membership")?;
-        if !ended.is_empty() {
+        if member_ending {
+            crate::api::core::keykeeper_recovery_helpers::notify_family_membership_ended(
+                &self.user_uuid,
+                &self.org_uuid,
+                &ended,
+                conn,
+            )
+            .await;
+        } else if !ended.is_empty() {
             crate::api::core::keykeeper_recovery_helpers::notify_family_owner_ended(
                 &self.user_uuid,
                 &self.org_uuid,
@@ -445,6 +466,24 @@ impl Membership {
         self.save_keeping_recovery_key(conn).await
     }
 
+    fn lock_family_change(
+        &self,
+        signed_in: Option<&SignedIn>,
+        people: &[UserId],
+        conn: &mut DbConnInner,
+    ) -> QueryResult<()> {
+        let affected = Affected::Membership(&self.org_uuid, &self.user_uuid);
+        super::keykeeper_recovery_helpers::lock_requests(people, conn)?;
+        if let Some(session) = signed_in {
+            super::check_signed_in(session, conn)?;
+        }
+        lock_for_removal(&self.user_uuid, &self.org_uuid, conn)?;
+        if !affected.covered(people, conn)? {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
     /// Removes the member from the organization in one transaction: their
     /// grants to its shared folders (with our grids), their groups, their
     /// link to its single sign-on, the membership with what goes with it,
@@ -456,16 +495,17 @@ impl Membership {
     /// holds (a move to another MSP), it's a savepoint in it.
     pub async fn remove(&self, record: Option<RemovalRecord>, conn: &DbConn) -> ApiResult<bool> {
         let member = self;
-        let (removed, ended) = conn
+        let result = conn
             .run(move |conn| {
+                let people = Affected::Membership(&member.org_uuid, &member.user_uuid).before(conn)?;
                 write_locked(
                     conn,
-                    |conn| lock_for_removal(&member.user_uuid, &member.org_uuid, conn),
+                    |conn| member.lock_family_change(None, &people, conn),
                     |conn| member.delete_whole(record.as_ref(), conn),
                 )
             })
-            .await
-            .map_res("Error removing user from organization")?;
+            .await;
+        let (removed, ended) = answer_saved(result, "Error removing user from organization")?;
         if !ended.is_empty() {
             crate::api::core::keykeeper_recovery_helpers::notify_family_membership_ended(
                 &self.user_uuid,

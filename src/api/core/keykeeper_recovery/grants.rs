@@ -806,6 +806,14 @@ async fn send_first(user: Option<User>, step: Pending, code: String, conn: &DbCo
     Ok(())
 }
 
+pub(in crate::api::core) fn helper_email_code(user: Option<&User>) -> String {
+    if user.is_some() {
+        crypto::generate_email_token(EMAIL_CODE_DIGITS)
+    } else {
+        sso_random()
+    }
+}
+
 pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn) -> JsonResult {
     if !sends_email() {
         err!(NO_EMAIL)
@@ -834,7 +842,7 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
         let user_id = user.as_ref().map_or(nobody, |u| u.uuid.clone());
         ratelimit::check_limit_recovery_email(&user_id, &ip.ip)?;
         let token = sso_random();
-        let code = crypto::generate_email_token(EMAIL_CODE_DIGITS);
+        let code = helper_email_code(user.as_ref());
         let email = Email::new(&code, now);
         let until = email.until;
         let step = Pending {
@@ -859,11 +867,11 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
         ratelimit::check_limit_recovery_call(RecoveryCall::Step, id)?;
         let Some(code) = entered else {
             ratelimit::check_limit_recovery_email(&step.user, &ip.ip)?;
-            let code = crypto::generate_email_token(EMAIL_CODE_DIGITS);
+            let user = User::find_by_uuid(&step.user, conn).await;
+            let code = helper_email_code(user.as_ref());
             let email = Email::new(&code, now);
             let until = email.until;
             Pending::enter(id, token, EmailStep::Send(email), conn).await?;
-            let user = User::find_by_uuid(&step.user, conn).await;
             send_first(user, step, code, conn).await?;
             return helper_email_stage(id, token, until);
         };

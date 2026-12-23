@@ -382,7 +382,7 @@ async fn run_confirmation(pool: DbPool) {
     assert!(Entry::for_person(&ana.uuid, &db).await.unwrap().is_empty());
 }
 
-crate::on_each_database!(stopping, 1, stop_test);
+crate::on_each_database!(stopping, 2, stop_test);
 async fn stop_test(pool: DbPool) {
     let db = pool.get().await.unwrap();
     let ana = account("ana-stop@example.test", None, &db).await;
@@ -524,3 +524,123 @@ async fn lists(pool: DbPool) {
 }
 mod family;
 mod requests;
+
+#[test]
+fn blank_seal_key_env_turns_helpers_off_without_crashing() {
+    let root = std::env::temp_dir().join(get_uuid());
+    fs::create_dir_all(&root).unwrap();
+    for path in ["", "   "] {
+        assert!(seal::load(root.to_str().unwrap(), Some(path), &[1; 32]).unwrap().is_none());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn seal_key_has_only_one_link() {
+    let root = std::env::temp_dir().join(get_uuid());
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let key = root.join("key");
+    fs::write(&key, text(&V["seal"], "secret")).unwrap();
+    fs::hard_link(&key, data.join("copy")).unwrap();
+    says(
+        seal::load(data.to_str().unwrap(), key.to_str(), &[1; 32]),
+        "RECOVERY_SEAL_KEY_FILE must be a file of its own, not a link to another.",
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+crate::on_each_database!(deleted_entry_write_must_fail, 2, deleted_entry_write_must_fail_test);
+async fn deleted_entry_write_must_fail_test(pool: DbPool) {
+    let db = pool.get().await.unwrap();
+    let ana = account("ana-race-write@example.test", None, &db).await;
+    let ben = account("ben-race-write@example.test", None, &db).await;
+    HelperKey::replace(SignedIn::of(&ben), "phone", Some(public("cleo helper").into()), &db).await.unwrap();
+    let id = Entry::invite(SignedIn::of(&ana), ben.email.clone(), &db).await.unwrap();
+    let mut stale = Entry::join(SignedIn::of(&ben), &ben.email, &id, "phone", &db).await.unwrap();
+    AccountRecovery::turn_strict_on(&ben.uuid, false, "test", Utc::now().naive_utc(), &db).await.unwrap();
+    stale.status = "confirmed".into();
+    stops(db.run(move |conn| stale.write(conn)).await, CHANGED);
+}
+
+crate::on_each_database!(five_helper_cap_holds_across_email_change, 2, five_helper_cap_email_change_test);
+async fn five_helper_cap_email_change_test(pool: DbPool) {
+    let db = pool.get().await.unwrap();
+    let ana = account("ana-six@example.test", None, &db).await;
+    let mut ben = account("ben1-six@example.test", None, &db).await;
+    let invite = |email: String| Entry::invite(SignedIn::of(&ana), email, &db);
+    let id = invite(ben.email.clone()).await.unwrap();
+    Entry::join(SignedIn::of(&ben), &ben.email, &id, "phone", &db).await.unwrap();
+    for addr in ["ben2-six@example.test", "h3@example.test", "h4@example.test", "h5@example.test"] {
+        let invited = invite(addr.into()).await.unwrap();
+        assert_eq!(invite(addr.into()).await.unwrap(), invited);
+    }
+    let read = crate::db::models::Credentials::of(&ben);
+    ben.email = "ben2-six@example.test".into();
+    ben.save_from(&read, &db).await.unwrap();
+    says(invite("h6@example.test".into()).await, "You can name up to five helpers.");
+    says(invite(ben.email.clone()).await, "This person is already your helper.");
+}
+
+crate::on_each_database!(invitations_end, 2, invitations_end_test);
+async fn invitations_end_test(pool: DbPool) {
+    let db = pool.get().await.unwrap();
+    let mut ana = account("ana-end@example.test", None, &db).await;
+    let ben = account("ben-end@example.test", None, &db).await;
+    let new = "new-end@example.test";
+    for addr in [&ben.email[..], new] {
+        Entry::invite(SignedIn::of(&ana), addr.into(), &db).await.unwrap();
+    }
+    let read = crate::db::models::Credentials::of(&ana);
+    ana.email = new.into();
+    ana.save_canceling(&read, Some(recovery::CANCELED_BY_EMAIL_CHANGE), &db).await.unwrap();
+    let left = Entry::for_person(&ana.uuid, &db).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].invited_email.as_ref(), Some(&ben.email));
+    AccountRecovery::turn_strict_on(&ben.uuid, false, "test", Utc::now().naive_utc(), &db).await.unwrap();
+    assert!(Entry::for_person(&ana.uuid, &db).await.unwrap().is_empty());
+}
+
+crate::on_each_database!(limit_invitations, 2, limit_invitations_test);
+async fn limit_invitations_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(true, async {
+                let db = pool.get().await.unwrap();
+                let ana = account("ana-rate@example.test", None, &db).await;
+                let email = "ben-rate@example.test";
+                let invite = async |last| {
+                    let mut headers = app(&ana, "phone", &db).await;
+                    headers.ip.ip = std::net::Ipv4Addr::new(192, 0, 2, last).into();
+                    name_helper(
+                        Json(Invitation {
+                            email: email.into(),
+                        }),
+                        headers,
+                        method(),
+                        pool.get().await.unwrap(),
+                    )
+                    .await
+                };
+                for i in 1..=5 {
+                    invite(i).await.unwrap();
+                }
+                says(invite(6).await, "Too many codes by email were asked for.");
+                assert_eq!(sent(email).len(), 5);
+                name(&ana, email, &pool).await.unwrap();
+                assert_eq!(sent(email).len(), 6);
+            }),
+        )
+        .await;
+}
+
+crate::on_each_database!(unlisted_removal, 2, unlisted_removal_test);
+async fn unlisted_removal_test(pool: DbPool) {
+    let db = pool.get().await.unwrap();
+    let ana = account("ana-remove@example.test", None, &db).await;
+    let id = Entry::invite(SignedIn::of(&ana), "ben-remove@example.test".into(), &db).await.unwrap();
+    says(Entry::remove(SignedIn::of(&ana), &id, false, Some(list(1)), &db).await, INVALID);
+    Entry::remove(SignedIn::of(&ana), &id, false, None, &db).await.unwrap();
+}

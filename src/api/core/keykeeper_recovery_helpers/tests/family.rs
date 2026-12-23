@@ -14,7 +14,7 @@ use recovery::tests::member_of;
 
 const NOT_MEMBER: &str = "You aren't a confirmed member of that family.";
 
-async fn family(name: &str, owner: &User, db: &DbConn) -> Organization {
+pub(super) async fn family(name: &str, owner: &User, db: &DbConn) -> Organization {
     let org = Organization::new(name.into(), &owner.email, None, None);
     org.save(db).await.unwrap();
     OrgSetup::new(org.uuid.clone(), Some(FAMILY_PRESET.into()), None, false).unwrap().insert(db).await.unwrap();
@@ -24,7 +24,7 @@ async fn family(name: &str, owner: &User, db: &DbConn) -> Organization {
 
 /// The bound comparison, the helper's pin, and the person's confirmation, for
 /// an entry the helper's "phone" (with the vectors' Cleo key) can take.
-async fn confirm(person: &User, helper: &User, id: &str, db: &DbConn) {
+pub(super) async fn confirm(person: &User, helper: &User, id: &str, db: &DbConn) {
     let nonce = BASE64.encode(&[4; 32]);
     let key = public("cleo helper");
     let commit = commitment(id, 1, &hex(&V["entries"][0], "helperKeySha256"), &[4; 32]);
@@ -331,6 +331,248 @@ async fn list_writes_test(pool: DbPool) {
                 SENDS_EMAIL.scope(false, put(PASSWORD, 4)).await.unwrap();
                 seal::TEST_KEY.scope(None, put(PASSWORD, 5)).await.unwrap();
                 assert_eq!(AccountRecovery::find(&ana.uuid, &db).await.unwrap().unwrap().helper_list_counter, 5);
+            }),
+        )
+        .await;
+}
+
+use crate::db::models::{
+    MEMBERSHIP_CHANGED, MspClient, init_install_token_key,
+    keykeeper_recovery_helpers::{JOINED, remove_all_for_user},
+};
+
+async fn members(pool: &DbPool, db: &DbConn, tag: &str) -> (Organization, User, User, Entry) {
+    let ana = account(&format!("ana-{tag}@example.test"), None, db).await;
+    let ben = account(&format!("ben-{tag}@example.test"), None, db).await;
+    let org = family("Rivera Family", &ana, db).await;
+    member_of(&ben, &org, MembershipType::User, db).await;
+    register(&ana, "phone", Some(PASSWORD), pool).await.unwrap();
+    let entry = Entry::add_family(SignedIn::of(&ben), &org.uuid, &ana.uuid, "phone", db).await.unwrap();
+    (org, ana, ben, entry)
+}
+
+crate::on_each_database!(revoked_member, 2, revoked_member_test);
+async fn revoked_member_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(true, async {
+                let db = pool.get().await.unwrap();
+                let (org, ana, ben, entry) = members(&pool, &db, "revoke-fam").await;
+                confirm(&ben, &ana, &entry.uuid, &db).await;
+                let mut member = Membership::find_by_user_and_org(&ben.uuid, &org.uuid, &db).await.unwrap();
+                let read = MemberRead::of(&member, &db).await.unwrap();
+                assert!(member.revoke());
+                member.save_from(&read, &[MemberColumn::Status], &db).await.unwrap();
+                assert!(Entry::for_person(&ben.uuid, &db).await.unwrap().is_empty());
+                assert!(sent(&ana.email).iter().any(|s| s.contains("no longer in Rivera Family")));
+            }),
+        )
+        .await;
+}
+
+async fn lose_family(pool: DbPool, link: bool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(true, async {
+                let db = pool.get().await.unwrap();
+                let (org, ana, ben, entry) = members(
+                    &pool,
+                    &db,
+                    if link {
+                        "linked-fam"
+                    } else {
+                        "delete-fam"
+                    },
+                )
+                .await;
+                confirm(&ben, &ana, &entry.uuid, &db).await;
+                let code = waiting(&ben, RequestKind::Code, None, &db).await;
+                db.run(|conn| {
+                    diesel::update(parents::table.find(&code.uuid))
+                        .set(parents::approved_by.eq(&entry.uuid))
+                        .execute(conn)
+                })
+                .await
+                .unwrap();
+                if link {
+                    init_install_token_key(b"keykeeper msp link tests");
+                    let msp = Msp::new("Rivera MSP".into());
+                    msp.insert(&db).await.unwrap();
+                    MspClient::new(org.uuid, msp.uuid, None, None).unwrap().insert(&db).await.unwrap();
+                } else {
+                    org.delete(&db).await.unwrap();
+                }
+                assert!(row(&entry.uuid, &db).await.is_none());
+                assert_eq!(state(&code, &db).await, Some(RequestState::Canceled));
+                for user in [&ana, &ben] {
+                    assert!(sent(&user.email).iter().any(|s| s.contains("through Rivera Family")));
+                }
+                assert!(sent(&ben.email).iter().any(|s| s.contains("HelperChange") && s.contains("Canceled")));
+            }),
+        )
+        .await;
+}
+crate::on_each_database!(deleted_family, 2, deleted_family_test);
+async fn deleted_family_test(pool: DbPool) {
+    lose_family(pool, false).await;
+}
+crate::on_each_database!(linked_family, 2, linked_family_test);
+async fn linked_family_test(pool: DbPool) {
+    lose_family(pool, true).await;
+}
+
+crate::on_each_database!(family_on_refuses_list, 2, family_on_refuses_list_test);
+async fn family_on_refuses_list_test(pool: DbPool) {
+    let db = pool.get().await.unwrap();
+    let ana = account("ana-on@example.test", None, &db).await;
+    let org = family("Rivera Family", &ana, &db).await;
+    let data = FamilyChoiceData {
+        on: true,
+        helper_list: Some(list(1).sealed),
+        helper_list_counter: Some(1),
+        master_password_hash: Some(PASSWORD.into()),
+    };
+    let headers = app(&ana, "app", &db).await;
+    says(put_family_choice(org.uuid.clone(), Json(data), headers, method(), pool.get().await.unwrap()).await, INVALID);
+    says(FamilyChoice::set(SignedIn::of(&ana), &org.uuid, true, Some(list(1)), &db).await, INVALID);
+}
+
+crate::on_each_database!(family_choice_list, 2, family_choice_list_test);
+async fn family_choice_list_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(true, async {
+                let db = pool.get().await.unwrap();
+                let (org, ana, ben, entry) = members(&pool, &db, "choice-fam").await;
+                let choice = |on, list| FamilyChoice::set(SignedIn::of(&ben), &org.uuid, on, list, &db);
+                says(choice(false, Some(list(1))).await, INVALID);
+                confirm(&ben, &ana, &entry.uuid, &db).await;
+                says(choice(false, None).await, COUNTER);
+                assert!(row(&entry.uuid, &db).await.unwrap().ready());
+                says(choice(false, Some(list(1))).await, COUNTER);
+                choice(false, Some(list(2))).await.unwrap();
+                assert!(row(&entry.uuid, &db).await.is_none());
+                assert_eq!(AccountRecovery::find(&ben.uuid, &db).await.unwrap().unwrap().helper_list_counter, 2);
+            }),
+        )
+        .await;
+}
+
+crate::on_each_database!(strict_key_change, 2, strict_key_change_test);
+async fn strict_key_change_test(pool: DbPool) {
+    let db = pool.get().await.unwrap();
+    let ana = account("strict-key@example.test", None, &db).await;
+    list(1).save(SignedIn::of(&ana), vec![], None, &db).await.unwrap();
+    let now = Utc::now().naive_utc();
+    AccountRecovery::turn_strict_on(&ana.uuid, false, "test", now, &db).await.unwrap();
+    let headers = app(&ana, "phone", &db).await;
+    let resealed = text(&V["lists"][2], "sealed");
+    for value in [Some(resealed), None] {
+        let data = serde_json::from_value(json!({"helperList": value, "helperListCounter": value.map(|_|1)})).unwrap();
+        let change = recovery::key_change(&data, &headers, &db).await.unwrap();
+        db.run(|conn| at_key_change(&ana.uuid, change, now, conn)).await.unwrap();
+        let saved = AccountRecovery::find(&ana.uuid, &db).await.unwrap().unwrap();
+        assert_eq!(saved.helper_list_counter, 1);
+        assert_eq!(saved.helper_list.as_deref(), value);
+    }
+}
+
+crate::on_each_database!(new_person_before_locks, 2, new_person_before_locks_test);
+async fn new_person_before_locks_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(true, async {
+                let db = pool.get().await.unwrap();
+                let (org, ana, ben, entry) = members(&pool, &db, "locks-fam").await;
+                confirm(&ben, &ana, &entry.uuid, &db).await;
+                let mut owner = Membership::find_by_user_and_org(&ana.uuid, &org.uuid, &db).await.unwrap();
+                let read = MemberRead::of(&owner, &db).await.unwrap();
+                owner.atype = MembershipType::Admin as i32;
+                let msp = Msp::new("Locks".into());
+                msp.insert(&db).await.unwrap();
+                let staff = MspStaff::new(msp.uuid, ana.uuid.clone(), MspRole::Admin);
+                JOINED
+                    .scope(ben.uuid.clone(), async {
+                        says(owner.save_from(&read, &[MemberColumn::Type], &db).await, MEMBERSHIP_CHANGED);
+                        says(owner.remove(None, &db).await, MEMBERSHIP_CHANGED);
+                        says(
+                            AccountRecovery::turn_strict_on(&ana.uuid, false, "test", Utc::now().naive_utc(), &db)
+                                .await,
+                            CHANGED,
+                        );
+                        says(staff.insert(&db).await, CHANGED);
+                        says(remove_all_for_user(&ana.uuid, true, &db).await, CHANGED);
+                    })
+                    .await;
+                assert!(row(&entry.uuid, &db).await.unwrap().ready());
+            }),
+        )
+        .await;
+}
+
+crate::on_each_database!(family_setup_checks, 2, family_setup_checks_test);
+async fn family_setup_checks_test(pool: DbPool) {
+    use crate::db::schema::users_organizations as members_table;
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(true, async {
+                let db = pool.get().await.unwrap();
+                let (org, ana, ben, entry) = members(&pool, &db, "setup-fam").await;
+                let status = async |status: MembershipStatus| {
+                    db.run(|conn| {
+                        diesel::update(
+                            members_table::table
+                                .filter(members_table::org_uuid.eq(&org.uuid))
+                                .filter(members_table::user_uuid.eq(&ben.uuid)),
+                        )
+                        .set(members_table::status.eq(status as i32))
+                        .execute(conn)
+                    })
+                    .await
+                    .unwrap();
+                };
+                status(MembershipStatus::Revoked).await;
+                let commit = Message::Commit {
+                    commitment: BASE64.encode(&[1; 32]),
+                    public_key: public("cleo helper").into(),
+                };
+                says(Entry::compare(SignedIn::of(&ana), "phone", &entry.uuid, 1, commit, &db).await, CHANGED);
+                status(MembershipStatus::Confirmed).await;
+                confirm(&ben, &ana, &entry.uuid, &db).await;
+                Entry::check_seal_key(&seal::for_test(&[88; 32]), &db).await.unwrap();
+                let save = async || {
+                    let pair = confirmation(2, true).into_inner().pair.seal(&entry.uuid, &ben.uuid).unwrap();
+                    list(2).save(SignedIn::of(&ben), vec![pair], None, &db).await
+                };
+                status(MembershipStatus::Revoked).await;
+                says(save().await, CHANGED);
+                status(MembershipStatus::Confirmed).await;
+                save().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+crate::on_each_database!(list_locks_helper, 2, list_locks_helper_test);
+async fn list_locks_helper_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(true, async {
+                let db = pool.get().await.unwrap();
+                let (_, ana, ben, entry) = members(&pool, &db, "list-locks").await;
+                confirm(&ben, &ana, &entry.uuid, &db).await;
+                Entry::check_seal_key(&seal::for_test(&[77; 32]), &db).await.unwrap();
+                let pair = confirmation(2, true).into_inner().pair.seal(&entry.uuid, &ben.uuid).unwrap();
+                let save = list(2).save(SignedIn::of(&ben), vec![pair], None, &db);
+                says(JOINED.scope(ana.uuid.clone(), save).await, CHANGED);
+                assert_eq!(AccountRecovery::find(&ben.uuid, &db).await.unwrap().unwrap().helper_list_counter, 1);
+                assert!(row(&entry.uuid, &db).await.unwrap().needs_new_halves);
             }),
         )
         .await;

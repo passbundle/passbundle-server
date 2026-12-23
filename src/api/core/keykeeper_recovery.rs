@@ -21,6 +21,8 @@ mod deleting;
 // three too.
 pub(super) mod finishing;
 mod grants;
+#[cfg(test)]
+pub(super) use grants::helper_email_code;
 pub(super) mod notices;
 pub(super) mod settings;
 pub(super) mod signing;
@@ -367,7 +369,6 @@ pub async fn key_change(data: &KeyChangeData, headers: &Headers, conn: &DbConn) 
     };
     let helper_list = match (&data.helper_list, data.helper_list_counter) {
         (None, None) => None,
-        _ if Strict::of(user, conn).await?.on => err!(STRICT_REFUSED),
         (Some(sealed), Some(counter)) => Some(crate::db::models::keykeeper_recovery_helpers::List {
             sealed: crate::api::core::keykeeper_recovery_helpers::type_two(sealed.clone())?,
             counter,

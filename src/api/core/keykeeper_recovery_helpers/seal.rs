@@ -19,14 +19,20 @@ const LABEL: &[u8] = b"passbundle recovery helper halves v1";
 pub struct Key(Zeroizing<[u8; 32]>);
 
 pub fn load(data: &str, path: Option<&str>, server_secret: &[u8]) -> ApiResult<Option<Key>> {
-    let Some(path) = path else {
+    let Some(path) = path.filter(|path| !path.trim().is_empty()) else {
         return Ok(None);
     };
     let file = fs::canonicalize(path)?;
     if file.starts_with(fs::canonicalize(data)?) {
         err!("RECOVERY_SEAL_KEY_FILE must be outside DATA_FOLDER and its backups.")
     }
-    let bytes = Zeroizing::new(fs::read(file)?);
+    let mut file = fs::File::open(file)?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) > 1 {
+        err!("RECOVERY_SEAL_KEY_FILE must be a file of its own, not a link to another.")
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    std::io::copy(&mut file, &mut *bytes)?;
     let secret =
         parse(&bytes).map_err(|why| Error::new_msg(format!("Can't use RECOVERY_SEAL_KEY_FILE because {why}.")))?;
     if crate::crypto::ct_eq(secret.as_slice(), server_secret) {

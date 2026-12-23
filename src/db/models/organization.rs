@@ -412,6 +412,8 @@ impl Organization {
         // never stops the deletion (keykeeper_billing::cancel_at_provider).
         crate::keykeeper_billing::cancel_at_provider(&super::PlanOwner::Organization(self.uuid.clone()), conn).await;
 
+        // Keykeeper: cancel waits approved by family helpers and tell both sides before the cascade.
+        super::keykeeper_recovery_helpers::end_family(&self.uuid, conn).await?;
         Cipher::delete_all_by_organization(&self.uuid, conn).await?;
         Collection::delete_all_by_organization(&self.uuid, conn).await?;
         Membership::delete_all_by_organization(&self.uuid, conn).await?;

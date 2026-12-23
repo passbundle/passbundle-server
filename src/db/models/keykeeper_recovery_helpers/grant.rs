@@ -189,7 +189,9 @@ impl Pending {
                                     let (email, stamp) = users::table
                                         .find(user)
                                         .select((users::email, users::security_stamp))
-                                        .first::<(String, String)>(conn)?;
+                                        .first::<(String, String)>(conn)
+                                        .optional()?
+                                        .ok_or_else(|| refuse(ENDED))?;
                                     if step.stamp != sso_hash(&format!("{email}\0{stamp}")) {
                                         return Err(refuse(ENDED));
                                     }
@@ -253,9 +255,14 @@ impl HelperRequest {
     ) -> ApiResult<(Started, Vec<RecoveryRequest>)> {
         RecoveryRequest::account_locked(&row.user_uuid, db, move |conn| {
             let now = Utc::now().naive_utc();
-            let open = open_requests(&row.user_uuid, conn)?;
-            if open.iter().any(|r| r.kind() == Some(RequestKind::Helper) && r.state() == Some(RequestState::Waiting)) {
-                return Ok((Started::TooMany, vec![]));
+            let mut open = open_requests(&row.user_uuid, conn)?;
+            for other in &mut open {
+                if other.kind() == Some(RequestKind::Helper) && other.state() == Some(RequestState::Waiting) {
+                    if !Self::expired(other, now, conn)? {
+                        return Ok((Started::TooMany, vec![]));
+                    }
+                    other.expire_locked(None, now, conn)?;
+                }
             }
             let Some(mut request) = open.into_iter().find(|r| {
                 r.uuid == row.uuid && r.state() == Some(RequestState::SecondStep) && !r.unstarted_too_long(now)
@@ -289,6 +296,7 @@ impl HelperRequest {
         key: &Key,
         db: &DbConn,
     ) -> ApiResult<Option<Released>> {
+        let plans = super::FamilyPlans::for_entries(row.approved_by.as_deref().as_slice(), db).await?;
         let outcome = Self::locked(&row.uuid, db, move |mut current, relay, conn| {
             let now = Utc::now().naive_utc();
             let mut relay = relay.ok_or_else(|| refuse(ENDED))?;
@@ -308,6 +316,11 @@ impl HelperRequest {
             signing_key(&current.user_uuid, conn)?;
             let code = match code {
                 EmailStep::Send(email) => {
+                    if current.email_code_expires_at.is_some_and(|until| until <= now)
+                        && current.email_code_tries < MAX_EMAIL_CODE_TRIES
+                    {
+                        current.email_code_sends = 0;
+                    }
                     if current.email_code_sends >= MAX_EMAIL_CODE_SENDS {
                         return Err(refuse(SENT));
                     }
@@ -325,7 +338,7 @@ impl HelperRequest {
                 tries: current.email_code_tries,
                 sends: current.email_code_sends,
             };
-            // A wrong code commits the try. Only success starts a new allowance.
+            // A wrong code commits the try. Only success resets the tries.
             if let Err(why) = email.check(&sso_hash(code), now) {
                 diesel::update(requests::table.find(&current.uuid))
                     .set(requests::email_code_tries.eq(email.tries))
@@ -345,7 +358,7 @@ impl HelperRequest {
                 current = changed;
                 relay.expires_at = Some(now + TimeDelta::days(RELEASED_DAYS));
                 relay.write(conn)?;
-                Some(relay.open_half(&current, key, conn)?)
+                Some(relay.open_half(&current, key, &plans, conn)?)
             } else {
                 current.write(conn)?;
                 RecoverySession::remove_all(&current.uuid, conn)?;
@@ -364,8 +377,15 @@ impl HelperRequest {
         outcome.ok_or_else(|| crate::Error::new_msg(ENDED))?.map_err(crate::Error::new_msg)
     }
 
-    fn open_half(&self, row: &RecoveryRequest, key: &Key, conn: &mut DbConnInner) -> QueryResult<serde_json::Value> {
+    fn open_half(
+        &self,
+        row: &RecoveryRequest,
+        key: &Key,
+        plans: &super::FamilyPlans,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<serde_json::Value> {
         let entry = Entry::read(row.approved_by.as_deref().ok_or_else(|| refuse(ENDED))?, conn)?;
+        entry.check_family(plans, conn)?;
         if entry.person_uuid != row.user_uuid || !entry.ready() {
             return Err(refuse(NO_HALVES));
         }

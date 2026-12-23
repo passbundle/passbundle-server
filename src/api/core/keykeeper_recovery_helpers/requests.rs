@@ -262,6 +262,7 @@ async fn asking(id: &str, data: Asking, ip: ClientIp, conn: DbConn, step: &str) 
         ("drop", None, None, None, None, Some(handle)) => Ask::Drop(handle),
         _ => err!(INVALID),
     };
+    recovery::clock::catch_up(Utc::now().naive_utc(), &conn).await?;
     let row = HelperRequest::ask(id, &data.token, action, &conn).await?;
     if step == "ask"
         && let Some(person) = User::find_by_uuid(&row.user_uuid, &conn).await

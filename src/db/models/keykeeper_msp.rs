@@ -487,28 +487,20 @@ impl MspStaff {
 
     pub async fn insert(&self, conn: &DbConn) -> EmptyResult {
         let user = self.user_uuid.clone();
-        let changed = conn
+        let result = conn
             .run(move |conn| {
-                let mut people = super::keykeeper_recovery_helpers::people_helped_by_in(&user, conn)?;
-                people.push(user.clone());
-                people.sort_by_key(ToString::to_string);
-                people.dedup();
+                let people = super::keykeeper_recovery_helpers::Affected::Helper(&user).before(conn)?;
                 crate::db::write_locked(
                     conn,
-                    |conn| {
-                        for id in &people {
-                            super::keykeeper_recovery_steps::lock_open_requests(id, conn)?;
-                        }
-                        super::keykeeper_stale_saves::lock_account(&user, conn)
-                    },
+                    |conn| super::keykeeper_recovery_helpers::lock_helper(&user, &people, conn),
                     |conn| {
                         diesel::insert_into(msp_staff::table).values(self).execute(conn)?;
                         super::keykeeper_recovery_helpers::clear_all_for_user_in(&user, true, true, conn)
                     },
                 )
             })
-            .await
-            .map_res("Error adding MSP staff")?;
+            .await;
+        let changed = super::keykeeper_recovery_helpers::helper_result(result, "Error adding MSP staff")?;
         if !changed.is_empty() {
             crate::api::core::keykeeper_recovery_helpers::notify_msp_staff_joined(&self.user_uuid, &changed, conn)
                 .await;
@@ -725,10 +717,28 @@ impl MspClient {
     }
 
     pub async fn insert(&self, conn: &DbConn) -> EmptyResult {
-        conn.run(move |conn| {
-            diesel::insert_into(msp_clients::table).values(self).execute(conn).map_res("Error adding MSP client")
-        })
-        .await
+        let result = conn
+            .run(|conn| {
+                let people = super::keykeeper_recovery_helpers::Affected::Family(&self.org_uuid).before(conn)?;
+                crate::db::write_locked(
+                    conn,
+                    |conn| super::keykeeper_recovery_helpers::lock_family(&self.org_uuid, people, &[], conn),
+                    |conn| self.insert_locked(conn),
+                )
+            })
+            .await;
+        let ended = super::keykeeper_recovery_helpers::helper_result(result, "Error adding MSP client")?;
+        crate::api::core::keykeeper_recovery_helpers::notify_family_ended(&self.org_uuid, &ended, conn).await;
+        Ok(())
+    }
+
+    /// Linking holds the organization's lock and sends notices after its commit.
+    pub(crate) fn insert_locked(
+        &self,
+        conn: &mut crate::db::DbConnInner,
+    ) -> QueryResult<super::keykeeper_recovery_helpers::Removed> {
+        diesel::insert_into(msp_clients::table).values(self).execute(conn)?;
+        super::keykeeper_recovery_helpers::end_family_in(&self.org_uuid, conn)
     }
 
     /// Ends the MSP's relationship with this client, including technicians'

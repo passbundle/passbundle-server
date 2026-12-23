@@ -112,7 +112,7 @@ pub fn routes() -> Vec<Route> {
 }
 
 const APP: &str = "To add or check a helper, or to help someone, use the PassBundle app or the browser extension.";
-const INVALID: &str = "Check the helper details and try again.";
+pub(crate) const INVALID: &str = "Check the helper details and try again.";
 
 fn session(method: &SignInMethod) -> EmptyResult {
     if !method.proved_who_they_are() {
@@ -232,7 +232,7 @@ async fn tell_person(person: &UserId, message: &str, conn: &DbConn) {
     }
 }
 
-async fn canceled(change: &Removed, conn: &DbConn) {
+pub(crate) async fn canceled(change: &Removed, conn: &DbConn) {
     for request in &change.canceled {
         if let Some(user) = User::find_by_uuid(&request.user_uuid, conn).await {
             notices::canceled(&user.email, std::slice::from_ref(request), CanceledBy::HelperChange, None).await;
@@ -307,6 +307,7 @@ async fn name_helper(data: Json<Invitation>, headers: Headers, method: SignInMet
     if !is_valid_email(&email) || email == headers.user.email {
         err!("Enter someone else's email.")
     }
+    crate::ratelimit::check_limit_recovery_email(&headers.user.uuid, &headers.ip.ip)?;
     let entry = Entry::invite(actor, email.clone(), &conn).await?;
     notices::send(
         &email,
@@ -670,7 +671,7 @@ async fn put_family_choice(
     let data = data.into_inner();
     let list = match (data.helper_list, data.helper_list_counter) {
         (None, None) => None,
-        (Some(helper_list), Some(helper_list_counter)) => {
+        (Some(helper_list), Some(helper_list_counter)) if !data.on => {
             password(&headers, &method, data.master_password_hash.as_deref().unwrap_or_default(), &conn).await?;
             Some(
                 SealedList {
@@ -742,6 +743,33 @@ async fn notify_both_sides(user_id: &UserId, to_helped: &str, to_helpers: &str, 
             },
         )
         .await;
+    }
+}
+
+pub(crate) async fn notify_family_ended(org: &OrganizationId, changed: &Removed, conn: &DbConn) {
+    if changed.is_empty() {
+        return;
+    }
+    canceled(changed, conn).await;
+    let name = Organization::find_by_uuid(org, conn).await.map_or_else(|| "your family".into(), |o| o.name);
+    let mut told = std::collections::HashSet::new();
+    for entry in &changed.entries {
+        if let Some(helper) = &entry.helper_uuid
+            && told.insert((&entry.person_uuid, helper))
+        {
+            if let Some(owner) = User::find_by_uuid(helper, conn).await {
+                tell_person(
+                    &entry.person_uuid,
+                    &format!("{} is no longer your helper through {name}.", owner.display_name()),
+                    conn,
+                )
+                .await;
+            }
+            if let Some(person) = User::find_by_uuid(&entry.person_uuid, conn).await {
+                tell_person(helper, &format!("You no longer help {} through {name}.", person.display_name()), conn)
+                    .await;
+            }
+        }
     }
 }
 

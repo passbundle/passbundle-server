@@ -76,6 +76,9 @@ pub async fn run(now: NaiveDateTime, conn: &DbConn) {
         error!("Requests to get back into an account: nothing done this time: {e:#?}");
         return;
     }
+    if crate::api::core::keykeeper_recovery_helpers::seal::key().is_err() {
+        logged("canceling requests for help", without_helpers(now, conn).await);
+    }
     if !sends_email() {
         logged("canceling what needs email", without_email(now, conn).await);
     }
@@ -193,6 +196,22 @@ async fn finish_strict_off(request: &RecoveryRequest, now: NaiveDateTime, conn: 
             not_me_token: None,
         };
         notices::tell(&user, &notice, conn).await;
+    }
+    Ok(())
+}
+
+async fn without_helpers(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+    for request in RecoveryRequest::open_where(|r| r.kind() == Some(RequestKind::Helper), conn).await? {
+        let cancel = StateChange::Cancel {
+            by: crate::db::models::keykeeper_recovery_helpers::HELPERS_OFF.into(),
+        };
+        if let StateChanged::Changed(canceled) = RecoveryRequest::change_state(&request.uuid, cancel, now, conn).await?
+            && canceled.started_at.is_some()
+            && let Some(user) = User::find_by_uuid(&canceled.user_uuid, conn).await
+        {
+            notices::canceled(&user.email, &[canceled], crate::mail::CanceledBy::HelpersOff, None).await;
+            notices::tell_devices(&user, conn).await;
+        }
     }
     Ok(())
 }

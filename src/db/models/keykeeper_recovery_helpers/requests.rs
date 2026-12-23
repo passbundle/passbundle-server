@@ -304,7 +304,10 @@ impl HelperRequest {
                 commitment,
             } = action
             {
-                if relay.is_some() || !matches!(row.kind(), Some(RequestKind::Code | RequestKind::SecondStep)) {
+                if row.ends_at.is_none_or(|end| end <= now)
+                    || relay.is_some()
+                    || !matches!(row.kind(), Some(RequestKind::Code | RequestKind::SecondStep))
+                {
                     return Err(refuse(ENDED));
                 }
                 lock_account(&row.user_uuid, conn)?;
@@ -326,7 +329,7 @@ impl HelperRequest {
                 HelperRound::insert(&relay, commitment, conn)?;
                 return Ok(row);
             }
-            let mut relay = relay.ok_or_else(|| refuse(ENDED))?;
+            let mut relay = relay.filter(|r| r.expires_at.is_none_or(|end| end > now)).ok_or_else(|| refuse(ENDED))?;
             let mut current = relay.current(conn)?;
             match action {
                 Ask::Commit {
@@ -336,6 +339,7 @@ impl HelperRequest {
                     current.ended = true;
                     current.write(conn)?;
                     relay.round = round;
+                    relay.expires_at = Some(now + TimeDelta::hours(UNOPENED_HOURS));
                     relay.write(conn)?;
                     HelperRound::insert(&relay, commitment, conn)?;
                 }
@@ -384,8 +388,16 @@ impl HelperRequest {
         key: &Key,
         db: &DbConn,
     ) -> ApiResult<RecoveryRequest> {
+        let plans = if matches!(action, Help::Open(_) | Help::Approve(_)) {
+            Some(super::FamilyPlans::for_entries(&[&proof.entry_id], db).await?)
+        } else {
+            None
+        };
         change(actor, Scope::Entry(&proof.entry_id), true, db, |user, conn| {
             let entry = Entry::read(&proof.entry_id, conn)?;
+            if let Some(plans) = &plans {
+                entry.check_family(plans, conn)?;
+            }
             if !entry.ready()
                 || entry.helper_uuid.as_ref() != Some(user)
                 || entry.device_uuid.as_deref() != Some(device)
