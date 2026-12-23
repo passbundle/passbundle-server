@@ -117,6 +117,8 @@ pub async fn started(user: &User, request: &RecoveryRequest, cancel_token: &str,
         ends_two_step: request.ends_two_step(),
     };
     tell(user, &notice, conn).await;
+    #[cfg(test)]
+    super::tests::while_starting(conn).await;
 }
 
 /// A recovery is about to be saved: the email and every device hear of it

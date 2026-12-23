@@ -49,7 +49,8 @@ use crate::{
             EventType, SignedIn, TwoFactor, TwoFactorType, User,
             keykeeper_recovery::{
                 AccountRecovery, ChallengePurpose, MAX_SECOND_STEP_MISSES_PER_DAY, NewPassword, RecoveryAttempts,
-                RecoveryChallenge, RecoveryRequest, RequestKind, RequestSecondStep, Strict, Waits, wrap_form,
+                RecoveryChallenge, RecoveryRequest, RequestKind, RequestSecondStep, RequestState, Strict, Waits,
+                wrap_form,
             },
             keykeeper_recovery_resets::{ResetAsk, ResetCode, ResetRefused, ResetSaved},
             sso_hash, sso_random,
@@ -512,7 +513,16 @@ pub async fn without_current(
     };
     notices::started(user, &request, &cancel_token, &conn).await;
     let ended = request.ends_at.is_some_and(|end| end <= now);
-    let stage = if ended && save(&request, now, &conn).await? {
+    let saved = ended && save(&request, now, &conn).await?;
+    // The server's own job saves every reset whose wait has ended. It leaves
+    // a wait of none to this route for a minute (`ended_resets`), but if it
+    // got there first, it's saved all the same: what's kept says so.
+    let done = saved
+        || (ended
+            && RecoveryRequest::find(&request.uuid, &conn)
+                .await?
+                .is_some_and(|kept| kept.state() == Some(RequestState::Done)));
+    let stage = if done {
         "done"
     } else {
         "waiting"

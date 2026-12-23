@@ -62,6 +62,9 @@ tokio::task_local! {
     /// A request the test cancels from the email while its finish is being
     /// told (`notices::finishing`).
     static CANCEL_WHILE_FINISHING: String;
+    /// The scheduled job runs, this long after now, while a request's start
+    /// is being told (`notices::started`), as the server's own job may.
+    pub static CLOCK_WHILE_STARTING: TimeDelta;
 }
 
 /// What a test's server handed to the mail service, by address.
@@ -72,7 +75,7 @@ pub fn keep_sent(address: &str, notice: &RecoveryNotice<'_>) {
 }
 
 /// The notices sent to `address`, each as its kind and fields.
-fn sent(address: &str) -> Vec<String> {
+pub(in crate::api::core) fn sent(address: &str) -> Vec<String> {
     SENT.lock().unwrap().iter().filter(|(to, _)| to == address).map(|(_, notice)| notice.clone()).collect()
 }
 
@@ -84,6 +87,14 @@ pub async fn while_finishing(request: &str, conn: &DbConn) {
             by: CANCELED_BY_EMAIL_LINK.to_owned(),
         };
         RecoveryRequest::change_state(request, cancel, Utc::now().naive_utc(), conn).await.unwrap();
+    }
+}
+
+/// Runs the scheduled job while a request's start is being told, if the test
+/// asked for it (`CLOCK_WHILE_STARTING`).
+pub async fn while_starting(conn: &DbConn) {
+    if let Ok(later) = CLOCK_WHILE_STARTING.try_with(|later| *later) {
+        Box::pin(clock::run(Utc::now().naive_utc() + later, conn)).await;
     }
 }
 

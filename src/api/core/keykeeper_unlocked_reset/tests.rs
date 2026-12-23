@@ -636,6 +636,40 @@ async fn no_wait_and_this_wasnt_me(pool: DbPool) {
 
 crate::on_each_database!(no_wait, 2, no_wait_and_this_wasnt_me);
 
+/// The server's own job saves every reset whose wait has ended, once a second
+/// in the end-to-end tests' servers, and may run while the route is between
+/// a reset's start and its own save, which with a wait of none is at once.
+/// The job leaves a wait of none to the route for a minute, so the route
+/// saves it, and says "done"; and if the job saves it first (the route was
+/// that slow), the route says "done" too. Either way it's saved once, with
+/// one notice that it's being saved and one that it was.
+async fn no_wait_and_the_job_at_once(pool: DbPool) {
+    use super::super::keykeeper_recovery::tests::{CLOCK_WHILE_STARTING, sent};
+    for (what, later) in [("at the same moment", TimeDelta::zero()), ("a minute later", TimeDelta::seconds(61))] {
+        let conn = pool.get().await.unwrap();
+        let signer = Signer::new();
+        // An address of this test's own: what was sent is kept by address.
+        let email = format!("ana-{}@example.test", crate::util::get_uuid());
+        let ana = account(&email, Some(&signer), &conn).await;
+        let long_ago = Utc::now().naive_utc() - TimeDelta::days(4);
+        let none = Some(WaitHours::try_from(0_i64).unwrap());
+        Waits::change(&SignedIn::of(&ana), none, None, long_ago, &conn).await.unwrap();
+        let given = challenged(&ana, "laptop", &pool, &conn).await;
+        let sent_data = data(&signer, &ana.uuid, &given);
+        let answer = CLOCK_WHILE_STARTING.scope(later, send(&ana, "laptop", sent_data, &pool, &conn)).await;
+        let answer = answer.unwrap().into_inner();
+        assert_eq!(answer["stage"], "done", "{what}: {answer}");
+        let request = RecoveryRequest::find(answer["id"].as_str().unwrap(), &conn).await.unwrap().unwrap();
+        assert_eq!(request.state(), Some(RequestState::Done), "{what}");
+        assert!(fresh(&ana, &conn).await.check_valid_password(NEW_PASSWORD), "{what}");
+        let told = sent(&email);
+        let count = |kind: &str| told.iter().filter(|notice| notice.starts_with(kind)).count();
+        assert_eq!((count("Finishing "), count("Finished ")), (1, 1), "{what}: {told:?}");
+    }
+}
+
+crate::on_each_database!(no_wait_job, 2, no_wait_and_the_job_at_once);
+
 /// The code by email: sent once while it still works, again when asked, at
 /// most three times; a wrong one spends a try and nothing else, the right one
 /// spends nothing until the wait starts, and then takes the challenge with it.
