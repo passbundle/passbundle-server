@@ -610,8 +610,12 @@ impl KeyChange {
 
     /// Writes all of it. Only what a key change changes, so anything else
     /// about these rows stays as it is now, not as it was when they were
-    /// checked: how often a Send was opened, or a legacy contact's request.
-    /// Each of its own items' rows is held by the lock, and written whole.
+    /// checked: how often a Send was opened. Each of its own items' rows is
+    /// held by the lock, and written whole. A legacy contact gets the new key
+    /// and goes back to confirmed in the same write: a request or an approval
+    /// never outlives a key change, and the new key is never stored for a
+    /// contact who could take over without a wait (DESIGN.md, "Legacy
+    /// contacts").
     fn write(self, conn: &mut DbConnInner) -> QueryResult<User> {
         let mut user = self.user;
         let now = Utc::now().naive_utc();
@@ -632,7 +636,13 @@ impl KeyChange {
                         .filter(emergency_access::grantor_uuid.eq(&user.uuid))
                         .filter(emergency_access::status.ge(EmergencyAccessStatus::Confirmed as i32)),
                 )
-                .set((emergency_access::key_encrypted.eq(&contact.key_encrypted), emergency_access::updated_at.eq(now)))
+                .set((
+                    emergency_access::key_encrypted.eq(&contact.key_encrypted),
+                    emergency_access::status.eq(EmergencyAccessStatus::Confirmed as i32),
+                    emergency_access::recovery_initiated_at.eq(None::<NaiveDateTime>),
+                    emergency_access::last_notification_at.eq(None::<NaiveDateTime>),
+                    emergency_access::updated_at.eq(now),
+                ))
                 .execute(conn)?,
             )?;
         }
@@ -1663,8 +1673,10 @@ mod tests {
     crate::on_each_database!(a_change_since_the_checks, 3, a_change_since_the_checks_refuses_a_key_change);
 
     /// What the checks don't rely on doesn't refuse it, and isn't undone: a
-    /// Send opened meanwhile keeps its count, and a legacy contact's request
-    /// stays made.
+    /// Send opened meanwhile keeps its count. A legacy contact's request made
+    /// meanwhile doesn't refuse it either, and ends with it, as every request
+    /// does: the contact gets the new key, confirmed (DESIGN.md, "Legacy
+    /// contacts").
     async fn a_key_change_undoes_nothing_else(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mia = mia("undoes", &conn).await;
@@ -1678,8 +1690,11 @@ mod tests {
         assert_eq!((sent.access_count, sent.akey.as_str()), (1, "new:send"));
         let legacy =
             EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
-        let requested = EmergencyAccessStatus::RecoveryInitiated as i32;
-        assert_eq!((legacy.status, legacy.key_encrypted.as_deref()), (requested, Some("new:legacy")));
+        let confirmed = EmergencyAccessStatus::Confirmed as i32;
+        assert_eq!(
+            (legacy.status, legacy.recovery_initiated_at, legacy.key_encrypted.as_deref()),
+            (confirmed, None, Some("new:legacy"))
+        );
     }
 
     crate::on_each_database!(what_a_key_change_leaves, 3, a_key_change_undoes_nothing_else);

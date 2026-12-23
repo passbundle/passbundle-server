@@ -873,6 +873,10 @@ impl RecoveryRequest {
             }
             write_account(&user, &read, conn)?;
             end_other_ways_in(&user.uuid, conn)?;
+            // Keykeeper: a new master key, as every one does, puts every
+            // legacy contact who asked or was approved back to confirmed
+            // (DESIGN.md, "Legacy contacts").
+            super::EmergencyAccess::back_to_confirmed(&user.uuid, now, conn)?;
             if ends_two_step {
                 turn_two_step_off(&user.uuid, conn)?;
             }

@@ -1453,6 +1453,10 @@ struct RegisterVerificationData {
     email: String,
     name: Option<String>,
     // receiveMarketingEmails: bool,
+    /// Keykeeper: a family's invite link, which opens sign-up on a server
+    /// that isn't taking new accounts, for that family only.
+    #[serde(default)]
+    keykeeper_family_link: Option<crate::api::core::accounts::SignUpLink>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1513,8 +1517,15 @@ async fn register_verification_email(
     // by the server's settings and the address's domain alone, before anything is looked up
     // about the address, so the answer is the same whether or not an account exists for it.
     // Who gets through is as upstream has it: sign-up allowed for the address, or, on a
-    // server that sends no email, an invitation waiting for it.
+    // server that sends no email, an invitation waiting for it. And someone with a family's
+    // invite link, which gets the link's answer if it doesn't work or the family is full:
+    // the account is made only with its place in that family (accounts::register).
+    let family_link = match &data.keykeeper_family_link {
+        Some(link) => Some(crate::api::core::accounts::sign_up_family(link, &conn).await?),
+        None => None,
+    };
     if let Some(refusal) = CONFIG.new_account_refusal(&data.email)
+        && family_link.is_none()
         && (CONFIG.mail_enabled() || Invitation::find_by_mail(&data.email, &conn).await.is_none())
     {
         return Err(new_account_refused(refusal));

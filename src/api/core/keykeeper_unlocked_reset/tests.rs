@@ -13,8 +13,8 @@ use super::{
         keykeeper_recovery::{
             clock,
             tests::{
-                NEW_PASSWORD, PASSWORD, Signer, VECTORS, account, authenticator, code, end_wait, fresh, message,
-                refused, signed_in as session, state, totp, waiting,
+                NEW_PASSWORD, PASSWORD, Signer, VECTORS, account, approved_contact, authenticator, code,
+                contact_status, end_wait, fresh, message, refused, signed_in as session, state, totp, waiting,
             },
         },
         keykeeper_sign_in_history,
@@ -613,9 +613,14 @@ async fn no_wait_and_this_wasnt_me(pool: DbPool) {
     let request = started(&ana, &signer, "laptop", &pool, &conn).await;
     let first_link = request.cancel_token_hash.clone().unwrap();
     end_wait(&request.uuid, &conn).await;
+    // A legacy contact she approved: the reset, a new master key, puts them
+    // back to confirmed (DESIGN.md, "Legacy contacts").
+    let contact = approved_contact(&ana, &conn).await;
     let now = Utc::now().naive_utc();
     let saved = request.save_reset(sso_hash("not-me"), now, &conn).await.unwrap();
     assert!(matches!(saved, ResetSaved::Saved { .. }));
+    let confirmed = crate::db::models::EmergencyAccessStatus::Confirmed as i32;
+    assert_eq!(contact_status(&ana, &contact, &conn).await, confirmed);
     assert!(RecoveryRequest::find_by_cancel_link(&first_link, &conn).await.unwrap().is_none());
     let kept = RecoveryRequest::find(&request.uuid, &conn).await.unwrap().unwrap();
     assert_ne!(kept.cancel_token_hash, Some(first_link));
