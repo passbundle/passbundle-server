@@ -2740,7 +2740,8 @@ async fn list_policies_token(org_id: OrganizationId, token: &str, conn: DbConn) 
     }
 
     // TODO: We receive the invite token as ?token=<>, validate it contains the org id
-    let policies = OrgPolicy::find_by_org(&org_id, &conn).await?;
+    // Keykeeper: only those that hold, for the invited person's app to apply.
+    let policies = OrgPolicy::find_in_force_by_org(&org_id, &conn).await?;
     let policies_json: Vec<Value> = policies.iter().map(OrgPolicy::to_json).collect();
 
     Ok(Json(json!({
@@ -2764,15 +2765,15 @@ fn get_dummy_master_password_policy() -> JsonResult {
 // Called during the SSO enrollment return the org policy if it exists
 #[get("/organizations/<org_id>/policies/master-password", rank = 2)]
 async fn get_master_password_policy(org_id: OrganizationId, _headers: OrgMemberHeaders, conn: DbConn) -> JsonResult {
-    let policy =
-        OrgPolicy::find_by_org_and_type(&org_id, OrgPolicyType::MasterPassword, &conn).await.unwrap_or_else(|| {
-            let (enabled, data) = match CONFIG.sso_master_password_policy_value() {
-                Some(policy) if CONFIG.sso_enabled() => (true, policy.to_string()),
-                _ => (false, "null".to_owned()),
-            };
+    // Keykeeper: only one that holds (OrgPolicy::in_force).
+    let policy = OrgPolicy::find_in_force(&org_id, OrgPolicyType::MasterPassword, &conn).await.unwrap_or_else(|| {
+        let (enabled, data) = match CONFIG.sso_master_password_policy_value() {
+            Some(policy) if CONFIG.sso_enabled() => (true, policy.to_string()),
+            _ => (false, "null".to_owned()),
+        };
 
-            OrgPolicy::new(org_id, OrgPolicyType::MasterPassword, enabled, data)
-        });
+        OrgPolicy::new(org_id, OrgPolicyType::MasterPassword, enabled, data)
+    });
 
     Ok(Json(policy.to_json()))
 }
@@ -4028,6 +4029,7 @@ async fn recover_account(
         err!(format!("Error sending user reset password email: {e:#?}"));
     }
 
+    let new_master_key = new_password.is_some();
     if let Some((new_master_password_hash, new_key)) = new_password {
         user.set_password(&new_master_password_hash, Some(new_key), true, None, &conn).await?;
     }
@@ -4045,10 +4047,17 @@ async fn recover_account(
         }
     }
 
-    // Keykeeper: a new master password cancels every request to get back in, in
-    // the same transaction (keykeeper_recovery::password_changed).
-    let cancel = req.reset_master_password.then_some(super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE);
-    let canceled = user.save_canceling(&read, cancel, &conn).await?;
+    // Keykeeper: a new master password cancels every request to get back in,
+    // and puts every one of the member's legacy contacts who asked for access,
+    // or was approved, back to confirmed, in the same transaction
+    // (keykeeper_recovery::password_changed; DESIGN.md, "Legacy contacts").
+    // Resetting only two-step login does neither.
+    let canceled = if new_master_key {
+        let cancel = Some(super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE);
+        user.save_new_master_key(&read, cancel, &conn).await?
+    } else {
+        user.save_canceling(&read, None, &conn).await?
+    };
     watch.settle(&conn).await?;
     super::keykeeper_recovery::password_changed(&user, &canceled).await;
 

@@ -168,6 +168,25 @@ impl FamilyLink {
         })
         .await
     }
+
+    /// After someone leaves the family or is removed or revoked: its link,
+    /// if it lets people in automatically, waits for a tap from now on,
+    /// until an owner or admin turns automatic on again or makes a new link
+    /// (DESIGN.md, "A family's invite link"). So a link they kept, used with
+    /// any address, only asks. In the caller's transaction (a removal's).
+    pub fn one_tap_in(org_uuid: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::update(
+            family_links::table.filter(family_links::org_uuid.eq(org_uuid)).filter(family_links::automatic.eq(true)),
+        )
+        .set(family_links::automatic.eq(false))
+        .execute(conn)
+        .map(drop)
+    }
+
+    /// `one_tap_in`, by itself (a revoke, saved first).
+    pub async fn one_tap(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| Self::one_tap_in(org_uuid, conn).map_res("Error changing the invite link")).await
+    }
 }
 
 /// The same work as comparing a token's hash, for no link, so timing doesn't
@@ -356,6 +375,23 @@ impl FamilyLinkJoin {
                 .filter(family_link_joins::membership_uuid.eq(membership_uuid))
                 .first::<Self>(conn)
                 .ok()
+        })
+        .await
+    }
+
+    /// The proof of a join made at sign-up, which had no account id to bind
+    /// one to: the first one the joining browser sends, never replaced.
+    pub async fn add_proof(membership_uuid: &MembershipId, proof: String, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::update(
+                family_link_joins::table
+                    .filter(family_link_joins::membership_uuid.eq(membership_uuid))
+                    .filter(family_link_joins::proof.is_null()),
+            )
+            .set(family_link_joins::proof.eq(proof))
+            .execute(conn)
+            .map(|_| ())
+            .map_res("Error recording a join's proof")
         })
         .await
     }

@@ -915,6 +915,40 @@ mod database_tests {
         Some(sentence.to_owned())
     }
 
+    /// Someone waiting to be let into a family (accepted, not yet confirmed)
+    /// holds one of its six places and gets nothing from its plan yet: no
+    /// Premium's features, so no file Sends and no files of their own. Once
+    /// confirmed, they get them. And a family's storage is for six people,
+    /// however many were in it before it was a family.
+    #[rocket::async_test]
+    async fn someone_waiting_for_a_familys_key_gets_nothing_from_it_yet() {
+        let conn = DbPool::for_test().await;
+        let family = organization("Rivera family", &conn).await;
+        set(PlanOwner::Organization(family.uuid.clone()), in_effect(PlanName::Families), &conn).await;
+        let waiting = person("waiting-for-the-key", &conn).await;
+        join(&waiting, &family, MembershipStatus::Accepted, &conn).await;
+        assert_eq!(Membership::people_counted(&family.uuid, &conn).await.unwrap(), 1);
+        let gets = what_a_person_gets(&waiting.uuid, noon(), &conn).await.unwrap();
+        assert!(!gets.premium_from_organization);
+        assert_eq!(sending_a_file(&waiting, &conn).await, says(SENDING_FILES_IS_PREMIUM));
+
+        let mut member = Membership::find_by_user_and_org(&waiting.uuid, &family.uuid, &conn).await.unwrap();
+        member.status = MembershipStatus::Confirmed as i32;
+        member.save(&conn).await.unwrap();
+        assert!(what_a_person_gets(&waiting.uuid, noon(), &conn).await.unwrap().premium_from_organization);
+        assert_eq!(sending_a_file(&waiting, &conn).await, None);
+
+        let twelve = organization("Twelve before it was a family", &conn).await;
+        for n in 0..12 {
+            join(&person(&format!("twelve-{n}"), &conn).await, &twelve, MembershipStatus::Confirmed, &conn).await;
+        }
+        set(PlanOwner::Organization(twelve.uuid.clone()), in_effect(PlanName::Families), &conn).await;
+        let item = shared_item(&twelve, &conn).await;
+        let six_people = PlanName::Families.gives(6, &Terms::from_config()).storage_gb;
+        assert_eq!(attaching(&item, six_people * GB, NO_CAPS, &conn).await, None);
+        assert!(attaching(&item, (six_people + 1) * GB, NO_CAPS, &conn).await.is_some());
+    }
+
     #[rocket::async_test]
     async fn on_free_nothing_is_attached_or_sent_and_theres_no_breach_report() {
         let conn = DbPool::for_test().await;
