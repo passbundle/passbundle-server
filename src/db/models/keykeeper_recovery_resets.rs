@@ -46,6 +46,11 @@ use super::{
     keykeeper_stale_saves::write_account,
 };
 
+/// How long, in seconds, the scheduled job leaves a reset with a wait of none
+/// to the route that started it (`ended_resets`): long past any route's own
+/// save, which comes right after the start.
+const NO_WAIT_LEFT_TO_ITS_ROUTE: i64 = 60;
+
 /// The session a reset comes from, and what it shows: each read again under
 /// the account's locks by every step.
 #[derive(Clone)]
@@ -443,15 +448,26 @@ impl RecoveryRequest {
     }
 
     /// Everyone's resets whose wait has ended at `now`, for the scheduled job.
+    /// One with a wait of none is the route's that started it, which saves it
+    /// at once (keykeeper_unlocked_reset, `without_current`): the job takes it
+    /// only once `NO_WAIT_LEFT_TO_ITS_ROUTE` has passed without that, so the
+    /// two don't save it at the same moment, each telling the person it's
+    /// being saved, and the route can say it was.
     pub async fn ended_resets(now: NaiveDateTime, conn: &DbConn) -> ApiResult<Vec<Self>> {
-        conn.run(move |conn| {
-            keykeeper_recovery_requests::table
-                .filter(keykeeper_recovery_requests::state.eq(RequestState::Waiting.as_str()))
-                .filter(keykeeper_recovery_requests::ends_at.le(now))
-                .filter(keykeeper_recovery_requests::kind.eq(RequestKind::PinReset.as_str()))
-                .load::<Self>(conn)
-        })
-        .await
-        .map_res("Error reading recovery requests")
+        let ended = conn
+            .run(move |conn| {
+                keykeeper_recovery_requests::table
+                    .filter(keykeeper_recovery_requests::state.eq(RequestState::Waiting.as_str()))
+                    .filter(keykeeper_recovery_requests::ends_at.le(now))
+                    .filter(keykeeper_recovery_requests::kind.eq(RequestKind::PinReset.as_str()))
+                    .load::<Self>(conn)
+            })
+            .await
+            .map_res("Error reading recovery requests")?;
+        let left_to_its_route = |r: &Self| {
+            r.ends_at == r.started_at
+                && r.started_at.is_some_and(|at| at > now - TimeDelta::seconds(NO_WAIT_LEFT_TO_ITS_ROUTE))
+        };
+        Ok(ended.into_iter().filter(|r| !left_to_its_route(r)).collect())
     }
 }

@@ -49,7 +49,8 @@ use crate::{
             EventType, SignedIn, TwoFactor, TwoFactorType, User,
             keykeeper_recovery::{
                 AccountRecovery, ChallengePurpose, MAX_SECOND_STEP_MISSES_PER_DAY, NewPassword, RecoveryAttempts,
-                RecoveryChallenge, RecoveryRequest, RequestKind, RequestSecondStep, Strict, Waits, wrap_form,
+                RecoveryChallenge, RecoveryRequest, RequestKind, RequestSecondStep, RequestState, Strict, Waits,
+                wrap_form,
             },
             keykeeper_recovery_resets::{ResetAsk, ResetCode, ResetRefused, ResetSaved},
             sso_hash, sso_random,
@@ -450,7 +451,11 @@ fn refuse(refused: ResetRefused) -> crate::Error {
 /// the challenge, the code by email, and the second step. It takes effect
 /// after the recovery code's wait, and until then the old one works, the
 /// person's other sessions stay, and any of them, or the email's link,
-/// cancels it. With a wait of none it's saved at once.
+/// cancels it. With a wait of none it's saved at once. The answer's stage is
+/// where it is now: "waiting"; "done" once saved, here or by the scheduled
+/// job; or, for a wait of none that ended another way meanwhile, "canceled",
+/// with why (`canceledBy`, as in the devices' list of what ended), or
+/// "expired" (Strict was turned on).
 #[post("/keykeeper/password/without-current", data = "<data>")]
 pub async fn without_current(
     data: Json<ResetData>,
@@ -521,19 +526,31 @@ pub async fn without_current(
     };
     notices::started(user, &request, &cancel_token, &conn).await;
     let ended = request.ends_at.is_some_and(|end| end <= now);
-    let stage = if ended && save(&request, now, &conn).await? {
-        "done"
-    } else {
-        "waiting"
-    };
-    Ok(Json(json!({
+    let saved = ended && save(&request, now, &conn).await?;
+    let mut answer = json!({
         "id": request.uuid,
         "kind": request.kind,
-        "stage": stage,
+        "stage": if saved { "done" } else { "waiting" },
         "startedAt": request.started_at.as_ref().map(format_date),
         "endsAt": request.ends_at.as_ref().map(format_date),
         "object": "keykeeperReset",
-    })))
+    });
+    // Ended but not saved here: what's kept says how it ended. The server's
+    // own job may have saved it first (it leaves a wait of none to this route
+    // for a minute, `ended_resets`, but a route can be slower), its session
+    // may have ended meanwhile, which cancels it, or Strict may have been
+    // turned on. A cancel comes with why, as the devices' list of what ended
+    // says it, so the app shows the right sentence.
+    if ended
+        && !saved
+        && let Some(kept) = RecoveryRequest::find(&request.uuid, &conn).await?
+    {
+        answer["stage"] = json!(kept.state);
+        if kept.state() == Some(RequestState::Canceled) {
+            answer["canceledBy"] = notices::canceled_by_json(&kept, &conn).await;
+        }
+    }
+    Ok(Json(answer))
 }
 
 // ---------------------------------------------------------------------------
