@@ -375,7 +375,7 @@ async fn after_a_recovery_and_without_a_password(pool: DbPool) {
     assert!(Device::find_by_uuid_and_user(&stranger.uuid, &ana.uuid, &conn).await.is_none());
 
     let mut bo = User::new("bo@example.test", None);
-    bo.save(&conn).await.unwrap();
+    bo.create(&conn).await.unwrap();
     let laptop = session(&bo, "laptop", &conn).await.device;
     let token = signed_in_at(&bo, &laptop, SignInHow::SingleSignOn, now, &conn).await;
     let done = not_me(link(&token), ip(), pool.get().await.unwrap()).await.unwrap().into_inner();

@@ -148,7 +148,7 @@ pub(in crate::api::core) async fn account(email: &str, signer: Option<&Signer>, 
     user.password_iterations = 1_000;
     user.set_password(PASSWORD, Some("2.old-key".to_owned()), false, None, conn).await.unwrap();
     user.private_key = Some("2.private-key".to_owned());
-    user.save(conn).await.unwrap();
+    user.create(conn).await.unwrap();
     if let Some(signer) = signer {
         let mut row = AccountRecovery::new(&user.uuid);
         row.signing_key = Some(signer.public_key());
@@ -1088,7 +1088,7 @@ async fn which_sessions_change_the_settings() {
         }
     }
     let mut nobody = User::new("sso-only@example.test", None);
-    nobody.save(&conn).await.unwrap();
+    nobody.create(&conn).await.unwrap();
     let session = SignInMethod::master_password();
     assert!(confirm_strict(&nobody, &session, "").is_err(), "an account without a master password can't");
 }
@@ -2272,10 +2272,9 @@ async fn a_sign_up_is_whole(pool: DbPool) {
     };
     let up = async |email: &str, recovery: SignUp| {
         let mut user = User::new(email, None);
-        let read = Credentials::of(&user);
         user.password_iterations = 1_000;
         user.set_password(PASSWORD, Some("2.key".to_owned()), true, None, &conn).await.unwrap();
-        sign_up(&mut user, &read, recovery, &conn).await.map(|()| user)
+        sign_up(&mut user, None, recovery, &conn).await.map(|()| user)
     };
     let ana = up("ana@example.test", with(0)).await.unwrap();
     assert!(RecoveryCode::find(&ana.uuid, &conn).await.unwrap().unwrap().proof_matches(&code(0).0));

@@ -1075,7 +1075,7 @@ mod tests {
         let mut people = Vec::new();
         for name in ["admin", "owner", "member"] {
             let mut user = User::new(&format!("{name}@example.test"), None);
-            user.save(&conn).await.unwrap();
+            user.create(&conn).await.unwrap();
             people.push(user);
         }
         MspStaff::new(msp.uuid.clone(), people[0].uuid.clone(), MspRole::Admin).insert(&conn).await.unwrap();

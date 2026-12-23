@@ -438,7 +438,7 @@ mod tests {
 
     async fn person(conn: &DbConn) -> PlanOwner {
         let mut user = User::new(&format!("{}@example.test", crate::util::get_uuid()), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         PlanOwner::User(user.uuid)
     }
 

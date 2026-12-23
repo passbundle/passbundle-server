@@ -2142,7 +2142,7 @@ mod database_tests {
 
     async fn person(email: &str, conn: &DbConn) -> User {
         let mut user = User::new(email, None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 

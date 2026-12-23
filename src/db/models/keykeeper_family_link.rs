@@ -345,7 +345,7 @@ mod tests {
         let org = Organization::new("Rivera family".to_owned(), "owner@example.test", None, None);
         org.save(conn).await.unwrap();
         let mut owner = User::new(&format!("owner-{}@example.test", crate::util::get_uuid()), None);
-        owner.save(conn).await.unwrap();
+        owner.create(conn).await.unwrap();
         (org, owner)
     }
 

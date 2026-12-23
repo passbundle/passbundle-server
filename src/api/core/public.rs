@@ -146,7 +146,7 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
             } else {
                 // User does not exist yet
                 let mut new_user = User::new(&user_data.email, None);
-                new_user.save(&conn).await?;
+                new_user.create(&conn).await?;
 
                 if !CONFIG.mail_enabled() {
                     Invitation::new(&new_user.email).save(&conn).await?;
