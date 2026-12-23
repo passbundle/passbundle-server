@@ -54,7 +54,7 @@ use super::{
     keykeeper_recovery::{
         AccountRecovery, CANCELED_BY_NOT_ME, RecoveryRequest, RequestKind, RequestSecondStep, RequestState,
     },
-    keykeeper_recovery_steps::{Ended, cancel_open},
+    keykeeper_recovery_steps::{ENDED_DAYS, Ended, cancel_open},
     sso_hash, sso_random,
 };
 use crate::auth::{DEFAULT_REFRESH_VALIDITY, MOBILE_REFRESH_VALIDITY};
@@ -401,23 +401,67 @@ impl NotMeLink {
             )
             .set(keykeeper_recovery_requests::cancel_token_hash.eq(None::<String>))
             .execute(conn)?;
-            let devices = end_device(&link.user, &link.device, conn)?;
-            // Someone else is in: nothing they started that lets a device in
-            // goes on.
-            end_ways_in(&link.user, conn)?;
-            let password =
-                users::table.filter(users::uuid.eq(&link.user)).select(users::password_hash).first::<Vec<u8>>(conn)?;
-            if !password.is_empty() {
-                AccountRecovery::must_change_password(&link.user, conn)?;
-            }
-            let canceled = cancel_open(&link.user, CANCELED_BY_NOT_ME, |_| true, now, conn)?;
-            Ok(Some(Ended {
-                canceled,
-                devices,
-            }))
+            wasnt_me(&link.user, &link.device, now, conn).map(Some)
         })
         .await
     }
+}
+
+/// What "This wasn't me" does about `device`, in the caller's transaction,
+/// which holds the account's locks: the device is signed out, with every one
+/// that got in on its approval, no sign-in another device asked for goes on,
+/// every request to get back in is canceled, and the account's next unlock
+/// asks for a new master password, where it has one. Gives back the requests
+/// it canceled and the devices it signed out.
+fn wasnt_me(user: &UserId, device: &DeviceId, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<Ended> {
+    let devices = end_device(user, device, conn)?;
+    // Someone else is in: nothing they started that lets a device in goes on.
+    end_ways_in(user, conn)?;
+    let password = users::table.filter(users::uuid.eq(user)).select(users::password_hash).first::<Vec<u8>>(conn)?;
+    if !password.is_empty() {
+        AccountRecovery::must_change_password(user, conn)?;
+    }
+    let canceled = cancel_open(user, CANCELED_BY_NOT_ME, |_| true, now, conn)?;
+    Ok(Ended {
+        canceled,
+        devices,
+    })
+}
+
+/// "This wasn't me" from a session of the account on `caller`, for the
+/// recovery `id` its sign-in told of (`KeykeeperRecovered`): one of the
+/// account's own recoveries, finished in the last 90 days on another device.
+/// It does what the email's link does about that recovery's device
+/// (`wasnt_me`), under the same locks, in one transaction, and uses nothing
+/// up, so asked again it does the same again. None for any other request,
+/// and then nothing happens. Gives back the recovery, and what it ended.
+pub async fn not_me_for_recovery(
+    user: &UserId,
+    id: &str,
+    caller: &DeviceId,
+    now: NaiveDateTime,
+    conn: &DbConn,
+) -> ApiResult<Option<(RecoveryRequest, Ended)>> {
+    let (owner, id, caller) = (user.clone(), id.to_owned(), caller.clone());
+    RecoveryRequest::account_locked(user, conn, move |conn| {
+        let since = now - TimeDelta::days(ENDED_DAYS);
+        let answerable = |r: &RecoveryRequest| {
+            r.user_uuid == owner
+                && r.state() == Some(RequestState::Done)
+                && r.kind().is_some_and(RequestKind::is_recovery)
+                && r.finished_at.is_some_and(|at| at > since)
+                && r.device_uuid.as_ref().is_some_and(|device| *device != caller)
+        };
+        let Some(request) = RecoveryRequest::read(&id, conn)?.filter(answerable) else {
+            return Ok(None);
+        };
+        let Some(device) = request.device_uuid.clone() else {
+            return Ok(None);
+        };
+        let ended = wasnt_me(&owner, &device, now, conn)?;
+        Ok(Some((request, ended)))
+    })
+    .await
 }
 
 /// What the history keeps of a sign-in about to get its session: its row, and

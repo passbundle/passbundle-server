@@ -512,6 +512,13 @@ impl RequestKind {
     pub const fn is_way_back(self) -> bool {
         !matches!(self, Self::StrictOff | Self::PasskeyOnlyOff)
     }
+
+    /// A recovery: a way back that, once finished, has the account's
+    /// sign-ins tell of it for 90 days (`KeykeeperRecovered`), and that a
+    /// signed-in device may answer with "This wasn't me".
+    pub const fn is_recovery(self) -> bool {
+        matches!(self, Self::Code | Self::SecondStep | Self::Helper | Self::PinReset)
+    }
 }
 
 /// Where a request is.

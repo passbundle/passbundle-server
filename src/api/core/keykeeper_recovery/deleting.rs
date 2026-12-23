@@ -8,11 +8,12 @@
 use std::net::IpAddr;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
+use rocket::serde::json::Json;
 
 use super::notices;
 use crate::{
     CONFIG,
-    api::{EmptyResult, WS_USERS, push_logout_to_relay},
+    api::{EmptyResult, JsonResult, WS_USERS, push_logout_to_relay},
     auth::DeleteJwtClaims,
     db::{
         DbConn,
@@ -25,7 +26,7 @@ use crate::{
     },
     mail::{self, RecoveryNotice},
     ratelimit::{self, RecoveryCall},
-    util::get_uuid,
+    util::{format_date, get_uuid},
 };
 
 const NO_LINK_UNDER_STRICT: &str = "Your account is set to Strict, so it can't be deleted from an email link. Delete it in PassBundle's Settings, with your master password.";
@@ -87,8 +88,10 @@ async fn only_owner_of(user: &UserId, conn: &DbConn) -> Option<String> {
 /// starts, and the account is deleted when its 7 days end, unless it's
 /// canceled. Following it again while one waits changes nothing. The link
 /// stops working when the account's email or security stamp changes, and at a
-/// Cancel, so nobody starts the same delete again with it.
-pub async fn delete_link_followed(user: &User, claims: DeleteJwtClaims, ip: &IpAddr, conn: &DbConn) -> EmptyResult {
+/// Cancel, so nobody starts the same delete again with it. The answer says
+/// when the request ends, so the page can: the one that waits already, when
+/// one does.
+pub async fn delete_link_followed(user: &User, claims: DeleteJwtClaims, ip: &IpAddr, conn: &DbConn) -> JsonResult {
     let made_at = DateTime::from_timestamp_millis(claims.keykeeper_made_at);
     let (true, Some(made_at)) = (claims.sub == user.uuid.to_string(), made_at) else {
         err!(LINK_ENDED)
@@ -102,7 +105,7 @@ pub async fn delete_link_followed(user: &User, claims: DeleteJwtClaims, ip: &IpA
     let token = sso_random();
     let request =
         RecoveryRequest::new(&user.uuid, RequestKind::Delete, RequestState::Email, None, &ip.to_string(), now);
-    match request.start_delete(link, sso_hash(&token), now, conn).await? {
+    let request = match request.start_delete(link, sso_hash(&token), now, conn).await? {
         Started::Waiting(request) => {
             let ends = request.ends_at.unwrap_or(now);
             let only_owner = only_owner_of(&user.uuid, conn).await;
@@ -114,12 +117,27 @@ pub async fn delete_link_followed(user: &User, claims: DeleteJwtClaims, ip: &IpA
                 only_owner_of: only_owner.as_deref(),
             };
             notices::tell(user, &notice, conn).await;
-            Ok(())
+            request
         }
-        Started::TooMany => Ok(()),
+        // One waits already. If it ended since, a Cancel ended the link with
+        // it, or the account is gone.
+        Started::TooMany => {
+            let requests = RecoveryRequest::find_by_user(&user.uuid, conn).await?;
+            let waits = |r: &RecoveryRequest| {
+                r.kind() == Some(RequestKind::Delete) && r.state().is_some_and(RequestState::is_open)
+            };
+            let Some(waiting) = requests.into_iter().find(waits) else {
+                err!(LINK_ENDED)
+            };
+            waiting
+        }
         Started::Strict => err!(NO_LINK_UNDER_STRICT),
         Started::Gone => err!(LINK_ENDED),
-    }
+    };
+    Ok(Json(json!({
+        "endsAt": request.ends_at.as_ref().map(format_date),
+        "object": "keykeeperDeleteRequest",
+    })))
 }
 
 /// A delete's 7 days have passed: the account goes, through the same locked

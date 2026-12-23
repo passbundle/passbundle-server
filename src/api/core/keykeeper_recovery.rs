@@ -210,7 +210,8 @@ pub async fn second_step_worked(user: &UserId, provider: i32, conn: &DbConn) {
 
 /// What a sign-in's answer carries for getting back in: the account's latest
 /// finished recovery (`KeykeeperRecovered`), so a device whose session it
-/// ended can say "Your account was recovered on <device> at <time>.".
+/// ended can say "Your account was recovered on <device> at <time>.", and
+/// answer it with "This wasn't me" (keykeeper_sign_in_history.rs).
 pub async fn put_in_sign_in(answer: &mut Value, user: &User, conn: &DbConn) {
     let since = Utc::now().naive_utc() - TimeDelta::days(ENDED_DAYS);
     let requests = match RecoveryRequest::find_by_user(&user.uuid, conn).await {
@@ -220,10 +221,9 @@ pub async fn put_in_sign_in(answer: &mut Value, user: &User, conn: &DbConn) {
             return;
         }
     };
-    let recoveries = [RequestKind::Code, RequestKind::SecondStep, RequestKind::Helper, RequestKind::PinReset];
     let latest = requests
         .iter()
-        .filter(|r| r.state() == Some(RequestState::Done) && r.kind().is_some_and(|kind| recoveries.contains(&kind)))
+        .filter(|r| r.state() == Some(RequestState::Done) && r.kind().is_some_and(RequestKind::is_recovery))
         .filter_map(|r| r.finished_at.filter(|at| *at > since).map(|at| (at, r)))
         .max_by_key(|(at, _)| *at);
     if let Some((at, request)) = latest {

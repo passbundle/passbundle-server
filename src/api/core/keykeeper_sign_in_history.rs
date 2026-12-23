@@ -27,11 +27,13 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Device, DeviceId, User,
-            keykeeper_recovery::RequestSecondStep,
+            Device, DeviceId, User, UserId,
+            keykeeper_recovery::{RequestKind, RequestSecondStep},
             keykeeper_recovery_sign_ins::{
                 DeviceSession, KeptSignIn, NotMeLink, NotMeToken, SIGN_IN_HISTORY_DAYS, SignInHow, SignInRecord,
+                not_me_for_recovery,
             },
+            keykeeper_recovery_steps::Ended,
         },
     },
     keykeeper_location,
@@ -41,13 +43,16 @@ use crate::{
 };
 
 pub fn routes() -> Vec<Route> {
-    routes![sign_ins, sign_out, not_me, not_me_about]
+    routes![sign_ins, sign_out, not_me, not_me_about, recovered_not_me]
 }
 
 /// One answer for a link that never was, was used, or ran out, so it says
 /// nothing of any account.
 const LINK_DOESNT_WORK: &str = "This link doesn't work any more. It works once, for 7 days.";
 const NOT_SIGNED_IN: &str = "That device isn't signed in to your account.";
+/// One answer for any request but a recovery a signed-in device may answer
+/// with "This wasn't me".
+const NOT_ANSWERABLE: &str = "That recovery isn't one this can answer.";
 
 /// What a sign-in showed besides how it got in: the second step it passed,
 /// where it's one that counts, and for one with another device's approval,
@@ -258,24 +263,61 @@ async fn not_me(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult 
     let Some(ended) = link.sign_out(now, &conn).await? else {
         err_code!(LINK_DOESNT_WORK, 404)
     };
-    crate::api::core::forget_reload_keys(&link.user);
     let device = describe_device(link.device_type, &link.device_name);
-    let mut must_change = false;
-    if let Some(user) = User::find_by_uuid(&link.user, &conn).await {
-        must_change = !user.password_hash.is_empty();
-        notices::canceled(&user.email, &ended.canceled, CanceledBy::NotMe, None).await;
-        let notice = RecoveryNotice::NotMe {
-            device: &device,
-        };
-        notices::tell(&user, &notice, &conn).await;
-    }
-    // Then the open connections of the devices signed out close, once they've
-    // heard it: nothing more reaches them.
-    WS_USERS.close_devices(&link.user, &ended.devices);
+    let must_change = told_not_me(&link.user, &device, &ended, &conn).await;
     Ok(Json(json!({
         "signedOut": device,
         "mustChangePassword": must_change,
         "newPasswordSet": link.new_password_set(),
+        "object": "keykeeperNotMe",
+    })))
+}
+
+/// "This wasn't me" was saved about `device`, and `ended` is what it ended:
+/// the email and every device hear of it, and then the open connections of
+/// the devices signed out close. Gives back whether the account's next unlock
+/// asks for a new master password: where it has one.
+async fn told_not_me(user: &UserId, device: &str, ended: &Ended, conn: &DbConn) -> bool {
+    crate::api::core::forget_reload_keys(user);
+    let mut must_change = false;
+    if let Some(user) = User::find_by_uuid(user, conn).await {
+        must_change = !user.password_hash.is_empty();
+        notices::canceled(&user.email, &ended.canceled, CanceledBy::NotMe, None).await;
+        let notice = RecoveryNotice::NotMe {
+            device,
+        };
+        notices::tell(&user, &notice, conn).await;
+    }
+    // Then the open connections of the devices signed out close, once they've
+    // heard it: nothing more reaches them.
+    WS_USERS.close_devices(user, &ended.devices);
+    must_change
+}
+
+/// "This wasn't me" from a signed-in device, for the notice its sign-in
+/// carried, "Your account was recovered on <device> at <time>."
+/// (`KeykeeperRecovered`): it does what the email's link does about that
+/// recovery's device, from any session of the account, and from no recovery
+/// session, which the guard takes no token of. Only for one of the account's
+/// recoveries that finished in the last 90 days on another device than the
+/// session's; the same 404 for any other id, which changes nothing. It uses
+/// nothing up: asked again, it does the same again. `newPasswordSet` says
+/// whether the recovery set a new master password, as every kind but a lost
+/// second step does, so the person can't be asked for the current one.
+#[post("/keykeeper/recovered/<id>/not-me")]
+async fn recovered_not_me(id: &str, headers: Headers, conn: DbConn) -> JsonResult {
+    let now = Utc::now().naive_utc();
+    let user = &headers.user.uuid;
+    let Some((request, ended)) = not_me_for_recovery(user, id, &headers.device.uuid, now, &conn).await? else {
+        err_code!(NOT_ANSWERABLE, 404)
+    };
+    let name = request.device_name.as_deref().unwrap_or_default();
+    let device = describe_device(request.device_type.unwrap_or(-1), name);
+    let must_change = told_not_me(user, &device, &ended, &conn).await;
+    Ok(Json(json!({
+        "signedOut": device,
+        "mustChangePassword": must_change,
+        "newPasswordSet": request.kind() != Some(RequestKind::SecondStep),
         "object": "keykeeperNotMe",
     })))
 }

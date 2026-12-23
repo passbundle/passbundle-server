@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     CONFIG,
-    api::{EmptyResult, JsonResult, UpdateType, WS_USERS, core::keykeeper_new_device::describe_device},
+    api::{ApiResult, EmptyResult, JsonResult, UpdateType, WS_USERS, core::keykeeper_new_device::describe_device},
     auth::{ClientIp, Headers},
     db::{
         DbConn,
@@ -41,7 +41,7 @@ use crate::{
 };
 
 pub fn routes() -> Vec<Route> {
-    routes![waiting, cancel, cancel_by_email, sign_out_by_email]
+    routes![waiting, cancel, cancel_by_email, cancel_by_email_about, sign_out_by_email]
 }
 
 /// How long the devices' list keeps what ended.
@@ -333,14 +333,38 @@ pub(super) struct LinkData {
     pub(super) token: String,
 }
 
+/// The open request a cancel email's link names, for both of the link's
+/// routes, with their one limit by address and their one answer for a link
+/// that never was and one whose request has ended.
+async fn cancel_link_of(data: &LinkData, ip: &ClientIp, conn: &DbConn) -> ApiResult<RecoveryRequest> {
+    ratelimit::check_limit_recovery(&ip.ip)?;
+    let Some(found) = RecoveryRequest::find_by_cancel_link(&sso_hash(&data.token), conn).await? else {
+        err_code!(LINK_DOESNT_WORK, 404)
+    };
+    Ok(found)
+}
+
+/// What the cancel email's page says before it asks: what the link would
+/// cancel, a way back or a delete, the device that started it (none for a
+/// delete), and when its wait started and ends. It changes nothing, and the
+/// link still works after.
+#[post("/keykeeper/recovery/cancel-by-email/about", data = "<data>")]
+pub(super) async fn cancel_by_email_about(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult {
+    let request = cancel_link_of(&data, &ip, &conn).await?;
+    Ok(Json(json!({
+        "kind": request.kind,
+        "device": device_of(&request),
+        "startedAt": request.started_at.as_ref().map(format_date),
+        "endsAt": request.ends_at.as_ref().map(format_date),
+        "object": "keykeeperCancelLink",
+    })))
+}
+
 /// "This wasn't me: cancel it", from an email: the token alone. A link that
 /// never was, and one whose request has ended, get the same answer.
 #[post("/keykeeper/recovery/cancel-by-email", data = "<data>")]
 pub(super) async fn cancel_by_email(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult {
-    ratelimit::check_limit_recovery(&ip.ip)?;
-    let Some(found) = RecoveryRequest::find_by_cancel_link(&sso_hash(&data.token), &conn).await? else {
-        err_code!(LINK_DOESNT_WORK, 404)
-    };
+    let found = cancel_link_of(&data, &ip, &conn).await?;
     let cancel = StateChange::Cancel {
         by: CANCELED_BY_EMAIL_LINK.to_owned(),
     };

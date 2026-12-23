@@ -525,7 +525,10 @@ async fn go_on_with_code(
 /// The device came back with the code: once the wait has ended, the request
 /// is released with the code's wrap and a recovery session; released before,
 /// a fresh session and nothing else (M1). Never the user key under the master
-/// key.
+/// key. Both carry what the new master password has to meet, the master
+/// password policy of the person's organizations, as a password sign-in's
+/// answer carries it: the device isn't signed in, so it can't read it
+/// anywhere else, and the person may come back to finish later.
 async fn release(user: &User, request: &RecoveryRequest, proof: &str, ip: &ClientIp, conn: &DbConn) -> JsonResult {
     let now = Utc::now().naive_utc();
     // Time the server wasn't checking doesn't count.
@@ -555,6 +558,7 @@ async fn release(user: &User, request: &RecoveryRequest, proof: &str, ip: &Clien
                 cancel_token: &cancel_token,
             };
             notices::tell(user, &notice, conn).await;
+            let policy = identity_master_password_policy(user, conn).await;
             Ok(Json(json!({
                 "KeykeeperRecoverySession": token,
                 "expires_in": (session.expires_at - now).num_seconds(),
@@ -567,6 +571,7 @@ async fn release(user: &User, request: &RecoveryRequest, proof: &str, ip: &Clien
                 "KdfIterations": user.client_kdf_iter,
                 "KdfMemory": user.client_kdf_memory,
                 "KdfParallelism": user.client_kdf_parallelism,
+                "MasterPasswordPolicy": policy,
                 "KeykeeperRecovery": {
                     "kind": "code",
                     "wrap": wrap,
@@ -577,11 +582,15 @@ async fn release(user: &User, request: &RecoveryRequest, proof: &str, ip: &Clien
         Some(CodeReleased::Fresh {
             session,
             token,
-        }) => Ok(Json(json!({
-            "KeykeeperRecoverySession": token,
-            "expires_in": (session.expires_at - now).num_seconds(),
-            "KeykeeperRecovery": { "kind": "session", "challenge": session.challenge },
-        }))),
+        }) => {
+            let policy = identity_master_password_policy(user, conn).await;
+            Ok(Json(json!({
+                "KeykeeperRecoverySession": token,
+                "expires_in": (session.expires_at - now).num_seconds(),
+                "MasterPasswordPolicy": policy,
+                "KeykeeperRecovery": { "kind": "session", "challenge": session.challenge },
+            })))
+        }
         Some(CodeReleased::Waiting(request)) => waiting_stage(&request, None),
         Some(CodeReleased::NotRight | CodeReleased::Strict) => err!(NOT_RIGHT),
         Some(CodeReleased::Ended(request)) => err!(why_ended(&request)),
