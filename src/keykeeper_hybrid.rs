@@ -5,7 +5,9 @@
 // it should, and that a wrap's hash names the recipient's current public key.
 // An RSA wrap (types 3 to 6) of an organization key is refused. Pinned by
 // docs/vectors/hybrid-wrap-v1.json (a copy is in keykeeper_hybrid/vectors):
-// its forms, its wraps, and the refusals the server can see without opening.
+// its forms, its wraps, and the refusals the server can see without opening;
+// and for legacy contacts' keys by docs/vectors/legacy-contacts-v1.json's
+// server checks (DESIGN.md, "Legacy contacts", "On the hybrid wrap").
 
 use data_encoding::BASE64;
 use ring::digest;
@@ -31,6 +33,8 @@ const PRIVATE_FORM_CIPHERTEXT_LEN: usize = 48;
 pub enum Purpose {
     /// An organization's key, for a member (`users_organizations.akey`).
     OrganizationKey = 1,
+    /// The grantor's user key, for a legacy contact (`emergency_access.key_encrypted`).
+    LegacyContact = 3,
     RecoveryHelper = 7,
     #[allow(dead_code, reason = "Used when approving a helper request")]
     RecoveryHandOff = 8,
@@ -197,6 +201,18 @@ pub mod stand_in {
         let fill = digest::digest(&digest::SHA256, mark.as_bytes());
         let bytes = |n: usize| BASE64.encode(&fill.as_ref().iter().copied().cycle().take(n).collect::<Vec<u8>>());
         format!("2.{}|{}|{}", bytes(16), bytes(48), bytes(32))
+    }
+
+    /// A wrap for `purpose` in the form the server takes, naming the
+    /// recipient's public key (base64), the bytes after its header made from
+    /// `mark`: two marks make two wraps a test can tell apart.
+    pub fn wrap_marked(recipient_public_key: &str, purpose: super::Purpose, mark: &str) -> String {
+        let recipient = BASE64.decode(recipient_public_key.as_bytes()).expect("a public key in base64");
+        let mut raw = vec![1u8, 0x00, 0x51, 0x00, 0x02, 0x00, 0x02, purpose as u8];
+        raw.extend_from_slice(digest::digest(&digest::SHA256, &recipient).as_ref());
+        let fill = digest::digest(&digest::SHA256, mark.as_bytes());
+        raw.extend(fill.as_ref().iter().cycle().take(1785 - 40));
+        format!("pq1.{}", BASE64.encode(&raw))
     }
 
     /// A wrap of an organization's key (purpose 1) in the form the server
@@ -373,6 +389,50 @@ mod tests {
         }
     }
 
+    fn legacy_contacts() -> Value {
+        serde_json::from_str(include_str!("keykeeper_hybrid/vectors/legacy-contacts-v1.json")).unwrap()
+    }
+
+    /// What the server takes as a legacy contact's key, for Cleo as the
+    /// contact: each of the vectors' server checks, with the sentence it
+    /// refuses with (DESIGN.md, "Legacy contacts", "On the hybrid wrap").
+    #[test]
+    fn legacy_contacts_keys_as_the_vectors_say() {
+        let v = legacy_contacts();
+        assert_eq!(v["purpose"]["purpose"], Purpose::LegacyContact as u8);
+        let cleo = v["contact"]["publicKey"].as_str().unwrap();
+        public_key(cleo).unwrap();
+        let checks = v["serverChecks"].as_array().unwrap();
+        let mut refusals = std::collections::BTreeSet::new();
+        for c in checks {
+            let name = c["name"].as_str().unwrap();
+            let checked = wrap(c["wrap"].as_str().unwrap(), Purpose::LegacyContact, cleo);
+            let want = match c["refusal"].as_str() {
+                None => Ok(()),
+                Some("rsa") => Err(RSA_WRAP),
+                Some("form") => Err(NOT_A_WRAP),
+                Some("purpose") => Err(OTHER_PURPOSE),
+                Some("recipient") => Err(OTHER_RECIPIENT),
+                Some(other) => panic!("{name}: a refusal the server doesn't know: {other}"),
+            };
+            assert_eq!(checked, want, "{name}");
+            assert_eq!(c["taken"].as_bool().unwrap(), want.is_ok(), "{name}");
+            refusals.insert(c["refusal"].as_str().unwrap_or("taken").to_owned());
+        }
+        assert_eq!(refusals.into_iter().collect::<Vec<_>>(), ["form", "purpose", "recipient", "rsa", "taken"]);
+        // Both of the vectors' wraps are Cleo's, and neither is anyone else's
+        // or an organization key.
+        for w in v["wraps"].as_array().unwrap() {
+            let text = w["wrap"].as_str().unwrap();
+            assert_eq!(wrap(text, Purpose::LegacyContact, cleo), Ok(()));
+            assert_eq!(wrap(text, Purpose::OrganizationKey, cleo), Err(OTHER_PURPOSE));
+            assert_eq!(wrap(text, Purpose::LegacyContact, &public_key_of(&vectors(), "dev")), Err(OTHER_RECIPIENT));
+            assert_eq!(wrap(text, Purpose::LegacyContact, ""), Err(OTHER_RECIPIENT));
+        }
+        // The same contact key as hybrid-wrap-v1.json's Cleo.
+        assert_eq!(cleo, public_key_of(&vectors(), "cleo"));
+    }
+
     #[test]
     fn the_stand_ins_have_the_forms_the_server_takes() {
         let key = stand_in::public_key("ana");
@@ -384,5 +444,10 @@ mod tests {
             wrap(&stand_in::wrap(&key), Purpose::OrganizationKey, &stand_in::public_key("ben")),
             Err(OTHER_RECIPIENT)
         );
+        let marked = stand_in::wrap_marked(&key, Purpose::LegacyContact, "one");
+        assert_eq!(wrap(&marked, Purpose::LegacyContact, &key), Ok(()));
+        assert_eq!(wrap(&marked, Purpose::OrganizationKey, &key), Err(OTHER_PURPOSE));
+        assert_ne!(marked, stand_in::wrap_marked(&key, Purpose::LegacyContact, "two"));
+        assert_eq!(stand_in::wrap_marked(&key, Purpose::OrganizationKey, "one").len(), stand_in::wrap(&key).len());
     }
 }

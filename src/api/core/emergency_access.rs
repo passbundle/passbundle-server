@@ -55,6 +55,51 @@ async fn refuse_takeover_of_msp_staff(grantor: &UserId, atype: i32, conn: &DbCon
     Ok(())
 }
 
+/// Keykeeper: a legacy contact's key is the grantor's user key wrapped to the
+/// contact's current quantum-safe key with purpose 3, never RSA: wherever one
+/// is stored (confirming the contact, an update that carries a key, and the
+/// grantor's key change), the server checks its form, its purpose, and that
+/// it names that key. Only the contact's app can check what it's bound to,
+/// when it opens it (DESIGN.md, "Legacy contacts", "On the hybrid wrap").
+pub(super) fn contact_key(key: &str, grantee: Option<&User>) -> EmptyResult {
+    let recipient = grantee.and_then(|user| user.keykeeper_kem_public_key.as_deref()).unwrap_or_default();
+    if let Err(why) = crate::keykeeper_hybrid::wrap(key, crate::keykeeper_hybrid::Purpose::LegacyContact, recipient) {
+        err!(why)
+    }
+    Ok(())
+}
+
+/// Keykeeper: each legacy contact's new key at a key change, on the rows the
+/// change saves: `existing`, the grantor's contacts that hold a key, read with
+/// the rest of what it saves. Each is the new user key wrapped to that
+/// contact's current quantum-safe key, never RSA (`contact_key`), checked on
+/// the row it's stored in, so a contact confirmed while the change was being
+/// checked is checked too. Nothing is written until the change is saved. An
+/// id that isn't one of them is refused.
+pub(super) async fn new_contact_keys(
+    existing: &mut [EmergencyAccess],
+    keys: Vec<(EmergencyAccessId, String)>,
+    conn: &DbConn,
+) -> EmptyResult {
+    for (id, key) in keys {
+        let Some(saved) = existing.iter_mut().find(|ea| ea.uuid == id) else {
+            err!("Emergency access doesn't exist or is not owned by the user")
+        };
+        let grantee = grantee_of(saved, conn).await;
+        contact_key(&key, grantee.as_ref())?;
+        saved.key_encrypted = Some(key);
+    }
+    Ok(())
+}
+
+/// Keykeeper: the contact `access` names, if it has one, for checking a key wrapped to them.
+pub(super) async fn grantee_of(access: &EmergencyAccess, conn: &DbConn) -> Option<User> {
+    match access.grantee_uuid.as_ref() {
+        Some(grantee) => User::find_by_uuid(grantee, conn).await,
+        None => None,
+    }
+}
+
 /// Keykeeper: whether someone other than this member is one of its
 /// organization's own owners, confirmed: never an owner's place an MSP's
 /// staff have there (keykeeper_offboarding::is_own_owner), so a client keeps
@@ -209,8 +254,10 @@ pub(super) async fn post_emergency_access(
     // in; without one, the stored key stays (keykeeper_stale_saves).
     let mut columns = vec![ContactColumn::Type, ContactColumn::WaitTime];
     let signed_in = data.key_encrypted.is_some().then(|| SignedIn::of(&headers.user));
-    if data.key_encrypted.is_some() {
-        emergency_access.key_encrypted = data.key_encrypted;
+    if let Some(key) = data.key_encrypted {
+        // Keykeeper: only a quantum-safe wrap to the contact's current key.
+        contact_key(&key, grantee_of(&emergency_access, &conn).await.as_ref())?;
+        emergency_access.key_encrypted = Some(key);
         columns.push(ContactColumn::Key);
     }
     emergency_access.save_from(&read, &columns, signed_in.as_ref(), &conn).await?;
@@ -508,6 +555,7 @@ pub(super) async fn confirm_emergency_access(
         let Some(grantee_user) = User::find_by_uuid(grantee_uuid, &conn).await else {
             err!("Grantee user not found.")
         };
+        contact_key(&key, Some(&grantee_user))?;
 
         emergency_access.status = EmergencyAccessStatus::Confirmed as i32;
         emergency_access.key_encrypted = Some(key);
@@ -1159,6 +1207,216 @@ mod keykeeper_tests {
         .unwrap();
         let conn = pool.get().await.unwrap();
         assert!(User::find_by_uuid(&grantor.uuid, &conn).await.unwrap().check_valid_password("new"));
+    }
+
+    /// Keykeeper: docs/vectors/legacy-contacts-v1.json, whose server checks
+    /// are what the server takes as Cleo's key (DESIGN.md, "Legacy
+    /// contacts", "On the hybrid wrap").
+    fn legacy_contact_vectors() -> Value {
+        serde_json::from_str(include_str!("../../keykeeper_hybrid/vectors/legacy-contacts-v1.json")).unwrap()
+    }
+
+    /// The sentence the server refuses a vectors' server check with, or none when it takes it.
+    fn refusal_of(check: &Value) -> Option<&'static str> {
+        use crate::keykeeper_hybrid::{NOT_A_WRAP, OTHER_PURPOSE, OTHER_RECIPIENT, RSA_WRAP};
+        match check["refusal"].as_str() {
+            None => None,
+            Some("rsa") => Some(RSA_WRAP),
+            Some("form") => Some(NOT_A_WRAP),
+            Some("purpose") => Some(OTHER_PURPOSE),
+            Some("recipient") => Some(OTHER_RECIPIENT),
+            Some(other) => panic!("a refusal the server doesn't know: {other}"),
+        }
+    }
+
+    /// Ben, and Cleo with the vectors' hybrid key, his legacy contact in
+    /// `status`, with `key` stored when it's made (a saved contact keeps its
+    /// stored key, keykeeper_stale_saves).
+    async fn ben_and_cleo(
+        who: &str,
+        status: EmergencyAccessStatus,
+        key: Option<&str>,
+        conn: &DbConn,
+    ) -> (User, EmergencyAccess) {
+        let v = legacy_contact_vectors();
+        let ben = account(&format!("ben-{who}@example.test"), "hash", conn).await;
+        let mut cleo = account(&format!("cleo-{who}@example.test"), "cleo-hash", conn).await;
+        let read = Credentials::of(&cleo);
+        cleo.keykeeper_kem_public_key = Some(v["contact"]["publicKey"].as_str().unwrap().to_owned());
+        cleo.save_from(&read, conn).await.unwrap();
+        let view = EmergencyAccessType::View as i32;
+        let mut access = EmergencyAccess::new(ben.uuid.clone(), cleo.email.clone(), status as i32, view, 7);
+        access.grantee_uuid = Some(cleo.uuid.clone());
+        access.key_encrypted = key.map(str::to_owned);
+        access.save(conn).await.unwrap();
+        (ben, access)
+    }
+
+    /// Keykeeper: a contact is confirmed only with a quantum-safe wrap to
+    /// their current key, never RSA: each of the vectors' server checks for
+    /// Cleo, at confirm. A refused one leaves her accepted, with no key; a
+    /// taken one is stored as it came.
+    #[rocket::async_test]
+    async fn a_contact_is_confirmed_only_with_a_quantum_safe_wrap_to_their_key() {
+        let v = legacy_contact_vectors();
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let (mut taken, mut refused) = (0, 0);
+        for (n, check) in v["serverChecks"].as_array().unwrap().iter().enumerate() {
+            let name = check["name"].as_str().unwrap();
+            let key = check["wrap"].as_str().unwrap().to_owned();
+            let (ben, access) =
+                ben_and_cleo(&format!("confirm-{n}"), EmergencyAccessStatus::Accepted, None, &conn).await;
+
+            let data = Json(serde_json::from_value::<ConfirmData>(json!({ "key": key })).unwrap());
+            let answer = confirm_emergency_access(
+                access.uuid.clone(),
+                data,
+                headers(&ben.uuid, &conn).await,
+                SignInMethod::master_password(),
+                pool.get().await.unwrap(),
+            )
+            .await;
+            let stored = EmergencyAccess::find_by_uuid_and_grantor_uuid(&access.uuid, &ben.uuid, &conn).await.unwrap();
+            match refusal_of(check) {
+                None => {
+                    assert!(answer.is_ok(), "{name}");
+                    assert_eq!(
+                        (stored.status, stored.key_encrypted),
+                        (EmergencyAccessStatus::Confirmed as i32, Some(key))
+                    );
+                    taken += 1;
+                }
+                Some(sentence) => {
+                    assert_eq!(answer.err().map(|e| e.message().to_owned()).as_deref(), Some(sentence), "{name}");
+                    assert_eq!(
+                        (stored.status, stored.key_encrypted),
+                        (EmergencyAccessStatus::Accepted as i32, None),
+                        "{name}"
+                    );
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!((taken, refused), (2, 16));
+    }
+
+    /// Keykeeper: a key change checks each contact's new key on the row it
+    /// saves, read with the rest of the change, so a contact confirmed while
+    /// the change was being checked is checked too: each of the vectors'
+    /// server checks, for a confirmed Cleo, as the change would store it. A
+    /// refused one stores nothing, and an id that isn't one of hers is
+    /// refused.
+    #[rocket::async_test]
+    async fn a_key_change_checks_each_contacts_key_on_the_row_it_saves() {
+        let v = legacy_contact_vectors();
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let before = v["wraps"][0]["wrap"].as_str().unwrap();
+        let (mut taken, mut refused) = (0, 0);
+        for (n, check) in v["serverChecks"].as_array().unwrap().iter().enumerate() {
+            let name = check["name"].as_str().unwrap();
+            let key = check["wrap"].as_str().unwrap().to_owned();
+            let (_, access) =
+                ben_and_cleo(&format!("key-change-{n}"), EmergencyAccessStatus::Confirmed, Some(before), &conn).await;
+            let id = access.uuid.clone();
+            let mut saved = vec![access];
+            let answer = new_contact_keys(&mut saved, vec![(id, key.clone())], &conn).await;
+            match refusal_of(check) {
+                None => {
+                    assert!(answer.is_ok(), "{name}");
+                    assert_eq!(saved[0].key_encrypted.as_deref(), Some(key.as_str()), "{name}");
+                    taken += 1;
+                }
+                Some(sentence) => {
+                    assert_eq!(answer.err().map(|e| e.message().to_owned()).as_deref(), Some(sentence), "{name}");
+                    assert_eq!(saved[0].key_encrypted.as_deref(), Some(before), "{name}");
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!((taken, refused), (2, 16));
+        let (_, access) =
+            ben_and_cleo("key-change-not-hers", EmergencyAccessStatus::Confirmed, Some(before), &conn).await;
+        let mut saved = vec![access];
+        let other = EmergencyAccessId::from(crate::util::get_uuid());
+        let answer = new_contact_keys(&mut saved, vec![(other, before.to_owned())], &conn).await;
+        assert_eq!(
+            answer.err().map(|e| e.message().to_owned()).as_deref(),
+            Some("Emergency access doesn't exist or is not owned by the user")
+        );
+    }
+
+    /// Keykeeper: an update that carries a key takes the same keys as
+    /// confirm, and a refused one changes nothing, its type and wait
+    /// included. One without a key keeps the key there.
+    #[rocket::async_test]
+    async fn an_update_takes_only_a_quantum_safe_wrap_to_the_contacts_key() {
+        let v = legacy_contact_vectors();
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let confirmed = v["wraps"][0]["wrap"].as_str().unwrap().to_owned();
+        let (ben, access) = ben_and_cleo("update", EmergencyAccessStatus::Confirmed, Some(&confirmed), &conn).await;
+        let update = async |data: Value| {
+            post_emergency_access(
+                access.uuid.clone(),
+                Json(serde_json::from_value::<EmergencyAccessUpdateData>(data).unwrap()),
+                headers(&ben.uuid, &conn).await,
+                SignInMethod::master_password(),
+                pool.get().await.unwrap(),
+            )
+            .await
+        };
+        let now = async || {
+            let c = EmergencyAccess::find_by_uuid_and_grantor_uuid(&access.uuid, &ben.uuid, &conn).await.unwrap();
+            (c.atype, c.wait_time_days, c.key_encrypted)
+        };
+        let view = EmergencyAccessType::View as i32;
+        assert_eq!(now().await, (view, 7, Some(confirmed.clone())));
+
+        for check in v["serverChecks"].as_array().unwrap() {
+            let Some(sentence) = refusal_of(check) else {
+                continue;
+            };
+            let name = check["name"].as_str().unwrap();
+            let answer = update(json!({"type": 1, "waitTimeDays": 3, "keyEncrypted": check["wrap"]})).await;
+            assert_eq!(answer.err().map(|e| e.message().to_owned()).as_deref(), Some(sentence), "{name}");
+            assert_eq!(now().await, (view, 7, Some(confirmed.clone())), "{name}");
+        }
+
+        let after_key_change = v["wraps"][1]["wrap"].as_str().unwrap().to_owned();
+        update(json!({"type": 0, "waitTimeDays": 7, "keyEncrypted": after_key_change})).await.unwrap();
+        assert_eq!(now().await, (view, 7, Some(after_key_change.clone())));
+        update(json!({"type": 0, "waitTimeDays": 5})).await.unwrap();
+        assert_eq!(now().await, (view, 5, Some(after_key_change)));
+    }
+
+    /// Keykeeper: an update with a key for a contact who hasn't accepted, and
+    /// so names nobody yet, is refused: there's no key to wrap it to.
+    #[rocket::async_test]
+    async fn no_key_for_a_contact_who_hasnt_accepted() {
+        let v = legacy_contact_vectors();
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let ben = account("ben-invited@example.test", "hash", &conn).await;
+        let invited = EmergencyAccessStatus::Invited as i32;
+        let mut access = EmergencyAccess::new(ben.uuid.clone(), "nobody-yet@example.test".to_owned(), invited, 0, 7);
+        access.save(&conn).await.unwrap();
+        let data = json!({"type": 0, "waitTimeDays": 7, "keyEncrypted": v["wraps"][0]["wrap"]});
+        let answer = post_emergency_access(
+            access.uuid.clone(),
+            Json(serde_json::from_value::<EmergencyAccessUpdateData>(data).unwrap()),
+            headers(&ben.uuid, &conn).await,
+            SignInMethod::master_password(),
+            pool.get().await.unwrap(),
+        )
+        .await;
+        assert_eq!(
+            answer.err().map(|e| e.message().to_owned()).as_deref(),
+            Some(crate::keykeeper_hybrid::OTHER_RECIPIENT)
+        );
+        let stored = EmergencyAccess::find_by_uuid_and_grantor_uuid(&access.uuid, &ben.uuid, &conn).await.unwrap();
+        assert_eq!(stored.key_encrypted, None);
     }
 
     /// A legacy contact of `grantor` in `status`, of `atype`, who has an account.
