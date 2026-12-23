@@ -99,14 +99,20 @@ impl ScimToken {
     }
 
     /// Saves it, replacing the organization's earlier token: that one stops
-    /// working at once.
+    /// working at once. One statement (ON CONFLICT DO UPDATE, every column,
+    /// an empty one too), so two new tokens at once never meet: the second
+    /// is the one that works.
     pub async fn replace(&self, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
-            conn.transaction(|conn| {
-                diesel::delete(scim_tokens::table.filter(scim_tokens::org_uuid.eq(&self.org_uuid))).execute(conn)?;
-                diesel::insert_into(scim_tokens::table).values(self).execute(conn)?;
-                Ok::<(), diesel::result::Error>(())
-            })
+            crate::on_its_database!(
+                conn,
+                diesel::insert_into(scim_tokens::table)
+                    .values(self)
+                    .on_conflict(scim_tokens::org_uuid)
+                    .do_update()
+                    .set(self)
+                    .execute(conn)
+            )
             .map_res("Error saving a provisioning token")
         })
         .await
@@ -225,23 +231,24 @@ impl ScimUser {
         .await
     }
 
+    /// Saves it: inserted, or written over the member's row there is, in one
+    /// statement (ON CONFLICT DO UPDATE), so two saves of a member the server
+    /// had no row for, at the same moment (two of the directory's requests
+    /// about one person), can't both insert it: the second waits for the
+    /// first and is saved over it, as saves one after the other are.
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
         self.updated_at = Utc::now().naive_utc();
         let row = self.clone();
         conn.run(move |conn| {
-            let exists = scim_users::table
-                .filter(scim_users::membership_uuid.eq(&row.membership_uuid))
-                .count()
-                .get_result::<i64>(conn)
-                .unwrap_or(0)
-                > 0;
-            if exists {
-                diesel::update(scim_users::table.filter(scim_users::membership_uuid.eq(&row.membership_uuid)))
+            crate::on_its_database!(
+                conn,
+                diesel::insert_into(scim_users::table)
+                    .values(&row)
+                    .on_conflict(scim_users::membership_uuid)
+                    .do_update()
                     .set(&row)
                     .execute(conn)
-            } else {
-                diesel::insert_into(scim_users::table).values(&row).execute(conn)
-            }
+            )
             .map_res("Error saving what the directory sent about a member")
         })
         .await
@@ -580,4 +587,72 @@ mod tests {
         assert!(protected_membership(user, false, true, false), "a custom role");
         assert!(protected_membership(user, false, false, true), "an MSP's staff");
     }
+}
+
+/// Saving what the directory sent about a member while another request saves
+/// it.
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use crate::db::{DbPool, models::Organization};
+
+    /// How long the other request takes to commit its save: far longer than
+    /// a save takes, and far less than SQLite's busy timeout (5 seconds).
+    const ANOTHER_SAVE: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// Two of the directory's requests about a member the server had no row
+    /// for, at once: one save has written the member's row and hasn't
+    /// committed yet when the other comes. The second waits for the first and
+    /// is saved over it, as saves one after the other are, instead of failing
+    /// with "Error saving what the directory sent about a member": both found
+    /// no row, both inserted, and the second met the first's key.
+    async fn two_first_saves_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let mut user = User::new("dana@example.test", None);
+        user.create(&conn).await.unwrap();
+        let member = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
+        member.save(&conn).await.unwrap();
+        let row = |external: &str| {
+            let mut scim = ScimUser::new(member.uuid.clone(), org.uuid.clone(), true);
+            scim.set_user_name("dana@contoso.onmicrosoft.com");
+            scim.external_id = Some(external.to_owned());
+            scim
+        };
+
+        let other = pool.another_request().await;
+        row("first").save(&other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let saved = row("second").save(&conn).await;
+        committed.await.unwrap();
+        saved.map_err(|e| e.message().to_owned()).expect("the second save waits for the first, and is saved");
+        let kept = ScimUser::find(&member.uuid, &conn).await.expect("the member's row");
+        assert_eq!(kept.external_id.as_deref(), Some("second"));
+    }
+
+    crate::on_each_database!(two_first_saves, 2, two_first_saves_at_once);
+
+    /// Two owners make a provisioning token at once: the second waits for
+    /// the first and replaces it, so the second's is the one that works,
+    /// instead of failing on PostgreSQL on the first's key.
+    async fn two_tokens_made_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let (first, row) = ScimToken::generate(org.uuid.clone(), "owner@example.test");
+        let (second, other_row) = ScimToken::generate(org.uuid.clone(), "admin@example.test");
+
+        let other = pool.another_request().await;
+        row.replace(&other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let replaced = other_row.replace(&conn).await;
+        committed.await.unwrap();
+        replaced.map_err(|e| e.message().to_owned()).expect("the second waits for the first, and replaces it");
+        let kept = ScimToken::find(&org.uuid, &conn).await.expect("the organization's token");
+        assert!(kept.matches(&second) && !kept.matches(&first));
+        assert_eq!(kept.created_by, "admin@example.test");
+    }
+
+    crate::on_each_database!(two_tokens_at_once, 2, two_tokens_made_at_once);
 }

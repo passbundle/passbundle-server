@@ -162,7 +162,9 @@ pub use self::keykeeper_push::{MAX_PUSH_ENDPOINTS_PER_ACCOUNT, PushEndpoint};
 pub use self::keykeeper_scim::{
     ScimGroup, ScimPerson, ScimToken, ScimUser, looks_like_scim_token, managed_by_directory, remove_group_member,
 };
-pub use self::keykeeper_script_access::{ScriptGrant, ScriptRead, ScriptToken, parse_networks};
+pub use self::keykeeper_script_access::{
+    GrantWrite, GrantWritten, ScriptGrant, ScriptRead, ScriptToken, parse_networks,
+};
 pub use self::keykeeper_seals::{
     JoinSeal, JoiningSeal, JoiningSealSource, SealKind, joining_seal_source, valid_enc_string, valid_encrypted_secret,
     valid_expiring_seal, valid_join_proof, valid_seal,
