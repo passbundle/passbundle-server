@@ -35,6 +35,9 @@ pub enum Purpose {
     OrganizationKey = 1,
     /// The grantor's user key, for a legacy contact (`emergency_access.key_encrypted`).
     LegacyContact = 3,
+    RecoveryHelper = 7,
+    #[allow(dead_code, reason = "Used when approving a helper request")]
+    RecoveryHandOff = 8,
 }
 
 /// Why a hybrid key or wrap isn't taken, in words the person can act on.

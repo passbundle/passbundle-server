@@ -1298,6 +1298,14 @@ mod checks {
                 let (changed_key, written) = (change.await.unwrap(), written.await.unwrap());
                 let what = format!("{what}, try {n}");
                 match (&changed_key, &written) {
+                    // A sign-in's approval that comes after the key change finds
+                    // its request gone with the account's sessions (end_ways_in)
+                    // or its own session over: refused either way, nothing kept.
+                    (Ok(()), Err(_)) if what.starts_with("a sign-in approved") => assert!(
+                        written == ended()
+                            || written == Err((404, "This sign-in request has expired or was answered".to_owned())),
+                        "{what}: {written:?}"
+                    ),
                     (Ok(()), Err(_)) => assert_eq!(written, ended(), "{what}"),
                     (Err((400, message)), Ok(())) => assert!(
                         [CHANGED_MEANWHILE, "All existing ciphers must be included in the rotation"]

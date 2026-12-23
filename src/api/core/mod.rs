@@ -38,6 +38,7 @@ mod keykeeper_provisioning;
 mod keykeeper_push;
 // Keykeeper: getting back into a personal account, its first part.
 pub mod keykeeper_recovery;
+pub mod keykeeper_recovery_helpers;
 mod keykeeper_reload_keys;
 pub mod keykeeper_scim;
 mod keykeeper_script_access;
@@ -138,6 +139,7 @@ pub fn routes() -> Vec<Route> {
     // Keykeeper: getting back into a personal account, the sign-in history,
     // and a new master password from a device that still unlocks.
     routes.append(&mut keykeeper_recovery::routes());
+    routes.append(&mut keykeeper_recovery_helpers::routes());
     routes.append(&mut keykeeper_sign_in_history::routes());
     routes.append(&mut keykeeper_unlocked_reset::routes());
     routes.append(&mut keykeeper_reload_keys::routes());

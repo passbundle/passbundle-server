@@ -273,7 +273,7 @@ impl Membership {
 /// A family's count's lock on PostgreSQL: the organization's row, `FOR
 /// UPDATE`, as `save_within` takes it. On SQLite the transaction holds the
 /// write lock already.
-fn lock_organization(org: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<()> {
+pub(super) fn lock_organization(org: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<()> {
     match conn {
         #[cfg(postgresql)]
         DbConnInner::Postgresql(pg) => {

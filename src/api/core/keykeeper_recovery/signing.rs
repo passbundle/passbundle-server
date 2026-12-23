@@ -102,23 +102,16 @@ pub struct NewValues<'a> {
 
 impl NewValues<'_> {
     /// The values' hash: the label, then each value, each followed by a zero
-    /// byte. The last four are a helper request's new halves, which the first
-    /// part never has, so they're empty.
+    /// byte. Only a helper's finish sends the last four values.
     pub fn hash(&self) -> [u8; 32] {
-        let values = [
-            self.request_id,
-            self.master_password_hash,
-            self.key,
-            self.kdf,
-            self.code_proof_hash,
-            self.code_wrap,
-            "",
-            "",
-            "",
-            "",
-        ];
+        self.with_halves([""; 4])
+    }
+
+    pub fn with_halves(&self, halves: [&str; 4]) -> [u8; 32] {
+        let values =
+            [self.request_id, self.master_password_hash, self.key, self.kdf, self.code_proof_hash, self.code_wrap];
         let mut parts: Vec<&[u8]> = vec![VALUES_LABEL, &[0]];
-        for value in values {
+        for value in values.into_iter().chain(halves) {
             parts.push(value.as_bytes());
             parts.push(&[0]);
         }
@@ -295,7 +288,7 @@ mod tests {
             let hash = hex32(&case["hash"]);
             if purpose == Purpose::Register {
                 assert_eq!(hash, key_hash(&key), "{name}");
-            } else if text(&case["values"], "helperHalfWrap").is_empty() {
+            } else {
                 let values = &case["values"];
                 let worked_out = NewValues {
                     request_id: text(values, "requestId"),
@@ -305,7 +298,9 @@ mod tests {
                     code_proof_hash: text(values, "recoveryCodeProofHash"),
                     code_wrap: text(values, "recoveryCodeWrap"),
                 };
-                assert_eq!(hash, worked_out.hash(), "{name}");
+                let halves =
+                    ["helperHalfWrap", "serverHalf", "approvalKey", "keyWrap"].map(|field| text(values, field));
+                assert_eq!(hash, worked_out.with_halves(halves), "{name}");
                 checked += 1;
             }
             let (challenge, signature) = (text(case, "challenge"), text(case, "signature"));
