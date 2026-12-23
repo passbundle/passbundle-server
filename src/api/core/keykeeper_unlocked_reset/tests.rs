@@ -741,7 +741,7 @@ async fn no_wait_and_the_job_at_once(pool: DbPool) {
         let ana = account(&email, Some(&signer), &conn).await;
         let long_ago = Utc::now().naive_utc() - TimeDelta::days(4);
         let none = Some(WaitHours::try_from(0_i64).unwrap());
-        Waits::change(&SignedIn::of(&ana), none, None, long_ago, &conn).await.unwrap();
+        Waits::change(&SignedIn::of(&ana), none, None, None, long_ago, &conn).await.unwrap();
         let given = challenged(&ana, "laptop", &pool, &conn).await;
         let sent_data = data(&signer, &ana.uuid, &given);
         let answer = WHILE_STARTING.scope(WhileStarting::Clock(later), send(&ana, "laptop", sent_data, &pool, &conn));
@@ -771,7 +771,7 @@ async fn no_wait_and_its_session_ends_at_once(pool: DbPool) {
     let ana = account("ana@example.test", Some(&signer), &conn).await;
     let long_ago = Utc::now().naive_utc() - TimeDelta::days(4);
     let none = Some(WaitHours::try_from(0_i64).unwrap());
-    Waits::change(&SignedIn::of(&ana), none, None, long_ago, &conn).await.unwrap();
+    Waits::change(&SignedIn::of(&ana), none, None, None, long_ago, &conn).await.unwrap();
     let given = challenged(&ana, "laptop", &pool, &conn).await;
     let sent_data = data(&signer, &ana.uuid, &given);
     let answer = WHILE_STARTING.scope(WhileStarting::EndSessions, send(&ana, "laptop", sent_data, &pool, &conn));
