@@ -1696,7 +1696,7 @@ pub(super) async fn detach_msp(
     for member in Membership::find_by_org(org_id, conn).await {
         if ours.contains(&member.uuid) {
             people.insert(member.user_uuid.clone());
-            if member.remove(None, conn).await? {
+            if member.remove_in_held_org(conn).await? {
                 MemberHealth::forget_unless_seen(&member.user_uuid, conn).await?;
                 removed.push(member.user_uuid);
             }

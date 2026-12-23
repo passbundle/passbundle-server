@@ -9,10 +9,20 @@ use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey},
     rand::{SecureRandom, SystemRandom},
 };
-use std::{fs, sync::OnceLock};
+use std::{
+    fs,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use zeroize::Zeroizing;
 
 static KEY: OnceLock<Key> = OnceLock::new();
+/// Set at start when the key in `RECOVERY_SEAL_KEY_FILE` doesn't open what's
+/// stored: helpers are off until the right file is back, and nothing stored
+/// is changed (`check_at_start`).
+static WRONG_KEY: AtomicBool = AtomicBool::new(false);
 pub const OFF: &str = "Helpers aren't set up on this server.";
 const LABEL: &[u8] = b"passbundle recovery helper halves v1";
 
@@ -56,7 +66,33 @@ pub fn key() -> ApiResult<&'static Key> {
     if let Ok(key) = TEST_KEY.try_with(|key| *key) {
         return key.ok_or_else(|| Error::new_msg(OFF));
     }
+    if WRONG_KEY.load(Ordering::Relaxed) {
+        return Err(Error::new_msg(OFF));
+    }
     KEY.get().ok_or_else(|| Error::new_msg(OFF))
+}
+
+/// Whether helpers are off because no seal key is set, as against a set key
+/// that turned out wrong at start: only then do open requests for help end
+/// (the clock's `without_helpers`). A wrong key's requests wait for the
+/// right file to come back.
+pub fn unset() -> bool {
+    #[cfg(test)]
+    if let Ok(key) = TEST_KEY.try_with(|key| *key) {
+        return key.is_none();
+    }
+    KEY.get().is_none()
+}
+
+/// The key the file holds, before the check at start has said it opens
+/// what's stored.
+pub fn loaded() -> Option<&'static Key> {
+    KEY.get()
+}
+
+/// Turns helpers off for this run: the seal key doesn't open what's stored.
+pub fn turn_off_wrong_key() {
+    WRONG_KEY.store(true, Ordering::Relaxed);
 }
 
 #[derive(Clone, Copy)]

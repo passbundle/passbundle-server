@@ -7,7 +7,7 @@ use crate::{
             DeviceId, MembershipType, OrgAdminTwoStep, Organization, TwoFactor, TwoFactorType, TwoStepScope,
             keykeeper_recovery::{RecoveryCode, RecoveryRequest, RecoverySession, RequestSecondStep as Step},
             keykeeper_recovery_helpers::{
-                CheckInChallenge, HelperRequest,
+                APPROVED_GOING_ON, CheckInChallenge, HelperRequest,
                 requests::{self as relay, Ask, CheckIn, Help, Number, Proof},
             },
         },
@@ -186,7 +186,7 @@ async fn confirmed(ana: &User, name: &str, db: &DbConn) -> (User, String) {
     let ben = account(&format!("{name}-helps@example.test"), None, db).await;
     let helper = || SignedIn::of(&ben);
     let key = public("cleo helper");
-    HelperKey::replace(helper(), "phone", Some(key.into()), db).await.unwrap();
+    HelperKey::replace(helper(), "phone", Some(key.into()), true, db).await.unwrap();
     let id = Entry::invite(SignedIn::of(ana), ben.email.clone(), db).await.unwrap();
     Entry::join(helper(), &ben.email, &id, "phone", db).await.unwrap();
     let nonce = BASE64.encode(&[3; 32]);
@@ -1031,6 +1031,62 @@ async fn approved(tag: &str, db: &DbConn) -> (User, Asking, RecoveryRequest) {
     (ana, ask, row)
 }
 
+// A stolen helper session can't end a request (DESIGN.md, "A stolen session
+// token"): stopping helping, or dropping the helping device's key, cancels
+// what the helper approved, so while that's going on it takes the master
+// password. Without an approval going on, it doesn't.
+crate::on_each_database!(stop_while_approved, 2, stop_while_approved_test);
+async fn stop_while_approved_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(
+                true,
+                MAIL_WORKS.scope(true, async {
+                    let db = pool.get().await.unwrap();
+                    let ana = person("stop-approved", &Signer::new(), &db).await;
+                    let ben = confirmed(&ana, "stop-approved", &db).await;
+                    let mut ask = Asking::new(&ana.email);
+                    ask.wait(&db).await;
+                    ask.help(&ben, 1, open(), &db).await.unwrap();
+                    ask.ask(reveal(1), &db).await.unwrap();
+                    let row =
+                        ask.help(&ben, 1, Help::Approve(Some(text(&V["handOff"], "wrap").into())), &db).await.unwrap();
+                    let helper = || SignedIn::of(&ben.0);
+                    says(HelperKey::replace(helper(), "phone", None, false, &db).await, APPROVED_GOING_ON);
+                    says(Entry::remove(helper(), &ben.1, true, false, None, &db).await, APPROVED_GOING_ON);
+                    let stop_with = async |hash: &str| {
+                        stop(
+                            &ben.1,
+                            Some(Json(Stopping {
+                                master_password_hash: hash.into(),
+                            })),
+                            app(&ben.0, "phone", &db).await,
+                            method(),
+                            pool.get().await.unwrap(),
+                        )
+                        .await
+                    };
+                    let stop_without = async || {
+                        stop(&ben.1, None, app(&ben.0, "phone", &db).await, method(), pool.get().await.unwrap()).await
+                    };
+                    says(stop_without().await, APPROVED_GOING_ON);
+                    says(stop_with("not it").await, "Invalid password");
+                    assert_eq!(state(&row, &db).await, Some(RequestState::Waiting));
+                    assert_eq!(Entry::for_person(&ana.uuid, &db).await.unwrap().len(), 1);
+                    stop_with(PASSWORD).await.unwrap();
+                    assert_eq!(state(&row, &db).await, Some(RequestState::Canceled));
+
+                    // With nothing approved, a helper stops with the session alone.
+                    let cleo = person("stop-idle", &Signer::new(), &db).await;
+                    let dev = confirmed(&cleo, "stop-idle", &db).await;
+                    Entry::remove(SignedIn::of(&dev.0), &dev.1, true, false, None, &db).await.unwrap();
+                }),
+            ),
+        )
+        .await;
+}
+
 crate::on_each_database!(release_email_expires, 2, release_email_expires_test);
 async fn release_email_expires_test(pool: DbPool) {
     seal::TEST_KEY
@@ -1088,7 +1144,7 @@ async fn lost_seal_cancels_test(pool: DbPool) {
                     })
                     .await
                     .unwrap();
-                    Entry::check_seal_key(&seal::for_test(&[18; 32]), &db).await.unwrap();
+                    Entry::check_seal_key(&seal::for_test(&[18; 32]), true, &db).await.unwrap();
                     for canceled in [&row, &code] {
                         assert_eq!(state(canceled, &db).await, Some(RequestState::Canceled));
                     }
@@ -1124,6 +1180,66 @@ async fn helpers_off_test(pool: DbPool) {
                 assert_eq!(state(&code, &db).await, Some(RequestState::Waiting));
                 assert!(sent(&ana.email).iter().any(|s| s.contains("Canceled") && s.contains("HelpersOff")));
             }),
+        )
+        .await;
+}
+
+// A family that stops being one by plan (here, by preset: plans aren't
+// enforced in tests, and both go through `family_still_in`) has nothing to
+// say so, so the clock's step cancels what its entries approved, a cut wait
+// on a recovery code included, as a deleted family's are. Until then it
+// leaves them alone.
+crate::on_each_database!(lapsed_family_approvals, 2, lapsed_family_approvals_test);
+async fn lapsed_family_approvals_test(pool: DbPool) {
+    use crate::db::keykeeper_schema::org_setups;
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(
+                true,
+                MAIL_WORKS.scope(true, async {
+                    let db = pool.get().await.unwrap();
+                    let ana = person("lapsed-family", &Signer::new(), &db).await;
+                    let ben = account("ben-lapsed-family@example.test", None, &db).await;
+                    let org = family::family("Lapsed Family", &ben, &db).await;
+                    member_of(&ana, &org, MembershipType::User, &db).await;
+                    register(&ben, "phone", Some(PASSWORD), &pool).await.unwrap();
+                    let entry =
+                        Entry::add_family(SignedIn::of(&ana), &org.uuid, &ben.uuid, "phone", &db).await.unwrap();
+                    family::confirm(&ana, &ben, &entry.uuid, &db).await;
+                    let ben = (ben, entry.uuid.clone());
+                    let mut ask = Asking::new(&ana.email);
+                    let row = ask.wait(&db).await;
+                    ask.help(&ben, 1, open(), &db).await.unwrap();
+                    ask.ask(reveal(1), &db).await.unwrap();
+                    ask.help(&ben, 1, Help::Approve(Some(text(&V["handOff"], "wrap").into())), &db).await.unwrap();
+                    let code = waiting(&ana, RequestKind::Code, None, &db).await;
+                    db.run(|conn| {
+                        diesel::update(parents::table.find(&code.uuid))
+                            .set(parents::approved_by.eq(Some(&entry.uuid)))
+                            .execute(conn)
+                    })
+                    .await
+                    .unwrap();
+                    let lapsed =
+                        async || crate::db::models::keykeeper_recovery_helpers::end_lapsed_family_approvals(&db).await;
+                    assert!(lapsed().await.unwrap().canceled.is_empty());
+                    assert_eq!(state(&row, &db).await, Some(RequestState::Waiting));
+                    db.run(|conn| {
+                        diesel::update(org_setups::table.filter(org_setups::org_uuid.eq(&org.uuid)))
+                            .set(org_setups::preset.eq(None::<String>))
+                            .execute(conn)
+                    })
+                    .await
+                    .unwrap();
+                    let ended = lapsed().await.unwrap();
+                    assert_eq!(ended.canceled.len(), 2);
+                    for canceled in [&row, &code] {
+                        assert_eq!(state(canceled, &db).await, Some(RequestState::Canceled));
+                    }
+                    assert!(Entry::for_person(&ana.uuid, &db).await.unwrap().iter().any(|e| e.uuid == entry.uuid));
+                }),
+            ),
         )
         .await;
 }

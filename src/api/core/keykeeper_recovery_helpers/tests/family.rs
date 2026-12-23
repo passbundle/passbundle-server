@@ -238,10 +238,14 @@ async fn hooks_test(pool: DbPool) {
                 assert!(own.helper_half_wrap.is_none() && own.server_half_sealed.is_none() && own.key_wrap.is_none());
                 assert!(row(&cleo_ana, &db).await.unwrap().ready());
 
-                // A lost seal key: entries whose seals don't open are marked.
-                Entry::check_seal_key(&KEY, &db).await.unwrap();
+                // A seal key replaced on purpose: entries whose seals don't
+                // open are marked. Without saying so, nothing changes.
+                assert_eq!(Entry::check_seal_key(&KEY, false, &db).await.unwrap(), SealCheck::Opens);
                 assert!(row(&cleo_ana, &db).await.unwrap().ready());
-                Entry::check_seal_key(&seal::for_test(&[0x11; 32]), &db).await.unwrap();
+                let other = seal::for_test(&[0x11; 32]);
+                assert!(matches!(Entry::check_seal_key(&other, false, &db).await.unwrap(), SealCheck::WrongKey { .. }));
+                assert!(row(&cleo_ana, &db).await.unwrap().ready());
+                assert!(matches!(Entry::check_seal_key(&other, true, &db).await.unwrap(), SealCheck::Cleared { .. }));
                 let lost = row(&cleo_ana, &db).await.unwrap();
                 assert!(
                     lost.needs_new_halves && lost.server_half_sealed.is_none() && lost.approval_key_sealed.is_none()
@@ -544,7 +548,7 @@ async fn family_setup_checks_test(pool: DbPool) {
                 says(Entry::compare(SignedIn::of(&ana), "phone", &entry.uuid, 1, commit, &db).await, CHANGED);
                 status(MembershipStatus::Confirmed).await;
                 confirm(&ben, &ana, &entry.uuid, &db).await;
-                Entry::check_seal_key(&seal::for_test(&[88; 32]), &db).await.unwrap();
+                Entry::check_seal_key(&seal::for_test(&[88; 32]), true, &db).await.unwrap();
                 let save = async || {
                     let pair = confirmation(2, true).into_inner().pair.seal(&entry.uuid, &ben.uuid).unwrap();
                     list(2).save(SignedIn::of(&ben), vec![pair], None, &db).await
@@ -567,12 +571,76 @@ async fn list_locks_helper_test(pool: DbPool) {
                 let db = pool.get().await.unwrap();
                 let (_, ana, ben, entry) = members(&pool, &db, "list-locks").await;
                 confirm(&ben, &ana, &entry.uuid, &db).await;
-                Entry::check_seal_key(&seal::for_test(&[77; 32]), &db).await.unwrap();
+                Entry::check_seal_key(&seal::for_test(&[77; 32]), true, &db).await.unwrap();
                 let pair = confirmation(2, true).into_inner().pair.seal(&entry.uuid, &ben.uuid).unwrap();
                 let save = list(2).save(SignedIn::of(&ben), vec![pair], None, &db);
                 says(JOINED.scope(ana.uuid.clone(), save).await, CHANGED);
                 assert_eq!(AccountRecovery::find(&ben.uuid, &db).await.unwrap().unwrap().helper_list_counter, 1);
                 assert!(row(&entry.uuid, &db).await.unwrap().needs_new_halves);
+            }),
+        )
+        .await;
+}
+
+// One start with the wrong seal key file changes nothing: helpers are off
+// for that run (`check_seal_key_at_start`), and the right file brings them
+// back as they were. Only a replacement the operator states clears halves.
+crate::on_each_database!(wrong_seal_key_keeps_seals, 2, wrong_seal_key_keeps_seals_test);
+async fn wrong_seal_key_keeps_seals_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(true, async {
+                let db = pool.get().await.unwrap();
+                let (_, ana, ben, entry) = members(&pool, &db, "wrong-seal").await;
+                confirm(&ben, &ana, &entry.uuid, &db).await;
+                let before = row(&entry.uuid, &db).await.unwrap();
+                assert!(before.ready());
+                let wrong = seal::for_test(&[66; 32]);
+                assert_eq!(
+                    Entry::check_seal_key(&wrong, false, &db).await.unwrap(),
+                    SealCheck::WrongKey {
+                        unreadable: 1,
+                        of: 1,
+                    }
+                );
+                let after = row(&entry.uuid, &db).await.unwrap();
+                assert!(after.ready() && after.helper_half_wrap == before.helper_half_wrap);
+                assert_eq!(after.server_half_sealed, before.server_half_sealed);
+                assert_eq!(Entry::check_seal_key(&KEY, false, &db).await.unwrap(), SealCheck::Opens);
+                assert_eq!(
+                    Entry::check_seal_key(&wrong, true, &db).await.unwrap(),
+                    SealCheck::Cleared {
+                        entries: 1,
+                    }
+                );
+                let cleared = row(&entry.uuid, &db).await.unwrap();
+                assert!(cleared.needs_new_halves && cleared.server_half_sealed.is_none());
+            }),
+        )
+        .await;
+}
+
+// A move to another MSP removes members a staff change added back while it
+// held the organization's row: with no family entries there, nothing locks
+// their requests that late (`remove_in_held_org`); with some, it refuses.
+crate::on_each_database!(held_org_removal, 2, held_org_removal_test);
+async fn held_org_removal_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(true, async {
+                let db = pool.get().await.unwrap();
+                let (org, _, ben, _) = members(&pool, &db, "held-org").await;
+                let member = Membership::find_by_user_and_org(&ben.uuid, &org.uuid, &db).await.unwrap();
+                says(member.remove_in_held_org(&db).await, MEMBERSHIP_CHANGED);
+                assert!(Membership::find_by_user_and_org(&ben.uuid, &org.uuid, &db).await.is_some());
+                let id = org.uuid.to_string();
+                db.run(move |conn| diesel::delete(rows::table.filter(rows::org_uuid.eq(id))).execute(conn))
+                    .await
+                    .unwrap();
+                assert!(member.remove_in_held_org(&db).await.unwrap());
+                assert!(Membership::find_by_user_and_org(&ben.uuid, &org.uuid, &db).await.is_none());
             }),
         )
         .await;

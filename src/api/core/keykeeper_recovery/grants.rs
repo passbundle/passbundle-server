@@ -910,7 +910,8 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
             let cancel = sso_random();
             let (started, canceled) = HelperRequest::start(&request, step, sso_hash(&cancel), conn).await?;
             let row = wait_started(&user, started, &cancel, STRICT_REFUSED, conn).await?;
-            notices::canceled(&user.email, &canceled, mail::CanceledBy::Superseded, None).await;
+            let device = notices::device_of(&row).unwrap_or_else(|| "another device".to_owned());
+            notices::canceled(&user.email, &canceled, mail::CanceledBy::Superseded(&device), None).await;
             helpers::requests::prompt(&user, &row, conn).await?;
             waiting_stage(&row, None)
         }

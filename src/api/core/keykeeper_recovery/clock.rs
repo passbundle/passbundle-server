@@ -76,7 +76,7 @@ pub async fn run(now: NaiveDateTime, conn: &DbConn) {
         error!("Requests to get back into an account: nothing done this time: {e:#?}");
         return;
     }
-    if crate::api::core::keykeeper_recovery_helpers::seal::key().is_err() {
+    if crate::api::core::keykeeper_recovery_helpers::seal::unset() {
         logged("canceling requests for help", without_helpers(now, conn).await);
     }
     if !sends_email() {
@@ -84,6 +84,10 @@ pub async fn run(now: NaiveDateTime, conn: &DbConn) {
     }
     apply_strict_policies(conn).await;
     logged("ending unanswered requests for help", HelperRequest::end_stale(now, conn).await);
+    logged(
+        "ending what families that aren't anymore approved",
+        crate::api::core::keykeeper_recovery_helpers::end_lapsed_family_approvals(conn).await,
+    );
     logged("sending reminders", remind(now, conn).await);
     logged("finishing what ended", finish_ended(now, conn).await);
     logged("saving new master passwords", keykeeper_unlocked_reset::save_ended(now, conn).await);

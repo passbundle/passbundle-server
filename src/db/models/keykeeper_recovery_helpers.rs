@@ -6,7 +6,7 @@ use super::{
     FAMILY_PRESET, MembershipStatus, MembershipType, MspClient, MspStaff, OrgSetup, OrganizationId, PlanOwner,
     SignedIn, UserId, answer,
     keykeeper_recovery::{AccountRecovery, RecoveryRequest, STRICT_REFUSED, Strict},
-    keykeeper_recovery_steps::{cancel_open, lock_open_requests},
+    keykeeper_recovery_steps::{cancel_open, lock_open_requests, open_requests},
     keykeeper_stale_saves::{lock_account, still_signed_in},
     plan_at,
 };
@@ -149,6 +149,11 @@ const CHANGED: &str = "This helper changed. Check again.";
 const ROUND: &str = "This comparison has ended. Check again.";
 const COUNTER: &str = "Your helper list changed. Reload, then try again.";
 const NOT_FAMILY_MEMBER: &str = "You aren't a confirmed member of that family.";
+/// Stopping cancels what the helper approved, so while that's going on it
+/// takes the master password: a stolen helper session can't end a request
+/// (DESIGN.md, "A stolen session token").
+pub const APPROVED_GOING_ON: &str =
+    "You approved a request that's still going on. Type your master password to stop helping.";
 
 // A refusal rolls back the same way as a failed write, even halfway through a list.
 #[derive(Debug)]
@@ -252,6 +257,17 @@ impl Removed {
     }
 }
 
+/// Whether any of these entries approved a request that hasn't ended. The
+/// caller holds each person's open requests.
+fn approved_going_on(rows: &[Entry], conn: &mut DbConnInner) -> QueryResult<bool> {
+    for row in rows {
+        if open_requests(&row.person_uuid, conn)?.iter().any(|r| r.approved_by.as_deref() == Some(&row.uuid)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // The caller already holds each person's open requests. approved_by names
 // the entry, including when a helper shortened another wait.
 fn invalidate(rows: Vec<Entry>, conn: &mut DbConnInner) -> QueryResult<Removed> {
@@ -278,7 +294,16 @@ impl HelperKey {
             .map_res("Couldn't read helper keys.")
     }
 
-    pub async fn replace(session: SignedIn, device: &str, public: Option<String>, db: &DbConn) -> ApiResult<Removed> {
+    /// A new key for the device (which takes the master password), or none,
+    /// which stops helping from it: `proved` says the master password was
+    /// typed, which that needs while one of its entries' approvals is going on.
+    pub async fn replace(
+        session: SignedIn,
+        device: &str,
+        public: Option<String>,
+        proved: bool,
+        db: &DbConn,
+    ) -> ApiResult<Removed> {
         change(session, Scope::Device(device), public.is_some(), db, move |user, conn| {
             let target = keys::table.find((user, device));
             let rows = device_entries(user, device, conn)?;
@@ -314,8 +339,13 @@ impl HelperKey {
                         })
                         .execute(conn)?;
                 }
-            } else if diesel::delete(target).execute(conn)? == 0 {
-                return Err(refuse(CHANGED));
+            } else {
+                if !proved && approved_going_on(&rows, conn)? {
+                    return Err(refuse(APPROVED_GOING_ON));
+                }
+                if diesel::delete(target).execute(conn)? == 0 {
+                    return Err(refuse(CHANGED));
+                }
             }
             invalidate(rows, conn)
         })
@@ -474,10 +504,14 @@ impl Entry {
         .await
     }
 
+    /// The person removing a helper, or (`as_helper`) a helper stopping, which
+    /// takes the master password (`proved`) while a request one of the
+    /// helper's entries approved is going on.
     pub async fn remove(
         session: SignedIn,
         id: &str,
         as_helper: bool,
+        proved: bool,
         list: Option<List>,
         db: &DbConn,
     ) -> ApiResult<Removed> {
@@ -503,6 +537,8 @@ impl Entry {
             };
             if !as_helper {
                 List::at_removal(list, user, &rows, conn)?;
+            } else if !proved && approved_going_on(&rows, conn)? {
+                return Err(refuse(APPROVED_GOING_ON));
             }
             for entry in &rows {
                 diesel::delete(entries::table.find(&entry.uuid)).execute(conn)?;
@@ -678,10 +714,15 @@ impl Entry {
         .await
     }
 
-    /// Marks entries whose sealed values don't open with the seal key in use
-    /// as needing new halves, with their sealed values cleared, so the person's
-    /// app makes new halves at unlock and requests get M8's refusal meanwhile.
-    pub async fn check_seal_key(key: &seal::Key, db: &DbConn) -> EmptyResult {
+    /// Checks at start that the seal key in use opens every stored sealed
+    /// value. One that doesn't is a wrong file (a typo, the wrong volume) as
+    /// often as a lost key, so nothing is changed and the caller turns helpers
+    /// off, unless the operator said the key was replaced on purpose
+    /// (`RECOVERY_SEAL_KEY_REPLACED`). Then the entries it can't open are marked
+    /// as needing new halves, with their sealed values cleared and what they
+    /// approved canceled, so the person's app makes new halves at unlock and
+    /// requests get M8's refusal meanwhile.
+    pub async fn check_seal_key(key: &seal::Key, replaced: bool, db: &DbConn) -> ApiResult<SealCheck> {
         let rows: Vec<Self> = db
             .run(|conn| {
                 entries::table
@@ -701,10 +742,17 @@ impl Entry {
                 .is_some_and(|s| key.open(seal::ValueKind::Approval, &row.uuid, &row.person_uuid, s).is_some());
             !(half_ok && approval_ok)
         };
-        let mut people: Vec<UserId> = rows.iter().filter(|r| broken(r)).map(|r| r.person_uuid.clone()).collect();
-        if people.is_empty() {
-            return Ok(());
+        let unreadable = rows.iter().filter(|r| broken(r)).count();
+        if unreadable == 0 {
+            return Ok(SealCheck::Opens);
         }
+        if !replaced {
+            return Ok(SealCheck::WrongKey {
+                unreadable,
+                of: rows.len(),
+            });
+        }
+        let mut people: Vec<UserId> = rows.iter().filter(|r| broken(r)).map(|r| r.person_uuid.clone()).collect();
         people.sort_by_key(ToString::to_string);
         people.dedup();
         for person in people {
@@ -746,8 +794,27 @@ impl Entry {
                 .map_res("Couldn't clear unreadable helper seals.")?;
             helpers::canceled(&changed, db).await;
         }
-        Ok(())
+        Ok(SealCheck::Cleared {
+            entries: unreadable,
+        })
     }
+}
+
+/// What the check at start found (`Entry::check_seal_key`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum SealCheck {
+    /// The key opens every stored sealed value.
+    Opens,
+    /// It doesn't open `unreadable` of the `of` entries with sealed values,
+    /// and nothing was changed.
+    WrongKey {
+        unreadable: usize,
+        of: usize,
+    },
+    /// The key was replaced on purpose: the halves of these entries were cleared.
+    Cleared {
+        entries: usize,
+    },
 }
 
 pub struct OwnerHelper {
@@ -763,7 +830,7 @@ fn not_msp_client_in(org: &OrganizationId, conn: &mut DbConnInner) -> QueryResul
 
 // Plan lookup uses the async connection. Only the organizations checked
 // before the transaction can qualify by plan inside it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct FamilyPlans(Vec<String>);
 
 impl FamilyPlans {
@@ -1053,6 +1120,74 @@ pub(super) async fn end_family(org: &OrganizationId, db: &DbConn) -> EmptyResult
     let ended = helper_result(result, "Couldn't remove family helpers.")?;
     helpers::notify_family_ended(org, &ended, db).await;
     Ok(())
+}
+
+/// A family whose plan changed or lapsed isn't a family anymore, and nothing
+/// tells its helpers so: from then on `check_family` refuses its entries, and
+/// the clock cancels each request one of them approved that hasn't ended, as
+/// when the family is deleted or the owner stops being one. The entries stay
+/// for when the plan comes back.
+pub async fn end_lapsed_family_approvals(db: &DbConn) -> ApiResult<Removed> {
+    use crate::db::keykeeper_schema::keykeeper_recovery_requests as requests;
+    let read = db
+        .run(|conn| {
+            let approvers: Vec<String> = requests::table
+                .filter(requests::state.eq_any(super::keykeeper_recovery::OPEN_STATES))
+                .filter(requests::approved_by.is_not_null())
+                .select(requests::approved_by.assume_not_null())
+                .distinct()
+                .load(conn)?;
+            entries::table
+                .filter(entries::uuid.eq_any(approvers))
+                .filter(entries::kind.eq("family"))
+                .load::<Entry>(conn)
+        })
+        .await
+        .map_res("Couldn't read families' approvals.")?;
+    let mut ended = Removed::default();
+    if read.is_empty() {
+        return Ok(ended);
+    }
+    let plans = FamilyPlans::for_entries(&read.iter().map(|e| e.uuid.as_str()).collect::<Vec<_>>(), db).await?;
+    for entry in read {
+        let (plans, person) = (plans.clone(), entry.person_uuid.clone());
+        let result = db
+            .run(move |conn| {
+                write_locked(
+                    conn,
+                    |conn| {
+                        lock_open_requests(&person, conn)?;
+                        lock_account(&person, conn)
+                    },
+                    |conn| {
+                        let Some(current) = entries::table.find(&entry.uuid).first::<Entry>(conn).optional()? else {
+                            return Ok(Vec::new());
+                        };
+                        match current.check_family(&plans, conn) {
+                            Err(diesel::result::Error::QueryBuilderError(e)) if e.is::<Refused>() => cancel_open(
+                                &person,
+                                CANCELED_BY_HELPER_CHANGE,
+                                |r| r.approved_by.as_deref() == Some(&current.uuid),
+                                Utc::now().naive_utc(),
+                                conn,
+                            ),
+                            other => other.map(|()| Vec::new()),
+                        }
+                    },
+                )
+            })
+            .await;
+        ended.canceled.extend(helper_result(result, "Couldn't end a family's approvals.")?);
+    }
+    Ok(ended)
+}
+
+/// Whether an organization has any family helper entry.
+pub(super) fn has_family_entries(org: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<bool> {
+    diesel::select(diesel::dsl::exists(
+        entries::table.filter(entries::kind.eq("family")).filter(entries::org_uuid.eq(org.to_string())),
+    ))
+    .get_result(conn)
 }
 
 pub(super) fn lock_helper(user: &UserId, people: &[UserId], conn: &mut DbConnInner) -> QueryResult<()> {

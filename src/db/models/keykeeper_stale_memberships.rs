@@ -518,6 +518,32 @@ impl Membership {
         Ok(removed)
     }
 
+    /// `remove` inside a transaction that already holds the organization's
+    /// row (a move to another MSP, for someone a staff change added back
+    /// meanwhile). An MSP client has no family helper entries, so nothing
+    /// needs the member's open requests, which would be locked after the
+    /// organization, against the order everything else keeps; if it had
+    /// any, this refuses instead.
+    pub async fn remove_in_held_org(&self, conn: &DbConn) -> ApiResult<bool> {
+        let member = self;
+        let result = conn
+            .run(move |conn| {
+                write_locked(
+                    conn,
+                    |conn| lock_for_removal(&member.user_uuid, &member.org_uuid, conn),
+                    |conn| {
+                        if super::keykeeper_recovery_helpers::has_family_entries(&member.org_uuid, conn)? {
+                            return Err(changed());
+                        }
+                        member.delete_whole(None, conn)
+                    },
+                )
+            })
+            .await;
+        let (removed, _) = answer_saved(result, "Error removing user from organization")?;
+        Ok(removed)
+    }
+
     /// `remove`'s writes, past its first locks: the membership's row
     /// (`FOR UPDATE` on PostgreSQL, as a save takes it), and then everything
     /// that goes with it.

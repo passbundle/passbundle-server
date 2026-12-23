@@ -364,7 +364,7 @@ async fn run_confirmation(pool: DbPool) {
     db.run(|conn| diesel::update(parents::table.find(&request.uuid)).set(parents::approved_by.eq(&id)).execute(conn))
         .await
         .unwrap();
-    HelperKey::replace(helper(), "phone", Some(keykeeper_hybrid::stand_in::public_key("replacement")), &db)
+    HelperKey::replace(helper(), "phone", Some(keykeeper_hybrid::stand_in::public_key("replacement")), true, &db)
         .await
         .unwrap();
     assert_eq!(state(&request, &db).await, Some(RequestState::Canceled));
@@ -377,8 +377,8 @@ async fn run_confirmation(pool: DbPool) {
             && row.server_half_sealed.is_none()
             && row.key_wrap.is_none()
     );
-    says(Entry::remove(person(), &id, false, None, &db).await, COUNTER);
-    Entry::remove(person(), &id, false, Some(list(3)), &db).await.unwrap();
+    says(Entry::remove(person(), &id, false, false, None, &db).await, COUNTER);
+    Entry::remove(person(), &id, false, false, Some(list(3)), &db).await.unwrap();
     assert!(Entry::for_person(&ana.uuid, &db).await.unwrap().is_empty());
 }
 
@@ -390,12 +390,12 @@ async fn stop_test(pool: DbPool) {
     let helper = || SignedIn::of(&ben);
     let id = Entry::invite(SignedIn::of(&ana), ben.email.clone(), &db).await.unwrap();
     for device in ["one", "two", "three"] {
-        HelperKey::replace(helper(), device, Some(public("cleo helper").into()), &db).await.unwrap();
+        HelperKey::replace(helper(), device, Some(public("cleo helper").into()), true, &db).await.unwrap();
         Entry::join(helper(), &ben.email, &id, device, &db).await.unwrap();
     }
-    HelperKey::replace(helper(), "two", None, &db).await.unwrap();
+    HelperKey::replace(helper(), "two", None, false, &db).await.unwrap();
     assert_eq!(Entry::for_person(&ana.uuid, &db).await.unwrap().len(), 2);
-    let gone = Entry::remove(helper(), &id, true, None, &db).await.unwrap();
+    let gone = Entry::remove(helper(), &id, true, false, None, &db).await.unwrap();
     assert_eq!(gone.entries.len(), 2);
     assert!(Entry::helping(&ben.uuid, &ben.email, &db).await.unwrap().is_empty());
 }
@@ -518,7 +518,7 @@ async fn lists(pool: DbPool) {
     update(vec![id.clone()]).await.unwrap();
     assert!(!Entry::for_person(&ana.uuid, &db).await.unwrap()[0].needs_new_halves);
     let conn = pool.get().await.unwrap();
-    stop(&id, app(&ben, "phone", &conn).await, method(), conn).await.unwrap();
+    stop(&id, None, app(&ben, "phone", &conn).await, method(), conn).await.unwrap();
     assert!(Entry::for_person(&ana.uuid, &db).await.unwrap().is_empty());
     assert!(sent(&ana.email).iter().any(|s| s.contains("stopped helping")));
 }
@@ -556,7 +556,7 @@ async fn deleted_entry_write_must_fail_test(pool: DbPool) {
     let db = pool.get().await.unwrap();
     let ana = account("ana-race-write@example.test", None, &db).await;
     let ben = account("ben-race-write@example.test", None, &db).await;
-    HelperKey::replace(SignedIn::of(&ben), "phone", Some(public("cleo helper").into()), &db).await.unwrap();
+    HelperKey::replace(SignedIn::of(&ben), "phone", Some(public("cleo helper").into()), true, &db).await.unwrap();
     let id = Entry::invite(SignedIn::of(&ana), ben.email.clone(), &db).await.unwrap();
     let mut stale = Entry::join(SignedIn::of(&ben), &ben.email, &id, "phone", &db).await.unwrap();
     AccountRecovery::turn_strict_on(&ben.uuid, false, "test", Utc::now().naive_utc(), &db).await.unwrap();
@@ -649,6 +649,6 @@ async fn unlisted_removal_test(pool: DbPool) {
     let db = pool.get().await.unwrap();
     let ana = account("ana-remove@example.test", None, &db).await;
     let id = Entry::invite(SignedIn::of(&ana), "ben-remove@example.test".into(), &db).await.unwrap();
-    says(Entry::remove(SignedIn::of(&ana), &id, false, Some(list(1)), &db).await, INVALID);
-    Entry::remove(SignedIn::of(&ana), &id, false, None, &db).await.unwrap();
+    says(Entry::remove(SignedIn::of(&ana), &id, false, false, Some(list(1)), &db).await, INVALID);
+    Entry::remove(SignedIn::of(&ana), &id, false, false, None, &db).await.unwrap();
 }

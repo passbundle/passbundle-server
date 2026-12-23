@@ -966,7 +966,8 @@ pub enum CanceledBy<'a> {
     EmailLink,
     HelpersOff,
     HelperChange,
-    Superseded,
+    /// A new request for help, started from this device, took its place.
+    Superseded(&'a str),
     KeyChange,
     /// The recovery code it used was replaced or turned off.
     NewCode,
@@ -1415,9 +1416,13 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             let why = match by {
                 CanceledBy::Device(device) => format!("It was canceled from {device}."),
                 CanceledBy::EmailLink => "It was canceled with the link in our email.".to_owned(),
-                CanceledBy::Superseded => "It was canceled because you asked a helper again.".to_owned(),
+                CanceledBy::Superseded(device) => format!(
+                    "It was canceled because a new request to get back in with a helper was started from {device}. \
+                     If that wasn't you, someone may have your email: cancel the new request with the link in our \
+                     email about it, then change your email's password."
+                ),
                 CanceledBy::HelpersOff => "It was canceled because helpers are off on this server.".to_owned(),
-                CanceledBy::HelperChange => "It was canceled because the helper who approved it can no longer help from that device.".to_owned(),
+                CanceledBy::HelperChange => "It was canceled because the helper who approved it can no longer help.".to_owned(),
                 CanceledBy::KeyChange => "It was canceled because your encryption key was changed.".to_owned(),
                 CanceledBy::NewCode => {
                     "It was canceled because the recovery code it used was replaced or turned off.".to_owned()
@@ -2083,6 +2088,8 @@ mod tests {
                 CanceledBy::NotMe,
                 CanceledBy::SignOut,
                 CanceledBy::Policy,
+                CanceledBy::HelperChange,
+                CanceledBy::Superseded("Chrome on Windows"),
             ] {
                 notices.push(RecoveryNotice::Canceled {
                     kind,

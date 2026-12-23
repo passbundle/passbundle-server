@@ -11,7 +11,9 @@
 // ended and pinned. Poll these for the comparison. Keep comparisonKey from
 // the commitment. Only helping includes pin and helperHalfWrap.
 // PUT helping/keys/<device> {publicKey,masterPasswordHash} on that device.
-// DELETE helping/keys/<device> stops helping from that device.
+// DELETE helping/keys/<device> stops helping from that device. While a
+// request one of its entries approved is going on, send {masterPasswordHash}
+// (the same goes for DELETE helping/<id>): stopping cancels that request.
 // POST recovery/helpers {email} -> {message:"Invitation sent"}.
 // POST helping/<id>/accept -> {id}. Accept an existing entry on another
 // helping device to get a new entry id for that device.
@@ -59,7 +61,7 @@ use super::{
     keykeeper_recovery::{self as recovery, notices, settings},
 };
 use crate::{
-    Error,
+    CONFIG, Error,
     api::{ApiResult, EmptyResult, JsonResult},
     auth::Headers,
     db::{
@@ -67,7 +69,7 @@ use crate::{
         models::{
             Membership, MembershipStatus, MembershipType, Organization, OrganizationId, SignedIn, User, UserId,
             keykeeper_recovery::{thirty_two_bytes, wrap_form},
-            keykeeper_recovery_helpers::{Entry, FamilyChoice, Halves, HelperKey, List, Message, Removed},
+            keykeeper_recovery_helpers::{Entry, FamilyChoice, Halves, HelperKey, List, Message, Removed, SealCheck},
             keykeeper_recovery_sign_ins::DeviceProof,
         },
     },
@@ -262,7 +264,7 @@ async fn add_key(
     }
     password(&headers, &method, data.master_password_hash.as_deref().unwrap_or_default(), &conn).await?;
     keykeeper_hybrid::public_key(&data.public_key).map_err(Error::new_msg)?;
-    let changed = HelperKey::replace(actor, device, Some(data.into_inner().public_key), &conn).await?;
+    let changed = HelperKey::replace(actor, device, Some(data.into_inner().public_key), true, &conn).await?;
     let device = describe_device(headers.device.atype, &headers.device.name);
     notices::tell(
         &headers.user,
@@ -279,9 +281,39 @@ async fn add_key(
     Ok(())
 }
 
-#[delete("/keykeeper/helping/keys/<device>")]
-async fn delete_key(device: &str, headers: Headers, method: SignInMethod, conn: DbConn) -> EmptyResult {
-    let changed = HelperKey::replace(writer(&headers, &method)?, device, None, &conn).await?;
+/// The master password, which stopping helping takes while a request the
+/// helper approved is going on (`APPROVED_GOING_ON`).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stopping {
+    master_password_hash: String,
+}
+
+/// Whether the master password came with a stop, checked if it did.
+async fn stopping_proved(
+    data: Option<Json<Stopping>>,
+    headers: &Headers,
+    method: &SignInMethod,
+    conn: &DbConn,
+) -> ApiResult<bool> {
+    let Some(data) = data else {
+        return Ok(false);
+    };
+    password(headers, method, &data.master_password_hash, conn).await?;
+    Ok(true)
+}
+
+#[delete("/keykeeper/helping/keys/<device>", data = "<data>")]
+async fn delete_key(
+    device: &str,
+    data: Option<Json<Stopping>>,
+    headers: Headers,
+    method: SignInMethod,
+    conn: DbConn,
+) -> EmptyResult {
+    let actor = writer(&headers, &method)?;
+    let proved = stopping_proved(data, &headers, &method, &conn).await?;
+    let changed = HelperKey::replace(actor, device, None, proved, &conn).await?;
     canceled(&changed, &conn).await;
     for entry in changed.entries {
         tell_person(
@@ -567,7 +599,7 @@ async fn remove(
         }
         None => None,
     };
-    let changed = Entry::remove(actor, id, false, list, &conn).await?;
+    let changed = Entry::remove(actor, id, false, false, list, &conn).await?;
     canceled(&changed, &conn).await;
     let row = &changed.entries[0];
     let name = headers.user.display_name();
@@ -587,9 +619,17 @@ async fn remove(
     Ok(())
 }
 
-#[delete("/keykeeper/helping/<id>")]
-async fn stop(id: &str, headers: Headers, method: SignInMethod, conn: DbConn) -> EmptyResult {
-    let changed = Entry::remove(writer(&headers, &method)?, id, true, None, &conn).await?;
+#[delete("/keykeeper/helping/<id>", data = "<data>")]
+async fn stop(
+    id: &str,
+    data: Option<Json<Stopping>>,
+    headers: Headers,
+    method: SignInMethod,
+    conn: DbConn,
+) -> EmptyResult {
+    let actor = writer(&headers, &method)?;
+    let proved = stopping_proved(data, &headers, &method, &conn).await?;
+    let changed = Entry::remove(actor, id, true, proved, None, &conn).await?;
     canceled(&changed, &conn).await;
     tell_person(
         &changed.entries[0].person_uuid,
@@ -808,6 +848,54 @@ pub(crate) async fn notify_family_membership_ended(
     let to_helped = format!("{name} is no longer in {org_name}, so {name} is no longer your helper there.");
     let to_helpers = format!("{name} is no longer in {org_name}, so you no longer help {name} there.");
     notify_both_sides(user_id, &to_helped, &to_helpers, changed, conn).await;
+}
+
+/// At start, before anyone can call: a seal key that doesn't open what's
+/// stored turns helpers off for this run and changes nothing, unless the
+/// operator said they replaced it on purpose (`RECOVERY_SEAL_KEY_REPLACED`).
+/// Its requests wait for the right file rather than being canceled.
+pub async fn check_seal_key_at_start(conn: &DbConn) {
+    let Some(key) = seal::loaded() else {
+        return;
+    };
+    let replaced = CONFIG.recovery_seal_key_replaced();
+    match Entry::check_seal_key(key, replaced, conn).await {
+        Ok(SealCheck::Opens) if replaced => warn!(
+            "RECOVERY_SEAL_KEY_REPLACED is set, but the seal key opens every helper value stored. Remove the setting, \
+             so that a wrong RECOVERY_SEAL_KEY_FILE later can't clear anything."
+        ),
+        Ok(SealCheck::Opens) => {}
+        Ok(SealCheck::WrongKey {
+            unreadable,
+            of,
+        }) => {
+            seal::turn_off_wrong_key();
+            error!(
+                "Recovery helpers are OFF: RECOVERY_SEAL_KEY_FILE doesn't open {unreadable} of the {of} helper entries \
+                 stored, so it isn't the key they were sealed with. Nothing was changed. Put the right file back and \
+                 start again. Only if the old file is lost for good, start once with RECOVERY_SEAL_KEY_REPLACED=true: \
+                 that clears those helpers' halves, and each person makes new ones at their next unlock."
+            );
+        }
+        Ok(SealCheck::Cleared {
+            entries,
+        }) => warn!(
+            "RECOVERY_SEAL_KEY_REPLACED: cleared the halves of {entries} helper entries the new seal key can't open; \
+             each person makes new ones at their next unlock. Remove the setting now."
+        ),
+        Err(e) => {
+            seal::turn_off_wrong_key();
+            error!("Recovery helpers are OFF: couldn't check their sealed values at start: {e:?}");
+        }
+    }
+}
+
+/// The clock's step for families that stopped being one by plan
+/// (`end_lapsed_family_approvals`), with the people whose requests ended told.
+pub(crate) async fn end_lapsed_family_approvals(conn: &DbConn) -> EmptyResult {
+    let ended = crate::db::models::keykeeper_recovery_helpers::end_lapsed_family_approvals(conn).await?;
+    canceled(&ended, conn).await;
+    Ok(())
 }
 
 pub(crate) async fn before_account_deleted(user: &User, conn: &DbConn) -> EmptyResult {
