@@ -18,10 +18,13 @@
 // whole sign-in or none of it. The device's row itself is made only then:
 // a sign-in that two-step login or the new-device check holds leaves none.
 //
-// Each device's session is kept beside it (`DeviceSession`): the SHA-256 of
-// the refresh token its sign-in gave it. A device whose token is no longer
-// that one, because its account's sessions ended, has no session, and its
-// next sign-in is a new one, with its email and "This wasn't me" link.
+// Each device's sessions are kept beside it (`DeviceSession`): for each
+// sign-in, the SHA-256 of the refresh token that sign-in gave it, up to
+// `SIGN_IN_SESSIONS_PER_DEVICE`, so a second tab of the web vault, which is
+// the same device, signs in without signing the first one out. A refresh
+// finds its session by that hash. A device whose sessions all ended (its
+// account's sessions ended, or it was signed out) has none, and its next
+// sign-in is a new one, with its email and "This wasn't me" link.
 
 use chrono::{NaiveDateTime, TimeDelta};
 use diesel::{
@@ -428,7 +431,43 @@ pub struct KeptSignIn {
 
 const CHANGED_MEANWHILE: &str = "Your account changed while you were signing in. Try again.";
 
+/// The kind a sign-in's session is kept as (`SessionKind::SignIn`).
+pub(super) const SIGN_IN_SESSION: &str = "refresh";
+
 impl Device {
+    /// The device whose sign-in session `token` is, a refresh token's
+    /// `device_token`, found by its SHA-256 (one indexed read): with that
+    /// token as its own, so the tokens a refresh answers with go on with
+    /// that session, never another sign-in's on the device. None once that
+    /// session ended.
+    pub async fn find_by_session_token(token: &str, conn: &DbConn) -> Option<Self> {
+        let hash = sso_hash(token);
+        let found = conn
+            .run(move |conn| {
+                let Some((user, device)) = keykeeper_device_sessions::table
+                    .filter(keykeeper_device_sessions::session_hash.eq(&hash))
+                    .filter(keykeeper_device_sessions::kind.eq(SessionKind::SignIn.as_str()))
+                    .select((keykeeper_device_sessions::user_uuid, keykeeper_device_sessions::device_uuid))
+                    .first::<(UserId, DeviceId)>(conn)
+                    .optional()?
+                else {
+                    return Ok::<_, diesel::result::Error>(None);
+                };
+                devices::table
+                    .filter(devices::user_uuid.eq(user))
+                    .filter(devices::uuid.eq(device))
+                    .first::<Self>(conn)
+                    .optional()
+            })
+            .await
+            .ok()
+            .flatten();
+        found.map(|mut device| {
+            token.clone_into(&mut device.refresh_token);
+            device
+        })
+    }
+
     /// The session a sign-in gets, saved in one transaction with what the
     /// history keeps of it: if either can't be, there's no session. The
     /// account's lock comes first, and its security stamp must still be the
@@ -528,6 +567,11 @@ fn finished_at(created: NaiveDateTime, now: NaiveDateTime) -> NaiveDateTime {
     now.max(created + TimeDelta::microseconds(1))
 }
 
+/// How many sign-in sessions a device keeps: a sign-in past them ends the one
+/// that started first, so a script that signs in again and again can't pile
+/// them up. An API key's session isn't one of them.
+pub const SIGN_IN_SESSIONS_PER_DEVICE: usize = 10;
+
 /// What kind of session a device has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionKind {
@@ -540,17 +584,19 @@ enum SessionKind {
 impl SessionKind {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::SignIn => "refresh",
+            Self::SignIn => SIGN_IN_SESSION,
             Self::ApiKey => "api-key",
         }
     }
 }
 
 /// A device's sessions, from the sign-in that started each: a sign-in's, whose
-/// hash is the SHA-256 of the refresh token it was given, and an API key's,
-/// whose hash is a random id. Each access token names its session's
+/// hash is the SHA-256 of the refresh token it was given, one for each sign-in
+/// up to `SIGN_IN_SESSIONS_PER_DEVICE`, and an API key's, whose hash is a
+/// random id. Each access token names its session's
 /// (`LoginJwtClaims::keykeeper_session`), and is taken only while that session
-/// is live (`DeviceSession::admits`).
+/// is live (`DeviceSession::admits`); a refresh token is taken only while its
+/// own is (`Device::find_by_session_token`).
 pub struct DeviceSession;
 
 /// A session row: the device, its hash, its kind, and when it started.
@@ -558,11 +604,36 @@ type SessionRow = (DeviceId, String, String, NaiveDateTime);
 
 impl DeviceSession {
     /// The session `device`'s sign-in starts, in the caller's transaction,
-    /// in place of the sign-in session it had. Gives back its hash.
+    /// beside the sign-in sessions it has: past `SIGN_IN_SESSIONS_PER_DEVICE`,
+    /// the one that started first ends. Gives back its hash.
     fn start(device: &Device, approved_by: Option<&DeviceId>, conn: &mut DbConnInner) -> QueryResult<String> {
         let hash = sso_hash(&device.refresh_token);
         Self::keep_in(device, &hash, SessionKind::SignIn, approved_by, conn)?;
+        Self::keep_newest(&device.user_uuid, &device.uuid, &hash, conn)?;
         Ok(hash)
+    }
+
+    /// The device's sign-in sessions past `SIGN_IN_SESSIONS_PER_DEVICE` end,
+    /// those that started first, never `kept`, the one just started.
+    fn keep_newest(user: &UserId, device: &DeviceId, kept: &str, conn: &mut DbConnInner) -> QueryResult<()> {
+        let older: Vec<String> = keykeeper_device_sessions::table
+            .filter(keykeeper_device_sessions::user_uuid.eq(user))
+            .filter(keykeeper_device_sessions::device_uuid.eq(device))
+            .filter(keykeeper_device_sessions::kind.eq(SessionKind::SignIn.as_str()))
+            .filter(keykeeper_device_sessions::session_hash.ne(kept))
+            .order((keykeeper_device_sessions::started_at.desc(), keykeeper_device_sessions::session_hash.desc()))
+            .select(keykeeper_device_sessions::session_hash)
+            .load(conn)?;
+        for ended in older.into_iter().skip(SIGN_IN_SESSIONS_PER_DEVICE - 1) {
+            diesel::delete(
+                keykeeper_device_sessions::table
+                    .filter(keykeeper_device_sessions::user_uuid.eq(user))
+                    .filter(keykeeper_device_sessions::device_uuid.eq(device))
+                    .filter(keykeeper_device_sessions::session_hash.eq(ended)),
+            )
+            .execute(conn)?;
+        }
+        Ok(())
     }
 
     /// `device`'s API key session, in the caller's transaction: the one it
@@ -588,13 +659,20 @@ impl DeviceSession {
         conn: &mut DbConnInner,
     ) -> QueryResult<()> {
         let (user, id) = (&device.user_uuid, &device.uuid);
-        diesel::delete(
-            keykeeper_device_sessions::table
-                .filter(keykeeper_device_sessions::user_uuid.eq(user))
-                .filter(keykeeper_device_sessions::device_uuid.eq(id))
-                .filter(keykeeper_device_sessions::kind.eq(kind.as_str())),
-        )
-        .execute(conn)?;
+        // A device has one API key session, and a sign-in's goes beside the
+        // others (`start`): kept again with the same refresh token, it's the
+        // same session, kept anew.
+        let own = keykeeper_device_sessions::table
+            .filter(keykeeper_device_sessions::user_uuid.eq(user))
+            .filter(keykeeper_device_sessions::device_uuid.eq(id));
+        match kind {
+            SessionKind::ApiKey => {
+                diesel::delete(own.filter(keykeeper_device_sessions::kind.eq(kind.as_str()))).execute(conn)?;
+            }
+            SessionKind::SignIn => {
+                diesel::delete(own.filter(keykeeper_device_sessions::session_hash.eq(hash))).execute(conn)?;
+            }
+        }
         diesel::insert_into(keykeeper_device_sessions::table)
             .values((
                 keykeeper_device_sessions::user_uuid.eq(user),
@@ -634,11 +712,11 @@ impl DeviceSession {
         query.load::<SessionRow>(conn)
     }
 
-    /// Whether a session of `device`, as it's kept, is live: the device has
-    /// finished a sign-in and been used recently enough that it hasn't run
-    /// out, and for a sign-in's session, its refresh token is still the one
-    /// that sign-in gave it. One whose account's sessions ended since has
-    /// another refresh token, or no row.
+    /// Whether a session of `device`, as it's kept, is live: it's one of the
+    /// two kinds, and the device has finished a sign-in and been used recently
+    /// enough that it hasn't run out. A session that ended has no row: its
+    /// account's sessions ended, its device was signed out, or it was the
+    /// oldest of the device's sign-in sessions when one more started.
     fn is_live(device: &Device, row: &SessionRow, now: NaiveDateTime) -> bool {
         let lasts = if device.is_mobile() {
             *MOBILE_REFRESH_VALIDITY
@@ -646,12 +724,34 @@ impl DeviceSession {
             *DEFAULT_REFRESH_VALIDITY
         };
         let used = !device.is_new() && device.updated_at + lasts > now;
-        let (_, hash, kind, _) = row;
-        if kind == SessionKind::SignIn.as_str() {
-            used && crate::crypto::ct_eq(hash, sso_hash(&device.refresh_token))
-        } else {
-            used && kind == SessionKind::ApiKey.as_str()
-        }
+        let kind = &row.2;
+        used && (kind == SessionKind::SignIn.as_str() || kind == SessionKind::ApiKey.as_str())
+    }
+
+    /// Whether the sign-in session `hash` of `device` is live, in the caller's
+    /// transaction: what a reset started in that session needs to go on
+    /// (keykeeper_recovery_resets).
+    pub(super) fn live_in(
+        user: &UserId,
+        device: &DeviceId,
+        hash: &str,
+        now: NaiveDateTime,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<bool> {
+        let Some(kept) = devices::table
+            .filter(devices::user_uuid.eq(user))
+            .filter(devices::uuid.eq(device))
+            .first::<Device>(conn)
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let rows = Self::rows(user, Some(device), conn)?;
+        Ok(rows.iter().any(|row| {
+            row.2 == SessionKind::SignIn.as_str()
+                && crate::crypto::ct_eq(&row.1, hash)
+                && Self::is_live(&kept, row, now)
+        }))
     }
 
     /// The account's devices that still have a session, however long ago they
@@ -690,7 +790,8 @@ impl DeviceSession {
             .filter_map(|device| {
                 let live: Vec<&SessionRow> =
                     rows.iter().filter(|row| row.0 == device.uuid && Self::is_live(&device, row, now)).collect();
-                let sign_in = live.iter().find(|row| row.2 == SessionKind::SignIn.as_str());
+                // With several sign-in sessions, when the latest started.
+                let sign_in = live.iter().filter(|row| row.2 == SessionKind::SignIn.as_str()).max_by_key(|row| row.3);
                 let started = sign_in.or(live.first()).map(|row| row.3)?;
                 Some((device, started, sign_in.is_some()))
             })
@@ -717,9 +818,8 @@ impl DeviceSession {
         Ok(rows.iter().any(|row| row.2 == SessionKind::SignIn.as_str() && Self::is_live(&kept, row, now)))
     }
 
-    /// Whether `device` still has a session, as it's kept (a sign-in about to
-    /// start a new one gave it a new refresh token already), so the sign-in
-    /// is on a device in use, not a new one.
+    /// Whether `device` still has a session, as it's kept, so a sign-in about
+    /// to start another one is on a device in use, not a new one.
     pub async fn established(device: &Device, now: NaiveDateTime, conn: &DbConn) -> bool {
         if device.is_new() {
             return false;
@@ -828,6 +928,24 @@ pub async fn new_device_approver(
     approver.flatten().map(DeviceId::from)
 }
 
+/// Every sign-in session of the account's devices ends (single sign-on
+/// unlinked or turned off, as upstream's rotation of refresh tokens): their
+/// access and refresh tokens stop. An API key's session goes on.
+pub async fn end_sign_in_sessions(user: &UserId, conn: &DbConn) -> EmptyResult {
+    let user = user.clone();
+    conn.run(move |conn| {
+        diesel::delete(
+            keykeeper_device_sessions::table
+                .filter(keykeeper_device_sessions::user_uuid.eq(user))
+                .filter(keykeeper_device_sessions::kind.eq(SessionKind::SignIn.as_str())),
+        )
+        .execute(conn)
+    })
+    .await
+    .map(drop)
+    .map_res("Error ending the account's sessions")
+}
+
 /// Every session of the account's devices ends, in the caller's transaction:
 /// no access token is taken until a device signs in again.
 pub fn end_device_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
@@ -879,28 +997,58 @@ pub fn end_not_me_links(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()
 /// for or gave and that hasn't been used). It's a new device the next time,
 /// so two-step login or the new-device check holds it. Every device whose
 /// session came from an approval it gave goes with it, as does every one
-/// that one approved: whoever holds a device could have let another in.
-/// Gives back the devices that went.
+/// that one approved: whoever holds a device could have let another in. A
+/// device that also has a sign-in session of its own, from a sign-in no device
+/// that goes approved, keeps that one: only the sessions from the approval
+/// end there. Gives back the devices that went.
 pub(super) fn end_device(user: &UserId, device: &DeviceId, conn: &mut DbConnInner) -> QueryResult<Vec<DeviceId>> {
-    // The device each session came from the approval of.
+    // The account's sign-in sessions, with the device each came from the
+    // approval of.
     let sessions = keykeeper_device_sessions::table
         .filter(keykeeper_device_sessions::user_uuid.eq(user))
-        .filter(keykeeper_device_sessions::approved_by.is_not_null())
-        .select((keykeeper_device_sessions::device_uuid, keykeeper_device_sessions::approved_by))
-        .load::<(DeviceId, Option<DeviceId>)>(conn)?;
+        .filter(keykeeper_device_sessions::kind.eq(SessionKind::SignIn.as_str()))
+        .select((
+            keykeeper_device_sessions::device_uuid,
+            keykeeper_device_sessions::session_hash,
+            keykeeper_device_sessions::approved_by,
+        ))
+        .load::<(DeviceId, String, Option<DeviceId>)>(conn)?;
     // The account has signed in before, whatever goes: signing out its last
     // device mustn't make its next sign-in look like its first, which skips
     // the new-device check (keykeeper_new_device, `has_signed_in`).
     SessionsEnded::record(user, chrono::Utc::now().naive_utc(), conn)?;
     let mut ending = vec![device.clone()];
-    let mut next = 0;
-    while let Some(approver) = ending.get(next).cloned() {
-        for (id, approved_by) in &sessions {
-            if approved_by.as_ref() == Some(&approver) && !ending.contains(id) {
-                ending.push(id.clone());
+    let from_ending = |by: &Option<DeviceId>, ending: &[DeviceId]| by.as_ref().is_some_and(|by| ending.contains(by));
+    loop {
+        // A device goes once every sign-in session it has came from the
+        // approval of one that goes.
+        let mut more: Vec<DeviceId> = Vec::new();
+        for (id, _, by) in &sessions {
+            if from_ending(by, &ending)
+                && !ending.contains(id)
+                && !more.contains(id)
+                && sessions.iter().all(|(other, _, by)| other != id || from_ending(by, &ending))
+            {
+                more.push(id.clone());
             }
         }
-        next += 1;
+        if more.is_empty() {
+            break;
+        }
+        ending.extend(more);
+    }
+    // On a device that stays, the sessions that came from an approval of one
+    // that goes end.
+    for (id, hash, by) in &sessions {
+        if !ending.contains(id) && from_ending(by, &ending) {
+            diesel::delete(
+                keykeeper_device_sessions::table
+                    .filter(keykeeper_device_sessions::user_uuid.eq(user))
+                    .filter(keykeeper_device_sessions::device_uuid.eq(id))
+                    .filter(keykeeper_device_sessions::session_hash.eq(hash)),
+            )
+            .execute(conn)?;
+        }
     }
     for device in &ending {
         diesel::delete(

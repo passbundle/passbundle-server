@@ -361,11 +361,15 @@ pub(super) async fn after_leaving(member: &Membership, conn: &DbConn) -> EmptyRe
     Ok(())
 }
 
-/// Before the organization's own people revoke one of its MSP's people: the
-/// staff seal goes, and the organization remembers it, so the MSP's console
-/// never brings them back. Revoking anyone else needs nothing more: a revoked
-/// member can't join again until restored.
+/// When someone is revoked: a family's invite link waits for a tap from now
+/// on. And before the organization's own people revoke one of its MSP's
+/// people: the staff seal goes, and the organization remembers it, so the
+/// MSP's console never brings them back. Revoking anyone else needs nothing
+/// more: a revoked member can't join again until restored.
 pub(super) async fn before_revoke(member: &Membership, by: By<'_>, conn: &DbConn) -> EmptyResult {
+    // Keykeeper: a family's invite link stops letting anyone in on its own
+    // (keykeeper_family_link), as after a removal.
+    crate::db::models::FamilyLink::one_tap(&member.org_uuid, conn).await?;
     let Some(ours) = MspMembership::find_by_membership(&member.uuid, conn).await else {
         return Ok(());
     };

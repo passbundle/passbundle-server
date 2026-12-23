@@ -13,8 +13,8 @@ use super::{
         keykeeper_recovery::{
             clock,
             tests::{
-                NEW_PASSWORD, PASSWORD, Signer, VECTORS, account, authenticator, code, end_wait, fresh, message,
-                refused, signed_in as session, state, totp, waiting,
+                NEW_PASSWORD, PASSWORD, Signer, VECTORS, account, approved_contact, authenticator, code,
+                contact_status, end_wait, fresh, message, refused, signed_in as session, state, totp, waiting,
             },
         },
         keykeeper_sign_in_history,
@@ -78,7 +78,8 @@ fn data(signer: &Signer, user: &UserId, challenge: &str) -> ResetData {
 
 async fn send(user: &User, device: &str, data: ResetData, pool: &DbPool, conn: &DbConn) -> JsonResult {
     let headers = session(user, device, conn).await;
-    without_current(Json(data), headers, by_password(), pool.get().await.unwrap()).await
+    let by = SignInMethod::on(AuthMethod::Password, &headers.device);
+    without_current(Json(data), headers, by, pool.get().await.unwrap()).await
 }
 
 /// A reset from `device` that waits.
@@ -526,6 +527,37 @@ async fn only_while_its_session_lasts(pool: DbPool) {
 
 crate::on_each_database!(session_lasts, 2, only_while_its_session_lasts);
 
+/// Another sign-in on the device that started it (a second tab of the web
+/// vault, the same device) leaves the session it came from as it was: it's
+/// saved at its end. Signing that device out still ends it.
+async fn a_second_tab_keeps_it(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    for (email, signed_out) in [("a@example.test", false), ("b@example.test", true)] {
+        let user = account(email, Some(&signer), &conn).await;
+        let request = started(&user, &signer, "laptop", &pool, &conn).await;
+        let laptop = DeviceId::from("laptop".to_owned());
+        let mut second_tab = Device::find_by_uuid_and_user(&laptop, &user.uuid, &conn).await.unwrap();
+        second_tab.refresh_token = Device::generate_refresh_token();
+        second_tab.save_signed_in(&fresh(&user, &conn).await, None, &conn).await.unwrap();
+        if signed_out {
+            super::super::keykeeper_recovery::sign_device_out(&user, &laptop, &conn).await.unwrap();
+        }
+        end_wait(&request.uuid, &conn).await;
+        run_clock(&conn).await;
+        let ended = RecoveryRequest::find(&request.uuid, &conn).await.unwrap().unwrap();
+        let expected = if signed_out {
+            RequestState::Canceled
+        } else {
+            RequestState::Done
+        };
+        assert_eq!(ended.state(), Some(expected), "signed out: {signed_out}");
+        assert_eq!(old_password_works(&user, &conn).await, signed_out);
+    }
+}
+
+crate::on_each_database!(second_tab, 2, a_second_tab_keeps_it);
+
 /// Its end and a Cancel at the same moment: the second waits for the first on
 /// the account's locks, and finds it canceled, so nothing is saved.
 async fn its_end_and_a_cancel_at_once(pool: DbPool) {
@@ -572,12 +604,22 @@ async fn no_wait_and_this_wasnt_me(pool: DbPool) {
     let higher = Some(WaitHours::try_from(72_i64).unwrap());
     Waits::change(&SignedIn::of(&ana), higher, None, long_ago, &conn).await.unwrap();
     let ana = fresh(&ana, &conn).await;
+    // The first one ended every session: the laptop signs in again.
+    let mut laptop =
+        Device::find_by_uuid_and_user(&DeviceId::from("laptop".to_owned()), &ana.uuid, &conn).await.unwrap();
+    laptop.refresh_token = Device::generate_refresh_token();
+    laptop.save_signed_in(&ana, None, &conn).await.unwrap();
     let request = started(&ana, &signer, "laptop", &pool, &conn).await;
     let first_link = request.cancel_token_hash.clone().unwrap();
     end_wait(&request.uuid, &conn).await;
+    // A legacy contact she approved: the reset, a new master key, puts them
+    // back to confirmed (DESIGN.md, "Legacy contacts").
+    let contact = approved_contact(&ana, &conn).await;
     let now = Utc::now().naive_utc();
     let saved = request.save_reset(sso_hash("not-me"), now, &conn).await.unwrap();
     assert!(matches!(saved, ResetSaved::Saved { .. }));
+    let confirmed = crate::db::models::EmergencyAccessStatus::Confirmed as i32;
+    assert_eq!(contact_status(&ana, &contact, &conn).await, confirmed);
     assert!(RecoveryRequest::find_by_cancel_link(&first_link, &conn).await.unwrap().is_none());
     let kept = RecoveryRequest::find(&request.uuid, &conn).await.unwrap().unwrap();
     assert_ne!(kept.cancel_token_hash, Some(first_link));

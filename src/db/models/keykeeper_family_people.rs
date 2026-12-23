@@ -18,12 +18,18 @@ use diesel::prelude::*;
 
 use crate::{
     api::ApiResult,
-    db::{DbConn, DbConnInner, keykeeper_schema::revoked_until_accepted, schema::users_organizations, write_locked},
+    db::{
+        DbConn, DbConnInner,
+        keykeeper_schema::{family_link_joins, revoked_until_accepted},
+        schema::{invitations, users, users_organizations},
+        write_locked,
+    },
     error::MapResult,
 };
 
 use super::{
-    MemberColumn, MemberRead, Membership, MembershipStatus, OrganizationId, User, keykeeper_stale_memberships,
+    Credentials, FamilyLinkJoin, MemberColumn, MemberRead, Membership, MembershipId, MembershipStatus, OrganizationId,
+    User, keykeeper_stale_memberships,
 };
 
 /// The statuses that hold a place: invited, accepted, and confirmed.
@@ -184,6 +190,90 @@ impl Membership {
             self.after_saved(conn).await?;
         }
         Ok(within)
+    }
+
+    /// A new account made with a family's invite link (DESIGN.md, "A
+    /// family's invite link", "Signing up with the link"): the account
+    /// (`user`), this membership, and the join's record, in one transaction
+    /// that counts the family's people under the same lock as every other
+    /// way in (`limit`, None for no limit). Nothing is written when the
+    /// family is full, or when the account changed since the request read it
+    /// (`read`, as `User::save_from`), so the link never makes an account
+    /// that isn't in the family, nor more people than its plan covers. An
+    /// invitation waiting for the address (on a server that sends no email)
+    /// is taken here too, and the account's other invitations accepted, as
+    /// upstream's sign-up does: never when nothing is saved. Answers the
+    /// memberships accepted that way.
+    pub async fn sign_up_within(
+        &self,
+        user: &User,
+        read: Option<&Credentials>,
+        join: &FamilyLinkJoin,
+        limit: Option<i64>,
+        also: impl FnOnce(&User, &mut DbConnInner) -> QueryResult<()> + Send,
+        conn: &DbConn,
+    ) -> ApiResult<(Within, Vec<MembershipId>)> {
+        if !crate::util::is_valid_email(&user.email) {
+            err!(format!("User email {} is not a valid email address", user.email.escape_debug()))
+        }
+        let (member, read) = (self, read.cloned());
+        let within = conn
+            .run(move |conn| {
+                write_locked(
+                    conn,
+                    |conn| lock_organization(&member.org_uuid, conn),
+                    |conn| {
+                        if let Some(limit) = limit {
+                            let held = held!(conn)?;
+                            let everyone = everyone!(conn, &member.org_uuid, &held)?;
+                            if everyone.saturating_add(1) > limit {
+                                return Ok((
+                                    Within::Full {
+                                        has: everyone,
+                                    },
+                                    Vec::new(),
+                                ));
+                            }
+                        }
+                        // A new account is added, never over one that's there
+                        // (as `User::create_with` adds it); an address someone
+                        // invited, with no account yet, is set up as
+                        // `User::save_from` writes it, only while it's still as
+                        // read. Then what the sign-up carries besides (`also`:
+                        // its recovery code, or Strict).
+                        match &read {
+                            None => {
+                                diesel::insert_into(users::table).values(user).execute(conn)?;
+                            }
+                            Some(read) => super::keykeeper_stale_saves::write_account(user, read, conn)?,
+                        }
+                        also(user, conn)?;
+                        let taken = diesel::delete(invitations::table.filter(invitations::email.eq(&user.email)))
+                            .execute(conn)?;
+                        let accepted = if taken > 0 {
+                            let invited = users_organizations::table
+                                .filter(users_organizations::user_uuid.eq(&user.uuid))
+                                .filter(users_organizations::status.eq(MembershipStatus::Invited as i32));
+                            let ids = invited.select(users_organizations::uuid).load::<MembershipId>(conn)?;
+                            diesel::update(invited)
+                                .set(users_organizations::status.eq(MembershipStatus::Accepted as i32))
+                                .execute(conn)?;
+                            ids
+                        } else {
+                            Vec::new()
+                        };
+                        diesel::insert_into(users_organizations::table).values(member).execute(conn)?;
+                        diesel::insert_into(family_link_joins::table).values(join).execute(conn)?;
+                        Ok((Within::Saved, accepted))
+                    },
+                )
+            })
+            .await;
+        match within {
+            Ok(within) => Ok(within),
+            Err(diesel::result::Error::NotFound) => err!(super::keykeeper_stale_saves::ACCOUNT_CHANGED),
+            Err(e) => Err(e).map_res("Error making an account in a family"),
+        }
     }
 }
 

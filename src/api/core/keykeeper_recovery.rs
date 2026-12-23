@@ -279,30 +279,57 @@ impl SignUp {
 /// made, as `read` was, is set up (`User::save_with`), never brought back if
 /// it was deleted meanwhile.
 pub async fn sign_up(user: &mut User, read: Option<&Credentials>, recovery: SignUp, conn: &DbConn) -> EmptyResult {
-    let now = Utc::now().naive_utc();
-    let code = match &recovery {
-        SignUp::Neither | SignUp::Strict => None,
-        SignUp::Code {
-            proof_hash,
-            wrap,
-        } => {
-            let code = RecoveryCode::new(&user.uuid, proof_hash, wrap, now);
-            if code.is_none() {
-                err!(NOT_A_CODE)
-            }
-            code
-        }
-    };
-    let also = move |user: &User, conn: &mut DbConnInner| match (recovery, code) {
-        (SignUp::Strict, _) => {
-            AccountRecovery::turn_strict_on_locked(&user.uuid, false, "sign-up", now, conn).map(drop)
-        }
-        (_, Some(code)) => code.write(conn),
-        _ => Ok(()),
-    };
+    let writes = SignUpWrites::of(user, recovery)?;
+    let also = move |user: &User, conn: &mut DbConnInner| writes.write(user, conn);
     match read {
         Some(read) => user.save_with(read, true, conn, also).await,
         None => user.create_with(conn, also).await,
+    }
+}
+
+/// What a sign-up writes besides the account, in the account's transaction:
+/// its recovery code, or Strict. `sign_up`'s, and a family's sign-up with its
+/// invite link, which saves the account with its place in the family
+/// (keykeeper_family_link).
+pub struct SignUpWrites {
+    recovery: SignUp,
+    code: Option<RecoveryCode>,
+    now: chrono::NaiveDateTime,
+}
+
+impl SignUpWrites {
+    /// Checked before anything is written.
+    pub fn of(user: &User, recovery: SignUp) -> ApiResult<Self> {
+        let now = Utc::now().naive_utc();
+        let code = match &recovery {
+            SignUp::Neither | SignUp::Strict => None,
+            SignUp::Code {
+                proof_hash,
+                wrap,
+            } => {
+                let code = RecoveryCode::new(&user.uuid, proof_hash, wrap, now);
+                if code.is_none() {
+                    err!(NOT_A_CODE)
+                }
+                code
+            }
+        };
+        Ok(Self {
+            recovery,
+            code,
+            now,
+        })
+    }
+
+    /// The writes, once the account is.
+    pub fn write(self, user: &User, conn: &mut DbConnInner) -> diesel::QueryResult<()> {
+        match (self.recovery, self.code) {
+            (SignUp::Strict, _) => {
+                AccountRecovery::turn_strict_on_locked(&user.uuid, false, "sign-up", self.now, conn).map(drop)
+            }
+            (_, Some(code)) => code.write(conn),
+            _ => Ok(()),
+        }
     }
 }
 

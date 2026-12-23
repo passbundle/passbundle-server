@@ -20,7 +20,7 @@
 //
 // See DESIGN.md, "Key changes and imports: everything or nothing".
 
-use chrono::Utc;
+use chrono::{NaiveDateTime, Utc};
 use diesel::{prelude::*, result::Error::NotFound};
 
 use crate::{
@@ -35,7 +35,8 @@ use crate::{
 };
 
 use super::{
-    Attachment, AuthRequest, CipherId, EmergencyAccess, Folder, KeyId, Membership, Send, User, UserId,
+    Attachment, AuthRequest, CipherId, EmergencyAccess, EmergencyAccessStatus, Folder, KeyId, Membership, Send, User,
+    UserId,
     keykeeper_recovery::{AccountRecovery, CANCELED_BY_PASSWORD_CHANGE, RecoveryRequest},
     keykeeper_recovery_steps::{cancel_open, lock_open_requests},
 };
@@ -193,7 +194,36 @@ impl User {
         cancel: Option<&str>,
         conn: &DbConn,
     ) -> ApiResult<Vec<RecoveryRequest>> {
+        self.save_canceling_then(read, cancel, false, conn).await
+    }
+
+    /// `save_canceling` for a new master key: a new master password, KDF
+    /// settings, or email, a first master password, a legacy contact's
+    /// takeover, or an admin's account recovery. In the same transaction,
+    /// every legacy contact who asked for access, or was approved, goes back
+    /// to confirmed (`EmergencyAccess::back_to_confirmed`), so a refused
+    /// change leaves them as they were, and a saved one never leaves an
+    /// approval behind (DESIGN.md, "Legacy contacts").
+    pub async fn save_new_master_key(
+        &mut self,
+        read: &Credentials,
+        cancel: Option<&str>,
+        conn: &DbConn,
+    ) -> ApiResult<Vec<RecoveryRequest>> {
+        self.save_canceling_then(read, cancel, true, conn).await
+    }
+
+    async fn save_canceling_then(
+        &mut self,
+        read: &Credentials,
+        cancel: Option<&str>,
+        contacts_back: bool,
+        conn: &DbConn,
+    ) -> ApiResult<Vec<RecoveryRequest>> {
         self.save_with(read, cancel.is_some(), conn, |user, conn| {
+            if contacts_back {
+                EmergencyAccess::back_to_confirmed(&user.uuid, user.updated_at, conn)?;
+            }
             let Some(by) = cancel else {
                 return Ok(Vec::new());
             };
@@ -673,6 +703,27 @@ impl Send {
 }
 
 impl EmergencyAccess {
+    /// Puts every one of the grantor's legacy contacts who asked for access,
+    /// or was approved, back to confirmed, in the caller's transaction: a new
+    /// master key's (`User::save_new_master_key`). Another takeover needs
+    /// another request and its wait. A key change does it in its own writes
+    /// (keykeeper_whole_saves).
+    pub(super) fn back_to_confirmed(grantor: &UserId, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::update(
+            emergency_access::table
+                .filter(emergency_access::grantor_uuid.eq(grantor))
+                .filter(emergency_access::status.gt(EmergencyAccessStatus::Confirmed as i32)),
+        )
+        .set((
+            emergency_access::status.eq(EmergencyAccessStatus::Confirmed as i32),
+            emergency_access::recovery_initiated_at.eq(None::<NaiveDateTime>),
+            emergency_access::last_notification_at.eq(None::<NaiveDateTime>),
+            emergency_access::updated_at.eq(now),
+        ))
+        .execute(conn)
+        .map(drop)
+    }
+
     /// Upstream's save, except that a legacy contact already saved keeps its
     /// stored key (the grantor's user key, encrypted to the contact). Only
     /// the grantor's session (`save_from` with `SignedIn`) and a key change

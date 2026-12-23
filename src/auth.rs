@@ -1742,7 +1742,10 @@ pub async fn refresh_tokens(
     };
 
     // Get device by refresh token
-    let Some(mut device) = Device::find_by_refresh_token(&refresh_claims.device_token, conn).await else {
+    // Keykeeper: by the sign-in session the token is, of the several a device
+    // may have (a second tab of the web vault signs in beside the first): the
+    // tokens below go on with that session.
+    let Some(mut device) = Device::find_by_session_token(&refresh_claims.device_token, conn).await else {
         err!("Invalid refresh token")
     };
 
