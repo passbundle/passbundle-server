@@ -16,6 +16,7 @@ use crate::{
             billing_checkouts, billing_customers, billing_deletions, billing_events, billing_first_pages,
             families_reservations, plans,
         },
+        write_locked,
     },
     error::MapResult,
     keykeeper_billing::plain_id,
@@ -24,10 +25,31 @@ use crate::{
 use super::{
     Billed, FreeWhy, MspId, OrganizationId, Plan, PlanName, PlanOwner, SetBy, Standing, UserId,
     keykeeper_plan_clock::note_ended_unpaid,
-    keykeeper_plans::{find_row, writing_plan},
+    keykeeper_plans::{find_row, lock_owner, writing_plan},
 };
 
 type Query<T> = Result<T, diesel::result::Error>;
+
+/// Keykeeper: the lock a page's writes for `customer` take on PostgreSQL
+/// (`write_locked`): the customer's own row, locked for update. A customer
+/// not written down yet has nothing to lock. On SQLite the transaction holds
+/// the write lock already.
+fn lock_customer(conn: &mut DbConnInner, provider: &str, customer: &str) -> Query<()> {
+    #[cfg(not(postgresql))]
+    let _ = (provider, customer);
+    match conn {
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(pg) => billing_customers::table
+            .filter(billing_customers::provider.eq(provider))
+            .filter(billing_customers::customer.eq(customer))
+            .select(billing_customers::customer)
+            .for_update()
+            .load::<String>(pg)
+            .map(drop),
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(_) => Ok(()),
+    }
+}
 
 /// What a provider says about a customer now (the fifth call), checked to fit
 /// together before it's anything.
@@ -248,24 +270,30 @@ impl Checkout {
     /// transaction: callers replace only a page nothing can be paid on.
     pub async fn write(row: Self, conn: &DbConn) -> ApiResult<()> {
         conn.run(move |conn| {
-            conn.transaction::<_, diesel::result::Error, _>(|conn| {
-                let theirs = billing_checkouts::table
-                    .filter(billing_checkouts::provider.eq(&row.provider))
-                    .filter(billing_checkouts::customer.eq(&row.customer));
-                let replaced: Vec<String> = theirs
-                    .filter(billing_checkouts::attempt.ne(&row.attempt))
-                    .select(billing_checkouts::attempt)
-                    .load(conn)?;
-                diesel::delete(families_reservations::table.filter(families_reservations::attempt.eq_any(&replaced)))
+            write_locked(
+                conn,
+                |conn| lock_customer(conn, &row.provider, &row.customer),
+                |conn| {
+                    let theirs = billing_checkouts::table
+                        .filter(billing_checkouts::provider.eq(&row.provider))
+                        .filter(billing_checkouts::customer.eq(&row.customer));
+                    let replaced: Vec<String> = theirs
+                        .filter(billing_checkouts::attempt.ne(&row.attempt))
+                        .select(billing_checkouts::attempt)
+                        .load(conn)?;
+                    diesel::delete(
+                        families_reservations::table.filter(families_reservations::attempt.eq_any(&replaced)),
+                    )
                     .execute(conn)?;
-                if row.payer_gone_at.is_some() {
-                    diesel::delete(theirs).execute(conn)?;
-                } else {
-                    diesel::delete(theirs.filter(billing_checkouts::payer_gone_at.is_null())).execute(conn)?;
-                }
-                diesel::insert_into(billing_checkouts::table).values(&row).execute(conn)?;
-                Ok(())
-            })
+                    if row.payer_gone_at.is_some() {
+                        diesel::delete(theirs).execute(conn)?;
+                    } else {
+                        diesel::delete(theirs.filter(billing_checkouts::payer_gone_at.is_null())).execute(conn)?;
+                    }
+                    diesel::insert_into(billing_checkouts::table).values(&row).execute(conn)?;
+                    Ok(())
+                },
+            )
             .map_res("Error writing an open checkout")
         })
         .await
@@ -279,20 +307,24 @@ impl Checkout {
     /// handed out without its hold.
     pub async fn write_opened(row: Self, families: Option<OrganizationId>, conn: &DbConn) -> ApiResult<bool> {
         conn.run(move |conn| {
-            conn.transaction::<_, diesel::result::Error, _>(|conn| {
-                let asking = billing_checkouts::table
-                    .filter(billing_checkouts::provider.eq(&row.provider))
-                    .filter(billing_checkouts::customer.eq(&row.customer))
-                    .filter(billing_checkouts::attempt.eq(&row.attempt))
-                    .filter(billing_checkouts::payer_gone_at.is_null());
-                let asked = diesel::select(diesel::dsl::exists(asking)).get_result::<bool>(conn)?;
-                if !asked || !held_for(families.as_ref(), &row.attempt, conn)? {
-                    return Ok(false);
-                }
-                diesel::delete(asking).execute(conn)?;
-                diesel::insert_into(billing_checkouts::table).values(&row).execute(conn)?;
-                Ok(true)
-            })
+            write_locked(
+                conn,
+                |conn| lock_customer(conn, &row.provider, &row.customer),
+                |conn| {
+                    let asking = billing_checkouts::table
+                        .filter(billing_checkouts::provider.eq(&row.provider))
+                        .filter(billing_checkouts::customer.eq(&row.customer))
+                        .filter(billing_checkouts::attempt.eq(&row.attempt))
+                        .filter(billing_checkouts::payer_gone_at.is_null());
+                    let asked = diesel::select(diesel::dsl::exists(asking)).get_result::<bool>(conn)?;
+                    if !asked || !held_for(families.as_ref(), &row.attempt, conn)? {
+                        return Ok(false);
+                    }
+                    diesel::delete(asking).execute(conn)?;
+                    diesel::insert_into(billing_checkouts::table).values(&row).execute(conn)?;
+                    Ok(true)
+                },
+            )
             .map_res("Error writing an open checkout")
         })
         .await
@@ -401,46 +433,54 @@ impl FirstPage {
     ) -> ApiResult<(String, bool)> {
         let key = owner_key(whose);
         conn.run(move |conn| {
-            conn.transaction::<_, diesel::result::Error, _>(|conn| {
-                let before = billing_first_pages::table
-                    .filter(billing_first_pages::provider.eq(provider))
-                    .filter(billing_first_pages::whose.eq(&key))
-                    .select((billing_first_pages::plan, billing_first_pages::attempt, billing_first_pages::created_at))
-                    .first::<(String, String, NaiveDateTime)>(conn)
-                    .optional()?;
-                match before {
-                    Some((asked_for, attempt, created_at)) if asked_for == plan && created_at > now - fresh => {
-                        return Ok((attempt, true));
-                    }
-                    // Keykeeper: a first page asked for before and never answered
-                    // is one nobody was given, so nothing can be paid on it: any
-                    // hold on a family's places for it ends with its key.
-                    Some((_, replaced, _)) => {
-                        diesel::delete(
-                            families_reservations::table.filter(families_reservations::attempt.eq(replaced)),
-                        )
-                        .execute(conn)?;
-                    }
-                    None => {}
-                }
-                diesel::delete(
-                    billing_first_pages::table
+            write_locked(
+                conn,
+                |conn| lock_owner(conn, whose),
+                |conn| {
+                    let before = billing_first_pages::table
                         .filter(billing_first_pages::provider.eq(provider))
-                        .filter(billing_first_pages::whose.eq(&key)),
-                )
-                .execute(conn)?;
-                let attempt = crate::util::get_uuid();
-                diesel::insert_into(billing_first_pages::table)
-                    .values((
-                        billing_first_pages::provider.eq(provider),
-                        billing_first_pages::whose.eq(&key),
-                        billing_first_pages::plan.eq(plan),
-                        billing_first_pages::attempt.eq(&attempt),
-                        billing_first_pages::created_at.eq(now),
-                    ))
+                        .filter(billing_first_pages::whose.eq(&key))
+                        .select((
+                            billing_first_pages::plan,
+                            billing_first_pages::attempt,
+                            billing_first_pages::created_at,
+                        ))
+                        .first::<(String, String, NaiveDateTime)>(conn)
+                        .optional()?;
+                    match before {
+                        Some((asked_for, attempt, created_at)) if asked_for == plan && created_at > now - fresh => {
+                            return Ok((attempt, true));
+                        }
+                        // Keykeeper: a first page asked for before and never answered
+                        // is one nobody was given, so nothing can be paid on it: any
+                        // hold on a family's places for it ends with its key.
+                        Some((_, replaced, _)) => {
+                            diesel::delete(
+                                families_reservations::table.filter(families_reservations::attempt.eq(replaced)),
+                            )
+                            .execute(conn)?;
+                        }
+                        None => {}
+                    }
+                    diesel::delete(
+                        billing_first_pages::table
+                            .filter(billing_first_pages::provider.eq(provider))
+                            .filter(billing_first_pages::whose.eq(&key)),
+                    )
                     .execute(conn)?;
-                Ok((attempt, false))
-            })
+                    let attempt = crate::util::get_uuid();
+                    diesel::insert_into(billing_first_pages::table)
+                        .values((
+                            billing_first_pages::provider.eq(provider),
+                            billing_first_pages::whose.eq(&key),
+                            billing_first_pages::plan.eq(plan),
+                            billing_first_pages::attempt.eq(&attempt),
+                            billing_first_pages::created_at.eq(now),
+                        ))
+                        .execute(conn)?;
+                    Ok((attempt, false))
+                },
+            )
             .map_res("Error writing down a first page to pay")
         })
         .await
@@ -518,14 +558,22 @@ impl FirstPage {
     /// those pages, so nothing can be paid on them.
     pub async fn forget_before(before: NaiveDateTime, conn: &DbConn) -> ApiResult<()> {
         conn.run(move |conn| {
-            conn.transaction::<_, diesel::result::Error, _>(|conn| {
-                let old = billing_first_pages::table.filter(billing_first_pages::created_at.lt(before));
-                let attempts: Vec<String> = old.select(billing_first_pages::attempt).load(conn)?;
-                diesel::delete(families_reservations::table.filter(families_reservations::attempt.eq_any(&attempts)))
+            // Everyone's old keys: no one owner's row to lock on PostgreSQL,
+            // where the requests that write keys lock their own owners'.
+            write_locked(
+                conn,
+                |_| Ok(()),
+                |conn| {
+                    let old = billing_first_pages::table.filter(billing_first_pages::created_at.lt(before));
+                    let attempts: Vec<String> = old.select(billing_first_pages::attempt).load(conn)?;
+                    diesel::delete(
+                        families_reservations::table.filter(families_reservations::attempt.eq_any(&attempts)),
+                    )
                     .execute(conn)?;
-                diesel::delete(old).execute(conn)?;
-                Ok(())
-            })
+                    diesel::delete(old).execute(conn)?;
+                    Ok(())
+                },
+            )
             .map_res("Error forgetting old first pages to pay")
         })
         .await
@@ -747,58 +795,62 @@ impl BillingCustomer {
         let (user_uuid, org_uuid, msp_uuid) = owner_columns(whose);
         let key = owner_key(whose);
         conn.run(move |conn| {
-            conn.transaction::<_, diesel::result::Error, _>(|conn| {
-                // Keykeeper: only while the key it was asked with is still
-                // written down and, for Families, its hold is still there: a
-                // key forgotten meanwhile took its hold with it, and its page
-                // is never handed out.
-                let first = billing_first_pages::table
-                    .filter(billing_first_pages::provider.eq(&page.provider))
-                    .filter(billing_first_pages::whose.eq(&key))
-                    .filter(billing_first_pages::attempt.eq(&page.attempt));
-                if !diesel::select(diesel::dsl::exists(first)).get_result::<bool>(conn)?
-                    || !held_for(families.as_ref(), &page.attempt, conn)?
-                {
-                    return Ok(false);
-                }
-                let inserted = conn.transaction(|conn| {
-                    diesel::insert_into(billing_customers::table)
-                        .values((
-                            billing_customers::provider.eq(&page.provider),
-                            billing_customers::customer.eq(&page.customer),
-                            billing_customers::user_uuid.eq(&user_uuid),
-                            billing_customers::org_uuid.eq(&org_uuid),
-                            billing_customers::msp_uuid.eq(&msp_uuid),
-                            billing_customers::created_at.eq(created_at),
-                        ))
-                        .execute(conn)
-                });
-                match inserted {
-                    Ok(_) => {}
-                    Err(diesel::result::Error::DatabaseError(
-                        diesel::result::DatabaseErrorKind::UniqueViolation,
-                        _,
-                    )) => {
+            write_locked(
+                conn,
+                |conn| lock_owner(conn, whose),
+                |conn| {
+                    // Keykeeper: only while the key it was asked with is still
+                    // written down and, for Families, its hold is still there: a
+                    // key forgotten meanwhile took its hold with it, and its page
+                    // is never handed out.
+                    let first = billing_first_pages::table
+                        .filter(billing_first_pages::provider.eq(&page.provider))
+                        .filter(billing_first_pages::whose.eq(&key))
+                        .filter(billing_first_pages::attempt.eq(&page.attempt));
+                    if !diesel::select(diesel::dsl::exists(first)).get_result::<bool>(conn)?
+                        || !held_for(families.as_ref(), &page.attempt, conn)?
+                    {
                         return Ok(false);
                     }
-                    Err(e) => return Err(e),
-                }
-                diesel::delete(
-                    billing_checkouts::table
-                        .filter(billing_checkouts::provider.eq(&page.provider))
-                        .filter(billing_checkouts::customer.eq(&page.customer))
-                        .filter(billing_checkouts::payer_gone_at.is_null()),
-                )
-                .execute(conn)?;
-                diesel::insert_into(billing_checkouts::table).values(&page).execute(conn)?;
-                diesel::delete(
-                    billing_first_pages::table
-                        .filter(billing_first_pages::provider.eq(&page.provider))
-                        .filter(billing_first_pages::whose.eq(&key)),
-                )
-                .execute(conn)?;
-                Ok(true)
-            })
+                    let inserted = conn.transaction(|conn| {
+                        diesel::insert_into(billing_customers::table)
+                            .values((
+                                billing_customers::provider.eq(&page.provider),
+                                billing_customers::customer.eq(&page.customer),
+                                billing_customers::user_uuid.eq(&user_uuid),
+                                billing_customers::org_uuid.eq(&org_uuid),
+                                billing_customers::msp_uuid.eq(&msp_uuid),
+                                billing_customers::created_at.eq(created_at),
+                            ))
+                            .execute(conn)
+                    });
+                    match inserted {
+                        Ok(_) => {}
+                        Err(diesel::result::Error::DatabaseError(
+                            diesel::result::DatabaseErrorKind::UniqueViolation,
+                            _,
+                        )) => {
+                            return Ok(false);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    diesel::delete(
+                        billing_checkouts::table
+                            .filter(billing_checkouts::provider.eq(&page.provider))
+                            .filter(billing_checkouts::customer.eq(&page.customer))
+                            .filter(billing_checkouts::payer_gone_at.is_null()),
+                    )
+                    .execute(conn)?;
+                    diesel::insert_into(billing_checkouts::table).values(&page).execute(conn)?;
+                    diesel::delete(
+                        billing_first_pages::table
+                            .filter(billing_first_pages::provider.eq(&page.provider))
+                            .filter(billing_first_pages::whose.eq(&key)),
+                    )
+                    .execute(conn)?;
+                    Ok(true)
+                },
+            )
             .map_res("Error writing down a first page to pay")
         })
         .await
@@ -1755,6 +1807,90 @@ mod tests {
         }
         let row = Plan::find(&ana, &conn).await.unwrap().unwrap();
         assert_eq!((row.set_by.as_str(), row.until, row.renews), ("provider", Some(year), false));
+    }
+
+    /// Writing down a first page's key, its customer with its page, a page
+    /// asked for, the page the provider made for it, and forgetting old keys
+    /// each read before they write: each waits for a write in progress
+    /// elsewhere (a webhook's record of itself, a job's, another request's)
+    /// instead of failing with "database is locked", which SQLite answers at
+    /// once to a transaction that has read when it comes to write while
+    /// another connection holds the write lock. A page to pay that failed so
+    /// answered with no page.
+    #[rocket::async_test]
+    async fn pages_to_pay_and_their_keys_wait_for_a_write_in_progress() {
+        const ANOTHER_WRITE: std::time::Duration = std::time::Duration::from_millis(300);
+        let pool = DbPool::for_test_pool_of(2);
+        let conn = pool.get().await.unwrap();
+        let ana = person(&conn).await;
+        let page = |attempt: &str, url: Option<&str>| Checkout {
+            provider: "standin".to_owned(),
+            customer: "cus_ana".to_owned(),
+            plan: "premium".to_owned(),
+            attempt: attempt.to_owned(),
+            session: Some(format!("cs_{attempt}")),
+            url: url.map(str::to_owned),
+            created_at: noon(),
+            expires_at: noon() + TimeDelta::days(1),
+            payer_gone_at: None,
+            looked_at: None,
+        };
+        // Each one's own, with what it needs written first, so each says
+        // whether it waited.
+        let mut refused = Vec::new();
+        let mut waited = |what: &str, e: &crate::error::Error| refused.push(format!("{what}: {}", e.message()));
+        let fresh = TimeDelta::hours(23);
+
+        let released = pool.hold_write_lock(ANOTHER_WRITE).await;
+        let first = FirstPage::attempt("standin", &ana, "premium", noon(), fresh, &conn).await;
+        released.await.unwrap();
+        if let Err(e) = &first {
+            waited("a first page's key", e);
+        }
+
+        let (first, _) = FirstPage::attempt("standin", &ana, "premium", noon(), fresh, &conn).await.unwrap();
+        let released = pool.hold_write_lock(ANOTHER_WRITE).await;
+        let recorded = BillingCustomer::record_with_page(
+            &ana,
+            noon(),
+            page(&first, Some("https://pay.example.test/first")),
+            None,
+            &conn,
+        )
+        .await;
+        released.await.unwrap();
+        match &recorded {
+            Ok(recorded) => assert!(recorded, "its key is there"),
+            Err(e) => waited("the customer with its page", e),
+        }
+
+        let released = pool.hold_write_lock(ANOTHER_WRITE).await;
+        let asked = Checkout::write(page("second", None), &conn).await;
+        released.await.unwrap();
+        if let Err(e) = &asked {
+            waited("a page asked for", e);
+            Checkout::write(page("second", None), &conn).await.unwrap();
+        }
+
+        let released = pool.hold_write_lock(ANOTHER_WRITE).await;
+        let opened = Checkout::write_opened(page("second", Some("https://pay.example.test/second")), None, &conn).await;
+        released.await.unwrap();
+        match &opened {
+            Ok(opened) => assert!(opened, "it was asked for"),
+            Err(e) => waited("the page the provider made", e),
+        }
+
+        let released = pool.hold_write_lock(ANOTHER_WRITE).await;
+        let forgotten = FirstPage::forget_before(noon() + TimeDelta::days(2), &conn).await;
+        released.await.unwrap();
+        if let Err(e) = &forgotten {
+            waited("forgetting old keys", e);
+        }
+        assert_eq!(refused, Vec::<String>::new(), "each waits for the other write");
+
+        assert_eq!(BillingCustomer::of("standin", &ana, &conn).await.unwrap().as_deref(), Some("cus_ana"));
+        let open = Checkout::of("standin", "cus_ana", &conn).await.unwrap().unwrap();
+        assert_eq!((open.attempt.as_str(), open.url.as_deref()), ("second", Some("https://pay.example.test/second")));
     }
 
     #[rocket::async_test]

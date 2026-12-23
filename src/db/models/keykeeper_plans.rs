@@ -1240,7 +1240,7 @@ pub(super) fn writing_plan<T>(
 /// update. An owner that doesn't exist has nothing to lock, and its writer
 /// finds that out itself. On SQLite the transaction holds the write lock
 /// already.
-fn lock_owner(conn: &mut DbConnInner, whose: &PlanOwner) -> Query<()> {
+pub(super) fn lock_owner(conn: &mut DbConnInner, whose: &PlanOwner) -> Query<()> {
     #[cfg(not(postgresql))]
     let _ = whose;
     match conn {
