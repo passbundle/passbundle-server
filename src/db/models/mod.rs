@@ -39,6 +39,7 @@ mod keykeeper_push;
 // the sign-in history (keykeeper_recovery_sign_ins.rs), and resets from a
 // device that still unlocks (keykeeper_recovery_resets.rs).
 pub mod keykeeper_recovery;
+pub mod keykeeper_recovery_helpers;
 pub mod keykeeper_recovery_resets;
 pub mod keykeeper_recovery_sign_ins;
 pub mod keykeeper_recovery_steps;
@@ -138,7 +139,7 @@ pub use self::keykeeper_plans::{
 // Keykeeper: no save puts back an older copy's key, password, or stamp
 // (`src/db/models/keykeeper_stale_saves.rs`).
 #[cfg(test)]
-pub use self::keykeeper_stale_saves::{ACCOUNT_CHANGED, SESSION_ENDED};
+pub use self::keykeeper_stale_saves::{ACCOUNT_CHANGED, ACCOUNT_GONE, SESSION_ENDED};
 pub use self::keykeeper_stale_saves::{
     Credentials, SignedIn, answer, check_signed_in, save_deleted_at, write_signed_in,
 };
@@ -161,7 +162,9 @@ pub use self::keykeeper_push::{MAX_PUSH_ENDPOINTS_PER_ACCOUNT, PushEndpoint};
 pub use self::keykeeper_scim::{
     ScimGroup, ScimPerson, ScimToken, ScimUser, looks_like_scim_token, managed_by_directory, remove_group_member,
 };
-pub use self::keykeeper_script_access::{ScriptGrant, ScriptRead, ScriptToken, parse_networks};
+pub use self::keykeeper_script_access::{
+    GrantWrite, GrantWritten, ScriptGrant, ScriptRead, ScriptToken, parse_networks,
+};
 pub use self::keykeeper_seals::{
     JoinSeal, JoiningSeal, JoiningSealSource, SealKind, joining_seal_source, valid_enc_string, valid_encrypted_secret,
     valid_expiring_seal, valid_join_proof, valid_seal,

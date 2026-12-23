@@ -249,7 +249,7 @@ mod tests {
         assert_eq!(OrgPasskeyAskAgain::get(&org_id, &conn).await.unwrap(), AskAgain::off());
 
         let mut user = User::new("ana@example.test", None);
-        user.save(&conn).await.unwrap();
+        user.create(&conn).await.unwrap();
         let user_id = user.uuid.clone();
         assert_eq!(own_setting(&user_id, &conn).await, OwnAskAgain::off());
         let every = OwnAskAgain::from_request("everySite", None).unwrap();

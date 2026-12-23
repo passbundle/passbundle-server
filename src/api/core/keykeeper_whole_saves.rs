@@ -23,7 +23,7 @@ use crate::{
     api::{ApiResult, EmptyResult},
     db::{
         DbConn, DbConnInner,
-        keykeeper_schema::{push_endpoints, two_step_setup_sessions},
+        keykeeper_schema::{keykeeper_sso_auth, push_endpoints, two_step_setup_sessions},
         models::{
             Attachment, AttachmentId, Cipher, CipherId, CipherVersion, Collection, CollectionId, Device, DeviceId,
             EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, Folder, FolderId, History, Membership,
@@ -582,6 +582,11 @@ impl KeyChange {
         if matches!(saved, Err(NotFound)) {
             err!(CHANGED_MEANWHILE)
         }
+        if let Err(diesel::result::Error::QueryBuilderError(e)) = &saved
+            && e.is::<crate::db::models::keykeeper_recovery_helpers::Refused>()
+        {
+            err!(e.to_string())
+        }
         let user = saved.map_res("The new key couldn't be saved, so nothing was changed. Try again.")?;
         super::forget_reload_keys(&user.uuid);
         Ok(user)
@@ -707,10 +712,12 @@ impl KeyChange {
 /// Ends the account's sessions in the transaction that saves its new security
 /// stamp (this key change's, or `User::save_from`'s): another refresh token
 /// for each device, with its remembered two-step login forgotten, its phones'
-/// push addresses gone, and any two-step login setup ended. The web vault
-/// tabs' reload keys, which are only in memory, go once it's saved. When they
-/// ended is kept, so no device signed out by it approves a new device's
-/// sign-in until it signs in again (keykeeper_new_device, `can_approve`).
+/// push addresses gone, any two-step login setup ended, and any way to link
+/// single sign-on it had going (a linking session, a ticket, a sign-in started
+/// to link). The web vault tabs' reload keys, which are only in memory, go
+/// once it's saved. When they ended is kept, so no device signed out by it
+/// approves a new device's sign-in until it signs in again
+/// (keykeeper_new_device, `can_approve`).
 pub(crate) fn end_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
     crate::db::models::SessionsEnded::record(user, Utc::now().naive_utc(), conn)?;
     diesel::delete(push_endpoints::table.filter(push_endpoints::user_uuid.eq(user))).execute(conn)?;
@@ -725,6 +732,9 @@ pub(crate) fn end_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult
             .execute(conn)?;
     }
     diesel::delete(two_step_setup_sessions::table.filter(two_step_setup_sessions::user_uuid.eq(user))).execute(conn)?;
+    // A sign-in started to link single sign-on ends too; its linking session
+    // and ticket go with `end_ways_in`.
+    diesel::delete(keykeeper_sso_auth::table.filter(keykeeper_sso_auth::link_user_uuid.eq(user))).execute(conn)?;
     // The "This wasn't me" links of sign-ins and resets from before end too:
     // the sessions they name are over. So do the devices' sessions, which
     // their access tokens name, and what would let a device in without
@@ -859,7 +869,7 @@ mod tests {
         user.set_password("old-hash", Some("old:user-key".to_owned()), false, None, conn).await.unwrap();
         user.private_key = Some("old:private-key".to_owned());
         user.public_key = Some("public-key".to_owned());
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 
@@ -965,7 +975,12 @@ mod tests {
     /// in the same database.
     async fn mia(who: &str, conn: &DbConn) -> Mia {
         let user = person(&format!("mia-{who}"), conn).await;
-        let kin = person(&format!("kin-{who}"), conn).await;
+        let mut kin = person(&format!("kin-{who}"), conn).await;
+        // Keykeeper: her legacy contact has a quantum-safe key, which hers is
+        // wrapped to (DESIGN.md, "Legacy contacts", "On the hybrid wrap").
+        let read = Credentials::of(&kin);
+        kin.keykeeper_kem_public_key = Some(crate::keykeeper_hybrid::stand_in::public_key(&format!("kin-{who}")));
+        kin.save_from(&read, conn).await.unwrap();
         let zoe = person(&format!("zoe-{who}"), conn).await;
         let acme = organization("Acme", conn).await;
         let beta = organization("Beta", conn).await;
@@ -1039,6 +1054,15 @@ mod tests {
     }
 
     impl Mia {
+        /// Her user key wrapped to Kin, her legacy contact, as a key change
+        /// marked `mark` sends it: a wrap can't carry "new:", so its bytes
+        /// come from the mark instead.
+        pub(super) fn legacy_key(&self, mark: &str) -> String {
+            use crate::keykeeper_hybrid::{Purpose, stand_in};
+            let kin = stand_in::public_key(&format!("kin-{}", self.who));
+            stand_in::wrap_marked(&kin, Purpose::LegacyContact, &format!("{mark}:legacy"))
+        }
+
         /// Turns on "Remove individual vault" in Acme.
         async fn without_a_personal_vault(&self, conn: &DbConn) {
             OrgPolicy::new(self.acme.uuid.clone(), OrgPolicyType::PersonalOwnership, true, "{}".to_owned())
@@ -1081,7 +1105,7 @@ mod tests {
                         "masterKeyAuthenticationHash": format!("{mark}-hash"),
                         "masterKeyEncryptedUserKey": new("user-key"),
                     },
-                    "emergencyAccessUnlockData": [{"id": self.legacy.uuid, "keyEncrypted": new("legacy")}],
+                    "emergencyAccessUnlockData": [{"id": self.legacy.uuid, "keyEncrypted": self.legacy_key(mark)}],
                     "organizationAccountRecoveryUnlockData": [
                         {"organizationId": self.acme.uuid, "resetPasswordKey": new("recovery")},
                     ],
@@ -1169,10 +1193,11 @@ mod tests {
         mia.without_a_personal_vault(&conn).await;
         assert_eq!(change_key(&mia, mia.key_change("new"), &pool).await, Ok(()));
         let saved = conn.every_row().await;
+        let legacy = mia.legacy_key("new");
         for (table, value) in [
             ("users", "new:user-key"),
             ("folders", "new:bills"),
-            ("emergency_access", "new:legacy"),
+            ("emergency_access", legacy.as_str()),
             ("users_organizations", "new:recovery"),
             ("sends", "new:send"),
             ("ciphers", "new:name"),
@@ -1273,7 +1298,7 @@ mod tests {
         let key_of = |id: &EmergencyAccessId| {
             contacts.iter().find(|c| &c.uuid == id).and_then(|c| c.key_encrypted.as_deref()).map(str::to_owned)
         };
-        assert_eq!(key_of(&mia.legacy.uuid).as_deref(), Some("new:legacy"));
+        assert_eq!(key_of(&mia.legacy.uuid), Some(mia.legacy_key("new")));
         assert_eq!(key_of(&mia.waiting.uuid).as_deref(), Some("old:legacy"), "not confirmed yet");
         let in_acme = Membership::find_by_uuid_and_org(&mia.in_acme.uuid, &mia.acme.uuid, &conn).await.unwrap();
         assert_eq!(in_acme.reset_password_key.as_deref(), Some("new:recovery"));
@@ -1338,9 +1363,28 @@ mod tests {
             unlock["kdfParallelism"] = Value::Null;
             unlock
         };
+        // Keykeeper: her legacy contact's key, only the new key wrapped to
+        // Kin's quantum-safe key (DESIGN.md, "Legacy contacts", "On the
+        // hybrid wrap").
+        let legacy_key = "/accountUnlockData/emergencyAccessUnlockData/0/keyEncrypted";
+        let kin = crate::keykeeper_hybrid::stand_in::public_key(&format!("kin-{}", mia.who));
+        let wrap_to = |key: &str, purpose| crate::keykeeper_hybrid::stand_in::wrap_marked(key, purpose, "new:legacy");
+        let someone_else = crate::keykeeper_hybrid::stand_in::public_key("someone else");
         // What changes in the request, and the refusal.
         let refusals: Vec<(&str, Value, String)> = vec![
             ("/oldMasterKeyAuthenticationHash", json!("wrong"), "Invalid password".into()),
+            (legacy_key, json!("4.c29tZSBSU0Egd3JhcA=="), crate::keykeeper_hybrid::RSA_WRAP.into()),
+            (legacy_key, json!("new:legacy"), crate::keykeeper_hybrid::NOT_A_WRAP.into()),
+            (
+                legacy_key,
+                json!(wrap_to(&someone_else, crate::keykeeper_hybrid::Purpose::LegacyContact)),
+                crate::keykeeper_hybrid::OTHER_RECIPIENT.into(),
+            ),
+            (
+                legacy_key,
+                json!(wrap_to(&kin, crate::keykeeper_hybrid::Purpose::OrganizationKey)),
+                crate::keykeeper_hybrid::OTHER_PURPOSE.into(),
+            ),
             ("/accountData/ciphers/2/notes", json!("n".repeat(note_limit + 1)), invalid.into()),
             ("/accountData/ciphers/2/passwordHistory", json!([{"password": null}]), invalid.into()),
             // Her account's own KDF, a new account's Argon2id, below its floor;
@@ -1689,8 +1733,8 @@ mod tests {
             EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
         let confirmed = EmergencyAccessStatus::Confirmed as i32;
         assert_eq!(
-            (legacy.status, legacy.recovery_initiated_at, legacy.key_encrypted.as_deref()),
-            (confirmed, None, Some("new:legacy"))
+            (legacy.status, legacy.recovery_initiated_at, legacy.key_encrypted),
+            (confirmed, None, Some(mia.legacy_key("new")))
         );
     }
 
@@ -1746,9 +1790,11 @@ mod tests {
         let rows = conn.every_row().await;
         let all: Vec<&String> = rows.values().flatten().collect();
         assert!(!all.iter().any(|row| row.contains(&format!("{refused}:"))), "nothing of the refused one");
-        for what in ["user-key", "private-key", "bills", "travel", "legacy", "recovery", "send", "name", "photo-key"] {
+        assert!(!all.iter().any(|row| row.contains(&mia.legacy_key(refused))), "not the refused one's legacy key");
+        for what in ["user-key", "private-key", "bills", "travel", "recovery", "send", "name", "photo-key"] {
             assert!(all.iter().any(|row| row.contains(&format!("{saved}:{what}"))), "{what} of the saved one");
         }
+        assert!(all.iter().any(|row| row.contains(&mia.legacy_key(saved))), "legacy of the saved one");
         let user = User::find_by_uuid(&mia.user.uuid, &conn).await.unwrap();
         assert!(user.check_valid_password(&format!("{saved}-hash")));
     }

@@ -83,7 +83,7 @@ mod reproductions {
         // A hybrid key in the form the server takes, which organization keys
         // are wrapped to (keykeeper_hybrid).
         user.keykeeper_kem_public_key = Some(crate::keykeeper_hybrid::stand_in::public_key(name));
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 

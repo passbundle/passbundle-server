@@ -45,6 +45,10 @@ use super::{
 pub const ACCOUNT_CHANGED: &str =
     "Your account changed while this was being saved, so nothing was saved. Sync and try again.";
 
+/// An account that was deleted between a request's read and its save: the
+/// save puts nothing back.
+pub const ACCOUNT_GONE: &str = "This account was deleted, so nothing was saved.";
+
 /// What a write under an account's key answers when the session it comes
 /// from has ended since it signed in (another device changed the account's
 /// key or password, or ended its sessions).
@@ -120,25 +124,55 @@ pub(super) fn lock_account(user: &UserId, conn: &mut DbConnInner) -> QueryResult
     }
 }
 
+/// What an account's save found under its lock.
+enum Saved {
+    Done,
+    /// What only its own saves change isn't as the request read it.
+    Changed,
+    /// It isn't there any more.
+    Gone,
+}
+
 /// `User::save_from`'s writes, in the caller's transaction, which holds the
 /// account's lock: the account whole, if what only its own saves change is
-/// still `read`, with the end of its sessions for a new security stamp. From
-/// an older copy it's `NotFound`, which undoes the transaction. A new account
-/// is added.
-pub(super) fn write_account(user: &User, read: &Credentials, conn: &mut DbConnInner) -> QueryResult<()> {
+/// still `read`, with the end of its sessions for a new security stamp.
+/// Otherwise nothing is written. It never adds an account: one deleted since
+/// the request read it stays deleted, and a new one is added by
+/// `User::create`.
+fn write_found(user: &User, read: &Credentials, conn: &mut DbConnInner) -> QueryResult<Saved> {
     match users::table.filter(users::uuid.eq(&user.uuid)).first::<User>(conn).optional()? {
-        None => diesel::insert_into(users::table).values(user).execute(conn).map(drop),
+        // Deleted since the request read it: nothing comes back.
+        None => Ok(Saved::Gone),
         Some(stored) if Credentials::of(&stored) == *read => {
             // Sessions first: an email change then takes the stronger lock on
             // the account last.
             if user.security_stamp != read.security_stamp {
                 crate::api::core::end_sessions(&user.uuid, conn)?;
             }
+            if user.email != read.email {
+                use crate::db::keykeeper_schema::keykeeper_recovery_helpers as helpers;
+                diesel::delete(
+                    helpers::table
+                        .filter(helpers::person_uuid.eq(&user.uuid))
+                        .filter(helpers::invited_email.eq(&user.email)),
+                )
+                .execute(conn)?;
+            }
             diesel::update(users::table.filter(users::uuid.eq(&user.uuid))).set(user).execute(conn)?;
-            Ok(())
+            Ok(Saved::Done)
         }
         // Not as the request read it: nothing is saved.
-        Some(_) => Err(NotFound),
+        Some(_) => Ok(Saved::Changed),
+    }
+}
+
+/// `write_found`, for a transaction that writes more with it (a recovery's
+/// finish, a reset): an account changed or deleted since it was read is
+/// `NotFound`, which undoes the transaction.
+pub(super) fn write_account(user: &User, read: &Credentials, conn: &mut DbConnInner) -> QueryResult<()> {
+    match write_found(user, read, conn)? {
+        Saved::Done => Ok(()),
+        Saved::Changed | Saved::Gone => Err(NotFound),
     }
 }
 
@@ -148,8 +182,9 @@ impl User {
     /// change, a KDF or email change, a first password or key pair, a key's
     /// ID, a legacy contact's takeover, or account recovery. Read again under
     /// the lock, so two of them can't both be saved. Otherwise nothing is
-    /// saved, and the person is asked to sync and try again. A new account is
-    /// added. A new security stamp ends every session in the same
+    /// saved, and the person is asked to sync and try again. It never adds an
+    /// account: one deleted meanwhile stays deleted, and a new one is added
+    /// by `create`. A new security stamp ends every session in the same
     /// transaction, and the web vault tabs' reload keys once it's saved, so a
     /// refused save signs nobody out.
     pub async fn save_from(&mut self, read: &Credentials, conn: &DbConn) -> EmptyResult {
@@ -238,23 +273,61 @@ impl User {
                         }
                         lock_account(&user.uuid, conn)
                     },
-                    |conn| {
-                        write_account(user, &read, conn)?;
-                        also(user, conn)
+                    |conn| match write_found(user, &read, conn)? {
+                        Saved::Done => also(user, conn).map(Ok),
+                        // Nothing was written, and nothing more is.
+                        refused => Ok(Err(refused)),
                     },
                 )
             })
             .await;
         match saved {
-            Ok(done) => {
+            Ok(Ok(done)) => {
                 if new_stamp {
                     crate::api::core::forget_reload_keys(&self.uuid);
                 }
                 Ok(done)
             }
-            Err(NotFound) => err!(ACCOUNT_CHANGED),
+            Ok(Err(Saved::Gone)) => err!(ACCOUNT_GONE),
+            Ok(Err(_)) | Err(NotFound) => err!(ACCOUNT_CHANGED),
             Err(e) => Err::<T, _>(e).map_res("Error saving user"),
         }
+    }
+
+    /// Adds a new account: sign-up, and every invitation that makes one (the
+    /// admin page, an organization's, a legacy contact's, an MSP's, SCIM,
+    /// directory import, single sign-on's first sign-in). Only ever a new
+    /// row: an address or id that's already there is refused, and it never
+    /// writes over an account. Saves after it are `save` and `save_from`.
+    pub async fn create(&mut self, conn: &DbConn) -> EmptyResult {
+        self.create_with(conn, |_, _| Ok(())).await
+    }
+
+    /// `create`, with what `also` writes in the same transaction, so both are
+    /// saved or neither: a sign-up's recovery code, or Strict.
+    pub async fn create_with<T: std::marker::Send + 'static>(
+        &mut self,
+        conn: &DbConn,
+        also: impl FnOnce(&Self, &mut DbConnInner) -> QueryResult<T> + std::marker::Send,
+    ) -> ApiResult<T> {
+        if !crate::util::is_valid_email(&self.email) {
+            err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
+        }
+        self.updated_at = Utc::now().naive_utc();
+        let user = &*self;
+        conn.run(move |conn| {
+            // A new row, which no other request can be saving: no lock to take.
+            write_locked(
+                conn,
+                |_| Ok(()),
+                |conn| {
+                    diesel::insert_into(users::table).values(user).execute(conn)?;
+                    also(user, conn)
+                },
+            )
+        })
+        .await
+        .map_res("Error adding user")
     }
 
     /// Ends every session of the account now: a new security stamp, saved by

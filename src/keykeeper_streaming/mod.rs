@@ -1687,7 +1687,7 @@ mod lease_tests {
     /// A destination of an organization's own.
     async fn destination(conn: &DbConn) -> String {
         let mut user = User::new(&format!("{}@example.test", crate::util::get_uuid()), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         let org = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
         org.save(conn).await.unwrap();
         let d = EventDestination::new(Some(org.uuid), None, "SIEM".into(), EventKind::Webhook, user.uuid);

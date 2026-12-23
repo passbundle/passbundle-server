@@ -582,8 +582,9 @@ pub(super) async fn cut_msp_out(
 
     let mut script_tokens = Vec::new();
     for mut token in ScriptToken::find_by_org(org_id, conn).await {
-        if token.revoked_at.is_none() && people.contains(&token.created_by) {
-            token.revoke(conn).await?;
+        // Keykeeper: listed only if this revoked it, not someone else at the
+        // same moment.
+        if token.revoked_at.is_none() && people.contains(&token.created_by) && token.revoke(conn).await? {
             script_tokens.push(json!({
                 "id": token.uuid,
                 "name": token.name,
@@ -641,7 +642,7 @@ mod tests {
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 

@@ -169,7 +169,32 @@ async fn a_key_change_puts_an_approved_legacy_contact_back_to_confirmed() {
     let after = EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
     assert_eq!(after.status, EmergencyAccessStatus::Confirmed as i32);
     assert_eq!(after.recovery_initiated_at, None);
-    assert_eq!(after.key_encrypted.as_deref(), Some("new:legacy"));
+    assert_eq!(after.key_encrypted, Some(mia.legacy_key("new")));
+}
+
+/// Keykeeper: a key change refused for its legacy contact's key (RSA,
+/// here) is refused before anything changes: an approved contact stays
+/// approved, with the key it had (DESIGN.md, "Legacy contacts", "On the
+/// hybrid wrap").
+#[rocket::async_test]
+async fn a_key_change_refused_for_its_legacy_contacts_key_leaves_the_contact_as_it_was() {
+    let pool = DbPool::for_test_pool_of(2);
+    let conn = pool.get().await.unwrap();
+    let mia = mia("refused-contact", &conn).await;
+    let mut approved =
+        EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
+    approved.status = EmergencyAccessStatus::RecoveryApproved as i32;
+    approved.recovery_initiated_at = Some(Utc::now().naive_utc());
+    approved.save(&conn).await.unwrap();
+
+    let mut data = mia.key_change("new");
+    data["accountUnlockData"]["emergencyAccessUnlockData"][0]["keyEncrypted"] = json!("4.c29tZSBSU0Egd3JhcA==");
+    assert_eq!(change_key(&mia, data, &pool).await, Err(crate::keykeeper_hybrid::RSA_WRAP.to_owned()));
+
+    let after = EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
+    assert_eq!(after.status, EmergencyAccessStatus::RecoveryApproved as i32);
+    assert!(after.recovery_initiated_at.is_some());
+    assert_eq!(after.key_encrypted.as_deref(), Some("old:legacy"));
 }
 
 /// A key change that's refused leaves a legacy contact's approval as it
