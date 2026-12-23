@@ -347,6 +347,23 @@ fn lock_reporter(user: &UserId) -> impl FnOnce(&mut crate::db::DbConnInner) -> R
     }
 }
 
+/// `SiteProblem::save`'s lock on PostgreSQL: the reports' table, locked
+/// `SHARE ROW EXCLUSIVE`, which one transaction holds at a time and which
+/// waits for an insert or delete of reports in progress. A site's share and
+/// the most reports kept are counts over the table, with no one row their
+/// writers share. Reading reports isn't held up. On SQLite the transaction
+/// holds the write lock already.
+fn lock_problems(conn: &mut crate::db::DbConnInner) -> Result<(), diesel::result::Error> {
+    match conn {
+        #[cfg(postgresql)]
+        crate::db::DbConnInner::Postgresql(conn) => {
+            diesel::sql_query("LOCK TABLE site_problems IN SHARE ROW EXCLUSIVE MODE").execute(conn).map(drop)
+        }
+        #[cfg(sqlite)]
+        crate::db::DbConnInner::Sqlite(_) => Ok(()),
+    }
+}
+
 /// Forgets fixes that don't apply yet and nobody sent for UNCONFIRMED_DAYS,
 /// and past MAX_UNCONFIRMED of them, the ones sent longest ago, with their
 /// reporters' hashes. A fix the operator approved stays.
@@ -435,37 +452,42 @@ impl SiteProblem {
 
     /// Keeps the report, unless the site already has today's share. Returns
     /// whether it was kept. Reports older than PROBLEM_DAYS go, and past
-    /// MAX_PROBLEMS, the oldest.
+    /// MAX_PROBLEMS, the oldest. It counts before it writes, so the counts
+    /// and the writes are one transaction that holds the lock from its start
+    /// (`crate::db::write_locked`, `lock_problems`): two reports at once
+    /// can't both get under a site's share, and a write elsewhere at the same
+    /// moment makes it wait its turn.
     pub async fn save(self, conn: &DbConn) -> Result<bool, crate::error::Error> {
         conn.run(move |conn| {
-            let now = Utc::now().naive_utc();
-            let since = now - TimeDelta::days(1);
-            let today = site_problems::table
-                .filter(site_problems::host.eq(&self.host))
-                .filter(site_problems::created_at.gt(since))
-                .count()
-                .get_result::<i64>(conn)
-                .unwrap_or(0);
-            if today >= PROBLEMS_PER_SITE_PER_DAY {
-                return Ok::<_, diesel::result::Error>(false);
-            }
-            diesel::insert_into(site_problems::table).values(&self).execute(conn)?;
-            diesel::delete(
-                site_problems::table.filter(site_problems::created_at.lt(now - TimeDelta::days(PROBLEM_DAYS))),
-            )
-            .execute(conn)?;
-            let count: i64 = site_problems::table.count().get_result(conn)?;
-            if count > MAX_PROBLEMS {
-                let oldest: Vec<String> = site_problems::table
-                    .order(site_problems::created_at.asc())
-                    .limit(count - MAX_PROBLEMS)
-                    .select(site_problems::uuid)
-                    .load(conn)?;
-                for chunk in oldest.chunks(500) {
-                    diesel::delete(site_problems::table.filter(site_problems::uuid.eq_any(chunk))).execute(conn)?;
+            crate::db::write_locked(conn, lock_problems, |conn| {
+                let now = Utc::now().naive_utc();
+                let since = now - TimeDelta::days(1);
+                let today = site_problems::table
+                    .filter(site_problems::host.eq(&self.host))
+                    .filter(site_problems::created_at.gt(since))
+                    .count()
+                    .get_result::<i64>(conn)?;
+                if today >= PROBLEMS_PER_SITE_PER_DAY {
+                    return Ok(false);
                 }
-            }
-            Ok(true)
+                diesel::insert_into(site_problems::table).values(&self).execute(conn)?;
+                diesel::delete(
+                    site_problems::table.filter(site_problems::created_at.lt(now - TimeDelta::days(PROBLEM_DAYS))),
+                )
+                .execute(conn)?;
+                let count: i64 = site_problems::table.count().get_result(conn)?;
+                if count > MAX_PROBLEMS {
+                    let oldest: Vec<String> = site_problems::table
+                        .order(site_problems::created_at.asc())
+                        .limit(count - MAX_PROBLEMS)
+                        .select(site_problems::uuid)
+                        .load(conn)?;
+                    for chunk in oldest.chunks(500) {
+                        diesel::delete(site_problems::table.filter(site_problems::uuid.eq_any(chunk))).execute(conn)?;
+                    }
+                }
+                Ok(true)
+            })
         })
         .await
         .map_res("Error saving a site problem report")
@@ -611,7 +633,11 @@ impl MspSiteRule {
         json
     }
 
-    /// Adds a rule; the same one twice stays one. Returns the rule.
+    /// Adds a rule; the same one twice stays one. Returns the rule. It's
+    /// inserted unless it's there already in one statement (ON CONFLICT DO
+    /// NOTHING, on the rules' key), so the same rule added twice at the same
+    /// moment (a double click, or two admins) can't both insert it: the
+    /// second waits for the first and leaves it, and both answer that rule.
     pub async fn add(msp: &MspId, fix: &Fix, conn: &DbConn) -> Result<Self, crate::error::Error> {
         let row = Self {
             uuid: get_uuid(),
@@ -624,7 +650,22 @@ impl MspSiteRule {
             created_at: Utc::now().naive_utc(),
         };
         conn.run(move |conn| {
-            let existing = msp_site_rules::table
+            crate::on_its_database!(
+                conn,
+                diesel::insert_into(msp_site_rules::table)
+                    .values(&row)
+                    .on_conflict((
+                        msp_site_rules::msp_uuid,
+                        msp_site_rules::host,
+                        msp_site_rules::field_id,
+                        msp_site_rules::field_name,
+                        msp_site_rules::field_label,
+                        msp_site_rules::fill,
+                    ))
+                    .do_nothing()
+                    .execute(conn)
+            )?;
+            msp_site_rules::table
                 .filter(msp_site_rules::msp_uuid.eq(&row.msp_uuid))
                 .filter(msp_site_rules::host.eq(&row.host))
                 .filter(msp_site_rules::field_id.eq(&row.field_id))
@@ -632,11 +673,6 @@ impl MspSiteRule {
                 .filter(msp_site_rules::field_label.eq(&row.field_label))
                 .filter(msp_site_rules::fill.eq(&row.fill))
                 .first::<Self>(conn)
-                .optional()?;
-            match existing {
-                Some(existing) => Ok(existing),
-                None => diesel::insert_into(msp_site_rules::table).values(&row).execute(conn).map(|_| row),
-            }
         })
         .await
         .map_res("Error adding a site rule")
@@ -816,4 +852,61 @@ mod race_tests {
     }
 
     crate::on_each_database!(a_new_fix_sent_twice_at_once, 2, two_people_send_a_new_fix_at_once);
+
+    /// A site has all but one of today's share of problem reports, and two
+    /// more come at once: one is kept and hasn't committed yet when the other
+    /// comes. The second waits for the first, counts it, and isn't kept, so
+    /// the site keeps its share and no more: before, both counted the
+    /// reports there were before either, and both were kept.
+    async fn two_reports_for_a_sites_last_place_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let report = || SiteProblem::checked("bank.example.com", &[], None).unwrap();
+        for _ in 1..PROBLEMS_PER_SITE_PER_DAY {
+            assert!(report().save(&conn).await.unwrap());
+        }
+
+        let other = pool.another_request().await;
+        assert!(report().save(&other).await.unwrap(), "the first takes the last place");
+        let committed = other.commit_after(ANOTHER_SEND);
+        let kept = report().save(&conn).await;
+        committed.await.unwrap();
+        assert_eq!(
+            kept.map_err(|e| e.message().to_owned()),
+            Ok(false),
+            "the second waits for the first, and isn't kept"
+        );
+        let today = conn.run(|conn| site_problems::table.count().get_result::<i64>(conn)).await.unwrap();
+        assert_eq!(today, PROBLEMS_PER_SITE_PER_DAY);
+    }
+
+    crate::on_each_database!(a_sites_last_report_sent_twice_at_once, 2, two_reports_for_a_sites_last_place_at_once);
+
+    /// An MSP's admin adds the same site rule twice at once (a double click,
+    /// or two admins): one has added it and hasn't committed yet when the
+    /// other comes. The second waits for the first and answers that rule,
+    /// instead of failing with "Error adding a site rule": both found no such
+    /// rule, both inserted it, and the second met the first's key
+    /// (msp_site_rules_key).
+    async fn the_same_rule_added_twice_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let msp = super::super::Msp::new("Northwind IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+        let field = FixField {
+            id: "custno".into(),
+            ..FixField::default()
+        };
+        let fix = Fix::checked("bank.example.com", &field, "username").unwrap();
+
+        let other = pool.another_request().await;
+        let first = MspSiteRule::add(&msp.uuid, &fix, &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SEND);
+        let added = MspSiteRule::add(&msp.uuid, &fix, &conn).await;
+        committed.await.unwrap();
+        let second =
+            added.map_err(|e| e.message().to_owned()).expect("the second waits for the first, and answers its rule");
+        assert_eq!(second.uuid, first.uuid);
+        assert_eq!(MspSiteRule::find_by_msp(&msp.uuid, &conn).await.len(), 1);
+    }
+
+    crate::on_each_database!(a_rule_added_twice_at_once, 2, the_same_rule_added_twice_at_once);
 }

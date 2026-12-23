@@ -1414,7 +1414,11 @@ pub struct MspRequiredHadOwn {
 }
 
 impl MspRequiredHadOwn {
-    /// Remembers one client, once.
+    /// Remembers one client, once: inserted unless it's there already, in one
+    /// statement (ON CONFLICT DO NOTHING), so the same client remembered twice
+    /// at the same moment (an MSP's two admins, or one admin's two tabs,
+    /// requiring the same policy) can't both insert it: the second waits for
+    /// the first and leaves it.
     pub async fn record(msp_uuid: &MspId, atype: i32, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
         let row = Self {
             msp_uuid: msp_uuid.clone(),
@@ -1422,21 +1426,20 @@ impl MspRequiredHadOwn {
             org_uuid: org_uuid.clone(),
         };
         conn.run(move |conn| {
-            let known = msp_required_had_own::table
-                .filter(msp_required_had_own::msp_uuid.eq(&row.msp_uuid))
-                .filter(msp_required_had_own::atype.eq(row.atype))
-                .filter(msp_required_had_own::org_uuid.eq(&row.org_uuid))
-                .count()
-                .get_result::<i64>(conn)
-                .unwrap_or(0);
-            if known > 0 {
-                return Ok(());
-            }
-            diesel::insert_into(msp_required_had_own::table)
-                .values(&row)
-                .execute(conn)
-                .map(|_| ())
-                .map_res("Error recording a client's own setting")
+            crate::on_its_database!(
+                conn,
+                diesel::insert_into(msp_required_had_own::table)
+                    .values(&row)
+                    .on_conflict((
+                        msp_required_had_own::msp_uuid,
+                        msp_required_had_own::atype,
+                        msp_required_had_own::org_uuid,
+                    ))
+                    .do_nothing()
+                    .execute(conn)
+            )
+            .map(|_| ())
+            .map_res("Error recording a client's own setting")
         })
         .await
     }
@@ -1689,4 +1692,41 @@ mod enrollment_domain_tests {
         // The domain is after the last @.
         assert!(!email_in_domains("acme.com@evil.test", &domains));
     }
+}
+
+/// Remembering a client that had its own setting while another request
+/// remembers it.
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use crate::db::{DbPool, models::Organization};
+
+    /// How long the other request takes to commit: far longer than recording
+    /// takes, and far less than SQLite's busy timeout (5 seconds).
+    const ANOTHER_SAVE: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// An MSP's two admins (or one admin's two tabs) require the same policy
+    /// at once: one has remembered the client and hasn't committed yet when
+    /// the other comes. The second waits for the first and leaves it, instead
+    /// of failing with "Error recording a client's own setting", which ended
+    /// that admin's change partway through its clients: both found the client
+    /// not remembered, both inserted it, and the second met the first's key.
+    async fn the_same_client_remembered_twice_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let msp = Msp::new("Northwind IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+        let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let two_step = crate::db::models::OrgPolicyType::TwoFactorAuthentication as i32;
+
+        let other = pool.another_request().await;
+        MspRequiredHadOwn::record(&msp.uuid, two_step, &org.uuid, &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let recorded = MspRequiredHadOwn::record(&msp.uuid, two_step, &org.uuid, &conn).await;
+        committed.await.unwrap();
+        recorded.map_err(|e| e.message().to_owned()).expect("the second waits for the first, and leaves it");
+        assert_eq!(MspRequiredHadOwn::find(&msp.uuid, two_step, &conn).await, vec![org.uuid.clone()]);
+    }
+
+    crate::on_each_database!(a_client_remembered_twice_at_once, 2, the_same_client_remembered_twice_at_once);
 }
