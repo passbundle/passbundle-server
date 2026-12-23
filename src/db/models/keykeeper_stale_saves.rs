@@ -134,6 +134,15 @@ pub(super) fn write_account(user: &User, read: &Credentials, conn: &mut DbConnIn
             if user.security_stamp != read.security_stamp {
                 crate::api::core::end_sessions(&user.uuid, conn)?;
             }
+            if user.email != read.email {
+                use crate::db::keykeeper_schema::keykeeper_recovery_helpers as helpers;
+                diesel::delete(
+                    helpers::table
+                        .filter(helpers::person_uuid.eq(&user.uuid))
+                        .filter(helpers::invited_email.eq(&user.email)),
+                )
+                .execute(conn)?;
+            }
             diesel::update(users::table.filter(users::uuid.eq(&user.uuid))).set(user).execute(conn)?;
             Ok(())
         }

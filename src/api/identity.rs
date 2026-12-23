@@ -150,6 +150,9 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
         // Keykeeper: getting back in with the recovery code (DESIGN.md,
         // "Using it"). Each of its steps is answered here, as a sign-in's
         // are, so the second step works as it does at sign-in.
+        "keykeeper_recovery_helper" => {
+            keykeeper_recovery::helper_grant(&recovery_fields(&data), &client_header.ip, &conn).await
+        }
         "keykeeper_recovery_code" => {
             keykeeper_recovery::code_grant(&recovery_fields(&data), &client_header.ip, &conn).await
         }
@@ -1653,6 +1656,10 @@ struct ConnectData {
     keykeeper_recovery_proof: Option<String>,
     #[field(name = uncased("keykeeperrecoveryid"))]
     keykeeper_recovery_id: Option<String>,
+    #[field(name = uncased("keykeeperrecoveryrequestkey"))]
+    keykeeper_recovery_request_key: Option<String>,
+    #[field(name = uncased("keykeeperrecoverycommitment"))]
+    keykeeper_recovery_commitment: Option<String>,
     #[field(name = uncased("keykeeperrecoverytoken"))]
     keykeeper_recovery_token: Option<String>,
     #[field(name = uncased("keykeeperrecoveryemailcode"))]
@@ -1684,6 +1691,8 @@ fn recovery_fields(data: &ConnectData) -> keykeeper_recovery::GrantFields<'_> {
         two_factor_provider: data.two_factor_provider,
         two_factor_token: data.two_factor_token.as_deref(),
         proof: data.keykeeper_recovery_proof.as_deref(),
+        request_key: data.keykeeper_recovery_request_key.as_deref(),
+        commitment: data.keykeeper_recovery_commitment.as_deref(),
         request_id: data.keykeeper_recovery_id.as_deref(),
         request_token: data.keykeeper_recovery_token.as_deref(),
         email_code: data.keykeeper_recovery_email_code.as_deref(),

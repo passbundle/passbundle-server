@@ -37,6 +37,7 @@ use crate::{
                 CANCELED_BY_NO_EMAIL, RecoveryAttempts, RecoveryChallenge, RecoveryRequest, RecoverySession,
                 RequestKind, RequestSecondStep, RequestState, StateChange, StateChanged,
             },
+            keykeeper_recovery_helpers::HelperRequest,
             keykeeper_recovery_steps::Finished,
             sso_hash, sso_random,
         },
@@ -75,10 +76,18 @@ pub async fn run(now: NaiveDateTime, conn: &DbConn) {
         error!("Requests to get back into an account: nothing done this time: {e:#?}");
         return;
     }
+    if crate::api::core::keykeeper_recovery_helpers::seal::unset() {
+        logged("canceling requests for help", without_helpers(now, conn).await);
+    }
     if !sends_email() {
         logged("canceling what needs email", without_email(now, conn).await);
     }
     apply_strict_policies(conn).await;
+    logged("ending unanswered requests for help", HelperRequest::end_stale(now, conn).await);
+    logged(
+        "ending what families that aren't anymore approved",
+        crate::api::core::keykeeper_recovery_helpers::end_lapsed_family_approvals(conn).await,
+    );
     logged("sending reminders", remind(now, conn).await);
     logged("finishing what ended", finish_ended(now, conn).await);
     logged("saving new master passwords", keykeeper_unlocked_reset::save_ended(now, conn).await);
@@ -195,6 +204,22 @@ async fn finish_strict_off(request: &RecoveryRequest, now: NaiveDateTime, conn: 
     Ok(())
 }
 
+async fn without_helpers(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+    for request in RecoveryRequest::open_where(|r| r.kind() == Some(RequestKind::Helper), conn).await? {
+        let cancel = StateChange::Cancel {
+            by: crate::db::models::keykeeper_recovery_helpers::HELPERS_OFF.into(),
+        };
+        if let StateChanged::Changed(canceled) = RecoveryRequest::change_state(&request.uuid, cancel, now, conn).await?
+            && canceled.started_at.is_some()
+            && let Some(user) = User::find_by_uuid(&canceled.user_uuid, conn).await
+        {
+            notices::canceled(&user.email, &[canceled], crate::mail::CanceledBy::HelpersOff, None).await;
+            notices::tell_devices(&user, conn).await;
+        }
+    }
+    Ok(())
+}
+
 /// The server stopped sending email: requests that need it are canceled (a
 /// lost second step, a code by email nobody can send, a recovery code's "I
 /// lost my second step too", and a delete by the emailed link, whose reminder
@@ -202,7 +227,7 @@ async fn finish_strict_off(request: &RecoveryRequest, now: NaiveDateTime, conn: 
 /// recovery code's request past its email goes on.
 async fn without_email(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
     let needs_email = |r: &RecoveryRequest| match r.kind() {
-        Some(RequestKind::SecondStep | RequestKind::Delete) => true,
+        Some(RequestKind::SecondStep | RequestKind::Delete | RequestKind::Helper) => true,
         // Its second step isn't settled while it's still asked for.
         Some(RequestKind::Code) if r.state() == Some(RequestState::SecondStep) => false,
         Some(RequestKind::Code) => r.state() == Some(RequestState::Email) || r.ends_two_step(),

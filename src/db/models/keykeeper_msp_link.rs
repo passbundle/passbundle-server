@@ -231,7 +231,7 @@ pub async fn begin_write(org: &OrganizationId, conn: &DbConn) -> EmptyResult {
     begin_write_after(&HashSet::new(), org, conn).await
 }
 
-/// `begin_write`, which on PostgreSQL first locks these people's accounts,
+/// `begin_write` locks the affected requests first, then these people's accounts
 /// `FOR KEY SHARE`, in the order of their ids, and only then the
 /// organization: every transaction that locks a person and an organization
 /// takes the person first. A move to another MSP locks this way everyone it
@@ -241,45 +241,21 @@ pub async fn begin_write(org: &OrganizationId, conn: &DbConn) -> EmptyResult {
 /// of each holding what the other waits for. An account that's gone has
 /// nothing to lock.
 pub async fn begin_write_after(people: &HashSet<UserId>, org: &OrganizationId, conn: &DbConn) -> EmptyResult {
-    #[cfg(not(postgresql))]
-    let _ = (people, org);
-    let begun: Result<(), diesel::result::Error> = db_run! { conn:
-        sqlite {
-            diesel::connection::AnsiTransactionManager::begin_transaction_sql(conn, "BEGIN IMMEDIATE")
-        }
-        postgresql {
-            use crate::db::schema::{organizations, users};
-            use diesel::{connection::TransactionManager, pg::PgConnection};
-            type Manager = <PgConnection as Connection>::TransactionManager;
-            Manager::begin_transaction(conn)?;
-            let mut ordered: Vec<&UserId> = people.iter().collect();
-            ordered.sort_by_cached_key(ToString::to_string);
-            let locked = ordered
-                .into_iter()
-                .try_for_each(|person| {
-                    users::table
-                        .filter(users::uuid.eq(person))
-                        .select(users::uuid)
-                        .for_key_share()
-                        .first::<UserId>(conn)
-                        .optional()
-                        .map(drop)
-                })
-                .and_then(|()| {
-                    organizations::table
-                        .filter(organizations::uuid.eq(org))
-                        .select(organizations::uuid)
-                        .for_update()
-                        .first::<OrganizationId>(conn)
-                        .map(drop)
-                });
+    let mut moving: Vec<_> = people.iter().cloned().collect();
+    moving.sort_by_key(ToString::to_string);
+    let begun = conn
+        .run(move |conn| {
+            let family = super::keykeeper_recovery_helpers::Affected::Family(org).before(conn)?;
+            crate::db::begin_write_locked(conn)?;
+            let locked = super::keykeeper_recovery_helpers::lock_family(org, family, &moving, conn);
             if locked.is_err() {
-                drop(Manager::rollback_transaction(conn));
+                use diesel::connection::TransactionManager;
+                drop(<crate::db::DbConnInner as Connection>::TransactionManager::rollback_transaction(conn));
             }
             locked
-        }
-    };
-    begun.map_res("Error starting a change")
+        })
+        .await;
+    super::keykeeper_recovery_helpers::helper_result(begun, "Error starting a change")
 }
 
 /// Ends a `begin_write` transaction, keeping what it did.

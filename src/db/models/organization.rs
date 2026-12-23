@@ -406,6 +406,10 @@ impl Organization {
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
+        // Keykeeper: cancel waits approved by family helpers and tell both
+        // sides before the cascade. It can refuse (a helped person changed
+        // as it read them), so it comes before the provider is told.
+        super::keykeeper_recovery_helpers::end_family(&self.uuid, conn).await?;
         // Keykeeper: what a payment provider bills this organization for is
         // canceled there first, so nobody is charged for an organization that's
         // gone. A provider that can't be reached is logged for the operator and

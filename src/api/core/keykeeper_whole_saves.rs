@@ -582,6 +582,11 @@ impl KeyChange {
         if matches!(saved, Err(NotFound)) {
             err!(CHANGED_MEANWHILE)
         }
+        if let Err(diesel::result::Error::QueryBuilderError(e)) = &saved
+            && e.is::<crate::db::models::keykeeper_recovery_helpers::Refused>()
+        {
+            err!(e.to_string())
+        }
         let user = saved.map_res("The new key couldn't be saved, so nothing was changed. Try again.")?;
         super::forget_reload_keys(&user.uuid);
         Ok(user)

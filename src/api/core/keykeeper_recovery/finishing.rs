@@ -31,10 +31,10 @@ use crate::{
         models::{
             Credentials, Device, EventType, User, UserKdfType,
             keykeeper_recovery::{
-                AccountRecovery, RecoveryCode, RecoveryRequest, RecoverySession, RequestState, wrap_form,
+                AccountRecovery, RecoveryCode, RecoveryRequest, RecoverySession, RequestKind, RequestState, wrap_form,
             },
             keykeeper_recovery_sign_ins::{NotMeToken, SignInHow, SignInRecord},
-            keykeeper_recovery_steps::{Finish, Finished},
+            keykeeper_recovery_steps::{Finish, Finished, Replacement},
         },
     },
     mail::CanceledBy,
@@ -94,8 +94,12 @@ pub struct FinishData {
     /// The user key under the new master key.
     pub key: String,
     pub kdf: NewKdf,
+    #[serde(default)]
     pub recovery_code_proof_hash: String,
+    #[serde(default)]
     pub recovery_code_wrap: String,
+    #[serde(flatten)]
+    pub(in crate::api::core) pair: Option<crate::api::core::keykeeper_recovery_helpers::Pair>,
     /// By the user key's signing key, over this session's challenge and these
     /// values.
     pub signature: String,
@@ -139,13 +143,36 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
     if data.master_password_hash.is_empty() || !wrap_form(&data.key) {
         err!("That isn't a new master password this server can keep. Update the app, then try again.")
     }
-    let Some(code) = RecoveryCode::new(&user.uuid, &data.recovery_code_proof_hash, &data.recovery_code_wrap, now)
-    else {
-        err!(NOT_A_CODE)
+    let replacement = if request.kind() == Some(RequestKind::Helper) {
+        if !super::sends_email() {
+            err!(super::NO_EMAIL)
+        }
+        if !data.recovery_code_proof_hash.is_empty() || !data.recovery_code_wrap.is_empty() {
+            err!("A helper request keeps your recovery code.")
+        }
+        let (Some(entry), Some(pair)) = (&request.approved_by, &data.pair) else {
+            err!("Make new halves for the helper who helped.")
+        };
+        let halves = pair.clone().seal(entry, &user.uuid)?;
+        let seal = crate::api::core::keykeeper_recovery_helpers::seal::key()?;
+        Replacement::Helper {
+            halves,
+            seal,
+            signing_key: data_encoding::BASE64.encode(&key),
+        }
+    } else {
+        if data.pair.is_some() {
+            err!(NOT_A_CODE)
+        }
+        let Some(code) = RecoveryCode::new(&user.uuid, &data.recovery_code_proof_hash, &data.recovery_code_wrap, now)
+        else {
+            err!(NOT_A_CODE)
+        };
+        if RecoveryCode::find(&user.uuid, conn).await?.is_some_and(|used| used.same_proof_hash(&code)) {
+            err!("That's the recovery code you just used. Make a new one.")
+        }
+        Replacement::Code(code)
     };
-    if RecoveryCode::find(&user.uuid, conn).await?.is_some_and(|used| used.same_proof_hash(&code)) {
-        err!("That's the recovery code you just used. Make a new one.")
-    }
     let hash = NewValues {
         request_id: &request.uuid,
         master_password_hash: &data.master_password_hash,
@@ -154,7 +181,7 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
         code_proof_hash: &data.recovery_code_proof_hash,
         code_wrap: &data.recovery_code_wrap,
     }
-    .hash();
+    .with_halves(data.pair.as_ref().map_or([""; 4], crate::api::core::keykeeper_recovery_helpers::Pair::values));
     if !signing::verify(&key, Purpose::Finish, &user.uuid, &session.challenge, &hash, &data.signature) {
         err!("This device couldn't show that it opened your account's key, so nothing was saved. Start again.")
     }
@@ -197,7 +224,7 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
         session,
         user,
         read,
-        code,
+        replacement,
         sign_in,
         not_me,
     };

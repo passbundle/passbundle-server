@@ -39,6 +39,7 @@ mod keykeeper_push;
 // the sign-in history (keykeeper_recovery_sign_ins.rs), and resets from a
 // device that still unlocks (keykeeper_recovery_resets.rs).
 pub mod keykeeper_recovery;
+pub mod keykeeper_recovery_helpers;
 pub mod keykeeper_recovery_resets;
 pub mod keykeeper_recovery_sign_ins;
 pub mod keykeeper_recovery_steps;
