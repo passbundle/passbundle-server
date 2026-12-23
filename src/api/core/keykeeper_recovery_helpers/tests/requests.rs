@@ -753,7 +753,12 @@ async fn finish_test(pool: DbPool) {
                         says(ask.enter(&ask.emailed(), &db).await, "can't be used anymore");
                         assert_eq!(refused(again().await).1["KeykeeperRecovery"]["stage"], "email");
                         let fresh = ask.enter(&ask.emailed(), &db).await.unwrap();
-                        assert_eq!(fresh.as_object().unwrap().len(), 3);
+                        let mut names: Vec<&String> = fresh.as_object().unwrap().keys().collect();
+                        names.sort();
+                        assert_eq!(
+                            names,
+                            ["KeykeeperRecovery", "KeykeeperRecoverySession", "MasterPasswordPolicy", "expires_in"]
+                        );
                         let values = &fresh["KeykeeperRecovery"];
                         assert_eq!(values.as_object().unwrap().len(), 2);
                         assert_eq!(values["kind"], "session");
@@ -1081,6 +1086,47 @@ async fn stop_while_approved_test(pool: DbPool) {
                     let cleo = person("stop-idle", &Signer::new(), &db).await;
                     let dev = confirmed(&cleo, "stop-idle", &db).await;
                     Entry::remove(SignedIn::of(&dev.0), &dev.1, true, false, None, &db).await.unwrap();
+                }),
+            ),
+        )
+        .await;
+}
+
+// A new master password at the end of a helper's recovery has to meet the
+// master password policy of the person's organizations, which the asking
+// device can't read anywhere else: it isn't signed in. So the release
+// carries it, and so does each fresh session after it, as a password
+// sign-in's answer does.
+crate::on_each_database!(release_policy, 2, release_policy_test);
+async fn release_policy_test(pool: DbPool) {
+    use crate::db::models::{OrgPolicy, OrgPolicyType};
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(
+                true,
+                MAIL_WORKS.scope(true, async {
+                    let db = pool.get().await.unwrap();
+                    let (ana, ask, _) = approved("release-policy", &db).await;
+                    let org = Organization::new("Acme Dental".into(), "billing@example.test", None, None);
+                    org.save(&db).await.unwrap();
+                    let data = r#"{"minComplexity":3,"minLength":14,"requireLower":false,"requireUpper":true,"requireNumbers":true,"requireSpecial":false,"enforceOnLogin":true}"#;
+                    OrgPolicy::new(org.uuid.clone(), OrgPolicyType::MasterPassword, true, data.into())
+                        .save(&db)
+                        .await
+                        .unwrap();
+                    member_of(&ana, &org, MembershipType::User, &db).await;
+                    let policy = crate::api::identity_master_password_policy(&ana, &db).await;
+                    assert_eq!(policy["MinLength"], 14);
+                    let send = async || helper_grant(&ask.fields(), &ip(), &db).await;
+                    assert_eq!(refused(send().await).1["KeykeeperRecovery"]["stage"], "email");
+                    let released = ask.enter(&ask.emailed(), &db).await.unwrap();
+                    assert_eq!(released["KeykeeperRecovery"]["kind"], "helper");
+                    assert_eq!(released["MasterPasswordPolicy"], policy);
+                    assert_eq!(refused(send().await).1["KeykeeperRecovery"]["stage"], "email");
+                    let fresh = ask.enter(&ask.emailed(), &db).await.unwrap();
+                    assert_eq!(fresh["KeykeeperRecovery"]["kind"], "session");
+                    assert_eq!(fresh["MasterPasswordPolicy"], policy);
                 }),
             ),
         )

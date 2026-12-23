@@ -946,6 +946,10 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
             };
             let mut body = json!({"KeykeeperRecoverySession":released.token,"expires_in":(released.session.expires_at-now).num_seconds(),
                 "KeykeeperRecovery":{"kind":"session","challenge":released.session.challenge}});
+            // What the new master password has to meet, as a password
+            // sign-in's answer carries it: the asking device isn't signed in,
+            // and may come back for a fresh session to finish later.
+            body["MasterPasswordPolicy"] = identity_master_password_policy(&user, conn).await;
             if let Some(mut values) = released.values {
                 let device = notices::device_of(&released.row);
                 notices::tell(
