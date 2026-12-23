@@ -23,7 +23,7 @@ use crate::{
     api::{ApiResult, EmptyResult},
     db::{
         DbConn, DbConnInner,
-        keykeeper_schema::{push_endpoints, two_step_setup_sessions},
+        keykeeper_schema::{keykeeper_sso_auth, push_endpoints, two_step_setup_sessions},
         models::{
             Attachment, AttachmentId, Cipher, CipherId, CipherVersion, Collection, CollectionId, Device, DeviceId,
             EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, Folder, FolderId, History, Membership,
@@ -712,10 +712,12 @@ impl KeyChange {
 /// Ends the account's sessions in the transaction that saves its new security
 /// stamp (this key change's, or `User::save_from`'s): another refresh token
 /// for each device, with its remembered two-step login forgotten, its phones'
-/// push addresses gone, and any two-step login setup ended. The web vault
-/// tabs' reload keys, which are only in memory, go once it's saved. When they
-/// ended is kept, so no device signed out by it approves a new device's
-/// sign-in until it signs in again (keykeeper_new_device, `can_approve`).
+/// push addresses gone, any two-step login setup ended, and any way to link
+/// single sign-on it had going (a linking session, a ticket, a sign-in started
+/// to link). The web vault tabs' reload keys, which are only in memory, go
+/// once it's saved. When they ended is kept, so no device signed out by it
+/// approves a new device's sign-in until it signs in again
+/// (keykeeper_new_device, `can_approve`).
 pub(crate) fn end_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
     crate::db::models::SessionsEnded::record(user, Utc::now().naive_utc(), conn)?;
     diesel::delete(push_endpoints::table.filter(push_endpoints::user_uuid.eq(user))).execute(conn)?;
@@ -730,6 +732,9 @@ pub(crate) fn end_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult
             .execute(conn)?;
     }
     diesel::delete(two_step_setup_sessions::table.filter(two_step_setup_sessions::user_uuid.eq(user))).execute(conn)?;
+    // A sign-in started to link single sign-on ends too; its linking session
+    // and ticket go with `end_ways_in`.
+    diesel::delete(keykeeper_sso_auth::table.filter(keykeeper_sso_auth::link_user_uuid.eq(user))).execute(conn)?;
     // The "This wasn't me" links of sign-ins and resets from before end too:
     // the sessions they name are over. So do the devices' sessions, which
     // their access tokens name, and what would let a device in without

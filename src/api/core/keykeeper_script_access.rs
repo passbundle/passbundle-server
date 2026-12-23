@@ -67,6 +67,8 @@ const MAX_COPY: usize = 64 * 1024;
 /// A sealed spec's size, encrypted.
 const MAX_SPEC: usize = 8 * 1024;
 const MAX_NAME: usize = 100;
+/// Refreshing a copy for a grant that no longer copies what the app thought.
+const GRANT_CHANGED: &str = "What that token gets from the item changed. Reload and try again.";
 
 /// Reads a token may make in any minute.
 const READS_PER_MINUTE: usize = 60;
@@ -147,6 +149,14 @@ async fn require_token_admin(org_id: &OrganizationId, headers: &Headers, conn: &
         err_code!("Organization not found", Status::NotFound.code)
     }
     Ok(())
+}
+
+/// A new token, or another item on one, is refused to an organization whose
+/// plan ended, and to a family, whose plan has no company features. Its
+/// tokens go on: narrowing, refreshing, and revoking them, and their reads.
+async fn refuse_new(org_id: &OrganizationId, conn: &DbConn) -> EmptyResult {
+    super::keykeeper_plan_limits::refuse_if_ended(org_id, conn).await?;
+    super::keykeeper_plan_limits::refuse_company_feature(org_id, conn).await
 }
 
 /// Who makes, sees, and revokes the organization's script tokens: a token
@@ -371,6 +381,7 @@ fn checked_expiry(text: &str, now: NaiveDateTime) -> Result<NaiveDateTime, Strin
 #[post("/keykeeper/organizations/<org_id>/script-tokens", data = "<data>")]
 async fn create_token(org_id: OrganizationId, data: Json<NewTokenData>, headers: Headers, conn: DbConn) -> JsonResult {
     require_token_admin(&org_id, &headers, &conn).await?;
+    refuse_new(&org_id, &conn).await?;
     let data = data.into_inner();
     data.verification.confirm_change(&headers.user, &conn).await?;
     let now = Utc::now().naive_utc();
@@ -496,9 +507,33 @@ struct CopyData {
     verification: PasswordOrOtpData,
 }
 
-/// Adds a grant (token admins, who confirm it with their master password or
-/// a one-time code), or refreshes an existing one's copy (anyone who can edit
-/// the item, for the item's current revision, which apps do on their own).
+/// Whether someone who doesn't manage the organization's tokens may refresh a
+/// grant's copy: they're a confirmed member there, and can edit the item,
+/// which is the organization's, and see its passwords, as the apps require
+/// before they remake a copy (`is_in_editable_collection_by_user`).
+async fn may_refresh(
+    org_id: &OrganizationId,
+    grant: &ScriptGrant,
+    user_id: &crate::db::models::UserId,
+    conn: &DbConn,
+) -> bool {
+    if Membership::find_confirmed_by_user_and_org(user_id, org_id, conn).await.is_none() {
+        return false;
+    }
+    match Cipher::find_by_uuid(&grant.cipher_uuid, conn).await {
+        Some(c) if c.organization_uuid.as_ref() == Some(org_id) => {
+            c.is_in_editable_collection_by_user(user_id, conn).await
+        }
+        _ => false,
+    }
+}
+
+/// Adds a grant or changes which fields it copies (token admins, who confirm
+/// it with their master password or a one-time code), or refreshes an
+/// existing one's copy (anyone who can edit the item, for the item's current
+/// revision, which apps do on their own). A refresh never changes what the
+/// grant copies, and someone who doesn't manage the organization's tokens
+/// hears back only about the copy they sent.
 #[put("/keykeeper/organizations/<org_id>/script-tokens/<token_id>/grants/<item_id>", data = "<data>")]
 async fn set_grant(
     org_id: OrganizationId,
@@ -509,53 +544,74 @@ async fn set_grant(
     conn: DbConn,
 ) -> JsonResult {
     let data = data.into_inner();
-    let token = org_token(&org_id, token_id, &conn).await?;
-    if !token.is_live(Utc::now().naive_utc()) {
-        err!("That token was revoked or expired")
-    }
-    if !maker_manages_tokens(&org_id, &token.created_by, &conn).await {
-        err!("That token stopped working: whoever made it no longer manages this organization")
-    }
-    let existing = ScriptGrant::find(&token.uuid, &item_id, &conn).await;
+    // Who's asking comes before anything about the token: for anyone who
+    // neither manages the organization's tokens nor can refresh this grant,
+    // a token that ended and one that never was are the same "not found".
     let admin = manages_script_tokens(&org_id, &headers.user.uuid, &conn).await;
+    let token = org_token(&org_id, token_id, &conn).await?;
+    let existing = ScriptGrant::find(&token.uuid, &item_id, &conn).await;
+    if !admin {
+        let allowed = match &existing {
+            Some(e) => may_refresh(&org_id, e, &headers.user.uuid, &conn).await,
+            None => false,
+        };
+        if !allowed {
+            err_code!("Token not found", Status::NotFound.code)
+        }
+    }
+    // Why a token stopped is said only to those who manage the tokens: to
+    // anyone else, one that stopped is one that never was.
+    let stopped = if !token.is_live(Utc::now().naive_utc()) {
+        Some("That token was revoked or expired")
+    } else if !maker_manages_tokens(&org_id, &token.created_by, &conn).await {
+        Some("That token stopped working: whoever made it no longer manages this organization")
+    } else {
+        None
+    };
+    if let Some(why) = stopped {
+        if !admin {
+            err_code!("Token not found", Status::NotFound.code)
+        }
+        err!(why)
+    }
     let grant = GrantData {
         item_id: item_id.clone(),
         copy: data.copy,
         revision: data.revision,
         sealed_spec: data.sealed_spec,
     };
-    if admin {
-        if existing.is_none() && ScriptGrant::find_for_token(&token.uuid, &conn).await.len() >= MAX_GRANTS {
-            err!(format!("A token has at most {MAX_GRANTS} items"))
+    // Adding an item, or changing which of its fields a token gets, is a
+    // token admin's, with their confirmation; refreshing a copy as it was
+    // needs neither.
+    let refresh = existing.as_ref().is_some_and(|e| e.sealed_spec == grant.sealed_spec);
+    if !refresh {
+        if !admin {
+            err!(GRANT_CHANGED)
         }
-        // Adding an item, or changing which of its fields a token gets, needs
-        // the admin's confirmation; refreshing a copy as it was doesn't.
-        if existing.as_ref().is_none_or(|e| e.sealed_spec != grant.sealed_spec) {
-            data.verification.confirm_change(&headers.user, &conn).await?;
-        }
-    } else {
-        // Someone else may only refresh an existing grant, on an item of this
-        // organization they can edit; otherwise it's as if there were no token.
-        let editable = match Cipher::find_by_uuid(&item_id, &conn).await {
-            Some(c) if existing.is_some() && c.organization_uuid.as_ref() == Some(&org_id) => {
-                c.is_write_accessible_to_user(&headers.user.uuid, &conn).await
+        if existing.is_none() {
+            refuse_new(&org_id, &conn).await?;
+            if ScriptGrant::find_for_token(&token.uuid, &conn).await.len() >= MAX_GRANTS {
+                err!(format!("A token has at most {MAX_GRANTS} items"))
             }
-            _ => false,
-        };
-        if !editable {
-            err_code!("Token not found", Status::NotFound.code)
         }
+        data.verification.confirm_change(&headers.user, &conn).await?;
     }
     granted_item(&org_id, &grant, &headers, &conn).await?;
-    ScriptGrant {
+    let grant = ScriptGrant {
         token_uuid: token.uuid.clone(),
         cipher_uuid: item_id,
         copy: grant.copy,
         revision: grant.revision,
         sealed_spec: grant.sealed_spec,
+    };
+    if !refresh {
+        grant.save(&conn).await?;
+    } else if !grant.refresh(&conn).await? {
+        err!(GRANT_CHANGED)
     }
-    .save(&conn)
-    .await?;
+    if !admin {
+        return Ok(Json(json!({ "itemId": grant.cipher_uuid, "revision": grant.revision, "upToDate": true })));
+    }
     Ok(Json(token_view(&token, &conn).await))
 }
 
@@ -593,7 +649,8 @@ async fn token_reads(org_id: OrganizationId, token_id: &str, headers: Headers, c
     Ok(Json(json!({ "data": reads })))
 }
 
-/// Grants whose copy is behind its item, on items the caller can edit, in
+/// Grants whose copy is behind its item, on items the caller can edit and see
+/// the passwords of (as the apps require before they remake a copy), in
 /// tokens that still work, with what an app needs to refresh them: the
 /// sealed token key, the sealed spec, and the item's current revision.
 #[get("/keykeeper/script-grants/stale")]
@@ -614,7 +671,7 @@ async fn stale_grants(headers: Headers, conn: DbConn) -> JsonResult {
                 let revision = format_date(&cipher.updated_at);
                 if cipher.deleted_at.is_some()
                     || same_revision(&grant.revision, &cipher.updated_at)
-                    || !cipher.is_write_accessible_to_user(&headers.user.uuid, &conn).await
+                    || !cipher.is_in_editable_collection_by_user(&headers.user.uuid, &conn).await
                 {
                     continue;
                 }

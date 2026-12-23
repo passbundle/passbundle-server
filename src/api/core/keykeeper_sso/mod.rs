@@ -68,15 +68,15 @@ use self::{
 use super::{keykeeper_msp::Audit, keykeeper_script_access::is_token_admin};
 use crate::{
     CONFIG,
-    api::{ApiResult, EmptyResult, JsonResult, PasswordOrOtpData},
+    api::{ApiResult, EmptyResult, JsonResult, PasswordOrOtpData, WS_USERS},
     auth::{ClientIp, Headers},
     crypto::ct_eq,
     db::{
         DbConn,
         models::{
-            CONSUMER_TENANT, Device, Event, EventType, Membership, MembershipId, MembershipStatus, MembershipType,
-            MspClient, MspMembership, MspStaff, OrgPolicy, OrgPolicyType, Organization, OrganizationId, SsoAuthRow,
-            SsoConfig, SsoDomain, SsoLink, SsoLinkSession, SsoLinkTicket, User, UserId, email_domain, normalize_domain,
+            CONSUMER_TENANT, Event, EventType, Membership, MembershipId, MembershipStatus, MembershipType, MspClient,
+            MspMembership, MspStaff, OrgPolicy, OrgPolicyType, Organization, OrganizationId, SsoAuthRow, SsoConfig,
+            SsoDomain, SsoLink, SsoLinkSession, SsoLinkTicket, User, UserId, email_domain, normalize_domain,
             normalize_guid, normalize_identifier, pkce_challenge, save_with_extras, sso_hash, sso_random, txt_value,
         },
     },
@@ -251,13 +251,18 @@ async fn record_for_msp(
     audit.record(&client.msp_uuid, conn).await
 }
 
-/// Ends these people's sessions on every device (their refresh tokens stop
-/// working), when the single sign-on that may have started them changes.
+/// Ends these people's sessions on every device, when the single sign-on that
+/// may have started them changes: a new security stamp, so access tokens stop
+/// now and not when they expire, and their apps hear it at once where they
+/// listen.
 async fn end_sessions(users: &[UserId], conn: &DbConn) -> EmptyResult {
     let mut seen = std::collections::HashSet::new();
-    for user in users {
-        if seen.insert(user.clone()) {
-            Device::rotate_refresh_tokens_by_user(user, conn).await?;
+    for id in users {
+        if seen.insert(id)
+            && let Some(mut user) = User::find_by_uuid(id, conn).await
+        {
+            user.end_sessions_now(conn).await?;
+            WS_USERS.send_logout(&user, None, conn).await;
         }
     }
     Ok(())
@@ -436,24 +441,6 @@ async fn put_sso(org_id: OrganizationId, data: Json<SsoSettings>, headers: Heade
         }
     }
 
-    // Sessions that single sign-on started end when what vouched for them
-    // goes: the old tenant's people lose their links, and turning it off
-    // ends every linked person's sessions.
-    let mut ended = Vec::new();
-    if old.as_ref().is_some_and(|c| c.tenant_id != tenant_id) {
-        // Links name the old tenant's people, who can't sign in here anymore.
-        for l in SsoLink::find_by_org(&org_id, &conn).await {
-            if l.tenant_id != tenant_id {
-                SsoLink::delete(&org_id, &l.user_uuid, &conn).await?;
-                ended.push(l.user_uuid);
-            }
-        }
-    }
-    if was_enabled && !data.enabled {
-        ended.extend(SsoLink::find_by_org(&org_id, &conn).await.into_iter().map(|l| l.user_uuid));
-    }
-    end_sessions(&ended, &conn).await?;
-
     config.enabled = data.enabled;
     config.identifier = identifier;
     config.tenant_id = tenant_id;
@@ -467,6 +454,26 @@ async fn put_sso(org_id: OrganizationId, data: Json<SsoSettings>, headers: Heade
     }
     config.updated_by = headers.user.email.clone();
     config.save(&conn).await?;
+
+    // Sessions that single sign-on started end when what vouched for them
+    // goes, once the new settings are saved, so a sign-in that starts after
+    // this can't go by the old ones and get a session that outlives them:
+    // the old tenant's people lose their links, and turning it off ends
+    // every linked person's sessions.
+    let mut ended = Vec::new();
+    if old.as_ref().is_some_and(|c| c.tenant_id != config.tenant_id) {
+        // Links name the old tenant's people, who can't sign in here anymore.
+        for l in SsoLink::find_by_org(&org_id, &conn).await {
+            if l.tenant_id != config.tenant_id {
+                SsoLink::delete(&org_id, &l.user_uuid, &conn).await?;
+                ended.push(l.user_uuid);
+            }
+        }
+    }
+    if was_enabled && !data.enabled {
+        ended.extend(SsoLink::find_by_org(&org_id, &conn).await.into_iter().map(|l| l.user_uuid));
+    }
+    end_sessions(&ended, &conn).await?;
 
     let (dt, ip) = (Some(headers.device.atype), headers.ip.ip);
     if data.enabled != was_enabled {
@@ -1823,7 +1830,7 @@ impl SsoLogin {
 /// authorization_code at /identity/connect/token): from the same client, to
 /// the same redirect URI, with the PKCE verifier for the challenge it started
 /// with. Then link.rs decides which account it is. The code works again only
-/// for the two-step login that may follow; `finish_login` ends it.
+/// for the two-step login that may follow; `use_code` ends it.
 pub async fn redeem_code(
     code: &str,
     verifier: &str,
@@ -1916,17 +1923,26 @@ pub async fn redeem_code(
     ))
 }
 
-/// The sign-in passed two-step login: link the person if they're new here,
-/// log it, and end the sign-in so its code never works again.
+/// The sign-in passed two-step login: its code never works again, whatever
+/// comes next (a login, or a session to set up two-step login for admins).
+/// Of two requests with one code, only the one that ends it goes on.
+pub async fn use_code(login: &SsoLogin, conn: &DbConn) -> EmptyResult {
+    if !login.row.delete(conn).await? {
+        err!("This sign-in expired or was already used. Sign in again.")
+    }
+    Ok(())
+}
+
+/// The sign-in is a login (`use_code` came first): link the person if
+/// they're new here, and log it.
 pub async fn finish_login(login: &SsoLogin, user: &User, device_type: i32, ip: &IpAddr, conn: &DbConn) -> EmptyResult {
     let SsoLogin {
-        row,
+        row: _,
         identity,
         org_id,
         new_link,
         member,
     } = login;
-    row.delete(conn).await?;
     if *new_link {
         let Some(org) = Organization::find_by_uuid(org_id, conn).await else {
             err!("Organization not found")
@@ -1957,7 +1973,117 @@ pub fn redacts(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeDelta;
+
     use super::*;
+    use crate::db::{
+        DbPool,
+        models::{Device, DeviceId},
+    };
+
+    async fn person(name: &str, conn: &DbConn) -> User {
+        let mut user = User::new(&format!("{name}@example.test"), None);
+        user.save(conn).await.unwrap();
+        user
+    }
+
+    /// Two requests that both found the code before either ended it, the
+    /// first not committed yet when the second comes: one signs in, and the
+    /// other is told it was used.
+    async fn two_requests_with_one_code_make_one_session(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let ana = person("ana", &conn).await;
+        let row = SsoAuthRow {
+            state_hash: sso_hash("state"),
+            org_uuid: org.uuid.clone(),
+            client_id: "web".to_owned(),
+            redirect_uri: "https://vault.example.test/sso-connector.html".to_owned(),
+            client_state: "client-state".to_owned(),
+            client_challenge: "challenge".to_owned(),
+            nonce: "nonce".to_owned(),
+            code_verifier: "verifier".to_owned(),
+            binding_hash: sso_hash("binding"),
+            code_hash: Some(sso_hash("code")),
+            link_user_uuid: None,
+            link_session: None,
+            identity: None,
+            error: None,
+            created_at: Utc::now().naive_utc(),
+            returned_at: Some(Utc::now().naive_utc()),
+        };
+        row.insert(&conn).await.unwrap();
+        let login = |row: SsoAuthRow| SsoLogin {
+            row,
+            identity: Identity {
+                tenant_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+                object_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+                email: None,
+                email_edov: None,
+                guest: false,
+                name: None,
+                without_mfa: false,
+            },
+            org_id: org.uuid.clone(),
+            new_link: false,
+            member: None,
+        };
+        let first = login(SsoAuthRow::find_by_code("code", &conn).await.unwrap());
+        let second = login(SsoAuthRow::find_by_code("code", &conn).await.unwrap());
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let other = pool.another_request().await;
+        assert!(use_code(&first, &other).await.is_ok());
+        let committed = other.commit_after(Duration::from_millis(300));
+        assert!(use_code(&second, &conn).await.is_err());
+        committed.await.unwrap();
+        assert!(finish_login(&first, &ana, 9, &ip, &conn).await.is_ok());
+        // Used, and later brought again: refused too.
+        assert!(SsoAuthRow::find_by_code("code", &conn).await.is_none());
+    }
+
+    crate::on_each_database!(one_code_redeemed_twice, 2, two_requests_with_one_code_make_one_session);
+
+    #[rocket::async_test]
+    async fn ending_sessions_ends_the_access_tokens_too() {
+        let conn = DbPool::for_test().await;
+        let org = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let (ana, ben) = (person("ana", &conn).await, person("ben", &conn).await);
+        // Each signed in on a device a day ago, and had ways to link single
+        // sign-on going: a linking session, and a ticket.
+        let mut links = Vec::new();
+        for who in [&ana, &ben] {
+            let mut device =
+                Device::new(DeviceId::from(format!("{}-device", who.email)), who.uuid.clone(), "chrome".into(), 9);
+            device.created_at -= TimeDelta::days(2);
+            device.updated_at -= TimeDelta::days(1);
+            device.save(false, &conn).await.unwrap();
+            let (session, row) = SsoLinkSession::generate(who.uuid.clone(), org.uuid.clone());
+            row.insert(&conn).await.unwrap();
+            let (ticket, binding, row) =
+                SsoLinkTicket::generate(who.uuid.clone(), Some(org.uuid.clone()), "device:test".to_owned());
+            row.insert(&conn).await.unwrap();
+            links.push((session, ticket, binding));
+        }
+
+        end_sessions(&[ana.uuid.clone(), ana.uuid.clone()], &conn).await.unwrap();
+        // Every request checks its token's security stamp against the account's.
+        let stamp = async |user: &User| User::find_by_uuid(&user.uuid, &conn).await.unwrap().security_stamp;
+        assert_ne!(stamp(&ana).await, ana.security_stamp);
+        assert_eq!(stamp(&ben).await, ben.security_stamp);
+        // When hers ended is kept, so no device it signed out approves a new
+        // one until it signs in again (keykeeper_new_device).
+        assert!(crate::db::models::SessionsEnded::last(&ana.uuid, &conn).await.is_some());
+        assert!(crate::db::models::SessionsEnded::last(&ben.uuid, &conn).await.is_none());
+        // Ana's ways to link went with her sessions; Ben's are as they were.
+        let (session, ticket, binding) = &links[0];
+        assert!(SsoLinkSession::find(session, &conn).await.is_none());
+        assert!(SsoLinkTicket::take(ticket, Some(binding), &conn).await.is_none());
+        let (session, ticket, binding) = &links[1];
+        assert!(SsoLinkSession::find(session, &conn).await.is_some());
+        assert!(SsoLinkTicket::take(ticket, Some(binding), &conn).await.is_some());
+    }
 
     #[test]
     fn challenges_are_s256_shaped() {
