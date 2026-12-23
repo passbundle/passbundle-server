@@ -34,10 +34,14 @@ mod keykeeper_plan_clock;
 mod keykeeper_plan_invoices;
 mod keykeeper_plans;
 mod keykeeper_push;
-// Keykeeper: getting back into a personal account (keykeeper_recovery.rs),
-// and the sign-in history (keykeeper_recovery_sign_ins.rs).
+// Keykeeper: getting back into a personal account (keykeeper_recovery.rs, and
+// its steps that change several things at once, keykeeper_recovery_steps.rs),
+// the sign-in history (keykeeper_recovery_sign_ins.rs), and resets from a
+// device that still unlocks (keykeeper_recovery_resets.rs).
 pub mod keykeeper_recovery;
+pub mod keykeeper_recovery_resets;
 pub mod keykeeper_recovery_sign_ins;
+pub mod keykeeper_recovery_steps;
 pub mod keykeeper_roles;
 mod keykeeper_scim;
 mod keykeeper_script_access;
@@ -182,7 +186,7 @@ pub use self::keykeeper_two_step::{
     UnacceptedMembership, qualifying_two_step,
 };
 pub use self::keykeeper_user_settings::{UserSettings, valid_settings};
-pub use self::org_policy::{FillAssistPolicyData, OrgPolicy, OrgPolicyId, OrgPolicyType};
+pub use self::org_policy::{FillAssistPolicyData, OrgPolicy, OrgPolicyId, OrgPolicyType, StrictPolicyData, StrictRule};
 #[cfg(test)]
 pub use self::organization::ORGANIZATION_ID_TAKEN;
 pub use self::organization::{

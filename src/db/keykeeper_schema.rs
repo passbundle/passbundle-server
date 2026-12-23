@@ -989,6 +989,10 @@ table! {
         finished_at -> Nullable<Timestamp>,
         cancel_token_hash -> Nullable<Text>,
         new_password -> Nullable<Text>,
+        reminder_token_hash -> Nullable<Text>,
+        released_token_hash -> Nullable<Text>,
+        reminder_reserved_at -> Nullable<Timestamp>,
+        reminder_sent_at -> Nullable<Timestamp>,
     }
 }
 
@@ -1029,6 +1033,27 @@ table! {
         device_name -> Text,
         how -> Text,
         ip -> Text,
+        second_step -> Nullable<Text>,
+    }
+}
+
+table! {
+    keykeeper_device_sessions (user_uuid, device_uuid, session_hash) {
+        user_uuid -> Text,
+        device_uuid -> Text,
+        session_hash -> Text,
+        kind -> Text,
+        approved_by -> Nullable<Text>,
+        started_at -> Timestamp,
+    }
+}
+
+table! {
+    keykeeper_device_proofs (user_uuid, device_uuid, proved_at) {
+        user_uuid -> Text,
+        device_uuid -> Text,
+        proved_at -> Timestamp,
+        kind -> Text,
     }
 }
 
@@ -1050,5 +1075,13 @@ table! {
         must_change_password -> Bool,
         second_step_worked_at -> Nullable<Timestamp>,
         server_sent_email -> Nullable<Bool>,
+        second_step_set_up_at -> Nullable<Timestamp>,
+    }
+}
+
+table! {
+    keykeeper_recovery_job (id) {
+        id -> Integer,
+        ran_at -> Timestamp,
     }
 }

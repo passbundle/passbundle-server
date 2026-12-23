@@ -308,6 +308,24 @@ fn requirer_names(unmet: &[Requirement]) -> Vec<String> {
     names
 }
 
+/// Who requires two-step login of this person, each named once (R2: the ways
+/// back that end without the second step are refused for them).
+pub async fn required_by(user_id: &UserId, conn: &DbConn) -> ApiResult<Vec<String>> {
+    Ok(requirer_names(&requirements(user_id, conn).await?))
+}
+
+/// What someone a two-step rule covers is told where a way back would skip
+/// their second step (R2).
+pub fn cannot_be_skipped(names: &[String]) -> String {
+    let verb = if names.len() == 1 {
+        "requires"
+    } else {
+        "require"
+    };
+    let names = names_phrase(names);
+    format!("{names} {verb} two-step login for your role, so it can't be skipped. Ask an admin of {names} for help.")
+}
+
 /// "Acme Dental requires two-step login for your role." and the like.
 fn required_sentence(names: &[String]) -> String {
     let verb = if names.len() == 1 {
@@ -695,6 +713,10 @@ pub async fn finish_setup(
         err!("That doesn't count for two-step login for your role. Choose another method.")
     }
     TwoStepSetupSession::end_for_user(&user.uuid, conn).await?;
+    // None with Strict's tick for only a passkey or security key.
+    if super::keykeeper_recovery::passkey_only(&user.uuid, conn).await? {
+        return Ok(());
+    }
     // The code made here, never what's kept, which is its hash. Only that
     // column (keykeeper_stale_saves).
     let made = new_recovery_code();
