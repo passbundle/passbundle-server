@@ -21,30 +21,29 @@ use diesel::prelude::*;
 
 use crate::{
     api::ApiResult,
-    auth::{DEFAULT_REFRESH_VALIDITY, MOBILE_REFRESH_VALIDITY},
     crypto::ct_eq,
     db::{
         DbConn, DbConnInner,
         keykeeper_schema::{keykeeper_recovery_challenges, keykeeper_recovery_requests},
-        schema::{devices, users},
+        schema::users,
     },
     error::MapResult,
     util::get_uuid,
 };
 
 use super::{
-    Credentials, Device, DeviceId, SignedIn, User, UserId,
+    Credentials, DeviceId, SignedIn, User, UserId,
     keykeeper_recovery::{
         AccountRecovery, CANCELED_BY_PASSWORD_CHANGE, CANCELED_BY_SIGN_OUT, ChallengePurpose, NewPassword,
         RecoveryChallenge, RecoveryRequest, RequestKind, RequestSecondStep, RequestState, StateChange, StateChanged,
         Strict,
     },
+    keykeeper_recovery_sign_ins::DeviceSession,
     keykeeper_recovery_steps::{
         EMAIL_CODE_MINUTES, MAX_EMAIL_CODE_SENDS, MAX_EMAIL_CODE_TRIES, Started, cancel_open, end_other_ways_in,
         open_requests,
     },
     keykeeper_stale_saves::write_account,
-    sso_hash,
 };
 
 /// The session a reset comes from, and what it shows: each read again under
@@ -53,8 +52,8 @@ use super::{
 pub struct ResetAsk {
     pub signed_in: SignedIn,
     pub device: DeviceId,
-    /// The SHA-256 of the device's refresh token, as the session's guard read
-    /// it.
+    /// The session it comes from: the hash its access token names, which is
+    /// the SHA-256 of its sign-in's refresh token (keykeeper_device_sessions).
     pub session_hash: String,
     /// The request the device's challenge made.
     pub request: String,
@@ -151,10 +150,6 @@ fn reset_waiting(user: &UserId, conn: &mut DbConnInner) -> QueryResult<bool> {
     Ok(open_requests(user, conn)?.iter().any(resets))
 }
 
-fn read_device(user: &UserId, device: &DeviceId, conn: &mut DbConnInner) -> QueryResult<Option<Device>> {
-    devices::table.filter(devices::user_uuid.eq(user)).filter(devices::uuid.eq(device)).first::<Device>(conn).optional()
-}
-
 impl ResetAsk {
     /// Its request, if everything it shows holds at `now`, in the caller's
     /// transaction, which holds the account's locks. Strict and the session
@@ -167,9 +162,8 @@ impl ResetAsk {
         }
         let stamp =
             users::table.filter(users::uuid.eq(user)).select(users::security_stamp).first::<String>(conn).optional()?;
-        let device = read_device(user, &self.device, conn)?;
         if stamp.as_deref() != Some(self.signed_in.stamp.as_str())
-            || !device.is_some_and(|d| ct_eq(sso_hash(&d.refresh_token), &self.session_hash))
+            || !DeviceSession::live_in(user, &self.device, &self.session_hash, now, conn)?
         {
             return Ok(Err(ResetRefused::SessionEnded));
         }
@@ -346,21 +340,15 @@ impl RecoveryRequest {
     }
 
     /// Whether the session that started it is still alive at `now`: the
-    /// device is still the account's, with the refresh token it had then,
-    /// which signing it out or ending the account's sessions takes away, and
-    /// was used recently enough that the token hasn't run out.
+    /// device is still the account's, that sign-in session is still kept,
+    /// which signing the device out or ending the account's sessions takes
+    /// away (another sign-in on the device leaves it), and the device was used
+    /// recently enough that it hasn't run out.
     fn session_alive(&self, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<bool> {
-        let Some(device) = &self.device_uuid else {
+        let (Some(device), Some(session)) = (&self.device_uuid, &self.device_session_hash) else {
             return Ok(false);
         };
-        Ok(read_device(&self.user_uuid, device, conn)?.is_some_and(|device| {
-            let lasts = if device.is_mobile() {
-                *MOBILE_REFRESH_VALIDITY
-            } else {
-                *DEFAULT_REFRESH_VALIDITY
-            };
-            self.started_by_session_of(&device) && device.updated_at + lasts > now
-        }))
+        DeviceSession::live_in(&self.user_uuid, device, session, now, conn)
     }
 
     /// Whether a reset is saved if it's saved at `now`, without changing
