@@ -24,11 +24,13 @@
 // halves:[{entryId,helperHalfWrap,serverHalf,approvalKey,keyWrap}]}.
 // GET recovery includes helperList and helperListCounter (initially null, 0).
 // DELETE recovery/helpers/<id> removes all named devices of this helper.
-// Include {helperList,helperListCounter} if already on the list.
+// Include {helperList,helperListCounter,masterPasswordHash} if already on the
+// list: every write of the list takes the master password typed then.
 // DELETE helping/<id> stops helping this person on all devices.
 // GET organizations/<id>/owner-helpers -> {optedOut,owners:[{id,email,name,keys}]}.
 // POST recovery/helpers/family/<id> {helperId,deviceId} -> {id}.
-// PUT recovery/helpers/family/<id> {on} (optional helperList,helperListCounter).
+// PUT recovery/helpers/family/<id> {on} (optional helperList,helperListCounter,
+// with masterPasswordHash when the list is sent).
 
 // GET helping requests have id, kind, entryId, round, startedAt, endsAt,
 // openedAt, roundEnded, heldBy (thisDevice, another or null), message,
@@ -522,8 +524,15 @@ struct ListUpdate {
 
 #[put("/keykeeper/recovery/helper-list", data = "<data>")]
 async fn put_list(data: Json<ListUpdate>, headers: Headers, method: SignInMethod, conn: DbConn) -> EmptyResult {
-    let actor = setup(&headers, &method)?;
     let data = data.into_inner();
+    // Every write of the list takes the master password typed then (Settled:
+    // an unlock without it asks for it once). One that only drops entries
+    // needs neither email nor the seal key.
+    let actor = if data.halves.is_empty() {
+        writer(&headers, &method)?
+    } else {
+        setup(&headers, &method)?
+    };
     password(&headers, &method, &data.master_password_hash, &conn).await?;
     let pairs = data.halves.into_iter().map(|h| h.pair.seal(&h.entry_id, &actor.user)).collect::<ApiResult<_>>()?;
     data.list.checked()?.save(actor, pairs, None, &conn).await?;
@@ -531,16 +540,32 @@ async fn put_list(data: Json<ListUpdate>, headers: Headers, method: SignInMethod
     Ok(())
 }
 
+/// A list written with a change other than `PUT helper-list`, which takes the
+/// master password as every write of the list does.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListAndPassword {
+    #[serde(flatten)]
+    list: SealedList,
+    master_password_hash: Option<String>,
+}
+
 #[delete("/keykeeper/recovery/helpers/<id>", data = "<data>")]
 async fn remove(
     id: &str,
-    data: Option<Json<SealedList>>,
+    data: Option<Json<ListAndPassword>>,
     headers: Headers,
     method: SignInMethod,
     conn: DbConn,
 ) -> EmptyResult {
     let actor = writer(&headers, &method)?;
-    let list = data.map(|d| d.into_inner().checked()).transpose()?;
+    let list = match data.map(Json::into_inner) {
+        Some(data) => {
+            password(&headers, &method, data.master_password_hash.as_deref().unwrap_or_default(), &conn).await?;
+            Some(data.list.checked()?)
+        }
+        None => None,
+    };
     let changed = Entry::remove(actor, id, false, list, &conn).await?;
     canceled(&changed, &conn).await;
     let row = &changed.entries[0];
@@ -630,6 +655,7 @@ struct FamilyChoiceData {
     on: bool,
     helper_list: Option<String>,
     helper_list_counter: Option<i64>,
+    master_password_hash: Option<String>,
 }
 
 #[put("/keykeeper/recovery/helpers/family/<org_id>", data = "<data>")]
@@ -644,13 +670,16 @@ async fn put_family_choice(
     let data = data.into_inner();
     let list = match (data.helper_list, data.helper_list_counter) {
         (None, None) => None,
-        (Some(helper_list), Some(helper_list_counter)) => Some(
-            SealedList {
-                helper_list,
-                helper_list_counter,
-            }
-            .checked()?,
-        ),
+        (Some(helper_list), Some(helper_list_counter)) => {
+            password(&headers, &method, data.master_password_hash.as_deref().unwrap_or_default(), &conn).await?;
+            Some(
+                SealedList {
+                    helper_list,
+                    helper_list_counter,
+                }
+                .checked()?,
+            )
+        }
         _ => err!(INVALID),
     };
     let (newly_off, changed) = FamilyChoice::set(actor, &org_id, data.on, list, &conn).await?;

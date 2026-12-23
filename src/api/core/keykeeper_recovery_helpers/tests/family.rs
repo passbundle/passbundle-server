@@ -133,6 +133,20 @@ async fn family_test(pool: DbPool) {
                 let (off, owners) = offered(&dev).await.unwrap();
                 assert!(off && owners.is_empty());
                 says(add(&dev, &ana).await, "You turned off helpers for this family.");
+                // Opting out with the list sent takes the master password, as
+                // every write of the list does.
+                let conn = pool.get().await.unwrap();
+                let choice = FamilyChoiceData {
+                    on: false,
+                    helper_list: Some(list(9).sealed),
+                    helper_list_counter: Some(9),
+                    master_password_hash: None,
+                };
+                let headers = app(&dev, "app", &conn).await;
+                says(
+                    put_family_choice(org.uuid.clone(), Json(choice), headers, method(), conn).await,
+                    "Invalid password",
+                );
                 says(FamilyChoice::set(SignedIn::of(&eve), &org.uuid, false, None, &db).await, NOT_MEMBER);
                 FamilyChoice::set(SignedIn::of(&dev), &org.uuid, true, None, &db).await.unwrap();
                 assert_eq!(offered(&dev).await.unwrap().1.len(), 1);
@@ -261,6 +275,62 @@ async fn hooks_test(pool: DbPool) {
                 gus.delete(&db).await.unwrap();
                 assert!(row(&fay_gus, &db).await.is_none());
                 assert!(sent(&fay.email).iter().any(|s| s.contains("account was deleted, so")));
+            }),
+        )
+        .await;
+}
+
+// Every write of the list takes the master password typed then (Settled),
+// and one that only drops entries is written even under Strict, and without
+// email or the seal key.
+crate::on_each_database!(list_writes, 2, list_writes_test);
+async fn list_writes_test(pool: DbPool) {
+    seal::TEST_KEY
+        .scope(
+            Some(&KEY),
+            SENDS_EMAIL.scope(true, async {
+                let db = pool.get().await.unwrap();
+                let ana = account("ana-writes@example.test", None, &db).await;
+                let ben = account("ben-writes@example.test", None, &db).await;
+                register(&ben, "phone", Some(PASSWORD), &pool).await.unwrap();
+                let id = named(&ana, &ben, &db).await;
+                let sealed = |n: i64| SealedList {
+                    helper_list: list(n).sealed,
+                    helper_list_counter: n,
+                };
+                let put = async |password: &str, n: i64| {
+                    let conn = pool.get().await.unwrap();
+                    let data = ListUpdate {
+                        master_password_hash: password.into(),
+                        list: sealed(n),
+                        halves: vec![],
+                    };
+                    put_list(Json(data), app(&ana, "app", &conn).await, method(), conn).await
+                };
+                let drop_ben = async |password: Option<&str>| {
+                    let conn = pool.get().await.unwrap();
+                    let data = ListAndPassword {
+                        list: sealed(2),
+                        master_password_hash: password.map(str::to_owned),
+                    };
+                    remove(&id, Some(Json(data)), app(&ana, "app", &conn).await, method(), conn).await
+                };
+                for password in ["", "wrong"] {
+                    says(put(password, 2).await, "Invalid password");
+                }
+                says(drop_ben(None).await, "Invalid password");
+                says(drop_ben(Some("wrong")).await, "Invalid password");
+                assert!(row(&id, &db).await.is_some());
+                drop_ben(Some(PASSWORD)).await.unwrap();
+                assert!(row(&id, &db).await.is_none());
+
+                // Strict emptied it: the app writes it again, with the master password.
+                AccountRecovery::turn_strict_on(&ana.uuid, false, "test", Utc::now().naive_utc(), &db).await.unwrap();
+                says(put("", 3).await, "Invalid password");
+                put(PASSWORD, 3).await.unwrap();
+                SENDS_EMAIL.scope(false, put(PASSWORD, 4)).await.unwrap();
+                seal::TEST_KEY.scope(None, put(PASSWORD, 5)).await.unwrap();
+                assert_eq!(AccountRecovery::find(&ana.uuid, &db).await.unwrap().unwrap().helper_list_counter, 5);
             }),
         )
         .await;

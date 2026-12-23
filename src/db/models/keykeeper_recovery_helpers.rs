@@ -1172,7 +1172,11 @@ impl List {
         confirm: Option<i32>,
         db: &DbConn,
     ) -> ApiResult<Vec<Entry>> {
-        change(session, Scope::Account, true, db, move |user, conn| {
+        // A list that only drops entries (a helper stopped, an owner left, or
+        // Strict emptied it) is written again even under Strict; new halves
+        // are a helper being set up, which Strict and MSP staff refuse.
+        let setup = confirm.is_some() || !halves.is_empty();
+        change(session, Scope::Account, setup, db, move |user, conn| {
             self.write(user, conn)?;
             let mut saved = Vec::new();
             for pair in halves {
