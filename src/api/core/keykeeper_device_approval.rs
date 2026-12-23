@@ -29,9 +29,10 @@ use crate::{
 };
 
 /// How the session making a call signed in, from its access token
-/// (`LoginJwtClaims::keykeeper_signin`). Use it after `Headers`, which
-/// checks the token: a token that doesn't decode here says nothing.
-pub struct SignInMethod(Option<AuthMethod>);
+/// (`LoginJwtClaims::keykeeper_signin`), and which of its device's sessions it
+/// is (`keykeeper_session`). Use it after `Headers`, which checks the token: a
+/// token that doesn't decode here says nothing.
+pub struct SignInMethod(Option<AuthMethod>, Option<String>);
 
 impl SignInMethod {
     /// Whether the session may approve a "Sign in with a device" request,
@@ -71,17 +72,30 @@ impl SignInMethod {
         matches!(self.0, Some(AuthMethod::Password | AuthMethod::Sso | AuthMethod::AuthRequest))
     }
 
+    /// Which of its device's sessions the call comes from: the hash its
+    /// access token names, which `Headers` found live.
+    pub fn session(&self) -> Option<&str> {
+        self.1.as_deref()
+    }
+
     /// A session that signed in with the master password, for tests that
     /// call a route needing one.
     #[cfg(test)]
     pub fn master_password() -> Self {
-        Self(Some(AuthMethod::Password))
+        Self(Some(AuthMethod::Password), None)
     }
 
     /// A session that signed in this way, for the same tests.
     #[cfg(test)]
     pub fn by(method: AuthMethod) -> Self {
-        Self(Some(method))
+        Self(Some(method), None)
+    }
+
+    /// A session that signed in this way, as the device's sign-in session
+    /// whose refresh token `device` has, for the same tests.
+    #[cfg(test)]
+    pub fn on(method: AuthMethod, device: &Device) -> Self {
+        Self(Some(method), Some(crate::db::models::sso_hash(&device.refresh_token)))
     }
 }
 
@@ -90,13 +104,15 @@ impl<'r> FromRequest<'r> for SignInMethod {
     type Error = &'static str;
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-        let method = request
+        let claims = request
             .headers()
             .get_one("Authorization")
             .and_then(|a| a.strip_prefix("Bearer "))
-            .and_then(|token| decode_login(token).ok())
-            .and_then(|claims| claims.keykeeper_signin);
-        Outcome::Success(SignInMethod(method))
+            .and_then(|token| decode_login(token).ok());
+        Outcome::Success(match claims {
+            Some(claims) => SignInMethod(claims.keykeeper_signin, claims.keykeeper_session),
+            None => SignInMethod(None, None),
+        })
     }
 }
 
@@ -230,41 +246,41 @@ mod tests {
     #[test]
     fn a_password_or_sso_session_uses_emergency_access() {
         for method in [AuthMethod::Password, AuthMethod::Sso] {
-            assert!(SignInMethod(Some(method)).proved_who_they_are());
+            assert!(SignInMethod(Some(method), None).proved_who_they_are());
         }
         for method in [AuthMethod::AuthRequest, AuthMethod::UserApiKey, AuthMethod::OrgApiKey] {
-            assert!(!SignInMethod(Some(method)).proved_who_they_are());
+            assert!(!SignInMethod(Some(method), None).proved_who_they_are());
         }
-        assert!(!SignInMethod(None).proved_who_they_are());
+        assert!(!SignInMethod(None, None).proved_who_they_are());
     }
 
     #[test]
     fn a_new_devices_sign_in_is_answered_by_a_signed_in_session_but_not_an_api_keys() {
         for method in [AuthMethod::Password, AuthMethod::Sso, AuthMethod::AuthRequest] {
-            assert!(SignInMethod(Some(method)).may_approve_new_device());
+            assert!(SignInMethod(Some(method), None).may_approve_new_device());
         }
         for method in [AuthMethod::UserApiKey, AuthMethod::OrgApiKey] {
-            assert!(!SignInMethod(Some(method)).may_approve_new_device());
+            assert!(!SignInMethod(Some(method), None).may_approve_new_device());
         }
-        assert!(!SignInMethod(None).may_approve_new_device());
+        assert!(!SignInMethod(None, None).may_approve_new_device());
     }
 
     #[test]
     fn a_password_or_sso_session_approves_a_sign_in() {
         for method in [AuthMethod::Password, AuthMethod::Sso] {
-            assert!(SignInMethod(Some(method)).may_approve_sign_in());
+            assert!(SignInMethod(Some(method), None).may_approve_sign_in());
         }
         for method in [AuthMethod::AuthRequest, AuthMethod::UserApiKey, AuthMethod::OrgApiKey] {
-            assert!(!SignInMethod(Some(method)).may_approve_sign_in());
+            assert!(!SignInMethod(Some(method), None).may_approve_sign_in());
         }
-        assert!(!SignInMethod(None).may_approve_sign_in());
+        assert!(!SignInMethod(None, None).may_approve_sign_in());
     }
 
     #[test]
     fn the_session_an_approval_began_never_approves_whatever_else_it_may_do() {
         // It answers a new device's sign-in (no key moves), but never sends
         // the user key on, and never uses emergency access.
-        let from_approval = SignInMethod(Some(AuthMethod::AuthRequest));
+        let from_approval = SignInMethod(Some(AuthMethod::AuthRequest), None);
         assert!(from_approval.may_approve_new_device());
         assert!(!from_approval.may_approve_sign_in());
         assert!(!from_approval.proved_who_they_are());
@@ -278,7 +294,7 @@ mod tests {
             [("password", true), ("sso", true), ("authrequest", false), ("userapikey", false), ("orgapikey", false)]
         {
             let method: Option<AuthMethod> = serde_json::from_value(json!(said)).unwrap();
-            assert_eq!(SignInMethod(method).may_approve_sign_in(), approves, "{said}");
+            assert_eq!(SignInMethod(method, None).may_approve_sign_in(), approves, "{said}");
         }
     }
 
