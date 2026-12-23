@@ -654,9 +654,10 @@ pub struct RecoveryRequest {
     pub device_uuid: Option<DeviceId>,
     pub device_type: Option<i32>,
     pub device_name: Option<String>,
-    /// The SHA-256 of that device's refresh token when it started: a reset
+    /// The session it started in, of that device's several: the SHA-256 of
+    /// that sign-in's refresh token, which its access token names. A reset
     /// from a device that still unlocks is saved at its end only while that
-    /// session is alive (`started_by_session_of`).
+    /// session is alive (keykeeper_recovery_resets, `session_alive`).
     pub device_session_hash: Option<String>,
     /// Where the request came from, as the server saw it.
     pub ip: String,
@@ -855,9 +856,9 @@ impl RecoveryRequest {
         second_step.as_str().clone_into(&mut self.second_step);
     }
 
-    /// Whether `device` is the one that started the request, in the session
-    /// it had then: the account's, with the same refresh token, which signing
-    /// it out, or ending the account's sessions, replaces.
+    /// Whether `device`, as a copy holding one sign-in session's refresh
+    /// token, is the one that started the request, in that session: the same
+    /// device of the same account, and the session it started in.
     pub fn started_by_session_of(&self, device: &Device) -> bool {
         device.user_uuid == self.user_uuid
             && self.device_uuid.as_ref() == Some(&device.uuid)

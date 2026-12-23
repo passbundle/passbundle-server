@@ -1178,10 +1178,11 @@ async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult
 }
 
 /// Keykeeper: the device for a sign-in that starts a session of its own, a
-/// password's, single sign-on's, or a device's approval's: one the account
-/// knows gets a new refresh token, so the session it had (another sign-in's,
-/// or one someone else holds) ends once this one is saved, and never goes on
-/// as this one. An API key's sign-in keeps it (`user_api_key_login`).
+/// password's, single sign-on's, or a device's approval's: a new refresh
+/// token, whose session starts beside the device's others once it's saved
+/// (`DeviceSession::start`), so a second tab of the web vault, the same device,
+/// keeps the first tab's, and neither goes on as the other. An API key's
+/// sign-in keeps the device's token (`user_api_key_login`).
 async fn get_device_for_session(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult<Device> {
     let mut device = get_device(data, conn, user).await?;
     device.refresh_token = Device::generate_refresh_token();
