@@ -99,14 +99,20 @@ impl ScimToken {
     }
 
     /// Saves it, replacing the organization's earlier token: that one stops
-    /// working at once.
+    /// working at once. One statement (ON CONFLICT DO UPDATE, every column,
+    /// an empty one too), so two new tokens at once never meet: the second
+    /// is the one that works.
     pub async fn replace(&self, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
-            conn.transaction(|conn| {
-                diesel::delete(scim_tokens::table.filter(scim_tokens::org_uuid.eq(&self.org_uuid))).execute(conn)?;
-                diesel::insert_into(scim_tokens::table).values(self).execute(conn)?;
-                Ok::<(), diesel::result::Error>(())
-            })
+            crate::on_its_database!(
+                conn,
+                diesel::insert_into(scim_tokens::table)
+                    .values(self)
+                    .on_conflict(scim_tokens::org_uuid)
+                    .do_update()
+                    .set(self)
+                    .execute(conn)
+            )
             .map_res("Error saving a provisioning token")
         })
         .await
@@ -626,4 +632,27 @@ mod race_tests {
     }
 
     crate::on_each_database!(two_first_saves, 2, two_first_saves_at_once);
+
+    /// Two owners make a provisioning token at once: the second waits for
+    /// the first and replaces it, so the second's is the one that works,
+    /// instead of failing on PostgreSQL on the first's key.
+    async fn two_tokens_made_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let (first, row) = ScimToken::generate(org.uuid.clone(), "owner@example.test");
+        let (second, other_row) = ScimToken::generate(org.uuid.clone(), "admin@example.test");
+
+        let other = pool.another_request().await;
+        row.replace(&other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let replaced = other_row.replace(&conn).await;
+        committed.await.unwrap();
+        replaced.map_err(|e| e.message().to_owned()).expect("the second waits for the first, and replaces it");
+        let kept = ScimToken::find(&org.uuid, &conn).await.expect("the organization's token");
+        assert!(kept.matches(&second) && !kept.matches(&first));
+        assert_eq!(kept.created_by, "admin@example.test");
+    }
+
+    crate::on_each_database!(two_tokens_at_once, 2, two_tokens_made_at_once);
 }

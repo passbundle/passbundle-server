@@ -19,7 +19,7 @@ use diesel::prelude::*;
 use crate::{
     api::{ApiResult, EmptyResult},
     db::{
-        DbConn,
+        DbConn, DbConnInner,
         keykeeper_schema::{
             enrollment_domains, msp_clients, msp_enrollment_joins, msp_events, msp_invites, msp_memberships,
             msp_policies, msp_required_had_own, msp_staff, msp_staff_client_roles, msp_staff_clients,
@@ -1351,7 +1351,7 @@ impl MspInvite {
 /// DESIGN.md, "Default policies". A required default reaches every client,
 /// and no client can change that policy until it's no longer required
 /// (DESIGN.md, "Required for every client").
-#[derive(Identifiable, Queryable, Insertable)]
+#[derive(Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = msp_policies)]
 #[diesel(primary_key(msp_uuid, atype))]
 pub struct MspPolicy {
@@ -1373,18 +1373,22 @@ impl MspPolicy {
         }
     }
 
-    /// Saves this default, replacing the MSP's earlier one for the same type.
+    /// Saves this default, replacing the MSP's earlier one for the same type,
+    /// in one statement (ON CONFLICT DO UPDATE), so a client's change at that
+    /// moment never finds the MSP without it, and two saves at once never
+    /// meet.
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
-            diesel::delete(
-                msp_policies::table
-                    .filter(msp_policies::msp_uuid.eq(&self.msp_uuid))
-                    .filter(msp_policies::atype.eq(self.atype)),
+            crate::on_its_database!(
+                conn,
+                diesel::insert_into(msp_policies::table)
+                    .values(self)
+                    .on_conflict((msp_policies::msp_uuid, msp_policies::atype))
+                    .do_update()
+                    .set(self)
+                    .execute(conn)
             )
-            .execute(conn)
-            .map(|_| ())
-            .map_res("Error saving a default policy")?;
-            diesel::insert_into(msp_policies::table).values(self).execute(conn).map_res("Error saving a default policy")
+            .map_res("Error saving a default policy")
         })
         .await
     }
@@ -1489,7 +1493,7 @@ pub struct MspTemplate {
 
 /// A client's copy of an MSP template, and the version of the source (its
 /// revision date) it was made from.
-#[derive(Identifiable, Queryable, Insertable)]
+#[derive(Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = msp_template_copies)]
 #[diesel(primary_key(org_uuid, template_id))]
 pub struct MspTemplateCopy {
@@ -1507,9 +1511,54 @@ struct MspTemplateClient {
     org_uuid: OrganizationId,
 }
 
+/// `MspTemplate::save`'s locks on PostgreSQL, in the order a transaction
+/// that locks an organization and its MSP takes them (organization first, as
+/// marking the MSP's own company does): the clients it names, `FOR KEY
+/// SHARE` in the order of their ids, as their rows' foreign keys lock them
+/// anyway, then the MSP's row, locked for update, so the MSP's template saves
+/// go one at a time. On SQLite the transaction holds the write lock already.
+fn lock_template<'a>(
+    msp: &'a MspId,
+    clients: &'a [MspTemplateClient],
+) -> impl FnOnce(&mut DbConnInner) -> QueryResult<()> + 'a {
+    move |conn| {
+        #[cfg(not(postgresql))]
+        let _ = (msp, clients);
+        match conn {
+            #[cfg(postgresql)]
+            DbConnInner::Postgresql(conn) => {
+                use crate::db::schema::organizations;
+                let mut orgs: Vec<&OrganizationId> = clients.iter().map(|c| &c.org_uuid).collect();
+                orgs.sort_by_cached_key(ToString::to_string);
+                orgs.dedup();
+                for org in orgs {
+                    organizations::table
+                        .filter(organizations::uuid.eq(org))
+                        .select(organizations::uuid)
+                        .for_key_share()
+                        .first::<OrganizationId>(conn)
+                        .optional()?;
+                }
+                msps::table
+                    .filter(msps::uuid.eq(msp))
+                    .select(msps::uuid)
+                    .for_update()
+                    .first::<MspId>(conn)
+                    .optional()
+                    .map(drop)
+            }
+            #[cfg(sqlite)]
+            DbConnInner::Sqlite(_) => Ok(()),
+        }
+    }
+}
+
 impl MspTemplate {
     /// Saves the template and, unless it's for every client, the clients it's
-    /// for, replacing what was saved before.
+    /// for, replacing what was saved before, in one transaction that holds
+    /// the lock from its start (`crate::db::write_locked`, `lock_template`):
+    /// nobody reads the template without its clients meanwhile, and two saves
+    /// at once go one after the other.
     pub async fn save(&self, clients: &[OrganizationId], conn: &DbConn) -> EmptyResult {
         let chosen: Vec<MspTemplateClient> = if self.all_clients {
             Vec::new()
@@ -1524,35 +1573,26 @@ impl MspTemplate {
                 .collect()
         };
         conn.run(move |conn| {
-            diesel::delete(
-                msp_template_clients::table
-                    .filter(msp_template_clients::msp_uuid.eq(&self.msp_uuid))
-                    .filter(msp_template_clients::template_id.eq(&self.template_id)),
-            )
-            .execute(conn)
-            .map(|_| ())
-            .map_res("Error saving a template")?;
-            diesel::delete(
-                msp_templates::table
-                    .filter(msp_templates::msp_uuid.eq(&self.msp_uuid))
-                    .filter(msp_templates::template_id.eq(&self.template_id)),
-            )
-            .execute(conn)
-            .map(|_| ())
-            .map_res("Error saving a template")?;
-            diesel::insert_into(msp_templates::table)
-                .values(self)
-                .execute(conn)
-                .map(|_| ())
-                .map_res("Error saving a template")?;
-            for row in &chosen {
-                diesel::insert_into(msp_template_clients::table)
-                    .values(row)
-                    .execute(conn)
-                    .map(|_| ())
-                    .map_res("Error saving a template")?;
-            }
-            Ok(())
+            crate::db::write_locked(conn, lock_template(&self.msp_uuid, &chosen), |conn| {
+                diesel::delete(
+                    msp_template_clients::table
+                        .filter(msp_template_clients::msp_uuid.eq(&self.msp_uuid))
+                        .filter(msp_template_clients::template_id.eq(&self.template_id)),
+                )
+                .execute(conn)?;
+                diesel::delete(
+                    msp_templates::table
+                        .filter(msp_templates::msp_uuid.eq(&self.msp_uuid))
+                        .filter(msp_templates::template_id.eq(&self.template_id)),
+                )
+                .execute(conn)?;
+                diesel::insert_into(msp_templates::table).values(self).execute(conn)?;
+                for row in &chosen {
+                    diesel::insert_into(msp_template_clients::table).values(row).execute(conn)?;
+                }
+                Ok(())
+            })
+            .map_res("Error saving a template")
         })
         .await
     }
@@ -1625,20 +1665,21 @@ impl MspTemplate {
 }
 
 impl MspTemplateCopy {
+    /// Records it in place of the client's earlier copy of the template, in
+    /// one statement (ON CONFLICT DO UPDATE), so two records at once never
+    /// meet.
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
-            diesel::delete(
-                msp_template_copies::table
-                    .filter(msp_template_copies::org_uuid.eq(&self.org_uuid))
-                    .filter(msp_template_copies::template_id.eq(&self.template_id)),
+            crate::on_its_database!(
+                conn,
+                diesel::insert_into(msp_template_copies::table)
+                    .values(self)
+                    .on_conflict((msp_template_copies::org_uuid, msp_template_copies::template_id))
+                    .do_update()
+                    .set(self)
+                    .execute(conn)
             )
-            .execute(conn)
-            .map(|_| ())
-            .map_res("Error recording a template copy")?;
-            diesel::insert_into(msp_template_copies::table)
-                .values(self)
-                .execute(conn)
-                .map_res("Error recording a template copy")
+            .map_res("Error recording a template copy")
         })
         .await
     }
@@ -1729,4 +1770,125 @@ mod race_tests {
     }
 
     crate::on_each_database!(a_client_remembered_twice_at_once, 2, the_same_client_remembered_twice_at_once);
+
+    /// An MSP's default policy: a save that fails partway leaves the default
+    /// there was, so a client's change meanwhile is still held to it; before,
+    /// the old default was deleted first and the new one never written. And
+    /// two saves at once go one after the other, the second saved over the
+    /// first, instead of the second failing on the first's key.
+    async fn a_default_saved_while_it_fails_or_is_saved_elsewhere(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let msp = Msp::new("Northwind IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+        let two_step = crate::db::models::OrgPolicyType::TwoFactorAuthentication as i32;
+        let default = |required: bool| {
+            let mut policy = MspPolicy::new(msp.uuid.clone(), two_step, true, "null".to_owned());
+            policy.required = required;
+            policy
+        };
+        let required = async |conn: &DbConn| {
+            MspPolicy::find_by_msp(&msp.uuid, conn).await.iter().find(|p| p.atype == two_step).map(|p| p.required)
+        };
+        default(true).save(&conn).await.unwrap();
+
+        conn.make_writes_fail("INSERT ON msp_policies").await;
+        assert!(default(false).save(&conn).await.is_err());
+        conn.writes_work_again("INSERT ON msp_policies").await;
+        assert_eq!(required(&conn).await, Some(true), "the default there was");
+
+        let other = pool.another_request().await;
+        default(false).save(&other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let saved = default(true).save(&conn).await;
+        committed.await.unwrap();
+        saved.map_err(|e| e.message().to_owned()).expect("the second save waits for the first, and is saved");
+        assert_eq!(required(&conn).await, Some(true));
+    }
+
+    crate::on_each_database!(a_default_saved_twice_at_once, 2, a_default_saved_while_it_fails_or_is_saved_elsewhere);
+
+    /// An MSP's template, for chosen clients: a save that fails partway
+    /// leaves the template and its clients as they were; before, both were
+    /// deleted first and never written again. And two saves at once go one
+    /// after the other, the second saved over the first with its own
+    /// clients, instead of the second failing on the first's keys.
+    async fn a_template_saved_while_it_fails_or_is_saved_elsewhere(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let msp = Msp::new("Northwind IT".to_owned());
+        msp.insert(&conn).await.unwrap();
+        let mut clients = Vec::new();
+        for name in ["Acme Dental", "Baker Law"] {
+            let org = Organization::new(name.to_owned(), "billing@example.test", None, None);
+            org.save(&conn).await.unwrap();
+            clients.push(org.uuid);
+        }
+        let template = MspTemplate {
+            msp_uuid: msp.uuid.clone(),
+            template_id: "wifi".to_owned(),
+            source_cipher_uuid: CipherId::from("source".to_owned()),
+            all_clients: false,
+            created_at: Utc::now().naive_utc(),
+        };
+        let chosen = async |conn: &DbConn| match MspTemplate::find(&msp.uuid, "wifi", conn).await {
+            Some(saved) => Some(saved.chosen_clients(conn).await),
+            None => None,
+        };
+        template.save(&clients[..1], &conn).await.unwrap();
+
+        conn.make_writes_fail("INSERT ON msp_template_clients").await;
+        assert!(template.save(&clients[1..], &conn).await.is_err());
+        conn.writes_work_again("INSERT ON msp_template_clients").await;
+        assert_eq!(chosen(&conn).await, Some(clients[..1].to_vec()), "the template there was, for its clients");
+
+        let other = pool.another_request().await;
+        template.save(&clients, &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let saved = template.save(&clients[1..], &conn).await;
+        committed.await.unwrap();
+        saved.map_err(|e| e.message().to_owned()).expect("the second save waits for the first, and is saved");
+        assert_eq!(chosen(&conn).await, Some(clients[1..].to_vec()));
+    }
+
+    crate::on_each_database!(a_template_saved_twice_at_once, 2, a_template_saved_while_it_fails_or_is_saved_elsewhere);
+
+    /// A client's copy of a template: a record that fails partway leaves the
+    /// one there was, and two at once go one after the other, the second
+    /// saved over the first.
+    async fn a_copy_recorded_while_it_fails_or_is_recorded_elsewhere(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let mut item = crate::db::models::Cipher::new(1, "2.d2lmaQ==|d2lmaQ==|bWFj".to_owned());
+        item.organization_uuid = Some(org.uuid.clone());
+        item.save(&conn).await.unwrap();
+        let copy = |revision: &str| MspTemplateCopy {
+            org_uuid: org.uuid.clone(),
+            template_id: "wifi".to_owned(),
+            cipher_uuid: item.uuid.clone(),
+            source_revision: revision.to_owned(),
+        };
+        let revision = async |conn: &DbConn| {
+            MspTemplateCopy::find_by_org(&org.uuid, conn)
+                .await
+                .into_iter()
+                .map(|c| c.source_revision)
+                .collect::<Vec<_>>()
+        };
+        copy("1").save(&conn).await.unwrap();
+
+        conn.make_writes_fail("INSERT ON msp_template_copies").await;
+        assert!(copy("2").save(&conn).await.is_err());
+        conn.writes_work_again("INSERT ON msp_template_copies").await;
+        assert_eq!(revision(&conn).await, ["1"], "the copy there was");
+
+        let other = pool.another_request().await;
+        copy("2").save(&other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let saved = copy("3").save(&conn).await;
+        committed.await.unwrap();
+        saved.map_err(|e| e.message().to_owned()).expect("the second waits for the first, and is saved");
+        assert_eq!(revision(&conn).await, ["3"]);
+    }
+
+    crate::on_each_database!(a_copy_recorded_twice_at_once, 2, a_copy_recorded_while_it_fails_or_is_recorded_elsewhere);
 }

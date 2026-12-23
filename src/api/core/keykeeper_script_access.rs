@@ -33,9 +33,9 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Cipher, CipherId, Membership, MembershipStatus, MembershipType, MspClient, MspMembership, MspRole,
-            MspStaff, Organization, OrganizationId, ScriptGrant, ScriptRead, ScriptToken, User, parse_networks,
-            valid_encrypted_secret,
+            Cipher, CipherId, GrantWrite, GrantWritten, Membership, MembershipStatus, MembershipType, MspClient,
+            MspMembership, MspRole, MspStaff, Organization, OrganizationId, ScriptGrant, ScriptRead, ScriptToken, User,
+            parse_networks, valid_encrypted_secret,
         },
     },
     util::format_date,
@@ -433,7 +433,11 @@ async fn create_token(org_id: OrganizationId, data: Json<NewTokenData>, headers:
     };
     token.insert(&conn).await?;
     for grant in &grants {
-        grant.save(&conn).await?;
+        match grant.write(GrantWrite::Add, MAX_GRANTS, &conn).await? {
+            GrantWritten::Saved | GrantWritten::NotGranted => {}
+            GrantWritten::TokenGone => err!("That token was revoked or expired"),
+            GrantWritten::Full => err!(format!("A token has at most {MAX_GRANTS} items")),
+        }
     }
     let detail = format!(
         "{}: {} item{}",
@@ -524,6 +528,10 @@ async fn set_grant(
         revision: data.revision,
         sealed_spec: data.sealed_spec,
     };
+    // Keykeeper: only a change an admin confirmed adds the grant; anything
+    // else refreshes the one that's there, and never adds it back if it was
+    // removed meanwhile (ScriptGrant::write).
+    let mut how = GrantWrite::Refresh;
     if admin {
         if existing.is_none() && ScriptGrant::find_for_token(&token.uuid, &conn).await.len() >= MAX_GRANTS {
             err!(format!("A token has at most {MAX_GRANTS} items"))
@@ -532,6 +540,7 @@ async fn set_grant(
         // the admin's confirmation; refreshing a copy as it was doesn't.
         if existing.as_ref().is_none_or(|e| e.sealed_spec != grant.sealed_spec) {
             data.verification.confirm_change(&headers.user, &conn).await?;
+            how = GrantWrite::Add;
         }
     } else {
         // Someone else may only refresh an existing grant, on an item of this
@@ -547,16 +556,21 @@ async fn set_grant(
         }
     }
     granted_item(&org_id, &grant, &headers, &conn).await?;
-    ScriptGrant {
+    let written = ScriptGrant {
         token_uuid: token.uuid.clone(),
         cipher_uuid: item_id,
         copy: grant.copy,
         revision: grant.revision,
         sealed_spec: grant.sealed_spec,
     }
-    .save(&conn)
+    .write(how, MAX_GRANTS, &conn)
     .await?;
-    Ok(Json(token_view(&token, &conn).await))
+    match written {
+        GrantWritten::Saved => Ok(Json(token_view(&token, &conn).await)),
+        GrantWritten::TokenGone => err!("That token was revoked or expired"),
+        GrantWritten::Full => err!(format!("A token has at most {MAX_GRANTS} items")),
+        GrantWritten::NotGranted => err_code!("Token not found", Status::NotFound.code),
+    }
 }
 
 #[delete("/keykeeper/organizations/<org_id>/script-tokens/<token_id>/grants/<item_id>")]
@@ -723,10 +737,7 @@ async fn mark_used(caller: &ScriptCaller, conn: &DbConn) -> EmptyResult {
         )
         .await?;
     }
-    let mut token = caller.token.clone();
-    token.last_used_at = Some(Utc::now().naive_utc());
-    token.last_used_ip = Some(ip);
-    token.save(conn).await
+    caller.token.mark_used(&ip, conn).await
 }
 
 fn copy_json(grant: &ScriptGrant, cipher: &Cipher) -> Value {
