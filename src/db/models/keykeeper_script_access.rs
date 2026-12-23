@@ -144,32 +144,44 @@ impl ScriptToken {
     /// `lock_token`). A grant written at the same moment
     /// (`ScriptGrant::write`) comes before it, and goes with the others, or
     /// after it, and finds the token revoked. A token revoked already keeps
-    /// when it was.
-    pub async fn revoke(&mut self, conn: &DbConn) -> EmptyResult {
+    /// when it was, and that's the time this one has after. True only for
+    /// the revocation that revoked it, so two at once are recorded once.
+    pub async fn revoke(&mut self, conn: &DbConn) -> ApiResult<bool> {
         let now = Utc::now().naive_utc();
-        self.revoked_at = self.revoked_at.or(Some(now));
         let uuid = self.uuid.clone();
-        conn.run(move |conn| {
-            write_locked(conn, lock_token(&uuid), |conn| {
-                diesel::update(
-                    script_tokens::table
+        let (revoked, at) = conn
+            .run(move |conn| {
+                write_locked(conn, lock_token(&uuid), |conn| {
+                    let revoked = diesel::update(
+                        script_tokens::table
+                            .filter(script_tokens::uuid.eq(&uuid))
+                            .filter(script_tokens::revoked_at.is_null()),
+                    )
+                    .set(script_tokens::revoked_at.eq(Some(now)))
+                    .execute(conn)?
+                        > 0;
+                    diesel::delete(script_grants::table.filter(script_grants::token_uuid.eq(&uuid))).execute(conn)?;
+                    let at = script_tokens::table
                         .filter(script_tokens::uuid.eq(&uuid))
-                        .filter(script_tokens::revoked_at.is_null()),
-                )
-                .set(script_tokens::revoked_at.eq(Some(now)))
-                .execute(conn)?;
-                diesel::delete(script_grants::table.filter(script_grants::token_uuid.eq(&uuid))).execute(conn)?;
-                Ok(())
+                        .select(script_tokens::revoked_at)
+                        .first::<Option<NaiveDateTime>>(conn)
+                        .optional()?
+                        .flatten();
+                    Ok((revoked, at))
+                })
+                .map_res("Error revoking a script token")
             })
-            .map_res("Error revoking a script token")
-        })
-        .await
+            .await?;
+        self.revoked_at = at.or(Some(now));
+        Ok(revoked)
     }
 }
 
 /// The lock a token's grants and its revocation take on PostgreSQL
-/// (`write_locked`): the token's own row, locked for update, so they go one
-/// at a time. On SQLite the transaction holds the write lock already.
+/// (`write_locked`): the token's own row, `FOR NO KEY UPDATE`, so they go
+/// one at a time, while a script read's log line, which holds the row `FOR
+/// KEY SHARE` for its foreign key, never waits for them. On SQLite the
+/// transaction holds the write lock already.
 fn lock_token(token: &str) -> impl FnOnce(&mut DbConnInner) -> QueryResult<()> + '_ {
     move |conn| {
         #[cfg(not(postgresql))]
@@ -179,7 +191,7 @@ fn lock_token(token: &str) -> impl FnOnce(&mut DbConnInner) -> QueryResult<()> +
             DbConnInner::Postgresql(conn) => script_tokens::table
                 .filter(script_tokens::uuid.eq(token))
                 .select(script_tokens::uuid)
-                .for_update()
+                .for_no_key_update()
                 .first::<String>(conn)
                 .optional()
                 .map(drop),
@@ -197,8 +209,11 @@ pub enum GrantWrite {
     /// over the one there is.
     Add,
     /// Refreshing the copy of a grant that's there (an editor's app, or an
-    /// admin's refreshing it as it was): never added, so a grant removed
-    /// meanwhile stays removed.
+    /// admin's refreshing it as it was): only its copy and the item's
+    /// revision, and only while the grant still names the fields it was sent
+    /// with. Never added, so a grant removed meanwhile stays removed, and
+    /// never a change of which fields the token gets, so an admin's change
+    /// meanwhile stays too.
     Refresh,
 }
 
@@ -208,7 +223,8 @@ pub enum GrantWritten {
     Saved,
     /// The token was revoked, or ran out: nothing was written.
     TokenGone,
-    /// A refresh of a grant that isn't there (anymore): nothing was written.
+    /// A refresh of a grant that isn't there (anymore), or that names other
+    /// fields now: nothing was written.
     NotGranted,
     /// Adding it would take the token past its most items.
     Full,
@@ -219,9 +235,11 @@ impl ScriptGrant {
     /// transaction that holds the token's lock (`write_locked`, `lock_token`):
     /// the token is read again under it, so a revocation at the same moment
     /// comes first and nothing is written, or comes after and deletes it with
-    /// the others. A refresh only writes over a grant that's there, so an
-    /// admin's removal is never undone by a copy refreshed from before it. An
-    /// item added past `max` items is refused.
+    /// the others. A refresh only writes the copy of a grant that's there,
+    /// naming the same fields, so an admin's removal or change of which fields
+    /// it gets is never undone by a copy refreshed from before it, and only
+    /// an admin's confirmed change (`GrantWrite::Add`) changes those fields.
+    /// An item added past `max` items is refused.
     pub async fn write(&self, how: GrantWrite, max: usize, conn: &DbConn) -> ApiResult<GrantWritten> {
         conn.run(move |conn| {
             write_locked(conn, lock_token(&self.token_uuid), |conn| {
@@ -236,7 +254,9 @@ impl ScriptGrant {
                     .filter(script_grants::token_uuid.eq(&self.token_uuid))
                     .filter(script_grants::cipher_uuid.eq(&self.cipher_uuid));
                 if how == GrantWrite::Refresh {
-                    let written = diesel::update(this).set(self).execute(conn)?;
+                    let written = diesel::update(this.filter(script_grants::sealed_spec.eq(&self.sealed_spec)))
+                        .set((script_grants::copy.eq(&self.copy), script_grants::revision.eq(&self.revision)))
+                        .execute(conn)?;
                     return Ok(if written == 0 {
                         GrantWritten::NotGranted
                     } else {
@@ -507,4 +527,121 @@ mod race_tests {
     }
 
     crate::on_each_database!(a_use_never_undoes_a_revocation, 2, a_use_noted_after_a_revocation);
+
+    /// Other fields than the token gets, sealed the way an admin's would be.
+    const WIDER: &str = "2.d2lkZXI=|d2lkZXI=|bWFj";
+
+    /// An editor refreshes a grant's copy with other fields than the token
+    /// gets: the refresh is refused, and the token keeps the fields an admin
+    /// chose. Before, a refresh wrote whatever fields it was sent, with no
+    /// admin's confirmation.
+    async fn a_refresh_with_other_fields(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let (token, item, _) = token_and_items(&conn).await;
+        assert_eq!(
+            grant(&token, &item, "Zmlyc3Q=").write(GrantWrite::Add, MOST, &conn).await.unwrap(),
+            GrantWritten::Saved
+        );
+
+        let mut wider = grant(&token, &item, "c2Vjb25k");
+        wider.sealed_spec = WIDER.to_owned();
+        let refreshed = wider.write(GrantWrite::Refresh, MOST, &conn).await;
+        assert_eq!(refreshed.map_err(|e| e.message().to_owned()), Ok(GrantWritten::NotGranted));
+        let kept = ScriptGrant::find(&token.uuid, &item, &conn).await.unwrap();
+        assert_eq!(
+            kept.sealed_spec,
+            grant(&token, &item, "").sealed_spec,
+            "a refresh never changes which fields the token gets"
+        );
+        assert_eq!(kept.copy, "Zmlyc3Q=");
+    }
+
+    crate::on_each_database!(a_refresh_keeps_the_fields, 2, a_refresh_with_other_fields);
+
+    /// An editor's app read a grant to refresh, and an admin narrows which
+    /// fields the token gets before the copy is written: the refresh, made
+    /// for the fields it read, is refused, and the admin's narrowing and its
+    /// copy stay. Before, the refresh wrote the wider fields and their copy
+    /// back.
+    async fn a_refresh_after_a_narrowing(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let (token, item, _) = token_and_items(&conn).await;
+        let mut wide = grant(&token, &item, "Zmlyc3Q=");
+        wide.sealed_spec = WIDER.to_owned();
+        wide.write(GrantWrite::Add, MOST, &conn).await.unwrap();
+
+        // The refresher read the grant, with its wider fields; an admin narrows it.
+        grant(&token, &item, "bmFycm93").write(GrantWrite::Add, MOST, &conn).await.unwrap();
+        let mut stale = grant(&token, &item, "c3RhbGU=");
+        stale.sealed_spec = WIDER.to_owned();
+        let refreshed = stale.write(GrantWrite::Refresh, MOST, &conn).await;
+        assert_eq!(refreshed.map_err(|e| e.message().to_owned()), Ok(GrantWritten::NotGranted));
+        let kept = ScriptGrant::find(&token.uuid, &item, &conn).await.unwrap();
+        assert_eq!(kept.sealed_spec, grant(&token, &item, "").sealed_spec, "the admin's narrowing stays");
+        assert_eq!(kept.copy, "bmFycm93", "the narrowed copy stays");
+    }
+
+    crate::on_each_database!(a_narrowing_stays, 2, a_refresh_after_a_narrowing);
+
+    /// A token one item short of its most, and two admins each adding an item
+    /// at once: one has added it and hasn't committed yet when the other
+    /// comes. The second waits for the first, counts it, and is refused, so
+    /// the token has its most items and no more.
+    async fn two_items_added_for_the_last_place(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let (token, first, second) = token_and_items(&conn).await;
+        let mut more = Vec::new();
+        for name in ["c2Nhbm5lcg==", "ZmF4"] {
+            let mut item = Cipher::new(1, format!("2.{name}|{name}|bWFj"));
+            item.organization_uuid = Some(token.org_uuid.clone());
+            item.save(&conn).await.unwrap();
+            more.push(item.uuid);
+        }
+        let most = 3;
+        for item in [&first, &second] {
+            assert_eq!(
+                grant(&token, item, "Zmlyc3Q=").write(GrantWrite::Add, most, &conn).await.unwrap(),
+                GrantWritten::Saved
+            );
+        }
+
+        let other = pool.another_request().await;
+        assert_eq!(
+            grant(&token, &more[0], "dGhpcmQ=").write(GrantWrite::Add, most, &other).await.unwrap(),
+            GrantWritten::Saved
+        );
+        let committed = other.commit_after(ANOTHER_WRITE);
+        let added = grant(&token, &more[1], "Zm91cnRo").write(GrantWrite::Add, most, &conn).await;
+        committed.await.unwrap();
+        assert_eq!(
+            added.map_err(|e| e.message().to_owned()),
+            Ok(GrantWritten::Full),
+            "the second waits for the first, and is refused"
+        );
+        assert_eq!(ScriptGrant::find_for_token(&token.uuid, &conn).await.len(), most);
+    }
+
+    crate::on_each_database!(a_tokens_last_place_taken_twice_at_once, 2, two_items_added_for_the_last_place);
+
+    /// Two admins revoke a token at once: the second waits for the first,
+    /// finds it revoked, and says it didn't revoke it, so the revocation is
+    /// recorded once, and both answer the time it was revoked.
+    async fn a_token_revoked_twice_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let (token, _, _) = token_and_items(&conn).await;
+
+        let other = pool.another_request().await;
+        let mut theirs = token.clone();
+        assert!(theirs.revoke(&other).await.unwrap(), "the first revokes it");
+        let committed = other.commit_after(ANOTHER_WRITE);
+        let mut ours = token.clone();
+        let revoked = ours.revoke(&conn).await;
+        committed.await.unwrap();
+        assert_eq!(revoked.map_err(|e| e.message().to_owned()), Ok(false), "the second waits, and didn't revoke it");
+        let stored = ScriptToken::find(&token.uuid, &conn).await.unwrap().revoked_at;
+        assert_eq!(stored, theirs.revoked_at);
+        assert_eq!(ours.revoked_at, stored, "the second answers when it was revoked");
+    }
+
+    crate::on_each_database!(a_token_revoked_twice, 2, a_token_revoked_twice_at_once);
 }

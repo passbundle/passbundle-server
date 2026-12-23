@@ -472,8 +472,8 @@ async fn org_token(org_id: &OrganizationId, token_id: &str, conn: &DbConn) -> Re
 async fn revoke_token(org_id: OrganizationId, token_id: &str, headers: Headers, conn: DbConn) -> JsonResult {
     require_token_admin(&org_id, &headers, &conn).await?;
     let mut token = org_token(&org_id, token_id, &conn).await?;
-    if token.revoked_at.is_none() {
-        token.revoke(&conn).await?;
+    // Keykeeper: recorded once, by the revocation that revoked it.
+    if token.revoked_at.is_none() && token.revoke(&conn).await? {
         record_for_msp(
             &org_id,
             "script_token_revoked",
@@ -528,19 +528,18 @@ async fn set_grant(
         revision: data.revision,
         sealed_spec: data.sealed_spec,
     };
-    // Keykeeper: only a change an admin confirmed adds the grant; anything
-    // else refreshes the one that's there, and never adds it back if it was
-    // removed meanwhile (ScriptGrant::write).
-    let mut how = GrantWrite::Refresh;
+    // Keykeeper: only a change an admin confirmed adds the grant or changes
+    // its fields; anything else refreshes the one that's there as it is
+    // (grant_write, ScriptGrant::write).
+    let how = grant_write(admin, existing.as_ref(), &grant.sealed_spec);
     if admin {
         if existing.is_none() && ScriptGrant::find_for_token(&token.uuid, &conn).await.len() >= MAX_GRANTS {
             err!(format!("A token has at most {MAX_GRANTS} items"))
         }
         // Adding an item, or changing which of its fields a token gets, needs
         // the admin's confirmation; refreshing a copy as it was doesn't.
-        if existing.as_ref().is_none_or(|e| e.sealed_spec != grant.sealed_spec) {
+        if how == GrantWrite::Add {
             data.verification.confirm_change(&headers.user, &conn).await?;
-            how = GrantWrite::Add;
         }
     } else {
         // Someone else may only refresh an existing grant, on an item of this
@@ -569,7 +568,25 @@ async fn set_grant(
         GrantWritten::Saved => Ok(Json(token_view(&token, &conn).await)),
         GrantWritten::TokenGone => err!("That token was revoked or expired"),
         GrantWritten::Full => err!(format!("A token has at most {MAX_GRANTS} items")),
+        // Removed, or other fields chosen, since the request read it.
+        GrantWritten::NotGranted if admin => err_code!(
+            "That item was removed from this token, or which of its fields it gets changed. Reload and try again.",
+            Status::NotFound.code
+        ),
         GrantWritten::NotGranted => err_code!("Token not found", Status::NotFound.code),
+    }
+}
+
+/// How `set_grant` writes a grant. A token admin's change of what the token
+/// gets (a new item, or other fields) adds it, once they confirm it. Anything
+/// else, an admin's refresh as it was or anyone else's, only refreshes the
+/// grant that's there, as it is: it never adds one back that was removed,
+/// nor changes which fields the token gets.
+fn grant_write(admin: bool, existing: Option<&ScriptGrant>, sealed_spec: &str) -> GrantWrite {
+    if admin && existing.is_none_or(|e| e.sealed_spec != sealed_spec) {
+        GrantWrite::Add
+    } else {
+        GrantWrite::Refresh
     }
 }
 
@@ -971,6 +988,27 @@ mod tests {
         MspStaff::new(msp.uuid.clone(), own.uuid.clone(), MspRole::Technician).insert(&conn).await.unwrap();
         place(&own, &acme, MembershipType::Admin, MembershipStatus::Confirmed, None, &conn).await;
         assert!(manages_script_tokens(&acme.uuid, &own.uuid, &conn).await);
+    }
+
+    /// Only a token admin's change of what a token gets adds a grant: a new
+    /// item, or other fields. An admin's refresh as it was, and an editor's
+    /// whatever it sends, only refresh the grant that's there.
+    #[test]
+    fn only_an_admins_change_adds_a_grant() {
+        let there = ScriptGrant {
+            token_uuid: "token".to_owned(),
+            cipher_uuid: CipherId::from("item".to_owned()),
+            copy: "Y29weQ==".to_owned(),
+            revision: "2026-12-23T00:00:00.000000Z".to_owned(),
+            sealed_spec: "2.c3BlYw==|c3BlYw==|bWFj".to_owned(),
+        };
+        let (same, other) = (there.sealed_spec.as_str(), "2.d2lkZXI=|d2lkZXI=|bWFj");
+        assert_eq!(grant_write(true, None, same), GrantWrite::Add, "an admin's new item");
+        assert_eq!(grant_write(true, Some(&there), other), GrantWrite::Add, "an admin's other fields");
+        assert_eq!(grant_write(true, Some(&there), same), GrantWrite::Refresh, "an admin's refresh as it was");
+        for (existing, spec) in [(Some(&there), same), (Some(&there), other), (None, same)] {
+            assert_eq!(grant_write(false, existing, spec), GrantWrite::Refresh, "an editor's");
+        }
     }
 
     #[test]
