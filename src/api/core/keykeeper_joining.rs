@@ -330,7 +330,7 @@ async fn sealed_joining(org_id: &OrganizationId, conn: &DbConn) -> Value {
 /// show them an older setting later (DESIGN.md, "Joins a hacked server can't
 /// forge", version 3 joining seals).
 #[get("/keykeeper/organizations/pending")]
-async fn pending_for_caller(headers: Headers, conn: DbConn) -> JsonResult {
+pub(super) async fn pending_for_caller(headers: Headers, conn: DbConn) -> JsonResult {
     let mut pending = Vec::new();
     let mut organizations = Vec::new();
     for caller in Membership::find_confirmed_by_user(&headers.user.uuid, &conn).await {
