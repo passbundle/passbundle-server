@@ -28,8 +28,8 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         schema::{
-            attachments, auth_requests, ciphers, emergency_access, folders, org_policies, sends, users,
-            users_organizations,
+            attachments, auth_requests, ciphers, devices, emergency_access, folders, org_policies, sends, twofactor,
+            users, users_organizations,
         },
         write_locked,
     },
@@ -39,9 +39,10 @@ use crate::{
 
 use super::{
     Attachment, AuthRequest, CipherId, EmergencyAccess, Folder, KeyId, Membership, MembershipId, MembershipStatus,
-    OrgPolicyType, OrganizationId, Send, User, UserId,
+    MembershipType, OrgPolicyType, OrganizationId, Send, TwoFactor, User, UserId,
     keykeeper_recovery::{AccountRecovery, CANCELED_BY_PASSWORD_CHANGE, RecoveryRequest},
     keykeeper_recovery_steps::{cancel_open, lock_open_requests},
+    keykeeper_roles::{self, Permission},
 };
 
 /// An account changed between a request's read and its save.
@@ -163,19 +164,32 @@ fn cancel_requests(user: &User, cancel: Option<&str>, conn: &mut DbConnInner) ->
 }
 
 /// What allowed an admin's account recovery of a member, as the request read
-/// it before its email was sent: the member's membership, confirmed, with
-/// this recovery key; the organization's account recovery policy, on; and the
-/// admin's own membership, confirmed in this role. The email takes time, so
-/// it's read again before anything is written (`check`), and once more as the
-/// new password is saved, under the account's lock and the membership's row
-/// (`User::save_recovered`): a member who withdrew, left, or was removed
-/// meanwhile, a policy turned off, or an admin whose role changed, stops it.
+/// it before its email was sent: the member's membership, confirmed in this
+/// role, with this recovery key; the organization's account recovery policy,
+/// on; and the admin's own membership, confirmed in this role, and for a
+/// custom role, one that may still recover. The email takes time, so it's
+/// read again before anything is written (`check`), and once more as the new
+/// password is saved and two-step login reset, under the account's lock and
+/// both memberships' rows (`User::save_recovered`): a member who withdrew,
+/// left, was removed, or changed role meanwhile, a policy turned off, or an
+/// admin whose role or custom role changed, stops it.
 pub struct RecoveryAllowed {
     pub member: MembershipId,
+    pub member_type: i32,
     pub org: OrganizationId,
     pub key: String,
-    pub admin: UserId,
+    /// The admin's own membership, and its stored type (a custom role's is
+    /// `User`, with its permissions beside it).
+    pub admin: MembershipId,
     pub admin_type: i32,
+}
+
+/// Account recovery's reset of two-step login, written in the same
+/// transaction as the new password (`User::save_recovered`): every method
+/// and every remembered device go, and `email`, where the server falls back
+/// to two-step login by email, takes their place.
+pub struct TwoStepReset {
+    pub email: Option<TwoFactor>,
 }
 
 #[derive(Debug)]
@@ -227,11 +241,21 @@ impl User {
         read: &Credentials,
         cancel: Option<&str>,
         allowed: RecoveryAllowed,
+        two_step: Option<TwoStepReset>,
         conn: &DbConn,
     ) -> ApiResult<Vec<RecoveryRequest>> {
         self.save_with(read, cancel.is_some(), conn, move |user, conn| {
             if !allowed.still(conn)? {
                 return Err(diesel::result::Error::QueryBuilderError(Box::new(RecoveryChanged)));
+            }
+            if let Some(reset) = &two_step {
+                diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(&user.uuid))).execute(conn)?;
+                diesel::update(devices::table.filter(devices::user_uuid.eq(&user.uuid)))
+                    .set(devices::twofactor_remember.eq::<Option<String>>(None))
+                    .execute(conn)?;
+                if let Some(email) = &reset.email {
+                    diesel::insert_into(twofactor::table).values(email).execute(conn)?;
+                }
             }
             cancel_requests(user, cancel, conn)
         })
@@ -577,10 +601,16 @@ impl RecoveryAllowed {
             users_organizations,
             users_organizations::uuid,
             &self.member,
-            (users_organizations::org_uuid, users_organizations::status, users_organizations::reset_password_key),
-            (String, i32, Option<String>)
+            (
+                users_organizations::org_uuid,
+                users_organizations::status,
+                users_organizations::atype,
+                users_organizations::reset_password_key
+            ),
+            (String, i32, i32, Option<String>)
         )?;
-        if member != Some((self.org.to_string(), MembershipStatus::Confirmed as i32, Some(self.key.clone()))) {
+        let confirmed = MembershipStatus::Confirmed as i32;
+        if member != Some((self.org.to_string(), confirmed, self.member_type, Some(self.key.clone()))) {
             return Ok(false);
         }
         let policy_on = org_policies::table
@@ -592,13 +622,26 @@ impl RecoveryAllowed {
         if policy_on != Some(true) {
             return Ok(false);
         }
-        let admin = users_organizations::table
-            .filter(users_organizations::user_uuid.eq(&self.admin))
-            .filter(users_organizations::org_uuid.eq(&self.org))
-            .select((users_organizations::status, users_organizations::atype))
-            .first::<(i32, i32)>(conn)
-            .optional()?;
-        Ok(admin == Some((MembershipStatus::Confirmed as i32, self.admin_type)))
+        // The admin's membership, held as an edit of it holds it, so a change
+        // of their role or custom role waits for this, or this for it.
+        let admin = lock_row!(
+            conn,
+            users_organizations,
+            users_organizations::uuid,
+            &self.admin,
+            (users_organizations::org_uuid, users_organizations::status, users_organizations::atype),
+            (String, i32, i32)
+        )?;
+        if admin != Some((self.org.to_string(), confirmed, self.admin_type)) {
+            return Ok(false);
+        }
+        // A custom role (stored as a regular member's type) recovers only
+        // while its permissions still say it may.
+        if self.admin_type == MembershipType::User as i32 {
+            let role = keykeeper_roles::read(&self.admin, conn)?;
+            return Ok(role.is_some_and(|role| role.has(Permission::ManageResetPassword)));
+        }
+        Ok(true)
     }
 
     /// Reads it all again, before anything is written. `RECOVERY_CHANGED`

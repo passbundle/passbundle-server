@@ -140,7 +140,7 @@ pub use self::keykeeper_plans::{
 #[cfg(test)]
 pub use self::keykeeper_stale_saves::{ACCOUNT_CHANGED, RECOVERY_CHANGED, SESSION_ENDED};
 pub use self::keykeeper_stale_saves::{
-    Credentials, RecoveryAllowed, SignedIn, answer, check_signed_in, save_deleted_at, write_signed_in,
+    Credentials, RecoveryAllowed, SignedIn, TwoStepReset, answer, check_signed_in, save_deleted_at, write_signed_in,
 };
 // Keykeeper: no save of a membership or a legacy contact puts back an older
 // copy's status, type, or row (`src/db/models/keykeeper_stale_memberships.rs`).
