@@ -67,7 +67,7 @@ use super::{
     loopback_url, plain_id, signature,
 };
 use crate::{
-    db::models::{Billed, PlanName, PlanOwner, ProviderAnswer, Standing},
+    db::models::{Billed, PaidPeriod, PlanName, PlanOwner, ProviderAnswer, Standing},
     http_client::get_reqwest_client_builder,
 };
 
@@ -250,10 +250,27 @@ impl Stripe {
     /// whether they paid or not; or, for Business and a pool while billing by
     /// the day is on, to put a card on file (`setup`). None for a plan Stripe
     /// doesn't take here.
+    #[cfg(test)]
     fn checkout(&self, whose: &PlanOwner, plan: PlanName, customer: &str, back: &str) -> Option<Call> {
+        self.checkout_at(whose, plan, customer, back, None)
+    }
+
+    /// `checkout`, at the price `whose` is locked to (`locked`), if any, in
+    /// place of the plan's price now: Stripe keeps a subscription on its
+    /// price, so this is the one place a locked price has to be asked for
+    /// (DESIGN.md, "Perks, referral codes and the price lock").
+    fn checkout_at(
+        &self,
+        whose: &PlanOwner,
+        plan: PlanName,
+        customer: &str,
+        back: &str,
+        locked: Option<&str>,
+    ) -> Option<Call> {
         let Some(price) = self.price(plan) else {
             return self.setup(whose, plan, customer, back);
         };
+        let price = locked.filter(|locked| price_id(locked)).unwrap_or(price);
         let whose = whose_ref(whose);
         let mut call = Call::new(Method::POST, &["v1", "checkout", "sessions"], "making a Checkout Session");
         call.form = vec![
@@ -790,11 +807,42 @@ struct Item {
     price: Option<Price>,
     current_period_start: Option<i64>,
     current_period_end: Option<i64>,
+    /// Keykeeper: how many, for what a period costs.
+    #[serde(default)]
+    quantity: Option<i64>,
 }
 
+/// A price: its id, and (Keykeeper) what it costs a period, in the
+/// currency's smallest unit, the currency, and how often it's charged
+/// (Stripe's Price object: `unit_amount`, `currency`, `recurring.interval`).
 #[derive(Deserialize)]
 struct Price {
     id: String,
+    #[serde(default)]
+    unit_amount: Option<i64>,
+    #[serde(default)]
+    currency: Option<String>,
+    #[serde(default)]
+    recurring: Option<Recurring>,
+}
+
+#[derive(Deserialize)]
+struct Recurring {
+    interval: String,
+}
+
+/// The period an `active` subscription's item says is paid, at its price.
+/// None when the item doesn't say what it costs.
+fn paid_period(item: &Item) -> Option<PaidPeriod> {
+    let price = item.price.as_ref()?;
+    let amount = price.unit_amount?.checked_mul(item.quantity.unwrap_or(1))?;
+    Some(PaidPeriod {
+        price: price.id.clone(),
+        amount_cents: amount,
+        currency: price.currency.clone()?,
+        interval: price.recurring.as_ref().map(|recurring| recurring.interval.clone()),
+        period_start: moment(item.current_period_start).ok()?,
+    })
 }
 
 /// A subscription's status, as DESIGN.md's table reads it.
@@ -915,6 +963,12 @@ fn read_standing(subscriptions: &[Subscription], prices: &Prices) -> Result<Read
                     Some(subscription.id.clone()),
                 )
                 .ok_or(Unreachable)?;
+                // Keykeeper: an `active` subscription's period is paid, at
+                // its price (`trialing` isn't paid yet).
+                let answer = match paid_period(item).filter(|_| subscription.status == "active") {
+                    Some(paid) => answer.with_paid(paid),
+                    None => answer,
+                };
                 let rank = (status == Status::Good, until);
                 if best.as_ref().is_none_or(|(best, _)| rank > *best) {
                     best = Some((rank, answer));
@@ -1002,6 +1056,7 @@ impl Provider for Stripe {
         plan: PlanName,
         customer: Option<&str>,
         back: &str,
+        locked: Option<&str>,
     ) -> Result<PayPage, Unreachable> {
         let customer = if let Some(customer) = customer {
             customer.to_owned()
@@ -1013,7 +1068,7 @@ impl Provider for Stripe {
             warn!("Stripe's answer while making a customer had no usable id.");
             return Err(Unreachable);
         }
-        let call = self.checkout(whose, plan, &customer, back).ok_or(Unreachable)?;
+        let call = self.checkout_at(whose, plan, &customer, back, locked).ok_or(Unreachable)?;
         let session: Session = self.send(&call).await?;
         Ok(PayPage {
             url: session.url.ok_or(Unreachable)?,
@@ -1701,6 +1756,63 @@ mod tests {
 
     fn over(plan: PlanName, id: &str) -> Option<ProviderAnswer> {
         ProviderAnswer::new(plan, Standing::None, None, false, Billed::Prepaid, Some(id.to_owned()))
+    }
+
+    /// Keykeeper: an `active` subscription's period is paid, at its item's
+    /// Price, its amount times how many, the currency, and the interval
+    /// (Stripe's Subscription and Price objects); what the referral report
+    /// counts and a price lock keeps. A trial's isn't paid, and an item that
+    /// doesn't say what it costs records nothing.
+    #[test]
+    fn an_active_subscriptions_period_and_price() {
+        let start = NOW - 10 * DAY;
+        let end = start + 365 * DAY;
+        let mut active = subscription("sub_1", "active", "price_old2026", start, end);
+        active["items"]["data"][0]["price"] = json!({
+            "id": "price_old2026",
+            "object": "price",
+            "active": false,
+            "currency": "usd",
+            "unit_amount": 1500,
+            "recurring": { "interval": "year", "interval_count": 1 },
+        });
+        let answer = read(vec![active.clone()]).unwrap().answer.unwrap();
+        // A price the server isn't set to any more is the plan in its metadata.
+        assert_eq!(answer.plan, PlanName::Premium);
+        assert_eq!(
+            answer.paid,
+            Some(PaidPeriod {
+                price: "price_old2026".to_owned(),
+                amount_cents: 1500,
+                currency: "usd".to_owned(),
+                interval: Some("year".to_owned()),
+                period_start: at(start),
+            })
+        );
+        let mut two = active.clone();
+        two["items"]["data"][0]["quantity"] = json!(2);
+        assert_eq!(read(vec![two]).unwrap().answer.unwrap().paid.unwrap().amount_cents, 3000);
+        let mut trialing = active.clone();
+        trialing["status"] = json!("trialing");
+        assert_eq!(read(vec![trialing]).unwrap().answer.unwrap().paid, None);
+        let plain = subscription("sub_1", "active", PREMIUM, start, end);
+        assert_eq!(read(vec![plain]).unwrap().answer.unwrap().paid, None);
+    }
+
+    /// Keykeeper: someone locked to a price pays again at it, not at the
+    /// plan's price now; anything that isn't a Stripe price is ignored.
+    #[test]
+    fn checkout_uses_a_locked_price() {
+        let s = test_stripe();
+        let ana = PlanOwner::User("ana".to_owned().into());
+        let back = "https://vault.example.com/#/settings/plan";
+        let locked = s.checkout_at(&ana, PlanName::Premium, "cus_9", back, Some("price_old2026")).unwrap();
+        assert!(locked.form.contains(&("line_items[0][price]", "price_old2026".to_owned())));
+        assert!(locked.form.contains(&("subscription_data[metadata][plan]", "premium".to_owned())));
+        let odd = s.checkout_at(&ana, PlanName::Premium, "cus_9", back, Some("1:1.50")).unwrap();
+        assert!(odd.form.contains(&("line_items[0][price]", PREMIUM.to_owned())));
+        let now = s.checkout_at(&ana, PlanName::Premium, "cus_9", back, None).unwrap();
+        assert_eq!(now, s.checkout(&ana, PlanName::Premium, "cus_9", back).unwrap());
     }
 
     /// Every status a subscription can have, by DESIGN.md's table.

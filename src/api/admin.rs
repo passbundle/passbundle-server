@@ -6,7 +6,7 @@ use rocket::{
     form::Form,
     http::{Cookie, CookieJar, MediaType, SameSite, Status},
     request::{FromRequest, Outcome, Request},
-    response::{Redirect, content::RawHtml as Html},
+    response::{Redirect, Responder, content::RawHtml as Html},
     serde::json::Json,
 };
 use serde::de::DeserializeOwned;
@@ -25,8 +25,9 @@ use crate::{
         ACTIVE_DB_TYPE, DbConn, DbConnType, backup_sqlite, get_sql_server_version,
         models::{
             Attachment, Billed, Cipher, Collection, Device, Event, EventType, FreeWhy, Group, Invitation, Membership,
-            MembershipId, MembershipType, OrgPolicy, Organization, OrganizationId, Plan, PlanName, PlanOwner,
-            PlanState, PlanWrite, SetBy, SsoUser, Standing, User, UserId, plan_at,
+            MembershipId, MembershipType, OrgPolicy, Organization, OrganizationId, Perk, PerkCode, PerkKind, Plan,
+            PlanName, PlanOwner, PlanState, PlanWrite, ReferralReport, SetBy, SsoUser, Standing, User, UserId,
+            perks_overview, plan_at, set_referral_rate,
         },
     },
     error::{Error, MapResult},
@@ -75,6 +76,16 @@ fn admin_routes() -> Vec<Route> {
         get_plan,
         post_plan,
         remove_plan,
+        perks_page,
+        get_perks,
+        post_perk_code,
+        switch_perk_code,
+        grant_perk,
+        remove_perk,
+        set_referral_share,
+        referral_tree,
+        referral_report,
+        referral_report_csv,
         delete_organization,
         diagnostics,
         get_diagnostics_config,
@@ -571,6 +582,254 @@ async fn remove_plan(kind: &str, id: &str, token: AdminToken, conn: DbConn, nt: 
     info!("The operator removed the plan of {whose}. IP: {}. Before: {}. Now: null.", token.ip.ip, old.to_json());
     plan_changed(&whose, &conn, nt).await;
     Ok(())
+}
+
+// Keykeeper: the owner's page for perks, perk codes, referral trees, and the
+// month's referral report (DESIGN.md, "Perks, referral codes and the price
+// lock"). Like every route of the admin page, each exists only while the page
+// is on and takes its sign-in (`AdminToken`), and every change is logged with
+// what changed.
+
+/// The page.
+#[get("/perks/overview")]
+async fn perks_page(_token: AdminToken, conn: DbConn) -> ApiResult<Html<String>> {
+    let mut data = perks_overview(&conn).await?;
+    data["month"] = Value::from(chrono::Utc::now().format("%Y-%m").to_string());
+    data["enforced"] = Value::from(CONFIG.plans_enforced());
+    let text = AdminTemplateData::new("admin/perks", data).render()?;
+    Ok(Html(text))
+}
+
+/// The codes, the perks, and the share new referrals get, as JSON.
+#[get("/perks")]
+async fn get_perks(_token: AdminToken, conn: DbConn) -> JsonResult {
+    Ok(Json(perks_overview(&conn).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PerkCodeData {
+    code: String,
+    /// `premium`, `families`, or `priceLock`.
+    perk: String,
+    use_limit: i64,
+    note: Option<String>,
+}
+
+/// Makes a perk code.
+#[post("/perks/codes", format = "application/json", data = "<data>")]
+async fn post_perk_code(data: Json<PerkCodeData>, token: AdminToken, conn: DbConn) -> JsonResult {
+    let data = data.into_inner();
+    let Some(kind) = PerkKind::parse(&data.perk) else {
+        err!("perk is premium, families, or priceLock")
+    };
+    let made = match PerkCode::create(&data.code, kind, data.use_limit, data.note, &conn).await? {
+        Ok(made) => made,
+        Err(problem) => err!(problem),
+    };
+    info!("The operator made the perk code {}: {}. IP: {}.", made.code, made.to_json(), token.ip.ip);
+    Ok(Json(made.to_json()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwitchData {
+    on: bool,
+}
+
+/// Switches a perk code off, or on again.
+#[post("/perks/codes/<code>/switch", format = "application/json", data = "<data>")]
+async fn switch_perk_code(code: &str, data: Json<SwitchData>, token: AdminToken, conn: DbConn) -> JsonResult {
+    let Some((was_on, now)) = PerkCode::switch(code, data.on, &conn).await? else {
+        err_code!("Code not found", Status::NotFound.code)
+    };
+    info!(
+        "The operator switched the perk code {} {}. Before: {}. IP: {}.",
+        now.code,
+        if now.enabled {
+            "on"
+        } else {
+            "off"
+        },
+        if was_on {
+            "on"
+        } else {
+            "off"
+        },
+        token.ip.ip
+    );
+    Ok(Json(now.to_json()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GrantData {
+    /// Whose: an account by email, or an organization or an MSP by id.
+    email: Option<String>,
+    organization: Option<String>,
+    msp: Option<String>,
+    /// `premium`, `families`, or `priceLock`.
+    perk: String,
+    /// None: for life.
+    ends_at: Option<String>,
+    note: Option<String>,
+}
+
+/// Whose perk a request names: one of an account's email, an organization's
+/// id, or an MSP's id. 404 for nobody.
+async fn perk_holder(
+    email: Option<String>,
+    organization: Option<String>,
+    msp: Option<String>,
+    conn: &DbConn,
+) -> ApiResult<PlanOwner> {
+    match (email, organization, msp) {
+        (Some(email), None, None) => {
+            let Some(user) = User::find_by_mail(email.trim(), conn).await else {
+                err_code!("No account has that email", Status::NotFound.code)
+            };
+            Ok(PlanOwner::User(user.uuid))
+        }
+        (None, Some(org), None) => Ok(PlanOwner::Organization(org.into())),
+        (None, None, Some(msp)) => Ok(PlanOwner::Msp(msp.into())),
+        _ => err!("Name one account by email, or one organization or MSP by id"),
+    }
+}
+
+/// Gives an account, an organization, or an MSP a perk by hand.
+#[post("/perks/grant", format = "application/json", data = "<data>")]
+async fn grant_perk(data: Json<GrantData>, token: AdminToken, conn: DbConn, nt: Notify<'_>) -> JsonResult {
+    let data = data.into_inner();
+    let holder = perk_holder(data.email, data.organization, data.msp, &conn).await?;
+    let Some(kind) = PerkKind::parse(&data.perk) else {
+        err!("perk is premium, families, or priceLock")
+    };
+    let ends_at = match data.ends_at.as_deref() {
+        Some(written) => {
+            let Some(when) = crate::util::parse_date(written) else {
+                err!("endsAt is a date and time, like 2028-03-01T00:00:00Z")
+            };
+            Some(when)
+        }
+        None => None,
+    };
+    let perk = match Perk::grant(&holder, kind, ends_at, data.note, &conn).await? {
+        Some(Ok(perk)) => perk,
+        Some(Err(problem)) => err!(problem),
+        None => err_code!("Not found", Status::NotFound.code),
+    };
+    info!(
+        "The operator gave {holder} the perk {} (ends {}, covers {}). IP: {}.",
+        perk.perk,
+        perk.ends_at.map_or_else(|| "never".to_owned(), |date| crate::util::format_date(&date)),
+        perk.covers_org.as_ref().map_or_else(|| "no family".to_owned(), ToString::to_string),
+        token.ip.ip
+    );
+    plan_changed(&holder, &conn, nt).await;
+    if let Some(family) = &perk.covers_org {
+        plan_changed(&PlanOwner::Organization(family.clone()), &conn, nt).await;
+    }
+    Ok(Json(json!({ "id": perk.uuid })))
+}
+
+/// Removes a perk. The plan it made paid goes back to its own row, with the
+/// usual notices and grace.
+#[post("/perks/<id>/remove", format = "application/json")]
+async fn remove_perk(id: &str, token: AdminToken, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+    let Some((perk, gave)) = Perk::remove(id, SetBy::Operator, &conn).await? else {
+        err_code!("Perk not found", Status::NotFound.code)
+    };
+    let holder = perk.holder();
+    info!(
+        "The operator removed the perk {} of {} (from {}, given {}). IP: {}.",
+        perk.perk,
+        holder.as_ref().map_or_else(|| "nobody".to_owned(), ToString::to_string),
+        perk.code.as_deref().unwrap_or(&perk.source),
+        crate::util::format_date(&perk.granted_at),
+        token.ip.ip
+    );
+    if let Some(holder) = &holder {
+        plan_changed(holder, &conn, nt).await;
+    }
+    if let Some(gave) = gave.filter(|gave| Some(gave) != holder.as_ref()) {
+        plan_changed(&gave, &conn, nt).await;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShareData {
+    share_percent: i32,
+}
+
+/// Changes the share new referrals get. Referrals recorded before keep theirs.
+#[post("/perks/referral-share", format = "application/json", data = "<data>")]
+async fn set_referral_share(data: Json<ShareData>, token: AdminToken, conn: DbConn) -> JsonResult {
+    let before = match set_referral_rate(data.share_percent, &conn).await? {
+        Ok(before) => before,
+        Err(problem) => err!(problem),
+    };
+    info!(
+        "The operator changed the share new referrals get from {before}% to {}%. IP: {}.",
+        data.share_percent, token.ip.ip
+    );
+    Ok(Json(json!({ "sharePercent": data.share_percent })))
+}
+
+/// Who an account (by email), an organization, or an MSP brought in, and who
+/// those people brought in.
+#[get("/perks/tree?<email>&<organization>&<msp>")]
+async fn referral_tree(
+    email: Option<String>,
+    organization: Option<String>,
+    msp: Option<String>,
+    _token: AdminToken,
+    conn: DbConn,
+) -> JsonResult {
+    let root = perk_holder(email, organization, msp, &conn).await?;
+    Ok(Json(crate::db::models::referral_tree(&root, &conn).await?))
+}
+
+async fn report_for(month: &str, conn: &DbConn) -> ApiResult<ReferralReport> {
+    let Some(report) = ReferralReport::for_month(month, conn).await? else {
+        err!("The month is written like 2027-03")
+    };
+    Ok(report)
+}
+
+/// The month's referral report (`YYYY-MM`).
+#[get("/perks/report/<month>")]
+async fn referral_report(month: &str, _token: AdminToken, conn: DbConn) -> JsonResult {
+    Ok(Json(report_for(month, &conn).await?.to_json()))
+}
+
+/// A CSV file to download.
+struct CsvFile {
+    body: String,
+    filename: String,
+}
+
+impl<'r> Responder<'r, 'static> for CsvFile {
+    fn respond_to(self, request: &'r Request<'_>) -> rocket::response::Result<'static> {
+        let mut response = (rocket::http::ContentType::CSV, self.body).respond_to(request)?;
+        response.set_header(rocket::http::Header::new(
+            "Content-Disposition",
+            format!("attachment; filename=\"{}\"", self.filename),
+        ));
+        response.set_header(rocket::http::Header::new("Cache-Control", "no-store"));
+        Ok(response)
+    }
+}
+
+/// The same, as a CSV file.
+#[get("/perks/report/<month>/csv")]
+async fn referral_report_csv(month: &str, _token: AdminToken, conn: DbConn) -> ApiResult<CsvFile> {
+    let report = report_for(month, &conn).await?;
+    Ok(CsvFile {
+        body: report.to_csv(),
+        filename: format!("referrals-{}.csv", report.month),
+    })
 }
 
 #[get("/users/by-mail/<mail>")]

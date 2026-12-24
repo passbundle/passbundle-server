@@ -111,7 +111,12 @@ pub(super) fn start_trial(
         if !owner_exists(conn, whose)? {
             return Ok(None);
         }
-        insert_once(conn, |conn| diesel::insert_into(plans::table).values(&trial).execute(conn))?;
+        if insert_once(conn, |conn| diesel::insert_into(plans::table).values(&trial).execute(conn))? {
+            // Keykeeper: a trial that starts in the first year gets its price
+            // locked when it's first paid for (DESIGN.md, "Perks, referral
+            // codes and the price lock").
+            super::keykeeper_perks::lock_at_trial_start(conn, whose, at)?;
+        }
         find_row(conn, whose)
     })
 }

@@ -17,7 +17,7 @@ use url::Url;
 
 use super::{Event, InvoiceLine, PayPage, Provider, Secret, Unreachable, loopback_url, plain_id, signature};
 use crate::{
-    db::models::{Billed, PlanName, PlanOwner, ProviderAnswer, Standing},
+    db::models::{Billed, PaidPeriod, PlanName, PlanOwner, ProviderAnswer, Standing},
     http_client::get_reqwest_client_builder,
 };
 
@@ -128,6 +128,19 @@ struct StandingBody {
     renews: Option<bool>,
     billed: Option<String>,
     subscription: Option<String>,
+    /// Keykeeper: the period now paid, and its price.
+    paid: Option<PaidBody>,
+}
+
+/// A period paid, as the stand-in writes it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PaidBody {
+    price: String,
+    amount_cents: i64,
+    currency: String,
+    interval: Option<String>,
+    period_start: String,
 }
 
 impl StandingBody {
@@ -149,6 +162,16 @@ impl StandingBody {
             self.subscription,
         )
         .ok_or(Unreachable)?;
+        let answer = match self.paid {
+            Some(paid) => answer.with_paid(PaidPeriod {
+                price: paid.price,
+                amount_cents: paid.amount_cents,
+                currency: paid.currency,
+                interval: paid.interval,
+                period_start: crate::util::parse_date(&paid.period_start).ok_or(Unreachable)?,
+            }),
+            None => answer,
+        };
         Ok(Some(answer))
     }
 }
@@ -182,8 +205,15 @@ impl Provider for Standin {
         plan: PlanName,
         customer: Option<&str>,
         back: &str,
+        locked: Option<&str>,
     ) -> Result<PayPage, Unreachable> {
-        let body = json!({ "whose": Self::whose(whose), "plan": plan.as_str(), "customer": customer, "back": back });
+        let body = json!({
+            "whose": Self::whose(whose),
+            "plan": plan.as_str(),
+            "customer": customer,
+            "back": back,
+            "lockedPrice": locked,
+        });
         let answer = self.call(Method::POST, &["pay"], Some(body)).await?.ok_or(Unreachable)?;
         Ok(PayPage {
             url: answer["url"].as_str().ok_or(Unreachable)?.to_owned(),
@@ -266,6 +296,41 @@ mod tests {
 
     fn standing(value: Value) -> Result<Option<ProviderAnswer>, Unreachable> {
         serde_json::from_value::<StandingBody>(value).map_err(|_| Unreachable).and_then(StandingBody::answer)
+    }
+
+    /// Keykeeper: the period paid and its price, for the referral report and
+    /// the price lock, read whole or not at all.
+    #[test]
+    fn a_paid_period_is_read_with_its_price() {
+        let mut body = json!({
+            "plan": "premium",
+            "standing": "until",
+            "until": "2028-03-01T12:00:00Z",
+            "renews": true,
+            "billed": "prepaid",
+            "subscription": "sub_1",
+            "paid": {
+                "price": "price_1",
+                "amountCents": 1500,
+                "currency": "usd",
+                "interval": "year",
+                "periodStart": "2027-03-01T12:00:00Z",
+            },
+        });
+        let period = standing(body.clone()).unwrap().unwrap().paid.unwrap();
+        assert_eq!((period.price.as_str(), period.amount_cents, period.currency.as_str()), ("price_1", 1500, "usd"));
+        assert_eq!(period.interval.as_deref(), Some("year"));
+        assert_eq!(period.period_start, date("2027-03-01T12:00:00Z"));
+        body["paid"] = json!({ "price": "price_1" });
+        assert!(standing(body.clone()).is_err());
+        // A price that can't be kept is left out, and the standing still counts.
+        body["paid"] = json!({
+            "price": "not plain!",
+            "amountCents": 1500,
+            "currency": "usd",
+            "periodStart": "2027-03-01T12:00:00Z",
+        });
+        assert_eq!(standing(body).unwrap().unwrap().paid, None);
     }
 
     #[test]

@@ -89,7 +89,7 @@ pub fn ip_key(ip: &IpAddr) -> IpAddr {
 /// Checks an address against one of the limiters keyed by address.
 fn check_address(limiter: &Limiter, ip: &IpAddr) -> bool {
     if ADDRESS_CHECKS.fetch_add(1, Ordering::Relaxed) % 1024 == 1023 {
-        for l in [&*LIMITER_LOGIN, &*LIMITER_PRELOGIN, &*LIMITER_ADMIN, &*LIMITER_UNAUTHENTICATED] {
+        for l in [&*LIMITER_LOGIN, &*LIMITER_PRELOGIN, &*LIMITER_ADMIN, &*LIMITER_UNAUTHENTICATED, &*LIMITER_CODES] {
             l.retain_recent();
             l.shrink_to_fit();
         }
@@ -341,6 +341,24 @@ pub fn check_limit_unauthenticated(ip: &IpAddr) -> Result<(), Error> {
     }
 }
 
+// Keykeeper: checking an invite or referral code at sign-up (DESIGN.md, "Perks,
+// referral codes and the price lock"), 10 a minute with a burst of 20 an
+// address, counted on its own as well as against the unauthenticated
+// allowance, so guessing codes is slow and can't use up sign-up's.
+static LIMITER_CODES: LazyLock<Limiter> = LazyLock::new(|| {
+    RateLimiter::keyed(
+        Quota::per_minute(NonZeroU32::new(10).expect("ten")).allow_burst(NonZeroU32::new(20).expect("twenty")),
+    )
+});
+
+pub fn check_limit_codes(ip: &IpAddr) -> Result<(), Error> {
+    if check_address(&LIMITER_CODES, ip) {
+        Ok(())
+    } else {
+        err_code!("Too many codes were tried. Wait a minute, then try again.", 429);
+    }
+}
+
 pub fn check_limit_login(ip: &IpAddr) -> Result<(), Error> {
     if check_address(&LIMITER_LOGIN, ip) {
         Ok(())
@@ -448,7 +466,7 @@ mod tests {
 
     use governor::{Quota, RateLimiter};
 
-    use super::{AccountKey, Limiter, account_allowed, ip_key};
+    use super::{AccountKey, Limiter, account_allowed, check_limit_codes, ip_key};
 
     fn limiter(burst: u32) -> Limiter<AccountKey> {
         RateLimiter::keyed(
@@ -458,6 +476,21 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// Checking codes at sign-up: an address gets 20 at once, then waits,
+    /// and another address doesn't. (Not sign-in: those limits are tested
+    /// elsewhere.)
+    #[test]
+    fn checking_codes_is_limited_by_address() {
+        let guesser = ip("192.0.2.77");
+        for n in 0..20 {
+            assert!(check_limit_codes(&guesser).is_ok(), "check {n}");
+        }
+        let refused = check_limit_codes(&guesser).unwrap_err();
+        assert_eq!(refused.message(), "Too many codes were tried. Wait a minute, then try again.");
+        assert!(check_limit_codes(&ip("192.0.2.78")).is_ok());
+        assert!(check_limit_codes(&ip("2001:db8:77::1")).is_ok());
     }
 
     #[test]

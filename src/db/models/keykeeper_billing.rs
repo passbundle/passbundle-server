@@ -36,6 +36,23 @@ pub struct ProviderAnswer {
     pub billed: Billed,
     /// The provider's id for what's paid, which means nothing outside it.
     pub subscription: Option<String>,
+    /// Keykeeper: for a plan paid a period at a time, the period now paid
+    /// and its price (DESIGN.md, "Perks, referral codes and the price lock"):
+    /// what the month's referral report counts, and a price lock keeps.
+    pub paid: Option<PaidPeriod>,
+}
+
+/// A period a provider says is paid, at its price: the provider's id for the
+/// price, what a period costs in the currency's smallest unit (its amount
+/// times how many), the currency, how often it's charged (`year` or
+/// `month`), and when the period started, which is when it was paid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaidPeriod {
+    pub price: String,
+    pub amount_cents: i64,
+    pub currency: String,
+    pub interval: Option<String>,
+    pub period_start: NaiveDateTime,
 }
 
 impl ProviderAnswer {
@@ -62,7 +79,20 @@ impl ProviderAnswer {
             renews,
             billed,
             subscription,
+            paid: None,
         })
+    }
+
+    /// With the period now paid. A price id that isn't plain, a negative
+    /// amount, or a currency that isn't three letters leaves it out, so a
+    /// strange answer is never recorded as a payment.
+    #[must_use]
+    pub fn with_paid(mut self, paid: PaidPeriod) -> Self {
+        let currency_ok = paid.currency.len() == 3 && paid.currency.bytes().all(|b| b.is_ascii_lowercase());
+        if plain_id(&paid.price) && paid.amount_cents >= 0 && currency_ok {
+            self.paid = Some(paid);
+        }
+        self
     }
 }
 
