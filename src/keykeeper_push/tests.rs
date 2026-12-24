@@ -229,7 +229,7 @@ fn phone() -> Phone {
 async fn account(pool: &DbPool, standin: &Standin, paths: &[&str]) -> (UserId, Vec<(DeviceId, Phone)>) {
     let conn = pool.get().await.unwrap();
     let mut user = User::new(&format!("{}@example.test", crate::util::get_uuid()), None);
-    user.save(&conn).await.unwrap();
+    user.create(&conn).await.unwrap();
     let mut devices = Vec::new();
     let now = Utc::now().naive_utc();
     for (i, path) in paths.iter().enumerate() {

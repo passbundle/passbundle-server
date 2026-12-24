@@ -208,6 +208,11 @@ static LIMITER_RECOVERY_NAMED: LazyLock<Limiter<AccountKey>> = LazyLock::new(|| 
 // (R6), counted by the day.
 static LIMITER_RECOVERY_EMAIL: LazyLock<Limiter<AccountKey>> =
     LazyLock::new(|| RateLimiter::keyed(Quota::per_hour(NonZeroU32::new(5).expect("five"))));
+// Invitations to be someone's recovery helper, ten an hour for each account
+// from any network, counted apart from its codes by email so that naming
+// helpers never uses those up.
+static LIMITER_HELPER_INVITATIONS: LazyLock<Limiter<AccountKey>> =
+    LazyLock::new(|| RateLimiter::keyed(Quota::per_hour(NonZeroU32::new(10).expect("ten"))));
 static LIMITER_DELETE_LINKS: LazyLock<Limiter<AccountKey>> = LazyLock::new(|| {
     RateLimiter::keyed(
         Quota::with_period(Duration::from_hours(24))
@@ -222,9 +227,13 @@ fn tidy_recovery_limiters() {
     if RECOVERY_CHECKS.fetch_add(1, Ordering::Relaxed) % 1024 == 1023 {
         LIMITER_RECOVERY.retain_recent();
         LIMITER_RECOVERY.shrink_to_fit();
-        for limiter in
-            [&*LIMITER_RECOVERY_ACCOUNT, &*LIMITER_RECOVERY_NAMED, &*LIMITER_RECOVERY_EMAIL, &*LIMITER_DELETE_LINKS]
-        {
+        for limiter in [
+            &*LIMITER_RECOVERY_ACCOUNT,
+            &*LIMITER_RECOVERY_NAMED,
+            &*LIMITER_RECOVERY_EMAIL,
+            &*LIMITER_HELPER_INVITATIONS,
+            &*LIMITER_DELETE_LINKS,
+        ] {
             limiter.retain_recent();
             limiter.shrink_to_fit();
         }
@@ -290,6 +299,16 @@ pub fn check_limit_recovery_email(user: &UserId, ip: &IpAddr) -> Result<(), Erro
         Ok(())
     } else {
         err_code!("Too many codes by email were asked for. Wait a while, then try again.", 429);
+    }
+}
+
+/// An invitation to be a recovery helper, sent by this account.
+pub fn check_limit_helper_invitation(user: &UserId) -> Result<(), Error> {
+    tidy_recovery_limiters();
+    if LIMITER_HELPER_INVITATIONS.check_key(&account_key(&user.to_string(), None)).is_ok() {
+        Ok(())
+    } else {
+        err_code!("Too many invitations were sent. Wait a while, then try again.", 429);
     }
 }
 

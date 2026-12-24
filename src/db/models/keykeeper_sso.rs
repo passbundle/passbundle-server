@@ -13,7 +13,7 @@ use data_encoding::{BASE64, BASE64URL_NOPAD};
 use diesel::prelude::*;
 
 use crate::{
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     db::{
         DbConn,
         keykeeper_schema::{
@@ -159,23 +159,24 @@ impl SsoConfig {
         .await
     }
 
+    /// Saves it: inserted, or written over the organization's settings, in
+    /// one statement (ON CONFLICT DO UPDATE), so two first saves at the same
+    /// moment (two admins, or one admin's two tabs) can't both insert them:
+    /// the second waits for the first and is saved over it, as saves one
+    /// after the other are.
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
         self.updated_at = Utc::now().naive_utc();
         let row = self.clone();
         conn.run(move |conn| {
-            let exists = keykeeper_sso::table
-                .filter(keykeeper_sso::org_uuid.eq(&row.org_uuid))
-                .count()
-                .get_result::<i64>(conn)
-                .unwrap_or(0)
-                > 0;
-            if exists {
-                diesel::update(keykeeper_sso::table.filter(keykeeper_sso::org_uuid.eq(&row.org_uuid)))
+            crate::on_its_database!(
+                conn,
+                diesel::insert_into(keykeeper_sso::table)
+                    .values(&row)
+                    .on_conflict(keykeeper_sso::org_uuid)
+                    .do_update()
                     .set(&row)
                     .execute(conn)
-            } else {
-                diesel::insert_into(keykeeper_sso::table).values(&row).execute(conn)
-            }
+            )
             .map_res("Error saving the single sign-on settings")
         })
         .await
@@ -745,12 +746,14 @@ impl SsoAuthRow {
         .await
     }
 
-    /// Ends the sign-in: its code never works again.
-    pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
+    /// Ends the sign-in: its code never works again. False if another request
+    /// ended it first, so only one ever signs in with it.
+    pub async fn delete(&self, conn: &DbConn) -> ApiResult<bool> {
         let hash = self.state_hash.clone();
         conn.run(move |conn| {
             diesel::delete(keykeeper_sso_auth::table.filter(keykeeper_sso_auth::state_hash.eq(hash)))
                 .execute(conn)
+                .map(|deleted| deleted == 1)
                 .map_res("Error ending a sign-in")
         })
         .await
@@ -822,4 +825,46 @@ mod tests {
         assert_ne!(a, sso_random());
         assert_ne!(sso_hash(&a), a);
     }
+}
+
+/// Saving the single sign-on settings while another request saves them.
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use crate::db::{DbPool, models::Organization};
+
+    /// How long the other request takes to commit its save: far longer than
+    /// a save takes, and far less than SQLite's busy timeout (5 seconds).
+    const ANOTHER_SAVE: std::time::Duration = std::time::Duration::from_millis(300);
+
+    fn settings(org: &OrganizationId, client_id: &str) -> SsoConfig {
+        let mut config = SsoConfig::new(org.clone(), "owner@contoso.example.test");
+        config.identifier = "contoso".to_owned();
+        config.tenant_id = "tenant".to_owned();
+        config.client_id = client_id.to_owned();
+        config
+    }
+
+    /// An organization's first single sign-on settings saved twice at once
+    /// (two admins, or one admin's two tabs): one save has written them and
+    /// hasn't committed yet when the other comes. The second waits for the
+    /// first and is saved over it, as saves one after the other are, instead
+    /// of failing with "Error saving the single sign-on settings": both found
+    /// no settings, both inserted, and the second met the first's key.
+    async fn two_first_saves_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+
+        let other = pool.another_request().await;
+        settings(&org.uuid, "first").save(&other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let saved = settings(&org.uuid, "second").save(&conn).await;
+        committed.await.unwrap();
+        saved.map_err(|e| e.message().to_owned()).expect("the second save waits for the first, and is saved");
+        let kept = SsoConfig::find(&org.uuid, &conn).await.expect("the settings");
+        assert_eq!((kept.identifier.as_str(), kept.client_id.as_str()), ("contoso", "second"));
+    }
+
+    crate::on_each_database!(two_first_saves, 2, two_first_saves_at_once);
 }

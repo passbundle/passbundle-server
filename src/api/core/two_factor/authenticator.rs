@@ -243,7 +243,7 @@ mod tests {
     async fn one_code_gets_one_sign_in_in(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mut user = User::new("one-code@example.test", None);
-        user.save(&conn).await.unwrap();
+        user.create(&conn).await.unwrap();
         TwoFactor::new(user.uuid.clone(), TwoFactorType::Authenticator, SECRET.to_owned()).save(&conn).await.unwrap();
         let ip = ClientIp {
             ip: "203.0.113.7".parse().unwrap(),

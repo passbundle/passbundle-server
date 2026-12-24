@@ -135,7 +135,7 @@ impl SealKind {
     }
 }
 
-#[derive(Identifiable, Queryable, Insertable)]
+#[derive(Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = join_seals)]
 #[diesel(primary_key(org_uuid, email, kind))]
 pub struct JoinSeal {
@@ -148,7 +148,8 @@ pub struct JoinSeal {
 impl JoinSeal {
     /// Keeps a seal for someone, by their lowercased email, replacing any
     /// earlier one of the same kind. Without a seal, removes the earlier one,
-    /// so a change made without sealing never keeps an old seal's word.
+    /// so a change made without sealing never keeps an old seal's word. Each
+    /// is one statement (ON CONFLICT DO UPDATE), so two at once never meet.
     pub async fn set(
         org_uuid: &OrganizationId,
         email: &str,
@@ -165,20 +166,25 @@ impl JoinSeal {
         let org = org_uuid.clone();
         let email = email.to_lowercase();
         conn.run(move |conn| {
-            conn.transaction(|conn| {
-                diesel::delete(
+            let written = match row {
+                Some(row) => crate::on_its_database!(
+                    conn,
+                    diesel::insert_into(join_seals::table)
+                        .values(&row)
+                        .on_conflict((join_seals::org_uuid, join_seals::email, join_seals::kind))
+                        .do_update()
+                        .set(&row)
+                        .execute(conn)
+                ),
+                None => diesel::delete(
                     join_seals::table
                         .filter(join_seals::org_uuid.eq(&org))
                         .filter(join_seals::email.eq(&email))
                         .filter(join_seals::kind.eq(kind.as_str())),
                 )
-                .execute(conn)?;
-                if let Some(row) = row {
-                    diesel::insert_into(join_seals::table).values(&row).execute(conn)?;
-                }
-                Ok::<(), diesel::result::Error>(())
-            })
-            .map_res("Error saving a join seal")
+                .execute(conn),
+            };
+            written.map_res("Error saving a join seal")
         })
         .await
     }
@@ -246,7 +252,7 @@ impl JoinSeal {
     }
 }
 
-#[derive(Identifiable, Queryable, Insertable)]
+#[derive(Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = joining_seals)]
 #[diesel(primary_key(org_uuid))]
 pub struct JoiningSeal {
@@ -256,7 +262,8 @@ pub struct JoiningSeal {
 
 impl JoiningSeal {
     /// Keeps the seal over an organization's joining setting and domains, or
-    /// removes it, so a setting changed without sealing means approval.
+    /// removes it, so a setting changed without sealing means approval. Each
+    /// is one statement, as `JoinSeal::set`'s are.
     pub async fn set(org_uuid: &OrganizationId, seal: Option<&str>, conn: &DbConn) -> EmptyResult {
         let row = seal.map(|seal| Self {
             org_uuid: org_uuid.clone(),
@@ -264,14 +271,19 @@ impl JoiningSeal {
         });
         let org = org_uuid.clone();
         conn.run(move |conn| {
-            conn.transaction(|conn| {
-                diesel::delete(joining_seals::table.filter(joining_seals::org_uuid.eq(&org))).execute(conn)?;
-                if let Some(row) = row {
-                    diesel::insert_into(joining_seals::table).values(&row).execute(conn)?;
-                }
-                Ok::<(), diesel::result::Error>(())
-            })
-            .map_res("Error saving a joining seal")
+            let written = match row {
+                Some(row) => crate::on_its_database!(
+                    conn,
+                    diesel::insert_into(joining_seals::table)
+                        .values(&row)
+                        .on_conflict(joining_seals::org_uuid)
+                        .do_update()
+                        .set(&row)
+                        .execute(conn)
+                ),
+                None => diesel::delete(joining_seals::table.filter(joining_seals::org_uuid.eq(&org))).execute(conn),
+            };
+            written.map_res("Error saving a joining seal")
         })
         .await
     }
@@ -471,4 +483,51 @@ mod tests {
         assert!(!valid_encrypted_secret("2.not base64|BAUGBw==|CAkKCw=="));
         assert!(!valid_encrypted_secret(&format!("2.{}|BAUGBw==|CAkKCw==", "A".repeat(600))));
     }
+}
+
+/// Keeping a seal while another request keeps one for the same person or
+/// organization.
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use crate::db::{DbPool, models::Organization};
+
+    /// How long the other request takes to commit: far longer than a write
+    /// takes, and far less than SQLite's busy timeout (5 seconds).
+    const ANOTHER_SAVE: std::time::Duration = std::time::Duration::from_millis(300);
+    const FIRST: &str = "Lzxr28jrCFbS8FDbf7uxBHX4MyVhlz+g1h1WL/9m2SE=";
+    const SECOND: &str = "c2Vjb25kIHNlYWwgb2YgdGhpcnR5LXR3byBieXRlcyE=";
+
+    /// Two seals kept at once for the same person, or for the same
+    /// organization's joining setting: the second waits for the first and is
+    /// kept in its place, instead of failing on PostgreSQL on the first's
+    /// key. No seal removes it, as before.
+    async fn two_seals_kept_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let email = "Dana@example.test";
+
+        let other = pool.another_request().await;
+        JoinSeal::set(&org.uuid, email, SealKind::Invite, Some(FIRST), &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let kept = JoinSeal::set(&org.uuid, email, SealKind::Invite, Some(SECOND), &conn).await;
+        committed.await.unwrap();
+        kept.map_err(|e| e.message().to_owned()).expect("the second waits for the first, and is kept");
+        assert_eq!(JoinSeal::find(&org.uuid, email, SealKind::Invite, &conn).await.as_deref(), Some(SECOND));
+        JoinSeal::set(&org.uuid, email, SealKind::Invite, None, &conn).await.unwrap();
+        assert_eq!(JoinSeal::find(&org.uuid, email, SealKind::Invite, &conn).await, None);
+
+        let other = pool.another_request().await;
+        JoiningSeal::set(&org.uuid, Some(FIRST), &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let kept = JoiningSeal::set(&org.uuid, Some(SECOND), &conn).await;
+        committed.await.unwrap();
+        kept.map_err(|e| e.message().to_owned()).expect("the second waits for the first, and is kept");
+        assert_eq!(JoiningSeal::find(&org.uuid, &conn).await.as_deref(), Some(SECOND));
+        JoiningSeal::set(&org.uuid, None, &conn).await.unwrap();
+        assert_eq!(JoiningSeal::find(&org.uuid, &conn).await, None);
+    }
+
+    crate::on_each_database!(two_seals_at_once, 2, two_seals_kept_at_once);
 }

@@ -120,6 +120,7 @@ async fn main() -> Result<(), Error> {
     if let Err(e) = db::models::upgrade_install_tokens(&pool.get().await.unwrap()).await {
         error!("Couldn't seal install command tokens: {e:?}");
     }
+    api::core::keykeeper_recovery_helpers::check_seal_key_at_start(&pool.get().await.unwrap()).await;
     db::models::TwoFactor::migrate_u2f_to_webauthn(&pool.get().await.unwrap()).await.unwrap();
     db::models::TwoFactor::migrate_credential_to_passkey(&pool.get().await.unwrap()).await.unwrap();
 

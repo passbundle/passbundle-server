@@ -150,6 +150,9 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
         // Keykeeper: getting back in with the recovery code (DESIGN.md,
         // "Using it"). Each of its steps is answered here, as a sign-in's
         // are, so the second step works as it does at sign-in.
+        "keykeeper_recovery_helper" => {
+            keykeeper_recovery::helper_grant(&recovery_fields(&data), &client_header.ip, &conn).await
+        }
         "keykeeper_recovery_code" => {
             keykeeper_recovery::code_grant(&recovery_fields(&data), &client_header.ip, &conn).await
         }
@@ -364,7 +367,7 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
 
             let mut user = User::new(&user_infos.email, user_infos.user_name.clone());
             user.verified_at = Some(now);
-            user.save(conn).await?;
+            user.create(conn).await?;
 
             let device = get_device_for_session(&data, conn, &user).await?;
 
@@ -449,6 +452,10 @@ async fn keykeeper_sso_login(
 
     let mut device = get_device_for_session(&data, conn, &user).await?;
     let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
+    // Keykeeper: past two-step login, the code is used up, whether this ends
+    // in a login or in a session to set up two-step login, so it makes one
+    // of either, never more.
+    keykeeper_sso::use_code(&login, conn).await?;
 
     if user.private_key.is_none() {
         // Invited, with no account yet: Entra vouched for them, so their
@@ -1453,6 +1460,10 @@ struct RegisterVerificationData {
     email: String,
     name: Option<String>,
     // receiveMarketingEmails: bool,
+    /// Keykeeper: a family's invite link, which opens sign-up on a server
+    /// that isn't taking new accounts, for that family only.
+    #[serde(default)]
+    keykeeper_family_link: Option<crate::api::core::accounts::SignUpLink>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1513,8 +1524,15 @@ async fn register_verification_email(
     // by the server's settings and the address's domain alone, before anything is looked up
     // about the address, so the answer is the same whether or not an account exists for it.
     // Who gets through is as upstream has it: sign-up allowed for the address, or, on a
-    // server that sends no email, an invitation waiting for it.
+    // server that sends no email, an invitation waiting for it. And someone with a family's
+    // invite link, which gets the link's answer if it doesn't work or the family is full:
+    // the account is made only with its place in that family (accounts::register).
+    let family_link = match &data.keykeeper_family_link {
+        Some(link) => Some(crate::api::core::accounts::sign_up_family(link, &conn).await?),
+        None => None,
+    };
     if let Some(refusal) = CONFIG.new_account_refusal(&data.email)
+        && family_link.is_none()
         && (CONFIG.mail_enabled() || Invitation::find_by_mail(&data.email, &conn).await.is_none())
     {
         return Err(new_account_refused(refusal));
@@ -1642,6 +1660,10 @@ struct ConnectData {
     keykeeper_recovery_proof: Option<String>,
     #[field(name = uncased("keykeeperrecoveryid"))]
     keykeeper_recovery_id: Option<String>,
+    #[field(name = uncased("keykeeperrecoveryrequestkey"))]
+    keykeeper_recovery_request_key: Option<String>,
+    #[field(name = uncased("keykeeperrecoverycommitment"))]
+    keykeeper_recovery_commitment: Option<String>,
     #[field(name = uncased("keykeeperrecoverytoken"))]
     keykeeper_recovery_token: Option<String>,
     #[field(name = uncased("keykeeperrecoveryemailcode"))]
@@ -1673,6 +1695,8 @@ fn recovery_fields(data: &ConnectData) -> keykeeper_recovery::GrantFields<'_> {
         two_factor_provider: data.two_factor_provider,
         two_factor_token: data.two_factor_token.as_deref(),
         proof: data.keykeeper_recovery_proof.as_deref(),
+        request_key: data.keykeeper_recovery_request_key.as_deref(),
+        commitment: data.keykeeper_recovery_commitment.as_deref(),
         request_id: data.keykeeper_recovery_id.as_deref(),
         request_token: data.keykeeper_recovery_token.as_deref(),
         email_code: data.keykeeper_recovery_email_code.as_deref(),
@@ -1946,7 +1970,7 @@ mod keykeeper_tests {
         user.password_iterations = 1_000;
         user.set_password("cGFzc3dvcmQ=", Some("2.key".to_owned()), false, None, conn).await.unwrap();
         user.private_key = Some("2.private-key".to_owned());
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         let data = ConnectData {
             username: Some(email.to_owned()),
             password: Some("cGFzc3dvcmQ=".to_owned()),
@@ -2066,7 +2090,7 @@ mod keykeeper_tests {
             user.password_iterations = 1_000;
             user.set_password("cGFzc3dvcmQ=", Some("2.key".to_owned()), false, None, &conn).await.unwrap();
             user.private_key = Some("2.private-key".to_owned());
-            user.save(&conn).await.unwrap();
+            user.create(&conn).await.unwrap();
             if with_second_step {
                 let method = TwoFactor::new(user.uuid.clone(), TwoFactorType::Authenticator, SECRET.to_owned());
                 method.save(&conn).await.unwrap();
@@ -2266,7 +2290,7 @@ mod keykeeper_tests {
         let v: Value = serde_json::from_str(VECTORS).unwrap();
         let code = &v["twoStep"]["codes"][0];
         let mut user = User::new("only-a-passkey@example.test", None);
-        user.save(&conn).await.unwrap();
+        user.create(&conn).await.unwrap();
         user.save_recovery_code(code["stored"].as_str().map(str::to_owned), false, &conn).await.unwrap();
         for (kind, data) in [(TwoFactorType::Authenticator, SECRET), (TwoFactorType::Webauthn, r#"[{"id":1}]"#)] {
             TwoFactor::new(user.uuid.clone(), kind, data.to_owned()).save(&conn).await.unwrap();

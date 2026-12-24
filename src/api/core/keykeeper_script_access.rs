@@ -33,9 +33,9 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Cipher, CipherId, Membership, MembershipStatus, MembershipType, MspClient, MspMembership, MspRole,
-            MspStaff, Organization, OrganizationId, ScriptGrant, ScriptRead, ScriptToken, User, parse_networks,
-            valid_encrypted_secret,
+            Cipher, CipherId, GrantWrite, GrantWritten, Membership, MembershipStatus, MembershipType, MspClient,
+            MspMembership, MspRole, MspStaff, Organization, OrganizationId, ScriptGrant, ScriptRead, ScriptToken, User,
+            parse_networks, valid_encrypted_secret,
         },
     },
     util::format_date,
@@ -67,6 +67,8 @@ const MAX_COPY: usize = 64 * 1024;
 /// A sealed spec's size, encrypted.
 const MAX_SPEC: usize = 8 * 1024;
 const MAX_NAME: usize = 100;
+/// Refreshing a copy for a grant that no longer copies what the app thought.
+const GRANT_CHANGED: &str = "What that token gets from the item changed. Reload and try again.";
 
 /// Reads a token may make in any minute.
 const READS_PER_MINUTE: usize = 60;
@@ -147,6 +149,14 @@ async fn require_token_admin(org_id: &OrganizationId, headers: &Headers, conn: &
         err_code!("Organization not found", Status::NotFound.code)
     }
     Ok(())
+}
+
+/// A new token, or another item on one, is refused to an organization whose
+/// plan ended, and to a family, whose plan has no company features. Its
+/// tokens go on: narrowing, refreshing, and revoking them, and their reads.
+async fn refuse_new(org_id: &OrganizationId, conn: &DbConn) -> EmptyResult {
+    super::keykeeper_plan_limits::refuse_if_ended(org_id, conn).await?;
+    super::keykeeper_plan_limits::refuse_company_feature(org_id, conn).await
 }
 
 /// Who makes, sees, and revokes the organization's script tokens: a token
@@ -371,6 +381,7 @@ fn checked_expiry(text: &str, now: NaiveDateTime) -> Result<NaiveDateTime, Strin
 #[post("/keykeeper/organizations/<org_id>/script-tokens", data = "<data>")]
 async fn create_token(org_id: OrganizationId, data: Json<NewTokenData>, headers: Headers, conn: DbConn) -> JsonResult {
     require_token_admin(&org_id, &headers, &conn).await?;
+    refuse_new(&org_id, &conn).await?;
     let data = data.into_inner();
     data.verification.confirm_change(&headers.user, &conn).await?;
     let now = Utc::now().naive_utc();
@@ -433,7 +444,11 @@ async fn create_token(org_id: OrganizationId, data: Json<NewTokenData>, headers:
     };
     token.insert(&conn).await?;
     for grant in &grants {
-        grant.save(&conn).await?;
+        match grant.write(GrantWrite::Add, MAX_GRANTS, &conn).await? {
+            GrantWritten::Saved | GrantWritten::NotGranted => {}
+            GrantWritten::TokenGone => err!("That token was revoked or expired"),
+            GrantWritten::Full => err!(format!("A token has at most {MAX_GRANTS} items")),
+        }
     }
     let detail = format!(
         "{}: {} item{}",
@@ -468,8 +483,8 @@ async fn org_token(org_id: &OrganizationId, token_id: &str, conn: &DbConn) -> Re
 async fn revoke_token(org_id: OrganizationId, token_id: &str, headers: Headers, conn: DbConn) -> JsonResult {
     require_token_admin(&org_id, &headers, &conn).await?;
     let mut token = org_token(&org_id, token_id, &conn).await?;
-    if token.revoked_at.is_none() {
-        token.revoke(&conn).await?;
+    // Keykeeper: recorded once, by the revocation that revoked it.
+    if token.revoked_at.is_none() && token.revoke(&conn).await? {
         record_for_msp(
             &org_id,
             "script_token_revoked",
@@ -496,9 +511,33 @@ struct CopyData {
     verification: PasswordOrOtpData,
 }
 
-/// Adds a grant (token admins, who confirm it with their master password or
-/// a one-time code), or refreshes an existing one's copy (anyone who can edit
-/// the item, for the item's current revision, which apps do on their own).
+/// Whether someone who doesn't manage the organization's tokens may refresh a
+/// grant's copy: they're a confirmed member there, and can edit the item,
+/// which is the organization's, and see its passwords, as the apps require
+/// before they remake a copy (`is_in_editable_collection_by_user`).
+async fn may_refresh(
+    org_id: &OrganizationId,
+    grant: &ScriptGrant,
+    user_id: &crate::db::models::UserId,
+    conn: &DbConn,
+) -> bool {
+    if Membership::find_confirmed_by_user_and_org(user_id, org_id, conn).await.is_none() {
+        return false;
+    }
+    match Cipher::find_by_uuid(&grant.cipher_uuid, conn).await {
+        Some(c) if c.organization_uuid.as_ref() == Some(org_id) => {
+            c.is_in_editable_collection_by_user(user_id, conn).await
+        }
+        _ => false,
+    }
+}
+
+/// Adds a grant or changes which fields it copies (token admins, who confirm
+/// it with their master password or a one-time code), or refreshes an
+/// existing one's copy (anyone who can edit the item, for the item's current
+/// revision, which apps do on their own). A refresh never changes what the
+/// grant copies, and someone who doesn't manage the organization's tokens
+/// hears back only about the copy they sent.
 #[put("/keykeeper/organizations/<org_id>/script-tokens/<token_id>/grants/<item_id>", data = "<data>")]
 async fn set_grant(
     org_id: OrganizationId,
@@ -509,54 +548,93 @@ async fn set_grant(
     conn: DbConn,
 ) -> JsonResult {
     let data = data.into_inner();
-    let token = org_token(&org_id, token_id, &conn).await?;
-    if !token.is_live(Utc::now().naive_utc()) {
-        err!("That token was revoked or expired")
-    }
-    if !maker_manages_tokens(&org_id, &token.created_by, &conn).await {
-        err!("That token stopped working: whoever made it no longer manages this organization")
-    }
-    let existing = ScriptGrant::find(&token.uuid, &item_id, &conn).await;
+    // Who's asking comes before anything about the token: for anyone who
+    // neither manages the organization's tokens nor can refresh this grant,
+    // a token that ended and one that never was are the same "not found".
     let admin = manages_script_tokens(&org_id, &headers.user.uuid, &conn).await;
+    let token = org_token(&org_id, token_id, &conn).await?;
+    let existing = ScriptGrant::find(&token.uuid, &item_id, &conn).await;
+    if !admin {
+        let allowed = match &existing {
+            Some(e) => may_refresh(&org_id, e, &headers.user.uuid, &conn).await,
+            None => false,
+        };
+        if !allowed {
+            err_code!("Token not found", Status::NotFound.code)
+        }
+    }
+    // Why a token stopped is said only to those who manage the tokens: to
+    // anyone else, one that stopped is one that never was.
+    let stopped = if !token.is_live(Utc::now().naive_utc()) {
+        Some("That token was revoked or expired")
+    } else if !maker_manages_tokens(&org_id, &token.created_by, &conn).await {
+        Some("That token stopped working: whoever made it no longer manages this organization")
+    } else {
+        None
+    };
+    if let Some(why) = stopped {
+        if !admin {
+            err_code!("Token not found", Status::NotFound.code)
+        }
+        err!(why)
+    }
     let grant = GrantData {
         item_id: item_id.clone(),
         copy: data.copy,
         revision: data.revision,
         sealed_spec: data.sealed_spec,
     };
-    if admin {
-        if existing.is_none() && ScriptGrant::find_for_token(&token.uuid, &conn).await.len() >= MAX_GRANTS {
-            err!(format!("A token has at most {MAX_GRANTS} items"))
-        }
-        // Adding an item, or changing which of its fields a token gets, needs
-        // the admin's confirmation; refreshing a copy as it was doesn't.
-        if existing.as_ref().is_none_or(|e| e.sealed_spec != grant.sealed_spec) {
-            data.verification.confirm_change(&headers.user, &conn).await?;
-        }
-    } else {
-        // Someone else may only refresh an existing grant, on an item of this
-        // organization they can edit; otherwise it's as if there were no token.
-        let editable = match Cipher::find_by_uuid(&item_id, &conn).await {
-            Some(c) if existing.is_some() && c.organization_uuid.as_ref() == Some(&org_id) => {
-                c.is_write_accessible_to_user(&headers.user.uuid, &conn).await
+    // Adding an item, or changing which of its fields a token gets, is a
+    // token admin's, with their confirmation; refreshing a copy as it was
+    // needs neither (grant_write). Keykeeper: the write itself reads the
+    // token and the grant again under the token's lock (ScriptGrant::write).
+    let how = grant_write(admin, existing.as_ref(), &grant.sealed_spec);
+    if how == GrantWrite::Add {
+        if existing.is_none() {
+            refuse_new(&org_id, &conn).await?;
+            if ScriptGrant::find_for_token(&token.uuid, &conn).await.len() >= MAX_GRANTS {
+                err!(format!("A token has at most {MAX_GRANTS} items"))
             }
-            _ => false,
-        };
-        if !editable {
-            err_code!("Token not found", Status::NotFound.code)
         }
+        data.verification.confirm_change(&headers.user, &conn).await?;
+    } else if existing.as_ref().is_none_or(|e| e.sealed_spec != grant.sealed_spec) {
+        err!(GRANT_CHANGED)
     }
     granted_item(&org_id, &grant, &headers, &conn).await?;
-    ScriptGrant {
+    let grant = ScriptGrant {
         token_uuid: token.uuid.clone(),
         cipher_uuid: item_id,
         copy: grant.copy,
         revision: grant.revision,
         sealed_spec: grant.sealed_spec,
+    };
+    match grant.write(how, MAX_GRANTS, &conn).await? {
+        GrantWritten::Saved => {}
+        // Revoked or ended since it was checked: said only to those who
+        // manage the tokens, as above.
+        GrantWritten::TokenGone if admin => err!("That token was revoked or expired"),
+        GrantWritten::TokenGone => err_code!("Token not found", Status::NotFound.code),
+        GrantWritten::Full => err!(format!("A token has at most {MAX_GRANTS} items")),
+        // Removed, or other fields chosen, since the request read it.
+        GrantWritten::NotGranted => err!(GRANT_CHANGED),
     }
-    .save(&conn)
-    .await?;
+    if !admin {
+        return Ok(Json(json!({ "itemId": grant.cipher_uuid, "revision": grant.revision, "upToDate": true })));
+    }
     Ok(Json(token_view(&token, &conn).await))
+}
+
+/// How `set_grant` writes a grant. A token admin's change of what the token
+/// gets (a new item, or other fields) adds it, once they confirm it. Anything
+/// else, an admin's refresh as it was or anyone else's, only refreshes the
+/// grant that's there, as it is: it never adds one back that was removed,
+/// nor changes which fields the token gets.
+fn grant_write(admin: bool, existing: Option<&ScriptGrant>, sealed_spec: &str) -> GrantWrite {
+    if admin && existing.is_none_or(|e| e.sealed_spec != sealed_spec) {
+        GrantWrite::Add
+    } else {
+        GrantWrite::Refresh
+    }
 }
 
 #[delete("/keykeeper/organizations/<org_id>/script-tokens/<token_id>/grants/<item_id>")]
@@ -593,7 +671,8 @@ async fn token_reads(org_id: OrganizationId, token_id: &str, headers: Headers, c
     Ok(Json(json!({ "data": reads })))
 }
 
-/// Grants whose copy is behind its item, on items the caller can edit, in
+/// Grants whose copy is behind its item, on items the caller can edit and see
+/// the passwords of (as the apps require before they remake a copy), in
 /// tokens that still work, with what an app needs to refresh them: the
 /// sealed token key, the sealed spec, and the item's current revision.
 #[get("/keykeeper/script-grants/stale")]
@@ -614,7 +693,7 @@ async fn stale_grants(headers: Headers, conn: DbConn) -> JsonResult {
                 let revision = format_date(&cipher.updated_at);
                 if cipher.deleted_at.is_some()
                     || same_revision(&grant.revision, &cipher.updated_at)
-                    || !cipher.is_write_accessible_to_user(&headers.user.uuid, &conn).await
+                    || !cipher.is_in_editable_collection_by_user(&headers.user.uuid, &conn).await
                 {
                     continue;
                 }
@@ -723,10 +802,7 @@ async fn mark_used(caller: &ScriptCaller, conn: &DbConn) -> EmptyResult {
         )
         .await?;
     }
-    let mut token = caller.token.clone();
-    token.last_used_at = Some(Utc::now().naive_utc());
-    token.last_used_ip = Some(ip);
-    token.save(conn).await
+    caller.token.mark_used(&ip, conn).await
 }
 
 fn copy_json(grant: &ScriptGrant, cipher: &Cipher) -> Value {
@@ -789,7 +865,7 @@ mod tests {
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 
@@ -960,6 +1036,27 @@ mod tests {
         MspStaff::new(msp.uuid.clone(), own.uuid.clone(), MspRole::Technician).insert(&conn).await.unwrap();
         place(&own, &acme, MembershipType::Admin, MembershipStatus::Confirmed, None, &conn).await;
         assert!(manages_script_tokens(&acme.uuid, &own.uuid, &conn).await);
+    }
+
+    /// Only a token admin's change of what a token gets adds a grant: a new
+    /// item, or other fields. An admin's refresh as it was, and an editor's
+    /// whatever it sends, only refresh the grant that's there.
+    #[test]
+    fn only_an_admins_change_adds_a_grant() {
+        let there = ScriptGrant {
+            token_uuid: "token".to_owned(),
+            cipher_uuid: CipherId::from("item".to_owned()),
+            copy: "Y29weQ==".to_owned(),
+            revision: "2026-12-23T00:00:00.000000Z".to_owned(),
+            sealed_spec: "2.c3BlYw==|c3BlYw==|bWFj".to_owned(),
+        };
+        let (same, other) = (there.sealed_spec.as_str(), "2.d2lkZXI=|d2lkZXI=|bWFj");
+        assert_eq!(grant_write(true, None, same), GrantWrite::Add, "an admin's new item");
+        assert_eq!(grant_write(true, Some(&there), other), GrantWrite::Add, "an admin's other fields");
+        assert_eq!(grant_write(true, Some(&there), same), GrantWrite::Refresh, "an admin's refresh as it was");
+        for (existing, spec) in [(Some(&there), same), (Some(&there), other), (None, same)] {
+            assert_eq!(grant_write(false, existing, spec), GrantWrite::Refresh, "an editor's");
+        }
     }
 
     #[test]

@@ -596,6 +596,34 @@ impl DbConn {
         .await;
     }
 
+    /// Keykeeper: makes a write fail in the test's database, as a full disk
+    /// or a lost connection would, until `writes_work_again`: `event` is like
+    /// "INSERT ON org_joining".
+    #[cfg(test)]
+    pub async fn make_writes_fail(&self, event: &str) {
+        let make = if self.is_sqlite().await {
+            format!("CREATE TRIGGER forced BEFORE {event} BEGIN SELECT RAISE(ABORT, 'forced'); END")
+        } else {
+            format!(
+                "CREATE OR REPLACE FUNCTION forced() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'forced'; END $$; \
+                 CREATE TRIGGER forced BEFORE {event} FOR EACH ROW EXECUTE FUNCTION forced()"
+            )
+        };
+        self.run(move |conn| conn.batch_execute(&make)).await.expect("the write fails");
+    }
+
+    /// Keykeeper: undoes `make_writes_fail` for `event`.
+    #[cfg(test)]
+    pub async fn writes_work_again(&self, event: &str) {
+        let undo = if self.is_sqlite().await {
+            "DROP TRIGGER forced".to_owned()
+        } else {
+            format!("DROP TRIGGER forced ON {}", event.split(' ').next_back().unwrap_or_default())
+        };
+        self.run(move |conn| conn.batch_execute(&undo)).await.expect("the write works again");
+    }
+
     /// Keykeeper: commits the transaction `DbPool::another_request` began,
     /// after `for_how_long`, as that request finishes its save. Await the
     /// answer to know it's committed.

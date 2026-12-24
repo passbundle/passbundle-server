@@ -39,6 +39,7 @@ use super::{
         RequestState, StateChange, StateChanged, Strict, WaitChange, WaitHours, Waits, canceled_by_device,
         lock_request,
     },
+    keykeeper_recovery_helpers::{Entry, FamilyPlans, Halves, HelperRequest, List, Removed, refuse},
     keykeeper_recovery_sign_ins::{NotMeToken, SignInRecord, end_device, end_not_me_links},
     keykeeper_stale_saves::{ACCOUNT_CHANGED, lock_account, still_signed_in, write_account},
     sso_hash,
@@ -144,11 +145,18 @@ fn lock_last_run(conn: &mut DbConnInner) -> QueryResult<()> {
 /// of their ids.
 fn waits_going_at(at: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<Vec<RecoveryRequest>> {
     let going = keykeeper_recovery_requests::table
-        .filter(keykeeper_recovery_requests::state.eq(RequestState::Waiting.as_str()))
         .filter(
-            keykeeper_recovery_requests::ends_at
-                .gt(at)
-                .or(keykeeper_recovery_requests::kind.eq(RequestKind::Delete.as_str())),
+            keykeeper_recovery_requests::state
+                .eq(RequestState::Waiting.as_str())
+                .and(
+                    keykeeper_recovery_requests::ends_at
+                        .gt(at)
+                        .or(keykeeper_recovery_requests::kind.eq(RequestKind::Delete.as_str())),
+                )
+                .or(keykeeper_recovery_requests::kind.eq(RequestKind::Helper.as_str()).and(
+                    keykeeper_recovery_requests::state
+                        .eq_any([RequestState::Waiting.as_str(), RequestState::Released.as_str()]),
+                )),
         )
         .order(keykeeper_recovery_requests::uuid);
     match conn {
@@ -316,8 +324,7 @@ pub struct Finish {
     /// was read.
     pub user: User,
     pub read: Credentials,
-    /// The new recovery code, in place of the one that was used.
-    pub code: RecoveryCode,
+    pub replacement: Replacement,
     /// The sign-in it ends in, and its "This wasn't me" link.
     pub sign_in: SignInRecord,
     pub not_me: NotMeToken,
@@ -358,15 +365,23 @@ impl RecoveryRequest {
         step: impl FnOnce(Self, &mut DbConnInner) -> QueryResult<T> + Send,
     ) -> ApiResult<Option<T>> {
         let id = id.to_owned();
-        conn.run(move |conn| {
-            write_locked(
-                conn,
-                |conn| lock_request(&id, conn),
-                |conn| Self::read(&id, conn)?.map(|row| step(row, conn)).transpose(),
-            )
-        })
-        .await
-        .map_res("Error changing a recovery request")
+        let result = conn
+            .run(move |conn| {
+                write_locked(
+                    conn,
+                    |conn| lock_request(&id, conn),
+                    |conn| Self::read(&id, conn)?.map(|row| step(row, conn)).transpose(),
+                )
+            })
+            .await;
+        match result {
+            Err(diesel::result::Error::QueryBuilderError(e))
+                if e.is::<super::keykeeper_recovery_helpers::Refused>() =>
+            {
+                err!(e.to_string())
+            }
+            other => other.map_res("Error changing a recovery request"),
+        }
     }
 
     /// Runs `step` in one transaction that holds the locks of the account's
@@ -376,7 +391,7 @@ impl RecoveryRequest {
         conn: &DbConn,
         step: impl FnOnce(&mut DbConnInner) -> QueryResult<T> + Send,
     ) -> ApiResult<T> {
-        Self::account_locked_as(user, None, conn, step).await
+        Self::account_locked_as(user, None, false, conn, step).await
     }
 
     /// `account_locked`, for a session's change: only while its stamp is still
@@ -385,15 +400,22 @@ impl RecoveryRequest {
     async fn account_locked_as<T: Send + 'static>(
         user: &UserId,
         signed_in: Option<&SignedIn>,
+        ends_help: bool,
         conn: &DbConn,
         step: impl FnOnce(&mut DbConnInner) -> QueryResult<T> + Send,
     ) -> ApiResult<T> {
         let (user, signed_in) = (user.clone(), signed_in.cloned());
         let done: QueryResult<T> = conn
             .run(move |conn| {
+                let people = ends_help
+                    .then(|| super::keykeeper_recovery_helpers::Affected::Helper(&user).before(conn))
+                    .transpose()?;
                 write_locked(
                     conn,
                     |conn| {
+                        if let Some(people) = people {
+                            return super::keykeeper_recovery_helpers::lock_helper(&user, &people, conn);
+                        }
                         lock_open_requests(&user, conn)?;
                         lock_account(&user, conn)
                     },
@@ -409,6 +431,11 @@ impl RecoveryRequest {
         match done {
             Ok(done) => Ok(done),
             Err(NotFound) => err!(ACCOUNT_CHANGED),
+            Err(diesel::result::Error::QueryBuilderError(e))
+                if e.is::<super::keykeeper_recovery_helpers::Refused>() =>
+            {
+                err!(e.to_string())
+            }
             Err(e) => answer(Err(e), "Error saving what changed for getting back in"),
         }
     }
@@ -422,7 +449,7 @@ impl RecoveryRequest {
 
     /// Whether it was released, or its wait ended, so long ago that its
     /// device can't go on with it.
-    fn unclaimed_too_long(&self, now: NaiveDateTime) -> bool {
+    pub(super) fn unclaimed_too_long(&self, now: NaiveDateTime) -> bool {
         match self.state() {
             Some(RequestState::Released) => {
                 self.released_at.is_none_or(|at| at + TimeDelta::days(RELEASED_DAYS) <= now)
@@ -430,6 +457,13 @@ impl RecoveryRequest {
             Some(RequestState::Waiting) => self.ends_at.is_none_or(|at| at + TimeDelta::days(UNCLAIMED_DAYS) <= now),
             _ => false,
         }
+    }
+
+    fn finish_expired(&self, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<bool> {
+        if self.kind() == Some(RequestKind::Helper) {
+            return HelperRequest::expired(self, now, conn);
+        }
+        Ok(self.unclaimed_too_long(now))
     }
 
     /// Ends it without finishing, with its recovery sessions, in the caller's
@@ -718,7 +752,7 @@ impl RecoveryRequest {
         conn: &DbConn,
     ) -> ApiResult<Started> {
         let user = self.user_uuid.clone();
-        Self::account_locked_as(&user, Some(signed_in), conn, move |conn| {
+        Self::account_locked_as(&user, Some(signed_in), false, conn, move |conn| {
             self.start_now_locked(cancel_token_hash, now, conn)
         })
         .await
@@ -844,6 +878,13 @@ impl RecoveryRequest {
     /// ends in, and the request done: all of it, or nothing. Every other
     /// request of the account is canceled, as at any new master password.
     pub async fn finish_recovery(finish: Finish, now: NaiveDateTime, conn: &DbConn) -> ApiResult<Finished> {
+        let plans = match &finish.replacement {
+            Replacement::Helper {
+                halves,
+                ..
+            } => FamilyPlans::for_entries(&[&halves.entry_id], conn).await?,
+            Replacement::Code(_) => FamilyPlans::default(),
+        };
         let user = finish.user.uuid.clone();
         Self::account_locked(&user, conn, move |conn| {
             let Finish {
@@ -851,20 +892,22 @@ impl RecoveryRequest {
                 session,
                 user,
                 read,
-                code,
+                replacement,
                 sign_in,
                 not_me,
             } = finish;
             let Some(row) = Self::read(&request, conn)?.filter(|row| row.user_uuid == user.uuid) else {
                 return Ok(Finished::Gone);
             };
-            if row.state() != Some(RequestState::Released) || row.unclaimed_too_long(now) {
+            if row.state() != Some(RequestState::Released) || row.finish_expired(now, conn)? {
                 return Ok(Finished::Refused(row));
             }
             if !session.is_live(now, conn)? || session.request_uuid != row.uuid {
                 return Ok(Finished::SessionEnded);
             }
             let ends_two_step = row.ends_two_step();
+            let approved = row.approved_by.clone();
+            let kind = row.kind();
             match row.change_locked(StateChange::Finish, now, conn)? {
                 StateChanged::Changed(_) => {}
                 StateChanged::Strict(_) => return Ok(Finished::Strict),
@@ -873,10 +916,49 @@ impl RecoveryRequest {
             }
             write_account(&user, &read, conn)?;
             end_other_ways_in(&user.uuid, conn)?;
+            // Keykeeper: a new master key, as every one does, puts every
+            // legacy contact who asked or was approved back to confirmed
+            // (DESIGN.md, "Legacy contacts").
+            super::EmergencyAccess::back_to_confirmed(&user.uuid, now, conn)?;
             if ends_two_step {
                 turn_two_step_off(&user.uuid, conn)?;
             }
-            code.write(conn)?;
+            match (kind, replacement) {
+                (Some(RequestKind::Code), Replacement::Code(code)) => code.write(conn)?,
+                (
+                    Some(RequestKind::Helper),
+                    Replacement::Helper {
+                        halves,
+                        seal,
+                        signing_key,
+                    },
+                ) => {
+                    if approved.as_ref() != Some(&halves.entry_id)
+                        || AccountRecovery::read(&user.uuid, conn)?.and_then(|a| a.signing_key) != Some(signing_key)
+                    {
+                        return Err(refuse("This account changed. Start again."));
+                    }
+                    let mut entry = Entry::read(&halves.entry_id, conn)?;
+                    entry.check_family(&plans, conn)?;
+                    if entry.person_uuid != user.uuid || !entry.ready() {
+                        return Err(refuse("This helper changed. Check again."));
+                    }
+                    for (kind, old, new) in [
+                        (ValueKind::Half, entry.server_half_sealed.as_deref(), &halves.server_half_sealed),
+                        (ValueKind::Approval, entry.approval_key_sealed.as_deref(), &halves.approval_key_sealed),
+                    ] {
+                        let open = |s: &str| {
+                            seal.open(kind, &entry.uuid, &user.uuid, s)
+                                .ok_or_else(|| refuse("This helper changed. Check again."))
+                        };
+                        if ct_eq(&*open(old.unwrap_or_default())?, &*open(new)?) {
+                            return Err(refuse("Make new halves for the helper who helped."));
+                        }
+                    }
+                    halves.install(&mut entry, conn)?;
+                }
+                _ => return Err(refuse("This request has ended. Start again.")),
+            }
             AccountRecovery::password_was_changed(&user.uuid, conn)?;
             diesel::insert_into(keykeeper_sign_in_history::table).values(&sign_in).execute(conn)?;
             diesel::insert_into(keykeeper_not_me_tokens::table).values(&not_me).execute(conn)?;
@@ -900,10 +982,10 @@ impl RecoveryRequest {
                 (Some(RequestKind::SecondStep), Some(RequestState::Waiting)) => {
                     row.ends_at.is_some_and(|end| end <= now)
                 }
-                (Some(RequestKind::Code), Some(RequestState::Released)) => true,
+                (Some(RequestKind::Code | RequestKind::Helper), Some(RequestState::Released)) => true,
                 _ => false,
             };
-            if !ready || row.unclaimed_too_long(now) {
+            if !ready || row.finish_expired(now, conn)? {
                 return Ok(Finished::Refused(row));
             }
             Ok(Finished::Done {
@@ -1185,6 +1267,12 @@ impl RecoveryRequest {
                 };
                 let going = waits_going_at(stopped, conn)?;
                 for mut row in going.clone() {
+                    if row.kind() == Some(RequestKind::Helper) {
+                        HelperRequest::pause(&row, stopped, now, conn)?;
+                        if row.state() == Some(RequestState::Released) {
+                            continue;
+                        }
+                    }
                     let delete = row.kind() == Some(RequestKind::Delete);
                     if row.ends_at.is_some_and(|end| end > stopped) {
                         let from = row.started_at.map_or(stopped, |started| started.max(stopped));
@@ -1412,6 +1500,8 @@ pub struct StrictTurnedOn {
     pub ticked: bool,
     /// The requests it canceled.
     pub canceled: Vec<RecoveryRequest>,
+    /// The helper entries it removed, and other people's requests they had approved.
+    pub helpers: Removed,
 }
 
 impl StrictTurnedOn {
@@ -1438,6 +1528,8 @@ pub struct KeyChangeRecovery {
     /// The new signing public key, with the device and the challenge its
     /// `register` signature was over.
     pub signing_key: Option<(String, DeviceId, String)>,
+    /// The helper list re-sealed under the new user key at its stored counter.
+    pub helper_list: Option<List>,
 }
 
 /// What the account itself keeps.
@@ -1468,10 +1560,14 @@ impl AccountRecovery {
         conn: &DbConn,
     ) -> ApiResult<StrictTurnedOn> {
         let (owner, by) = (user.clone(), by.to_owned());
-        RecoveryRequest::account_locked_as(user, signed_in, conn, move |conn| {
+        let turned = RecoveryRequest::account_locked_as(user, signed_in, true, conn, move |conn| {
             Self::turn_strict_on_locked(&owner, passkey_only, &by, now, conn)
         })
-        .await
+        .await?;
+        if !turned.helpers.is_empty() {
+            crate::api::core::keykeeper_recovery_helpers::notify_strict_turned_on(user, &turned.helpers, conn).await;
+        }
+        Ok(turned)
     }
 
     /// `turn_strict_on`'s writes, in the caller's transaction, which holds the
@@ -1490,6 +1586,7 @@ impl AccountRecovery {
         };
         Self::write_strict(owner, after, conn)?;
         RecoveryCode::remove(owner, conn)?;
+        let helpers = super::keykeeper_recovery_helpers::clear_all_for_user_in(owner, false, false, conn)?;
         let ticked = after.passkey_only && !before.passkey_only;
         if ticked {
             diesel::update(users::table.filter(users::uuid.eq(owner)))
@@ -1506,6 +1603,7 @@ impl AccountRecovery {
             newly: !before.on,
             ticked,
             canceled,
+            helpers,
         })
     }
 
@@ -1616,15 +1714,15 @@ impl RecoveryCode {
 impl Waits {
     /// Sets the account's waits at `now`, each that's given, from a session
     /// that's still the account's, under the account's lock, so two changes
-    /// at once can't undo each other. What each did: the recovery code's, and
-    /// a lost second step's.
+    /// at once can't undo each other. Returns the changes in the same order.
     pub async fn change(
         signed_in: &SignedIn,
         code: Option<WaitHours>,
         second_step: Option<WaitHours>,
+        helper: Option<WaitHours>,
         now: NaiveDateTime,
         conn: &DbConn,
-    ) -> ApiResult<(WaitChange, WaitChange)> {
+    ) -> ApiResult<(WaitChange, WaitChange, WaitChange)> {
         let signed_in = signed_in.clone();
         let user = signed_in.user.clone();
         let changed = conn
@@ -1638,8 +1736,9 @@ impl Waits {
                         let code = code.map_or(WaitChange::Unchanged, |to| waits.code.set(to, now));
                         let second_step =
                             second_step.map_or(WaitChange::Unchanged, |to| waits.second_step.set(to, now));
+                        let helper = helper.map_or(WaitChange::Unchanged, |to| waits.helper.set(to, now));
                         waits.write(&user, conn)?;
-                        Ok((code, second_step))
+                        Ok((code, second_step, helper))
                     },
                 )
             })
@@ -1662,13 +1761,21 @@ pub fn at_key_change(
     conn: &mut DbConnInner,
 ) -> QueryResult<()> {
     cancel_open(user, CANCELED_BY_KEY_CHANGE, |_| true, now, conn)?;
+    let strict = Strict::read(user, conn)?.on;
     match recovery.code {
-        Some(_) if Strict::read(user, conn)?.on => return Err(NotFound),
+        Some(_) if strict => return Err(NotFound),
         Some(code) => code.write(conn)?,
         None => {
             RecoveryCode::remove(user, conn)?;
         }
     }
+    if let Some(list) = recovery.helper_list {
+        list.write_at_key_change(user, conn)?;
+    } else {
+        use crate::db::keykeeper_schema::keykeeper_account_recovery as account;
+        diesel::update(account::table.find(user)).set(account::helper_list.eq(None::<String>)).execute(conn)?;
+    }
+    super::keykeeper_recovery_helpers::clear_person_halves_at_key_change(user, conn)?;
     match recovery.signing_key {
         Some((key, device, challenge)) => {
             if !RecoveryChallenge::take_in(user, &device, ChallengePurpose::Register, &challenge, now, conn)? {
@@ -1678,4 +1785,15 @@ pub fn at_key_change(
         }
         None => AccountRecovery::forget_signing_key(user, conn),
     }
+}
+
+use crate::api::core::keykeeper_recovery_helpers::seal::{Key, ValueKind};
+
+pub enum Replacement {
+    Code(RecoveryCode),
+    Helper {
+        halves: Halves,
+        seal: &'static Key,
+        signing_key: String,
+    },
 }

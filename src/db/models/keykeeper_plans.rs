@@ -478,8 +478,10 @@ impl PlanName {
                 people: None,
                 company_features: false,
             },
+            // Storage for the people it covers, never more, whoever was in it
+            // before it was a family's.
             Self::Families => Gives {
-                storage_gb: terms.org_storage_gb(seats),
+                storage_gb: terms.org_storage_gb(seats.min(terms.families_people)),
                 people: Some(terms.families_people),
                 company_features: false,
             },
@@ -840,9 +842,10 @@ pub async fn shared_items_closed_to(user: &UserId, conn: &DbConn) -> HashSet<Org
 }
 
 /// The one function, on a connection. A person has Premium's features when
-/// their own plan is in effect, or they hold a seat (joined and not revoked)
-/// in an organization whose plan is in effect, or they're on the staff of an
-/// MSP whose plan is in effect.
+/// their own plan is in effect, or they're a confirmed member (let in, with
+/// the organization's key) of an organization whose plan is in effect, or
+/// they're on the staff of an MSP whose plan is in effect. Someone still
+/// waiting to be let in holds a seat and gets nothing from it yet.
 fn person_gets(conn: &mut DbConnInner, user: &UserId, at: NaiveDateTime, terms: &Terms) -> Query<PersonGets> {
     let mut own = plan_now(conn, &PlanOwner::User(user.clone()), Some(user), at, terms)?;
     let premium = own.in_effect();
@@ -863,12 +866,12 @@ fn person_gets(conn: &mut DbConnInner, user: &UserId, at: NaiveDateTime, terms: 
     let member_of = users_organizations::table
         .filter(users_organizations::user_uuid.eq(user))
         .filter(users_organizations::status.eq_any(JOINED))
-        .select(users_organizations::org_uuid)
-        .load::<OrganizationId>(conn)?;
+        .select((users_organizations::org_uuid, users_organizations::status))
+        .load::<(OrganizationId, i32)>(conn)?;
     let mut organizations = HashMap::new();
-    for org in member_of {
+    for (org, status) in member_of {
         let plan = plan_now(conn, &PlanOwner::Organization(org.clone()), Some(user), at, terms)?;
-        if plan.in_effect() {
+        if plan.in_effect() && status == MembershipStatus::Confirmed as i32 {
             premium_from_organization = true;
         }
         organizations.insert(org, plan);
@@ -1676,7 +1679,7 @@ mod tests {
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 
@@ -1967,7 +1970,7 @@ mod tests {
         let ended = organization("Old Co", &conn).await;
         let running = organization("New Co", &conn).await;
         join(&ana, &ended, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
-        join(&ana, &running, MembershipType::User, MembershipStatus::Accepted, &conn).await;
+        join(&ana, &running, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
         let until = noon();
         set(&of_org(&ended), paid(PlanName::Business, until - TimeDelta::days(30), false), &conn).await;
         set(&of_org(&running), paid(PlanName::Business, until, false), &conn).await;
@@ -2151,7 +2154,9 @@ mod tests {
         assert!(gone.revoke());
         gone.save(&conn).await.unwrap();
 
-        assert_eq!(premium(&accepted, noon(), &conn).await, (false, true));
+        // Waiting to be let in: a seat, and nothing from it until they're
+        // confirmed.
+        assert_eq!(premium(&accepted, noon(), &conn).await, (false, false));
         assert_eq!(premium(&confirmed, noon(), &conn).await, (false, true));
         for user in [&invited, &revoked] {
             let gets = gets_at(user, noon(), &conn).await;

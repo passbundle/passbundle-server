@@ -361,11 +361,15 @@ pub(super) async fn after_leaving(member: &Membership, conn: &DbConn) -> EmptyRe
     Ok(())
 }
 
-/// Before the organization's own people revoke one of its MSP's people: the
-/// staff seal goes, and the organization remembers it, so the MSP's console
-/// never brings them back. Revoking anyone else needs nothing more: a revoked
-/// member can't join again until restored.
+/// When someone is revoked: a family's invite link waits for a tap from now
+/// on. And before the organization's own people revoke one of its MSP's
+/// people: the staff seal goes, and the organization remembers it, so the
+/// MSP's console never brings them back. Revoking anyone else needs nothing
+/// more: a revoked member can't join again until restored.
 pub(super) async fn before_revoke(member: &Membership, by: By<'_>, conn: &DbConn) -> EmptyResult {
+    // Keykeeper: a family's invite link stops letting anyone in on its own
+    // (keykeeper_family_link), as after a removal.
+    crate::db::models::FamilyLink::one_tap(&member.org_uuid, conn).await?;
     let Some(ours) = MspMembership::find_by_membership(&member.uuid, conn).await else {
         return Ok(());
     };
@@ -578,8 +582,9 @@ pub(super) async fn cut_msp_out(
 
     let mut script_tokens = Vec::new();
     for mut token in ScriptToken::find_by_org(org_id, conn).await {
-        if token.revoked_at.is_none() && people.contains(&token.created_by) {
-            token.revoke(conn).await?;
+        // Keykeeper: listed only if this revoked it, not someone else at the
+        // same moment.
+        if token.revoked_at.is_none() && people.contains(&token.created_by) && token.revoke(conn).await? {
             script_tokens.push(json!({
                 "id": token.uuid,
                 "name": token.name,
@@ -637,7 +642,7 @@ mod tests {
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 
