@@ -178,7 +178,7 @@ impl MemberHealth {
 /// Without a row they don't, so an organization made the upstream way (a
 /// family or a group) has it off; the Business preset and an MSP's default
 /// policies turn it on.
-#[derive(Identifiable, Queryable, Insertable)]
+#[derive(Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = org_member_health)]
 #[diesel(primary_key(org_uuid))]
 pub struct OrgMemberHealth {
@@ -208,17 +208,23 @@ impl OrgMemberHealth {
         .await
     }
 
+    /// Turns it on or off, in one statement (ON CONFLICT DO UPDATE), so two
+    /// changes at once never meet.
     pub async fn set(org_uuid: &OrganizationId, enabled: bool, conn: &DbConn) -> EmptyResult {
         let row = Self {
             org_uuid: org_uuid.clone(),
             enabled,
         };
         conn.run(move |conn| {
-            conn.transaction(|conn| {
-                diesel::delete(org_member_health::table.filter(org_member_health::org_uuid.eq(&row.org_uuid)))
-                    .execute(conn)?;
-                diesel::insert_into(org_member_health::table).values(&row).execute(conn)
-            })
+            crate::on_its_database!(
+                conn,
+                diesel::insert_into(org_member_health::table)
+                    .values(&row)
+                    .on_conflict(org_member_health::org_uuid)
+                    .do_update()
+                    .set(&row)
+                    .execute(conn)
+            )
             .map(|_| ())
             .map_res("Error saving an organization's Members' own passwords setting")
         })
@@ -276,4 +282,34 @@ mod tests {
             assert!(refused.check().is_err(), "{refused:?}");
         }
     }
+}
+
+/// Turning "Members' own passwords" on or off while another request does.
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use crate::db::{DbPool, models::Organization};
+
+    /// How long the other request takes to commit: far longer than a write
+    /// takes, and far less than SQLite's busy timeout (5 seconds).
+    const ANOTHER_SAVE: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// Two admins turn it on and off at once: the second waits for the first
+    /// and is saved over it, instead of failing on PostgreSQL on the first's
+    /// key.
+    async fn turning_it_on_and_off_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+
+        let other = pool.another_request().await;
+        OrgMemberHealth::set(&org.uuid, true, &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let saved = OrgMemberHealth::set(&org.uuid, false, &conn).await;
+        committed.await.unwrap();
+        saved.map_err(|e| e.message().to_owned()).expect("the second waits for the first, and is saved");
+        assert!(!OrgMemberHealth::enabled(&org.uuid, &conn).await.unwrap());
+    }
+
+    crate::on_each_database!(turned_on_and_off_at_once, 2, turning_it_on_and_off_at_once);
 }

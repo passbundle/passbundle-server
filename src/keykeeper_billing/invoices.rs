@@ -1177,7 +1177,7 @@ mod tests {
         let own = Organization::new("Own".to_owned(), "billing@example.test", None, None);
         own.save(&conn).await.unwrap();
         let mut ana = User::new("ana@example.test", None);
-        ana.save(&conn).await.unwrap();
+        ana.create(&conn).await.unwrap();
         let mut member = Membership::new(ana.uuid.clone(), own.uuid.clone(), None);
         member.status = MembershipStatus::Confirmed as i32;
         member.save(&conn).await.unwrap();

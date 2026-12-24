@@ -4,17 +4,21 @@
 // revoked itself, so the MSP's staff changes never bring them back. A new
 // invitation from the organization's own people clears it. See DESIGN.md,
 // "Offboarding", in the meta repo.
+//
+// A record outlives the account, and keeps a hash of its address: someone
+// who deletes their account and signs up again with the same address is
+// still someone the organization removed.
 
 use chrono::{NaiveDateTime, Utc};
 use diesel::prelude::*;
 
 use crate::{
     api::EmptyResult,
-    db::{DbConn, DbConnInner, keykeeper_schema::removed_members},
+    db::{DbConn, DbConnInner, keykeeper_schema::removed_members, schema::users},
     error::MapResult,
 };
 
-use super::{MspId, OrganizationId, UserId};
+use super::{MspId, OrganizationId, User, UserId};
 
 #[derive(Identifiable, Queryable, Insertable, Clone, Debug)]
 #[diesel(table_name = removed_members)]
@@ -31,11 +35,42 @@ pub struct RemovedMember {
     /// the organization itself: joining an MSP with a code doesn't keep them
     /// out (DESIGN.md, "Offboarding", "Taken out with the MSP").
     pub with_msp: bool,
+    /// The hash of their address at the removal (`email_hash`), so a new
+    /// account with the same address is still someone it removed.
+    pub email_hash: Option<String>,
+}
+
+/// What a record keeps of an address: the hex SHA-256 of it, lowercased.
+fn email_hash(email: &str) -> String {
+    crate::crypto::sha256_hex(email.trim().to_lowercase().as_bytes())
+}
+
+/// The hash of the account's address now, if it has one.
+fn address_of(user_uuid: &UserId, conn: &mut DbConnInner) -> QueryResult<Option<String>> {
+    users::table
+        .filter(users::uuid.eq(user_uuid))
+        .select(users::email)
+        .first::<String>(conn)
+        .optional()
+        .map(|email| email.map(|email| email_hash(&email)))
+}
+
+/// A record of `user_uuid` in `org_uuid`, or of whoever had their address.
+macro_rules! records_of {
+    ($org:expr, $user:expr, $hash:expr) => {
+        removed_members::table
+            .filter(removed_members::org_uuid.eq($org))
+            .filter(removed_members::user_uuid.eq($user).or(removed_members::email_hash.eq($hash)))
+    };
 }
 
 impl RemovedMember {
     /// Records that the organization removed someone, or for an MSP's person
-    /// (`msp`), removed or revoked them, replacing an earlier record.
+    /// (`msp`), removed or revoked them, replacing an earlier record. The
+    /// transaction holds the person's and the organization's locks from its
+    /// start (`crate::db::write_locked`, `lock_person_then_organization`), as
+    /// `record_with_msp`'s does, so two records of them at once go one after
+    /// the other.
     pub async fn record(
         org_uuid: &OrganizationId,
         user_uuid: &UserId,
@@ -44,7 +79,13 @@ impl RemovedMember {
         conn: &DbConn,
     ) -> EmptyResult {
         let row = Self::removed(org_uuid, user_uuid, msp, revoked);
-        conn.run(move |conn| conn.transaction(|conn| row.write(conn)).map_res("Error recording a removal")).await
+        conn.run(move |conn| {
+            crate::db::write_locked(conn, lock_person_then_organization(&row.user_uuid, &row.org_uuid), |conn| {
+                row.write(conn)
+            })
+            .map_res("Error recording a removal")
+        })
+        .await
     }
 
     /// The record `record` writes.
@@ -56,11 +97,13 @@ impl RemovedMember {
             msp_uuid: msp.cloned(),
             revoked,
             with_msp: false,
+            email_hash: None,
         }
     }
 
     /// `record`'s writes, inside a transaction the caller holds (a removal,
-    /// keykeeper_stale_memberships): an earlier record replaced.
+    /// keykeeper_stale_memberships): an earlier record replaced, with the
+    /// hash of the account's address.
     pub(super) fn write(&self, conn: &mut DbConnInner) -> QueryResult<()> {
         diesel::delete(
             removed_members::table
@@ -68,7 +111,11 @@ impl RemovedMember {
                 .filter(removed_members::user_uuid.eq(&self.user_uuid)),
         )
         .execute(conn)?;
-        diesel::insert_into(removed_members::table).values(self).execute(conn).map(drop)
+        let row = Self {
+            email_hash: address_of(&self.user_uuid, conn)?,
+            ..self.clone()
+        };
+        diesel::insert_into(removed_members::table).values(&row).execute(conn).map(drop)
     }
 
     /// Records that removing their MSP took this person out of the
@@ -106,6 +153,7 @@ impl RemovedMember {
             msp_uuid: Some(msp.clone()),
             revoked: false,
             with_msp: true,
+            email_hash: None,
         }
     }
 
@@ -118,27 +166,32 @@ impl RemovedMember {
             .count()
             .get_result::<i64>(conn)?;
         if known == 0 {
-            diesel::insert_into(removed_members::table).values(self).execute(conn)?;
+            let row = Self {
+                email_hash: address_of(&self.user_uuid, conn)?,
+                ..self.clone()
+            };
+            diesel::insert_into(removed_members::table).values(&row).execute(conn)?;
         }
         Ok(())
     }
 
-    /// The record for someone in an organization. An error is an error, so
-    /// callers can fail closed.
+    /// The record for someone in an organization: of their account, or of
+    /// an account that had their address. An error is an error, so callers
+    /// can fail closed.
     pub async fn try_find(
         org_uuid: &OrganizationId,
         user_uuid: &UserId,
         conn: &DbConn,
     ) -> Result<Option<Self>, crate::error::Error> {
         conn.run(move |conn| {
-            removed_members::table
-                .filter(removed_members::org_uuid.eq(org_uuid))
-                .filter(removed_members::user_uuid.eq(user_uuid))
+            let hash = address_of(user_uuid, conn)?;
+            records_of!(org_uuid, user_uuid, hash)
+                .order(removed_members::removed_at.desc())
                 .first::<Self>(conn)
                 .optional()
-                .map_res("Error reading removals")
         })
         .await
+        .map_res("Error reading removals")
     }
 
     /// Whether the organization removed this person (or, for its MSP's
@@ -148,20 +201,25 @@ impl RemovedMember {
         Self::try_find(org_uuid, user_uuid, conn).await.map_or(true, |r| r.is_some())
     }
 
+    /// `exists`, for an account that may not be saved yet (a sign-up): by its
+    /// id, or by its address. A database error counts as removed.
+    pub async fn exists_for(org_uuid: &OrganizationId, user: &User, conn: &DbConn) -> bool {
+        let hash = Some(email_hash(&user.email));
+        conn.run(move |conn| records_of!(org_uuid, &user.uuid, hash).count().get_result::<i64>(conn))
+            .await
+            .map_or(true, |n| n > 0)
+    }
+
     /// Forgets the record: the organization's own people invited them again,
-    /// approved them, or restored them.
+    /// approved them, or restored them. A record of an earlier account with
+    /// their address goes too.
     pub async fn clear(org_uuid: &OrganizationId, user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
-            diesel::delete(
-                removed_members::table
-                    .filter(removed_members::org_uuid.eq(org_uuid))
-                    .filter(removed_members::user_uuid.eq(user_uuid)),
-            )
-            .execute(conn)
-            .map(|_| ())
-            .map_res("Error clearing a removal")
+            let hash = address_of(user_uuid, conn)?;
+            diesel::delete(records_of!(org_uuid, user_uuid, hash)).execute(conn).map(drop)
         })
         .await
+        .map_res("Error clearing a removal")
     }
 
     /// An MSP's people its clients removed or revoked, for its console.
@@ -248,7 +306,7 @@ mod tests {
         let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
         org.save(conn).await.unwrap();
         let mut tech = User::new("tech@example.test", None);
-        tech.save(conn).await.unwrap();
+        tech.create(conn).await.unwrap();
         let msp = Msp::new("Acme Dental IT".to_owned());
         msp.insert(conn).await.unwrap();
         (org.uuid, tech.uuid, msp.uuid)
@@ -322,7 +380,7 @@ mod lock_order {
         let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
         org.save(&conn).await.unwrap();
         let mut tech = User::new("tech@example.test", None);
-        tech.save(&conn).await.unwrap();
+        tech.create(&conn).await.unwrap();
         let msp = Msp::new("Acme Dental IT".to_owned());
         msp.insert(&conn).await.unwrap();
 
@@ -410,4 +468,79 @@ mod lock_order {
             super::removal_and_destination(super::First::Destination).await;
         }
     }
+}
+
+/// A removal outlives the account, on each database: its record isn't
+/// deleted with it, and a new account with the same address is still someone
+/// the organization removed, until its own people invite them again.
+#[cfg(test)]
+mod kept_records {
+    use super::*;
+    use crate::db::{
+        DbPool,
+        models::{Membership, MembershipStatus, Organization, RemovalRecord, User},
+    };
+
+    async fn a_removal_outlives_the_account_and_its_address(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Rivera family".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let mut evan = User::new("evan@example.test", None);
+        evan.create(&conn).await.unwrap();
+        let mut member = Membership::new(evan.uuid.clone(), org.uuid.clone(), None);
+        member.status = MembershipStatus::Confirmed as i32;
+        member.save(&conn).await.unwrap();
+        assert!(member.remove(Some(RemovalRecord::Removed(None)), &conn).await.unwrap());
+        let gone = evan.uuid.clone();
+        evan.delete(&conn).await.unwrap();
+
+        let mut again = User::new("Evan@Example.test", None);
+        again.create(&conn).await.unwrap();
+        assert!(RemovedMember::exists(&org.uuid, &again.uuid, &conn).await, "the same address");
+        assert_eq!(RemovedMember::try_find(&org.uuid, &again.uuid, &conn).await.unwrap().unwrap().user_uuid, gone);
+        let mut someone = User::new("someone-else@example.test", None);
+        someone.create(&conn).await.unwrap();
+        assert!(!RemovedMember::exists(&org.uuid, &someone.uuid, &conn).await);
+
+        RemovedMember::clear(&org.uuid, &again.uuid, &conn).await.unwrap();
+        assert!(!RemovedMember::exists(&org.uuid, &again.uuid, &conn).await);
+    }
+
+    crate::on_each_database!(a_removal_outlives_the_account, 1, a_removal_outlives_the_account_and_its_address);
+}
+
+/// Recording a removal while another request records one of the same person.
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use crate::db::{
+        DbPool,
+        models::{Organization, User},
+    };
+
+    /// How long the other request takes to commit: far longer than a write
+    /// takes, and far less than SQLite's busy timeout (5 seconds).
+    const ANOTHER_SAVE: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// Someone removed, then revoked, at the same moment (two admins): the
+    /// second record waits for the first and replaces it, instead of failing
+    /// on PostgreSQL on the first's key.
+    async fn two_records_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let mut dana = User::new("dana@example.test", None);
+        dana.create(&conn).await.unwrap();
+
+        let other = pool.another_request().await;
+        RemovedMember::record(&org.uuid, &dana.uuid, None, false, &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let recorded = RemovedMember::record(&org.uuid, &dana.uuid, None, true, &conn).await;
+        committed.await.unwrap();
+        recorded.map_err(|e| e.message().to_owned()).expect("the second waits for the first, and replaces it");
+        let kept = RemovedMember::try_find(&org.uuid, &dana.uuid, &conn).await.unwrap().expect("her record");
+        assert!(kept.revoked, "the second record");
+    }
+
+    crate::on_each_database!(a_removal_recorded_twice_at_once, 2, two_records_at_once);
 }

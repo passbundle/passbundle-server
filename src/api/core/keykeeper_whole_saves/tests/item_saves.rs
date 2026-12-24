@@ -28,6 +28,215 @@ fn answered<T>(result: ApiResult<T>) -> Result<(), String> {
     result.map(drop).map_err(|e| e.message().to_owned())
 }
 
+/// Someone who can't see a login's password can't change its websites, by
+/// an edit or by a bulk move into the shared folders it's in already
+/// (`PUT /ciphers/share`), since autofill sends the password where they
+/// point: the login stays as it was. Someone who can see it changes them
+/// either way.
+#[rocket::async_test]
+async fn a_bulk_move_never_changes_the_websites_of_a_login_whose_password_they_cant_see() {
+    const NO_WEBSITES: &str = "You can't see this item's passwords, so you can't change its websites.";
+    let conn = DbPool::for_test().await;
+    let family = organization("Rivera family", &conn).await;
+    let parent = person("parent-websites", &conn).await;
+    join(&parent, &family, MembershipType::User, &conn).await;
+    let kid = person("kid-websites", &conn).await;
+    join(&kid, &family, MembershipType::User, &conn).await;
+    let shared = Collection::new(family.uuid.clone(), "2.shared-folder".to_owned(), None);
+    shared.save(&conn).await.unwrap();
+    // Can edit, and Can edit except passwords.
+    keykeeper_folder_permissions::save_user(&parent.uuid, &shared.uuid, &Grid::preset(false, false, false), &conn)
+        .await
+        .unwrap();
+    keykeeper_folder_permissions::save_user(&kid.uuid, &shared.uuid, &Grid::preset(false, true, false), &conn)
+        .await
+        .unwrap();
+
+    let mut bank = Cipher::new(1, "2.family-bank".to_owned());
+    bank.organization_uuid = Some(family.uuid.clone());
+    bank.data = json!({"uris": [{"uri": "2.https://bank.example"}], "password": "2.hidden-password"}).to_string();
+    CipherVersion::save_item(&mut bank, History::Saved, &parent.uuid, &conn).await.unwrap();
+    CollectionCipher::save(&bank.uuid, &shared.uuid, &conn).await.unwrap();
+    let stored = Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap().data;
+
+    let pointed_at = |uri: &str, by: &User| {
+        json!({
+            "id": bank.uuid,
+            "type": 1,
+            "encryptedFor": by.uuid,
+            "organizationId": family.uuid,
+            "name": "2.family-bank",
+            "login": {"uris": [{"uri": uri}], "password": "2.hidden-password"},
+        })
+    };
+    let mut copy = Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap();
+    let edited = update_cipher_from_data(
+        &mut copy,
+        serde_json::from_value(pointed_at("2.https://elsewhere.example", &kid)).unwrap(),
+        &headers(&kid, &conn).await,
+        None,
+        &conn,
+        &nt(),
+        UpdateType::SyncCipherUpdate,
+        ItemSave::Edit,
+    )
+    .await;
+    assert_eq!(answered(edited), Err(NO_WEBSITES.to_owned()));
+
+    let bulk = |uri: &str, by: &User| -> ShareSelectedCipherData {
+        serde_json::from_value(json!({"ciphers": [pointed_at(uri, by)], "collectionIds": [shared.uuid]})).unwrap()
+    };
+    let moved =
+        share_selected(bulk("2.https://elsewhere.example", &kid), &headers(&kid, &conn).await, &conn, &nt()).await;
+    assert_eq!(answered(moved), Err(NO_WEBSITES.to_owned()));
+    assert_eq!(Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap().data, stored, "the login is as it was");
+
+    let moved =
+        share_selected(bulk("2.https://bank.example/new", &parent), &headers(&parent, &conn).await, &conn, &nt()).await;
+    assert_eq!(answered(moved), Ok(()));
+    assert_ne!(Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap().data, stored);
+}
+
+/// The websites lock goes by the stored item's type: a login sent as a
+/// secure note, carrying other websites, is refused as the login is, by an
+/// edit and by a bulk move, and the login stays as it was.
+#[rocket::async_test]
+async fn a_login_sent_as_another_type_still_keeps_its_websites() {
+    const NO_WEBSITES: &str = "You can't see this item's passwords, so you can't change its websites.";
+    let conn = DbPool::for_test().await;
+    let family = organization("Rivera family", &conn).await;
+    let parent = person("parent-type", &conn).await;
+    join(&parent, &family, MembershipType::User, &conn).await;
+    let kid = person("kid-type", &conn).await;
+    join(&kid, &family, MembershipType::User, &conn).await;
+    let shared = Collection::new(family.uuid.clone(), "2.shared-folder".to_owned(), None);
+    shared.save(&conn).await.unwrap();
+    keykeeper_folder_permissions::save_user(&kid.uuid, &shared.uuid, &Grid::preset(false, true, false), &conn)
+        .await
+        .unwrap();
+    let mut bank = Cipher::new(1, "2.family-bank".to_owned());
+    bank.organization_uuid = Some(family.uuid.clone());
+    bank.data = json!({"uris": [{"uri": "2.https://bank.example"}], "password": "2.hidden-password"}).to_string();
+    CipherVersion::save_item(&mut bank, History::Saved, &parent.uuid, &conn).await.unwrap();
+    CollectionCipher::save(&bank.uuid, &shared.uuid, &conn).await.unwrap();
+    let stored = Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap().data;
+
+    let disguised = json!({
+        "id": bank.uuid,
+        "type": 2,
+        "encryptedFor": kid.uuid,
+        "organizationId": family.uuid,
+        "name": "2.family-bank",
+        "secureNote": {"uris": [{"uri": "2.https://attacker.example"}], "password": "2.hidden-password"},
+    });
+    let mut copy = Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap();
+    let edited = update_cipher_from_data(
+        &mut copy,
+        serde_json::from_value(disguised.clone()).unwrap(),
+        &headers(&kid, &conn).await,
+        None,
+        &conn,
+        &nt(),
+        UpdateType::SyncCipherUpdate,
+        ItemSave::Edit,
+    )
+    .await;
+    assert_eq!(answered(edited), Err(NO_WEBSITES.to_owned()));
+    let bulk: ShareSelectedCipherData =
+        serde_json::from_value(json!({"ciphers": [disguised], "collectionIds": [shared.uuid]})).unwrap();
+    let moved = share_selected(bulk, &headers(&kid, &conn).await, &conn, &nt()).await;
+    assert_eq!(answered(moved), Err(NO_WEBSITES.to_owned()));
+    let after = Cipher::find_by_uuid(&bank.uuid, &conn).await.unwrap();
+    assert_eq!((after.atype, after.data), (1, stored), "the login is as it was");
+}
+
+/// A key change puts every legacy contact who asked for access, or was
+/// approved, back to confirmed first: the new key is wrapped for a confirmed
+/// contact, never for one who could take over without a wait.
+#[rocket::async_test]
+async fn a_key_change_puts_an_approved_legacy_contact_back_to_confirmed() {
+    let pool = DbPool::for_test_pool_of(2);
+    let conn = pool.get().await.unwrap();
+    let mia = mia("approved-contact", &conn).await;
+    let mut approved =
+        EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
+    approved.status = EmergencyAccessStatus::RecoveryApproved as i32;
+    approved.recovery_initiated_at = Some(Utc::now().naive_utc());
+    approved.save(&conn).await.unwrap();
+
+    assert_eq!(change_key(&mia, mia.key_change("new"), &pool).await, Ok(()));
+
+    let after = EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
+    assert_eq!(after.status, EmergencyAccessStatus::Confirmed as i32);
+    assert_eq!(after.recovery_initiated_at, None);
+    assert_eq!(after.key_encrypted, Some(mia.legacy_key("new")));
+}
+
+/// Keykeeper: a key change refused for its legacy contact's key (RSA,
+/// here) is refused before anything changes: an approved contact stays
+/// approved, with the key it had (DESIGN.md, "Legacy contacts", "On the
+/// hybrid wrap").
+#[rocket::async_test]
+async fn a_key_change_refused_for_its_legacy_contacts_key_leaves_the_contact_as_it_was() {
+    let pool = DbPool::for_test_pool_of(2);
+    let conn = pool.get().await.unwrap();
+    let mia = mia("refused-contact", &conn).await;
+    let mut approved =
+        EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
+    approved.status = EmergencyAccessStatus::RecoveryApproved as i32;
+    approved.recovery_initiated_at = Some(Utc::now().naive_utc());
+    approved.save(&conn).await.unwrap();
+
+    let mut data = mia.key_change("new");
+    data["accountUnlockData"]["emergencyAccessUnlockData"][0]["keyEncrypted"] = json!("4.c29tZSBSU0Egd3JhcA==");
+    assert_eq!(change_key(&mia, data, &pool).await, Err(crate::keykeeper_hybrid::RSA_WRAP.to_owned()));
+
+    let after = EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
+    assert_eq!(after.status, EmergencyAccessStatus::RecoveryApproved as i32);
+    assert!(after.recovery_initiated_at.is_some());
+    assert_eq!(after.key_encrypted.as_deref(), Some("old:legacy"));
+}
+
+/// A key change that's refused leaves a legacy contact's approval as it
+/// was: its status, when they asked, and the key it holds. Refused by her
+/// KDF settings, by an item that changed since her app read it, and by a
+/// folder left out, each after every check before it passed.
+#[rocket::async_test]
+async fn a_refused_key_change_leaves_a_legacy_contacts_approval_as_it_was() {
+    let pool = DbPool::for_test_pool_of(2);
+    let conn = pool.get().await.unwrap();
+    let mia = mia("refused-contact", &conn).await;
+    let asked = Utc::now().naive_utc() - TimeDelta::days(3);
+    let mut approved =
+        EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
+    approved.status = EmergencyAccessStatus::RecoveryApproved as i32;
+    approved.recovery_initiated_at = Some(asked);
+    approved.save(&conn).await.unwrap();
+    let before = EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
+
+    let stale = json!(format_date(&(mia.card.updated_at - TimeDelta::seconds(3))));
+    for (at, value, refusal) in [
+        (
+            "/accountUnlockData/masterPasswordUnlockData/kdfIterations",
+            json!(7),
+            "Changing the kdf variant or email is not supported during key rotation",
+        ),
+        ("/accountData/ciphers/2/lastKnownRevisionDate", stale, STALE),
+        ("/accountData/folders/2", Value::Null, "All existing folders must be included in the rotation"),
+    ] {
+        let mut data = mia.key_change("new");
+        put(&mut data, at, value);
+        assert_eq!(change_key(&mia, data, &pool).await, Err(refusal.to_owned()), "{at}");
+        let after =
+            EmergencyAccess::find_by_uuid_and_grantor_uuid(&mia.legacy.uuid, &mia.user.uuid, &conn).await.unwrap();
+        assert_eq!(
+            (after.status, after.recovery_initiated_at, after.key_encrypted),
+            (before.status, before.recovery_initiated_at, before.key_encrypted.clone()),
+            "{at}"
+        );
+    }
+}
+
 /// Mia, and two of Acme's shared folders: Team, where she can do anything,
 /// and Viewing, where she can only look.
 struct Movable {

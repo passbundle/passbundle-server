@@ -151,29 +151,29 @@ impl NewDeviceCheck {
 pub struct KnownDeviceToken;
 
 impl KnownDeviceToken {
-    /// A new token for this account's device, replacing any it had.
+    /// A new token for this account's device, replacing any it had, in one
+    /// statement (ON CONFLICT DO UPDATE), so two at once never meet: the
+    /// second is the one kept.
     pub async fn issue(user_uuid: &UserId, device_uuid: &DeviceId, now: NaiveDateTime, conn: &DbConn) -> String {
         let token = sso_random();
         let hash = sso_hash(&token);
         let (user_uuid, device_uuid) = (user_uuid.clone(), device_uuid.clone());
         let saved = conn
             .run(move |conn| {
-                conn.transaction(|conn| {
-                    diesel::delete(
-                        known_device_tokens::table
-                            .filter(known_device_tokens::user_uuid.eq(&user_uuid))
-                            .filter(known_device_tokens::device_uuid.eq(&device_uuid)),
-                    )
-                    .execute(conn)?;
+                crate::on_its_database!(
+                    conn,
                     diesel::insert_into(known_device_tokens::table)
                         .values((
                             known_device_tokens::user_uuid.eq(&user_uuid),
                             known_device_tokens::device_uuid.eq(&device_uuid),
-                            known_device_tokens::token_hash.eq(hash),
+                            known_device_tokens::token_hash.eq(&hash),
                             known_device_tokens::created_at.eq(now),
                         ))
+                        .on_conflict((known_device_tokens::user_uuid, known_device_tokens::device_uuid))
+                        .do_update()
+                        .set((known_device_tokens::token_hash.eq(&hash), known_device_tokens::created_at.eq(now)))
                         .execute(conn)
-                })
+                )
             })
             .await;
         if let Err(e) = saved {
@@ -255,4 +255,37 @@ impl SessionsEnded {
         })
         .await
     }
+}
+
+/// Giving a device a token while another request gives it one.
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use crate::db::{DbPool, models::User};
+
+    /// How long the other request takes to commit: far longer than a write
+    /// takes, and far less than SQLite's busy timeout (5 seconds).
+    const ANOTHER_SAVE: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// Two of a device's sign-ins finish at once and each gives it a token:
+    /// the second waits for the first and is kept in its place, so the token
+    /// the device was handed last works. Before, on PostgreSQL, the second
+    /// failed on the first's key and was never kept.
+    async fn two_tokens_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let mut ana = User::new("ana@example.test", None);
+        ana.create(&conn).await.unwrap();
+        let laptop = DeviceId::from("laptop".to_owned());
+        let now = chrono::Utc::now().naive_utc();
+
+        let other = pool.another_request().await;
+        let first = KnownDeviceToken::issue(&ana.uuid, &laptop, now, &other).await;
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let second = KnownDeviceToken::issue(&ana.uuid, &laptop, now, &conn).await;
+        committed.await.unwrap();
+        assert!(KnownDeviceToken::matches(&ana.uuid, &laptop, &second, &conn).await, "the last one handed out works");
+        assert!(!KnownDeviceToken::matches(&ana.uuid, &laptop, &first, &conn).await);
+    }
+
+    crate::on_each_database!(a_device_given_two_tokens_at_once, 2, two_tokens_at_once);
 }

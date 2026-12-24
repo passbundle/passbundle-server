@@ -253,9 +253,10 @@ async fn ended_at(whose: &PlanOwner, at: NaiveDateTime, conn: &DbConn) -> ApiRes
 /// Whether the organization's plan has ended, so nothing new can be added to
 /// it ("What happens when payment stops"): new people by any route, new
 /// shared items and items moved or imported into it, new shared folders and
-/// groups, new attachments on shared items, and new event destinations.
-/// Everything else goes on: reading, editing, exporting, deleting, leaving,
-/// and removing and revoking people. Where plans aren't enforced, never.
+/// groups, new attachments on shared items, new event destinations, and new
+/// script tokens and items on them. Everything else goes on: reading,
+/// editing, exporting, deleting, leaving, and removing and revoking people.
+/// Where plans aren't enforced, never.
 pub async fn organization_has_ended(org: &OrganizationId, conn: &DbConn) -> ApiResult<bool> {
     if !CONFIG.plans_enforced() {
         return Ok(false);
@@ -408,7 +409,7 @@ pub async fn company_features_on(org: &OrganizationId, conn: &DbConn) -> ApiResu
 /// a family, with the design's sentence. The routes call it where a feature
 /// would be added or turned on: policies, groups, event destinations, single
 /// sign-on, provisioning, account recovery, custom roles, the install
-/// command, and the organization's API key. Turning one off, removing what's
+/// command, script tokens, and the organization's API key. Turning one off, removing what's
 /// there, and reading go on.
 pub async fn refuse_company_feature(org: &OrganizationId, conn: &DbConn) -> EmptyResult {
     if !company_features_on(org, conn).await? {
@@ -654,7 +655,7 @@ mod database_tests {
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 
@@ -719,6 +720,40 @@ mod database_tests {
 
     fn says(sentence: &str) -> Option<String> {
         Some(sentence.to_owned())
+    }
+
+    /// Someone waiting to be let into a family (accepted, not yet confirmed)
+    /// holds one of its six places and gets nothing from its plan yet: no
+    /// Premium's features, so no file Sends and no files of their own. Once
+    /// confirmed, they get them. And a family's storage is for six people,
+    /// however many were in it before it was a family.
+    #[rocket::async_test]
+    async fn someone_waiting_for_a_familys_key_gets_nothing_from_it_yet() {
+        let conn = DbPool::for_test().await;
+        let family = organization("Rivera family", &conn).await;
+        set(PlanOwner::Organization(family.uuid.clone()), in_effect(PlanName::Families), &conn).await;
+        let waiting = person("waiting-for-the-key", &conn).await;
+        join(&waiting, &family, MembershipStatus::Accepted, &conn).await;
+        assert_eq!(Membership::people_counted(&family.uuid, &conn).await.unwrap(), 1);
+        let gets = what_a_person_gets(&waiting.uuid, noon(), &conn).await.unwrap();
+        assert!(!gets.premium_from_organization);
+        assert_eq!(sending_a_file(&waiting, &conn).await, says(SENDING_FILES_IS_PREMIUM));
+
+        let mut member = Membership::find_by_user_and_org(&waiting.uuid, &family.uuid, &conn).await.unwrap();
+        member.status = MembershipStatus::Confirmed as i32;
+        member.save(&conn).await.unwrap();
+        assert!(what_a_person_gets(&waiting.uuid, noon(), &conn).await.unwrap().premium_from_organization);
+        assert_eq!(sending_a_file(&waiting, &conn).await, None);
+
+        let twelve = organization("Twelve before it was a family", &conn).await;
+        for n in 0..12 {
+            join(&person(&format!("twelve-{n}"), &conn).await, &twelve, MembershipStatus::Confirmed, &conn).await;
+        }
+        set(PlanOwner::Organization(twelve.uuid.clone()), in_effect(PlanName::Families), &conn).await;
+        let item = shared_item(&twelve, &conn).await;
+        let six_people = PlanName::Families.gives(6, &Terms::from_config()).storage_gb;
+        assert_eq!(attaching(&item, six_people * GB, NO_CAPS, &conn).await, None);
+        assert!(attaching(&item, (six_people + 1) * GB, NO_CAPS, &conn).await.is_some());
     }
 
     #[rocket::async_test]

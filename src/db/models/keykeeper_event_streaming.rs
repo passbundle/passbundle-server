@@ -2032,7 +2032,7 @@ mod queue_tests {
 
     async fn owner(conn: &DbConn) -> User {
         let mut user = User::new(&format!("{}@example.test", crate::util::get_uuid()), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 

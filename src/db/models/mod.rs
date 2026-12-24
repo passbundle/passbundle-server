@@ -39,6 +39,7 @@ mod keykeeper_push;
 // the sign-in history (keykeeper_recovery_sign_ins.rs), and resets from a
 // device that still unlocks (keykeeper_recovery_resets.rs).
 pub mod keykeeper_recovery;
+pub mod keykeeper_recovery_helpers;
 pub mod keykeeper_recovery_resets;
 pub mod keykeeper_recovery_sign_ins;
 pub mod keykeeper_recovery_steps;
@@ -90,8 +91,8 @@ pub use self::keykeeper_event_streaming::{
 };
 // Keykeeper: a family's invite link (`src/api/core/keykeeper_family_link.rs`).
 pub use self::keykeeper_family_link::{
-    FAMILY_LINK_DAYS, FamilyLink, FamilyLinkJoin, LegacyContactSuggestion, valid_family_link_token,
-    valid_sealed_settings,
+    FAMILY_LINK_DAYS, FamilyLink, FamilyLinkJoin, LegacyContactSuggestion, families_from_the_first_day,
+    valid_family_link_token, valid_sealed_settings,
 };
 // Keykeeper: a family's people limit, counted (`src/api/core/keykeeper_plan_limits.rs`).
 pub use self::keykeeper_family_people::Within as FamilyWithin;
@@ -138,7 +139,7 @@ pub use self::keykeeper_plans::{
 // Keykeeper: no save puts back an older copy's key, password, or stamp
 // (`src/db/models/keykeeper_stale_saves.rs`).
 #[cfg(test)]
-pub use self::keykeeper_stale_saves::{ACCOUNT_CHANGED, RECOVERY_CHANGED, SESSION_ENDED};
+pub use self::keykeeper_stale_saves::{ACCOUNT_CHANGED, ACCOUNT_GONE, RECOVERY_CHANGED, SESSION_ENDED};
 pub use self::keykeeper_stale_saves::{
     Credentials, RecoveryAllowed, SignedIn, TwoStepReset, answer, check_signed_in, save_deleted_at, write_signed_in,
 };
@@ -161,7 +162,9 @@ pub use self::keykeeper_push::{MAX_PUSH_ENDPOINTS_PER_ACCOUNT, PushEndpoint};
 pub use self::keykeeper_scim::{
     ScimGroup, ScimPerson, ScimToken, ScimUser, looks_like_scim_token, managed_by_directory, remove_group_member,
 };
-pub use self::keykeeper_script_access::{ScriptGrant, ScriptRead, ScriptToken, parse_networks};
+pub use self::keykeeper_script_access::{
+    GrantWrite, GrantWritten, ScriptGrant, ScriptRead, ScriptToken, parse_networks,
+};
 pub use self::keykeeper_seals::{
     JoinSeal, JoiningSeal, JoiningSealSource, SealKind, joining_seal_source, valid_enc_string, valid_encrypted_secret,
     valid_expiring_seal, valid_join_proof, valid_seal,

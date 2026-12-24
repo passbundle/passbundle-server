@@ -365,7 +365,7 @@ mod tests {
     async fn the_first_method_makes_a_code_and_shows_it_once(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mut user = User::new("first-method@example.test", None);
-        user.save(&conn).await.unwrap();
+        user.create(&conn).await.unwrap();
         let mut stale = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
 
         let shown = generate_recover_code(&mut user, &conn).await.expect("the first method's code");
@@ -407,7 +407,7 @@ mod tests {
         let mut user = User::new("no-code@example.test", None);
         user.password_iterations = 1_000;
         user.set_password("cGFzc3dvcmQ=", None, false, None, &conn).await.unwrap();
-        user.save(&conn).await.unwrap();
+        user.create(&conn).await.unwrap();
         let key = webauthn::TestKey::new();
         TwoFactor::new(user.uuid.clone(), TwoFactorType::Webauthn, key.kept()).save(&conn).await.unwrap();
         let now = Utc::now().naive_utc();
@@ -445,7 +445,7 @@ mod tests {
             ("none", None),
         ] {
             let mut user = User::new(&format!("{name}@example.test"), None);
-            user.save(&conn).await.unwrap();
+            user.create(&conn).await.unwrap();
             user.save_recovery_code(kept.clone(), false, &conn).await.unwrap();
             accounts.push((user.uuid, kept));
         }
