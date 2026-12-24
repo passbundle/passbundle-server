@@ -62,6 +62,20 @@ tokio::task_local! {
     /// A request the test cancels from the email while its finish is being
     /// told (`notices::finishing`).
     static CANCEL_WHILE_FINISHING: String;
+    /// What happens elsewhere while a request's start is being told
+    /// (`notices::started`).
+    pub static WHILE_STARTING: WhileStarting;
+}
+
+/// What a test has happen while a request's start is being told.
+#[derive(Clone, Copy)]
+pub enum WhileStarting {
+    /// The scheduled job runs, this long after now, as the server's own job
+    /// may.
+    Clock(TimeDelta),
+    /// Another device ends every session of the account ("Deauthorize
+    /// sessions").
+    EndSessions,
 }
 
 /// What a test's server handed to the mail service, by address.
@@ -84,6 +98,16 @@ pub async fn while_finishing(request: &str, conn: &DbConn) {
             by: CANCELED_BY_EMAIL_LINK.to_owned(),
         };
         RecoveryRequest::change_state(request, cancel, Utc::now().naive_utc(), conn).await.unwrap();
+    }
+}
+
+/// Has what the test asked for happen while `user`'s request's start is
+/// being told (`WHILE_STARTING`).
+pub async fn while_starting(user: &User, conn: &DbConn) {
+    match WHILE_STARTING.try_with(|what| *what) {
+        Ok(WhileStarting::Clock(later)) => Box::pin(clock::run(Utc::now().naive_utc() + later, conn)).await,
+        Ok(WhileStarting::EndSessions) => fresh(user, conn).await.end_sessions_now(conn).await.unwrap(),
+        Err(_) => {}
     }
 }
 
