@@ -514,6 +514,13 @@ impl RequestKind {
     pub const fn is_way_back(self) -> bool {
         !matches!(self, Self::StrictOff | Self::PasskeyOnlyOff)
     }
+
+    /// A recovery: a way back that, once finished, has the account's
+    /// sign-ins tell of it for 90 days (`KeykeeperRecovered`), and that a
+    /// signed-in device may answer with "This wasn't me".
+    pub const fn is_recovery(self) -> bool {
+        matches!(self, Self::Code | Self::SecondStep | Self::Helper | Self::PinReset)
+    }
 }
 
 /// Where a request is.
@@ -708,6 +715,15 @@ pub struct RecoveryRequest {
     pub released_token_hash: Option<String>,
     pub reminder_reserved_at: Option<NaiveDateTime>,
     pub reminder_sent_at: Option<NaiveDateTime>,
+    /// A finished recovery a signed-in device may still answer with "This
+    /// wasn't me" (keykeeper_recovery_sign_ins, `not_me_for_recovery`): set
+    /// as it finishes, after its own end of the account's sessions, and
+    /// cleared when they end again (`close_not_me_answers`), since every
+    /// device, its own too, was signed out then.
+    pub not_me_open: bool,
+    /// A signed-in device answered it with "This wasn't me": it acts once
+    /// (`not_me_for_recovery`).
+    pub not_me_answered: bool,
 }
 
 /// A new master password waiting with its request (D47.5), as a password
@@ -837,6 +853,8 @@ impl RecoveryRequest {
             released_token_hash: None,
             reminder_reserved_at: None,
             reminder_sent_at: None,
+            not_me_open: false,
+            not_me_answered: false,
         }
     }
 

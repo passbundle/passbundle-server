@@ -740,6 +740,9 @@ pub(crate) fn end_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult
     // their access tokens name, and what would let a device in without
     // signing in again.
     crate::db::models::keykeeper_recovery_sign_ins::end_not_me_links(user, conn)?;
+    // And no recovery from before is answered with "This wasn't me" from a
+    // signed-in device: its device was signed out now too.
+    crate::db::models::keykeeper_recovery_sign_ins::close_not_me_answers(user, conn)?;
     crate::db::models::keykeeper_recovery_sign_ins::end_device_sessions(user, conn)?;
     crate::db::models::keykeeper_recovery_sign_ins::end_ways_in(user, conn)
 }

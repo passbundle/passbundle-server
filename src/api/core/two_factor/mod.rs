@@ -208,9 +208,14 @@ pub async fn enforce_2fa_policy(
             let mut member = member;
             member.revoke();
             member.save_from(&read, &[crate::db::models::MemberColumn::Status], conn).await?;
-            if CONFIG.mail_enabled() {
-                let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
-                mail::send_2fa_removed_from_org(&user.email, &org.name).await?;
+            // Keykeeper: the notice is best effort. A mail service that
+            // refuses one never stops the rest: every organization the rule
+            // applies to is left, and each is logged, whatever the mail does.
+            if CONFIG.mail_enabled()
+                && let Some(org) = Organization::find_by_uuid(&member.org_uuid, conn).await
+                && let Err(e) = mail::send_2fa_removed_from_org(&user.email, &org.name).await
+            {
+                error!("The notice that two-step login's rule revoked a membership wasn't sent: {e:#?}");
             }
 
             log_event(

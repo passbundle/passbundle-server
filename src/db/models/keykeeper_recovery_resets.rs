@@ -438,6 +438,9 @@ impl RecoveryRequest {
             super::EmergencyAccess::back_to_confirmed(&owner, now, conn)?;
             AccountRecovery::password_was_changed(&owner, conn)?;
             row.cancel_token_hash = Some(not_me_hash);
+            // A signed-in device may answer it with "This wasn't me" until
+            // the account's sessions end again (`close_not_me_answers`).
+            row.not_me_open = true;
             row.write(conn)?;
             let canceled = cancel_open(&owner, CANCELED_BY_PASSWORD_CHANGE, |_| true, now, conn)?;
             Ok(ResetSaved::Saved {

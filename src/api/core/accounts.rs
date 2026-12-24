@@ -1676,7 +1676,7 @@ pub(super) async fn post_delete_recover_token(
     data: Json<DeleteRecoverTokenData>,
     ip: ClientIp,
     conn: DbConn,
-) -> EmptyResult {
+) -> JsonResult {
     crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
 
     let data: DeleteRecoverTokenData = data.into_inner();
@@ -1694,8 +1694,8 @@ pub(super) async fn post_delete_recover_token(
     };
 
     // Keykeeper: the emailed link starts a request that waits 7 days, with
-    // its notices and Cancel, instead of deleting the account at once
-    // (keykeeper_recovery::delete_link_followed).
+    // its notices and Cancel, instead of deleting the account at once, and
+    // answers with its end (keykeeper_recovery::delete_link_followed).
     super::keykeeper_recovery::delete_link_followed(&user, claims, &ip.ip, &conn).await
 }
 

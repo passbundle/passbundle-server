@@ -24,12 +24,12 @@ use super::{
     clock,
     finishing::{FinishData, NewKdf, finish_with},
     grants::{StatusData, status},
-    notices::{LinkData, cancel_by_email, sign_out_by_email},
+    notices::{LinkData, cancel_by_email, cancel_by_email_about, sign_out_by_email},
     settings::{CheckUpData, StrictPolicy, check_up, policy_of},
     *,
 };
 use crate::{
-    api::JsonResult,
+    api::{JsonResult, identity_master_password_policy},
     auth::ClientIp,
     db::{
         DbPool,
@@ -65,6 +65,18 @@ tokio::task_local! {
     /// What happens elsewhere while a request's start is being told
     /// (`notices::started`).
     pub static WHILE_STARTING: WhileStarting;
+    /// What runs after a finish is saved fails, as an organization's notice
+    /// may when the mail service refuses it (`after_the_save`).
+    static FAILS_AFTER_THE_SAVE: bool;
+}
+
+/// What runs after a finish is saved, failing if the test asked
+/// (`FAILS_AFTER_THE_SAVE`).
+pub fn after_the_save(done: EmptyResult) -> EmptyResult {
+    if FAILS_AFTER_THE_SAVE.try_with(|fails| *fails).unwrap_or(false) {
+        err!("SMTP client error: the mail service refused it")
+    }
+    done
 }
 
 /// What a test has happen while a request's start is being told.
@@ -446,7 +458,7 @@ async fn the_way_back_with_a_code(pool: DbPool) {
     let answer = code_grant(&again(&proof, token), &ip(), &conn).await.unwrap().into_inner();
     let mut names: Vec<&String> = answer.as_object().unwrap().keys().collect();
     names.sort();
-    assert_eq!(names, ["KeykeeperRecovery", "KeykeeperRecoverySession", "expires_in"]);
+    assert_eq!(names, ["KeykeeperRecovery", "KeykeeperRecoverySession", "MasterPasswordPolicy", "expires_in"]);
     assert_eq!(answer["KeykeeperRecovery"].as_object().unwrap().len(), 2);
     assert_eq!(answer["KeykeeperRecovery"]["kind"], "session");
     let session = answer["KeykeeperRecoverySession"].as_str().unwrap().to_owned();
@@ -492,6 +504,10 @@ async fn the_way_back_with_a_code(pool: DbPool) {
     let code_now = RecoveryCode::find(&ana.uuid, &conn).await.unwrap().unwrap();
     assert!(code_now.proof_matches(&wrong) && !code_now.proof_matches(&proof));
     assert_eq!(state(&kept, &conn).await, Some(RequestState::Done));
+    // A signed-in device may answer it with "This wasn't me", until the
+    // account's sessions end again.
+    assert!(RecoveryRequest::find(&kept.uuid, &conn).await.unwrap().unwrap().not_me_open);
+    assert_eq!(done["KeykeeperRecovered"]["MayAnswer"], true);
     assert_eq!(state(&other, &conn).await, Some(RequestState::Canceled), "a new master password cancels the rest");
     let history = SignInRecord::find_by_user(&ana.uuid, &conn).await.unwrap();
     assert!(history.iter().any(|s| s.device_uuid == device && SignInHow::parse(&s.how) == Some(SignInHow::Recovery)));
@@ -502,6 +518,64 @@ async fn the_way_back_with_a_code(pool: DbPool) {
 }
 
 crate::on_each_database!(way_back, 1, the_way_back_with_a_code);
+
+/// A recovery code's request of `user`'s, from its start to its release on a
+/// new device once its wait has ended: the release's answer, and a fresh
+/// session's after it.
+async fn release_answers(user: &User, conn: &DbConn) -> (Value, Value) {
+    let device = DeviceId::from("new".to_owned());
+    let (proof, ..) = code(0);
+    let begun = stage_of(code_grant(&fields(&device, &user.email, &proof), &ip(), conn).await);
+    let (id, token) = (begun["id"].as_str().unwrap(), begun["token"].as_str().unwrap());
+    end_wait(id, conn).await;
+    let back = GrantFields {
+        request_id: Some(id),
+        request_token: Some(token),
+        ..fields(&device, &user.email, &proof)
+    };
+    let opened = code_grant(&back, &ip(), conn).await.unwrap().into_inner();
+    let again = code_grant(&back, &ip(), conn).await.unwrap().into_inner();
+    assert_eq!(again["KeykeeperRecovery"]["kind"], "session");
+    (opened, again)
+}
+
+/// A new master password at the end of a recovery has to meet the master
+/// password policy of the person's organizations, which the device that sets
+/// it can't read: it isn't signed in. So the release carries the policy, and
+/// so does each fresh session after it, exactly as a password sign-in's
+/// answer carries it. Someone in no organization with one gets what a
+/// sign-in gives them: a policy that asks for nothing.
+async fn the_release_carries_the_master_password_policy(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    org.save(&conn).await.unwrap();
+    let data = r#"{"minComplexity":3,"minLength":14,"requireLower":false,"requireUpper":true,"requireNumbers":true,"requireSpecial":false,"enforceOnLogin":true}"#;
+    OrgPolicy::new(org.uuid.clone(), OrgPolicyType::MasterPassword, true, data.to_owned()).save(&conn).await.unwrap();
+    let ana = account("ana@example.test", Some(&signer), &conn).await;
+    member_of(&ana, &org, MembershipType::User, &conn).await;
+    let ben = account("ben@example.test", Some(&signer), &conn).await;
+    let required = json!({
+        "MinComplexity": 3,
+        "MinLength": 14,
+        "RequireLower": false,
+        "RequireUpper": true,
+        "RequireNumbers": true,
+        "RequireSpecial": false,
+        "EnforceOnLogin": true,
+        "Object": "masterPasswordPolicy",
+    });
+    let none = json!({ "Object": "masterPasswordPolicy" });
+    for (user, policy) in [(&ana, required), (&ben, none)] {
+        assert_eq!(identity_master_password_policy(user, &conn).await, policy, "{}: a sign-in's", user.email);
+        let (opened, again) = release_answers(user, &conn).await;
+        assert_eq!(opened["KeykeeperRecovery"]["kind"], "code");
+        assert_eq!(opened["MasterPasswordPolicy"], policy, "{}: the release", user.email);
+        assert_eq!(again["MasterPasswordPolicy"], policy, "{}: a fresh session", user.email);
+    }
+}
+
+crate::on_each_database!(release_policy, 1, the_release_carries_the_master_password_policy);
 
 /// What gets into an account without its master password: a sign-in another
 /// device approved, the personal API key, a device it's known by, and what a
@@ -705,6 +779,30 @@ async fn two_step_login_at_the_end(pool: DbPool) {
 }
 
 crate::on_each_database!(two_step_at_the_end, 1, two_step_login_at_the_end);
+
+/// What runs after a finish is saved (an organization's two-step rule and its
+/// notice, the sign-out push, the event log) can fail, as when the mail
+/// service refuses the notice. The recovery is saved by then: the new master
+/// password and recovery code are what the server keeps, so the device is
+/// answered as a saved finish is, and never told it wasn't.
+async fn a_failure_after_the_save(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let mut user = account("ana@example.test", Some(&signer), &conn).await;
+    authenticator(&user, &conn).await;
+    user.save_recovery_code(Some("h1.kept".to_owned()), false, &conn).await.unwrap();
+    // Two-step login ends with this one, so the organizations' two-step rule runs.
+    let (request, session, challenge) = released(&user, RequestSecondStep::NotCounted, &conn).await;
+    let data = finish_data(&signer, &user.uuid, &request.uuid, &challenge, 1);
+    let answer = FAILS_AFTER_THE_SAVE.scope(true, finish_with(&session, &data, &ip(), &conn)).await;
+    let answer = answer.expect("answered as saved").into_inner();
+    assert!(answer["access_token"].is_string(), "{answer}");
+    assert_eq!(state(&request, &conn).await, Some(RequestState::Done));
+    assert!(fresh(&user, &conn).await.check_valid_password(NEW_PASSWORD));
+}
+
+crate::on_each_database!(failure_after_save, 1, a_failure_after_the_save);
 
 /// A Cancel, Strict, or a new master password after the release: the request
 /// can't finish, its recovery sessions end, and nothing of it is saved.
@@ -940,6 +1038,7 @@ async fn a_lost_second_step(pool: DbPool) {
     assert_eq!(saved.security_stamp, ana.security_stamp, "the sign-in is on the account as it is now");
     assert_ne!(laptop.refresh_token, refresh);
     assert_eq!(state(&lost, &conn).await, Some(RequestState::Done));
+    assert!(RecoveryRequest::find(&lost.uuid, &conn).await.unwrap().unwrap().not_me_open, "This wasn't me answers it");
     // Once.
     let again = lost_second_step(&back, &mut ana, &mut laptop, &ip(), &conn).await.unwrap_err();
     assert_eq!(again.message(), ENDED);
@@ -1333,6 +1432,110 @@ async fn set_cancel_link(request: &RecoveryRequest, conn: &DbConn) {
     .unwrap();
 }
 
+/// A request of `kind` whose wait started, with the cancel link `token`.
+async fn waiting_with_link(user: &User, kind: RequestKind, device: Option<&Device>, token: &str, conn: &DbConn) {
+    let mut request = waiting(user, kind, device, conn).await;
+    request.cancel_token_hash = Some(sso_hash(token));
+    set_cancel_link(&request, conn).await;
+}
+
+/// The cancel email's page asks first what its link is about, a recovery or
+/// a delete: the kind, the device that started it (none for a delete), and
+/// when its wait started and ends. Asking changes nothing, and the link still
+/// cancels after. A link that doesn't work gets just what Cancel answers it:
+/// one that never was, and one whose request has ended (here the reminder's,
+/// whose hash stays with the canceled request).
+async fn what_a_cancel_link_is_about(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let laptop = signed_in(&ana, "laptop", &conn).await.device;
+    waiting_with_link(&ana, RequestKind::Code, Some(&laptop), "code-link", &conn).await;
+    waiting_with_link(&ana, RequestKind::Delete, None, "delete-link", &conn).await;
+    waiting_with_link(&ana, RequestKind::SecondStep, Some(&laptop), "ended-link", &conn).await;
+    let ended = RecoveryRequest::find_by_cancel_link(&sso_hash("ended-link"), &conn).await.unwrap().unwrap();
+    let now = Utc::now().naive_utc();
+    let reminded = RecoveryRequest::reserve_reminder(&ended.uuid, sso_hash("ended-reminder"), now, &conn).await;
+    assert!(reminded.unwrap().is_some(), "its reminder's link");
+    let cancel = StateChange::Cancel {
+        by: CANCELED_BY_EMAIL_LINK.to_owned(),
+    };
+    RecoveryRequest::change_state(&ended.uuid, cancel, now, &conn).await.unwrap();
+    let code = open_of(&ana, RequestKind::Code, &conn).await.remove(0);
+    let before = conn.every_row().await;
+    drop(conn);
+
+    let about = follow!(cancel_by_email_about, "code-link", pool).unwrap().into_inner();
+    assert_eq!(
+        about,
+        json!({
+            "kind": "code",
+            "device": "Web vault in Firefox",
+            "startedAt": format_date(&code.started_at.unwrap()),
+            "endsAt": format_date(&code.ends_at.unwrap()),
+            "mayCancel": true,
+            "object": "keykeeperCancelLink",
+        })
+    );
+    let about = follow!(cancel_by_email_about, "delete-link", pool).unwrap().into_inner();
+    assert_eq!((&about["kind"], &about["device"]), (&json!("delete"), &Value::Null));
+    assert!(about["endsAt"].is_string());
+    assert_eq!(pool.get().await.unwrap().every_row().await, before, "asking changes nothing");
+
+    let doesnt_work = "This link doesn't work any more. The request may have ended already.";
+    for token in ["", "nothing", "ended-link", "ended-reminder", &sso_hash("code-link")] {
+        let about = refused(follow!(cancel_by_email_about, token, pool));
+        assert_eq!((about.0, about.1["message"].as_str()), (404, Some(doesnt_work)), "{token}");
+        assert_eq!(about, refused(follow!(cancel_by_email, token, pool)), "{token}: as Cancel answers it");
+    }
+    assert_eq!(pool.get().await.unwrap().every_row().await, before, "nor a link that doesn't work");
+
+    let canceled = follow!(cancel_by_email, "code-link", pool).unwrap().into_inner();
+    assert_eq!((&canceled["id"], &canceled["kind"]), (&json!(code.uuid), &json!("code")));
+    assert_eq!(refused(follow!(cancel_by_email_about, "code-link", pool)).0, 404, "not once it's canceled");
+}
+
+crate::on_each_database!(cancel_link_about, 1, what_a_cancel_link_is_about);
+
+/// Someone's own request to turn Strict off, that an organization's policy
+/// took over since, can't be canceled from its email's link any more: only
+/// the policy cancels it. So the cancel email's page learns that before it
+/// asks (`mayCancel`, true for every other request), and Cancel refuses it
+/// with the policy's own sentence, changing nothing.
+async fn a_cancel_link_to_a_policys_request(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    org.save(&conn).await.unwrap();
+    let ben = account("ben@example.test", None, &conn).await;
+    member_of(&ben, &org, MembershipType::User, &conn).await;
+    let now = Utc::now().naive_utc();
+    AccountRecovery::turn_strict_on(&ben.uuid, false, "laptop", now, &conn).await.unwrap();
+    let headers = signed_in(&ben, "laptop", &conn).await;
+    start_turning_off(&ben, RequestKind::StrictOff, &headers, &conn).await.unwrap();
+    let mut own = open_of(&ben, RequestKind::StrictOff, &conn).await.remove(0);
+    own.cancel_token_hash = Some(sso_hash("strict-off-link"));
+    set_cancel_link(&own, &conn).await;
+    drop(conn);
+    let about = follow!(cancel_by_email_about, "strict-off-link", pool).unwrap().into_inner();
+    assert_eq!((&about["kind"], &about["mayCancel"]), (&json!("strict-off"), &json!(true)), "her own");
+
+    let conn = pool.get().await.unwrap();
+    let mut policy = OrgPolicy::new(org.uuid.clone(), OrgPolicyType::Strict, true, r#"{"strict":"off"}"#.to_owned());
+    policy.save(&conn).await.unwrap();
+    apply_strict_policies(&conn).await;
+    let taken = open_of(&ben, RequestKind::StrictOff, &conn).await;
+    assert_eq!((&taken[0].uuid, taken[0].started_by_policy), (&own.uuid, true), "the policy's now");
+    let before = conn.every_row().await;
+    drop(conn);
+    let about = follow!(cancel_by_email_about, "strict-off-link", pool).unwrap().into_inner();
+    assert_eq!((&about["kind"], &about["mayCancel"]), (&json!("strict-off"), &json!(false)));
+    let (status, body) = refused(follow!(cancel_by_email, "strict-off-link", pool));
+    let policy_refused = crate::db::models::keykeeper_recovery::POLICY_CANCEL_REFUSED;
+    assert_eq!((status, body["message"].as_str()), (400, Some(policy_refused)));
+    assert_eq!(pool.get().await.unwrap().every_row().await, before, "nothing changes");
+}
+
+crate::on_each_database!(cancel_link_policy, 1, a_cancel_link_to_a_policys_request);
+
 crate::on_each_database!(mailbox_alone, 1, the_mailbox_alone_signs_nobody_out);
 
 /// The same link followed twice at the same moment works once: the second
@@ -1477,10 +1680,10 @@ async fn deleting_by_the_emailed_link(pool: DbPool) {
     SENDS_EMAIL.scope(true, deleting_with_email(&conn)).await;
 }
 
-/// The emailed link, made now, is followed.
-async fn followed(user: &User, conn: &DbConn) -> EmptyResult {
+/// The emailed link, made now, is followed: what it answers.
+async fn followed(user: &User, conn: &DbConn) -> ApiResult<Value> {
     let link = crate::auth::generate_delete_claims(&fresh(user, conn).await).unwrap();
-    delete_link_followed(user, link, &ip().ip, conn).await
+    delete_link_followed(user, link, &ip().ip, conn).await.map(Json::into_inner)
 }
 
 /// As if the request's reminder had gone out.
@@ -1503,11 +1706,15 @@ async fn deleting_with_email(conn: &DbConn) {
     assert!(deleting(Some("a hash")).is_ok());
 
     let ana = account("ana@example.test", None, conn).await;
-    followed(&ana, conn).await.unwrap();
-    followed(&ana, conn).await.unwrap();
+    let first = followed(&ana, conn).await.unwrap();
+    let again = followed(&ana, conn).await.unwrap();
     let asked = open_of(&ana, RequestKind::Delete, conn).await;
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].ends_at.unwrap() - asked[0].started_at.unwrap(), TimeDelta::days(7));
+    // The page says when: the request's end, and the same end again while
+    // it waits.
+    let ends = json!({ "endsAt": format_date(&asked[0].ends_at.unwrap()), "object": "keykeeperDeleteRequest" });
+    assert_eq!((&first, &again), (&ends, &ends));
     clock::run(Utc::now().naive_utc(), conn).await;
     assert!(User::find_by_uuid(&ana.uuid, conn).await.is_some());
     let now = Utc::now().naive_utc();
@@ -1553,7 +1760,7 @@ async fn a_delete_link_ends(pool: DbPool) {
     let link = async |user: &User| crate::auth::generate_delete_claims(&fresh(user, &conn).await).unwrap();
     let follow = async |user: &User, link| {
         let user = fresh(user, &conn).await;
-        delete_link_followed(&user, link, &ip().ip, &conn).await.map_err(|e| e.message().to_owned())
+        delete_link_followed(&user, link, &ip().ip, &conn).await.map(drop).map_err(|e| e.message().to_owned())
     };
     let ended = Err("This link doesn't work any more. Ask for a new one from the sign-in page.".to_owned());
     let now = || Utc::now().naive_utc();
@@ -2680,6 +2887,31 @@ async fn one_answer_for_a_delete_link_that_doesnt_work(pool: DbPool) {
 }
 
 crate::on_each_database!(delete_link_answer, 1, one_answer_for_a_delete_link_that_doesnt_work);
+
+/// The emailed delete link's page says when the account will be deleted: the
+/// route answers with its request's end, and with the same end when the link
+/// is followed again while that request waits, which starts nothing more.
+async fn the_delete_link_says_when(pool: DbPool) {
+    use crate::api::core::accounts::post_delete_recover_token;
+
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let token = crate::auth::encode_jwt(&crate::auth::generate_delete_claims(&ana).unwrap());
+    let data = || Json(serde_json::from_value(json!({ "userId": ana.uuid, "token": token })).unwrap());
+    drop(conn);
+    let first = post_delete_recover_token(data(), ip(), pool.get().await.unwrap()).await.unwrap().into_inner();
+    let again = post_delete_recover_token(data(), ip(), pool.get().await.unwrap()).await.unwrap().into_inner();
+    let conn = pool.get().await.unwrap();
+    let asked = open_of(&ana, RequestKind::Delete, &conn).await;
+    assert_eq!(asked.len(), 1, "one at a time");
+    assert_eq!(asked[0].ends_at.unwrap() - asked[0].started_at.unwrap(), TimeDelta::days(7));
+    let ends = json!({ "endsAt": format_date(&asked[0].ends_at.unwrap()), "object": "keykeeperDeleteRequest" });
+    assert_eq!(first, ends);
+    assert_eq!(again, ends, "the same request's end");
+}
+
+crate::on_each_database!(delete_link_when, 1, the_delete_link_says_when);
 
 /// An organization's policy that can't be read is logged, not a stop: the
 /// rest of the job still runs, and nobody's Strict changes for it.
