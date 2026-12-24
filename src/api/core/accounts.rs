@@ -33,7 +33,7 @@ use crate::{
 use super::{
     ciphers::{CipherData, prepare_cipher_from_data},
     keykeeper_device_approval::{
-        SignInMethod, approval_can_sign_in, valid_access_code, valid_approval_key, valid_public_key, with_location,
+        SignInMethod, approval_can_sign_in, approval_key, request_public_key, valid_access_code, with_location,
     },
     keykeeper_whole_saves::{KeyChange, own_attachments},
     sends::SendData,
@@ -2115,9 +2115,15 @@ async fn post_auth_request(
 
     // Keykeeper: a request counts against the account's own login limits,
     // as a password would (DESIGN.md, "Login limits"), and holds what a
-    // request should: a public key and an access code of sensible sizes.
+    // request should: a quantum-safe public key, never an RSA one (DESIGN.md,
+    // "Quantum-safe requests"), and an access code of a sensible size. Both
+    // are checked before the account is looked up, so the answer says nothing
+    // about the email.
     crate::ratelimit::check_limit_login_account(&data.email, &client_headers.ip.ip)?;
-    if !valid_public_key(&data.public_key) || !valid_access_code(&data.access_code) {
+    if let Err(why) = request_public_key(&data.public_key) {
+        err!(why)
+    }
+    if !valid_access_code(&data.access_code) {
         err!("That sign-in request isn't one PassBundle can use")
     }
 
@@ -2276,8 +2282,9 @@ pub(super) async fn put_auth_request(
     // without a method that counts: the device that asked would be refused
     // anyway, so it says what to do instead (approval_can_sign_in).
     // Denying is open to any of the account's sessions: it hands nothing
-    // out. The key must be an encrypted string. See DESIGN.md, "Approving a
-    // sign-in from another device".
+    // out. The key must be the quantum-safe wrap to this request's own key,
+    // never RSA (approval_key). See DESIGN.md, "Approving a sign-in from
+    // another device", and its "Quantum-safe requests".
     if auth_request.request_device_identifier == headers.device.uuid {
         err!("A device can't answer its own sign-in request")
     }
@@ -2288,8 +2295,11 @@ pub(super) async fn put_auth_request(
             )
         }
         approval_can_sign_in(&headers.user, &conn).await?;
-        if !data.key.as_deref().is_some_and(valid_approval_key) {
+        let Some(key) = data.key.as_deref() else {
             err!("That approval doesn't carry a key PassBundle can use")
+        };
+        if let Err(why) = approval_key(key, &auth_request.public_key) {
+            err!(why)
         }
     }
 
@@ -2305,8 +2315,13 @@ pub(super) async fn put_auth_request(
         auth_request.response_device_id = Some(data.device_identifier.clone());
         auth_request.response_date = Some(response_date);
         // Keykeeper: it carries the user key, so it's saved only if this
-        // session hasn't ended since it signed in (keykeeper_stale_saves).
-        auth_request.save_signed_in(&SignedIn::of(&headers.user), &conn).await?;
+        // session hasn't ended since it signed in (keykeeper_stale_saves),
+        // and only while the request is still unanswered and unused: another
+        // device's answer that came first wins, and this one is told so,
+        // with nothing kept, sent, or logged.
+        if !auth_request.save_signed_in(&SignedIn::of(&headers.user), &conn).await? {
+            err_code!("This sign-in request has expired or was answered", 404)
+        }
 
         ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid).await;
         nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
@@ -2321,7 +2336,11 @@ pub(super) async fn put_auth_request(
         .await;
     } else {
         // If denied, there's no reason to keep the request
-        auth_request.delete(&conn).await?;
+        // Keykeeper: unless another device's approval came first: then it's
+        // answered, and this denial is told so (delete_unanswered).
+        if !auth_request.delete_unanswered(&conn).await? {
+            err_code!("This sign-in request has expired or was answered", 404)
+        }
         log_user_event(
             EventType::OrganizationUserRejectedAuthRequest,
             &headers.user.uuid,

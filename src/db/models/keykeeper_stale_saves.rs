@@ -881,19 +881,41 @@ impl AuthRequest {
     /// An approval of a sign-in from another device, which carries the
     /// user key: saved only if the approving session hasn't ended since it
     /// signed in, so a device is never handed a key the account no longer
-    /// has.
-    pub async fn save_signed_in(&self, signed_in: &SignedIn, conn: &DbConn) -> EmptyResult {
-        let request = self;
+    /// has. Keykeeper: and only while the request is still unanswered and
+    /// unused, in one conditional update of the approval's own columns, so
+    /// two approvals that race (the app's prompt and the web vault's dialog)
+    /// can't both count, and the second can't make the first usable again or
+    /// replace the key the device already read; nor can an approval that
+    /// races a denial or a "Resend", which deleted the request, be saved.
+    /// False when this one wasn't (DESIGN.md, "Once").
+    pub async fn save_signed_in(&self, signed_in: &SignedIn, conn: &DbConn) -> ApiResult<bool> {
+        let uuid = self.uuid.clone();
+        let approved = self.approved;
+        let enc_key = self.enc_key.clone();
+        let master_password_hash = self.master_password_hash.clone();
+        let response_device_id = self.response_device_id.clone();
+        let response_date = self.response_date;
         write_signed_in(
             Some(signed_in),
             conn,
             "Error saving auth_request",
             |_| Ok(()),
-            |conn| {
-                diesel::update(auth_requests::table.filter(auth_requests::uuid.eq(&request.uuid)))
-                    .set(request)
-                    .execute(conn)
-                    .map(drop)
+            move |conn| {
+                diesel::update(
+                    auth_requests::table
+                        .filter(auth_requests::uuid.eq(uuid))
+                        .filter(auth_requests::approved.is_null())
+                        .filter(auth_requests::authentication_date.is_null()),
+                )
+                .set((
+                    auth_requests::approved.eq(approved),
+                    auth_requests::enc_key.eq(enc_key),
+                    auth_requests::master_password_hash.eq(master_password_hash),
+                    auth_requests::response_device_id.eq(response_device_id),
+                    auth_requests::response_date.eq(response_date),
+                ))
+                .execute(conn)
+                .map(|updated| updated == 1)
             },
         )
         .await

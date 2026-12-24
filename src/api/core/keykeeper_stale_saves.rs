@@ -672,16 +672,19 @@ mod reproductions {
                 answered(put_settings(data, session, conn, nt()).await)
             }
             "a sign-in approved" => {
+                // A quantum-safe request key, and an approval naming it
+                // (DESIGN.md, "Quantum-safe requests").
+                let public_key = crate::keykeeper_hybrid::stand_in::public_key("stale-request");
                 let request = AuthRequest::new(
                     kit.mia.uuid.clone(),
                     DeviceId::from(format!("phone-{}", kit.who)),
                     1,
                     "127.0.0.1".to_owned(),
                     "access-code".to_owned(),
-                    "public-key".to_owned(),
+                    public_key.clone(),
                 );
                 request.save(&conn).await.unwrap();
-                let key = format!("4.{}", data_encoding::BASE64.encode(&[7; 256]));
+                let key = super::super::keykeeper_device_approval::stand_in::approval(&public_key);
                 let data = json!({"deviceIdentifier": session.device.uuid, "key": key, "requestApproved": true});
                 let (ant, signed_in) =
                     ((&*crate::api::WS_ANONYMOUS_SUBSCRIPTIONS).into(), SignInMethod::master_password());
@@ -1500,7 +1503,7 @@ mod checks {
                         request.save(conn).await.unwrap();
                         request.enc_key = Some("stale:approval".to_owned());
                         request.approved = Some(true);
-                        answer(request.save_signed_in(signed_in, conn).await)
+                        answer(request.save_signed_in(signed_in, conn).await.map(drop))
                     })
                 }),
                 ("her account", |kit, _, conn| {
@@ -1670,4 +1673,100 @@ async fn enroll_as(
 ) -> Result<(), (u16, String)> {
     let signed_in = crate::db::models::SignedIn::of(&session.user);
     reproductions::answer(member.save_signed_in(&signed_in, conn).await)
+}
+
+/// Keykeeper: a sign-in request is answered once (DESIGN.md, "Approving a
+/// sign-in from another device", "Once"). Two approving sessions can both
+/// read a request while it waits (put_auth_request's read, and its
+/// `approved.is_some()` check); so can an approval and a denial, or a
+/// "Resend" that replaces the request. Whichever answer is saved first wins,
+/// and the other is told so, with nothing changed. The first test is the
+/// review's QS4-R1 test (keykeeper-board, audits/2026-12-22-claude-review-qs4.md),
+/// which failed before the answers were one conditional statement each.
+#[cfg(test)]
+mod answered_once {
+    use super::reproductions::person;
+    use crate::db::{
+        DbConn, DbPool,
+        models::{AuthRequest, DeviceId, SignedIn, User},
+    };
+
+    async fn waiting(who: &User, device: &str, conn: &DbConn) -> AuthRequest {
+        let request = AuthRequest::new(
+            who.uuid.clone(),
+            DeviceId::from(device.to_owned()),
+            1,
+            "127.0.0.1".to_owned(),
+            "code".to_owned(),
+            "public-key".to_owned(),
+        );
+        request.save(conn).await.unwrap();
+        AuthRequest::find_by_uuid(&request.uuid, conn).await.unwrap()
+    }
+
+    fn approved(mut request: AuthRequest, key: &str) -> AuthRequest {
+        request.approved = Some(true);
+        request.enc_key = Some(key.to_owned());
+        request.response_device_id = Some(DeviceId::from("laptop".to_owned()));
+        request.response_date = Some(chrono::Utc::now().naive_utc());
+        request
+    }
+
+    /// The first approval is saved and the device that asked signs in with
+    /// it; then the second's save lands. It must not make the used approval
+    /// usable again, nor replace the key the device already read.
+    async fn a_second_approval_doesnt_undo_the_first(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let mia = person("mia-twice", &conn).await;
+        let signed_in = SignedIn::of(&mia);
+        let first = waiting(&mia, "phone-twice", &conn).await;
+        let second = AuthRequest::find_by_uuid(&first.uuid, &conn).await.unwrap();
+        assert!(first.approved.is_none() && second.approved.is_none());
+        let id = first.uuid.clone();
+        assert!(approved(first, "first:approval").save_signed_in(&signed_in, &conn).await.unwrap());
+        // The device that asked signs in with it (identity.rs), once.
+        assert!(AuthRequest::set_authentication_date(&id, &conn).await.unwrap());
+        assert!(!approved(second, "second:approval").save_signed_in(&signed_in, &conn).await.unwrap());
+        let stored = AuthRequest::find_by_uuid(&id, &conn).await.unwrap();
+        assert!(stored.authentication_date.is_some(), "the approval it signed in with is usable again");
+        assert_eq!(stored.enc_key.as_deref(), Some("first:approval"));
+        // Nor before the device signs in: a second approval of an answered
+        // request isn't saved either.
+        let again = waiting(&mia, "phone-again", &conn).await;
+        let racing = AuthRequest::find_by_uuid(&again.uuid, &conn).await.unwrap();
+        let id = again.uuid.clone();
+        assert!(approved(again, "first:approval").save_signed_in(&signed_in, &conn).await.unwrap());
+        assert!(!approved(racing, "second:approval").save_signed_in(&signed_in, &conn).await.unwrap());
+        let stored = AuthRequest::find_by_uuid(&id, &conn).await.unwrap();
+        assert_eq!(stored.enc_key.as_deref(), Some("first:approval"));
+    }
+
+    crate::on_each_database!(second_approval, 2, a_second_approval_doesnt_undo_the_first);
+
+    /// An approval that races a denial (or a "Resend", which deletes the
+    /// waiting request) isn't saved, and says so; a denial that races an
+    /// approval doesn't delete it, and says so; a second denial is told the
+    /// first came.
+    async fn an_approval_and_a_denial_dont_both_count(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let mia = person("mia-deny", &conn).await;
+        let signed_in = SignedIn::of(&mia);
+
+        let denied = waiting(&mia, "phone-denied", &conn).await;
+        let late = AuthRequest::find_by_uuid(&denied.uuid, &conn).await.unwrap();
+        assert!(denied.delete_unanswered(&conn).await.unwrap());
+        assert!(!approved(late, "too:late").save_signed_in(&signed_in, &conn).await.unwrap());
+        assert!(AuthRequest::find_by_uuid(&denied.uuid, &conn).await.is_none());
+        assert!(!denied.delete_unanswered(&conn).await.unwrap(), "a second denial");
+
+        let first = waiting(&mia, "phone-approved", &conn).await;
+        let late = AuthRequest::find_by_uuid(&first.uuid, &conn).await.unwrap();
+        let id = first.uuid.clone();
+        assert!(approved(first, "approval").save_signed_in(&signed_in, &conn).await.unwrap());
+        assert!(!late.delete_unanswered(&conn).await.unwrap());
+        let stored = AuthRequest::find_by_uuid(&id, &conn).await.unwrap();
+        assert_eq!((stored.approved, stored.enc_key.as_deref()), (Some(true), Some("approval")));
+    }
+
+    crate::on_each_database!(approval_or_denial, 2, an_approval_and_a_denial_dont_both_count);
 }
