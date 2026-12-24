@@ -3,9 +3,13 @@
 // a key, and never holds one that opens a vault: before it stores a hybrid
 // public key, a private form, or a wrap, it checks only that each has the form
 // it should, and that a wrap's hash names the recipient's current public key.
-// An RSA wrap (types 3 to 6) of an organization key is refused. Pinned by
+// An RSA wrap (types 3 to 6) of an organization key, or of a member's account
+// recovery key, is refused. Pinned by
 // docs/vectors/hybrid-wrap-v1.json (a copy is in keykeeper_hybrid/vectors):
-// its forms, its wraps, and the refusals the server can see without opening.
+// its forms, its wraps, and the refusals the server can see without opening;
+// for account recovery keys (piece 2), by recovery-at-unlock-v2.json; and for
+// legacy contacts' keys by docs/vectors/legacy-contacts-v1.json's server
+// checks (DESIGN.md, "Legacy contacts", "On the hybrid wrap").
 
 use data_encoding::BASE64;
 use ring::digest;
@@ -31,6 +35,17 @@ const PRIVATE_FORM_CIPHERTEXT_LEN: usize = 48;
 pub enum Purpose {
     /// An organization's key, for a member (`users_organizations.akey`).
     OrganizationKey = 1,
+    /// A member's user key, for the organization's account recovery
+    /// (`users_organizations.reset_password_key`).
+    AccountRecovery = 2,
+    /// The grantor's user key, for a legacy contact (`emergency_access.key_encrypted`).
+    LegacyContact = 3,
+    /// The user key, for a device asking to sign in (`auth_requests.enc_key`;
+    /// DESIGN.md, "Quantum-safe requests").
+    SignInApproval = 4,
+    RecoveryHelper = 7,
+    #[allow(dead_code, reason = "Used when approving a helper request")]
+    RecoveryHandOff = 8,
 }
 
 /// Why a hybrid key or wrap isn't taken, in words the person can act on.
@@ -42,6 +57,14 @@ pub const RSA_WRAP: &str = "This server doesn't take keys shared with RSA. Updat
 pub const NOT_A_WRAP: &str = "That isn't a quantum-safe shared key this server takes. Update the app, then try again.";
 pub const OTHER_PURPOSE: &str = "That shared key was made for something else. Update the app, then try again.";
 pub const OTHER_RECIPIENT: &str = "That shared key isn't for this person's current key. Reload, then try again.";
+/// An account recovery key whose hash doesn't name the organization's current
+/// hybrid public key.
+pub const OTHER_ORGANIZATION_KEY: &str =
+    "That recovery key isn't for this organization's current key. Reload, then try again.";
+/// An organization with no hybrid key pair (one made before piece 1), which
+/// can't take account recovery keys.
+pub const NO_ORGANIZATION_KEY: &str =
+    "This organization has no quantum-safe key, so it can't take account recovery keys.";
 /// An account made without a hybrid key pair, as upstream's apps and earlier
 /// builds of ours make them.
 pub const NO_PAIR: &str = "Update the app to make an account on this server.";
@@ -147,6 +170,24 @@ pub fn wrap(text: &str, purpose: Purpose, recipient_public_key: &str) -> Result<
     Ok(())
 }
 
+/// A member's account recovery key, as the apps send it wherever one is
+/// stored (DESIGN.md in the meta repo, "Account recovery (piece 2)"): a wrap
+/// of purpose 2 whose hash names the organization's current hybrid public
+/// key, checked as `wrap` checks. An RSA wrap is refused first, and an
+/// organization without a hybrid key takes none.
+pub fn recovery_key(text: &str, organization_public_key: Option<&str>) -> Result<(), &'static str> {
+    if is_rsa_wrap(text) {
+        return Err(RSA_WRAP);
+    }
+    let Some(recipient) = organization_public_key else {
+        return Err(NO_ORGANIZATION_KEY);
+    };
+    match wrap(text, Purpose::AccountRecovery, recipient) {
+        Err(OTHER_RECIPIENT) => Err(OTHER_ORGANIZATION_KEY),
+        checked => checked,
+    }
+}
+
 /// A new organization's id, as the browser, the MSP console, or our apps make
 /// it, since its owner's wrap of the organization's key names it before the
 /// organization exists (DESIGN.md, "Formats"): a random version 4 UUID, in
@@ -196,13 +237,50 @@ pub mod stand_in {
         format!("2.{}|{}|{}", bytes(16), bytes(48), bytes(32))
     }
 
+    /// A wrap for `purpose` in the form the server takes, naming the
+    /// recipient's public key (base64), the bytes after its header made from
+    /// `mark`: two marks make two wraps a test can tell apart.
+    pub fn wrap_marked(recipient_public_key: &str, purpose: super::Purpose, mark: &str) -> String {
+        marked(recipient_public_key, purpose, Some(mark))
+    }
+
     /// A wrap of an organization's key (purpose 1) in the form the server
     /// takes, naming the recipient's public key (base64).
     pub fn wrap(recipient_public_key: &str) -> String {
+        wrap_for(recipient_public_key, super::Purpose::OrganizationKey)
+    }
+
+    /// A wrap of a member's user key for an organization's account recovery
+    /// (purpose 2) in the form the server takes, naming the organization's
+    /// public key (base64).
+    pub fn recovery_wrap(organization_public_key: &str) -> String {
+        wrap_for(organization_public_key, super::Purpose::AccountRecovery)
+    }
+
+    /// A wrap of any purpose in the form the server takes, naming the
+    /// recipient's public key (base64).
+    pub fn wrap_for(recipient_public_key: &str, purpose: super::Purpose) -> String {
+        marked(recipient_public_key, purpose, None)
+    }
+
+    /// A member's account recovery key (purpose 2) to the organization's
+    /// public key (base64), whose made-up bytes come from `mark`, so a test
+    /// can tell which one was kept.
+    pub fn recovery_wrap_marked(organization_public_key: &str, mark: &str) -> String {
+        marked(organization_public_key, super::Purpose::AccountRecovery, Some(mark))
+    }
+
+    fn marked(recipient_public_key: &str, purpose: super::Purpose, mark: Option<&str>) -> String {
         let recipient = BASE64.decode(recipient_public_key.as_bytes()).expect("a public key in base64");
-        let mut raw = vec![1u8, 0x00, 0x51, 0x00, 0x02, 0x00, 0x02, 1];
+        let mut raw = vec![1u8, 0x00, 0x51, 0x00, 0x02, 0x00, 0x02, purpose as u8];
         raw.extend_from_slice(digest::digest(&digest::SHA256, &recipient).as_ref());
-        raw.resize(1785, 0x5a);
+        match mark {
+            None => raw.resize(1785, 0x5a),
+            Some(mark) => {
+                let fill = digest::digest(&digest::SHA256, mark.as_bytes());
+                raw.extend(fill.as_ref().iter().cycle().take(1785 - 40));
+            }
+        }
         format!("pq1.{}", BASE64.encode(&raw))
     }
 }
@@ -370,6 +448,50 @@ mod tests {
         }
     }
 
+    fn legacy_contacts() -> Value {
+        serde_json::from_str(include_str!("keykeeper_hybrid/vectors/legacy-contacts-v1.json")).unwrap()
+    }
+
+    /// What the server takes as a legacy contact's key, for Cleo as the
+    /// contact: each of the vectors' server checks, with the sentence it
+    /// refuses with (DESIGN.md, "Legacy contacts", "On the hybrid wrap").
+    #[test]
+    fn legacy_contacts_keys_as_the_vectors_say() {
+        let v = legacy_contacts();
+        assert_eq!(v["purpose"]["purpose"], Purpose::LegacyContact as u8);
+        let cleo = v["contact"]["publicKey"].as_str().unwrap();
+        public_key(cleo).unwrap();
+        let checks = v["serverChecks"].as_array().unwrap();
+        let mut refusals = std::collections::BTreeSet::new();
+        for c in checks {
+            let name = c["name"].as_str().unwrap();
+            let checked = wrap(c["wrap"].as_str().unwrap(), Purpose::LegacyContact, cleo);
+            let want = match c["refusal"].as_str() {
+                None => Ok(()),
+                Some("rsa") => Err(RSA_WRAP),
+                Some("form") => Err(NOT_A_WRAP),
+                Some("purpose") => Err(OTHER_PURPOSE),
+                Some("recipient") => Err(OTHER_RECIPIENT),
+                Some(other) => panic!("{name}: a refusal the server doesn't know: {other}"),
+            };
+            assert_eq!(checked, want, "{name}");
+            assert_eq!(c["taken"].as_bool().unwrap(), want.is_ok(), "{name}");
+            refusals.insert(c["refusal"].as_str().unwrap_or("taken").to_owned());
+        }
+        assert_eq!(refusals.into_iter().collect::<Vec<_>>(), ["form", "purpose", "recipient", "rsa", "taken"]);
+        // Both of the vectors' wraps are Cleo's, and neither is anyone else's
+        // or an organization key.
+        for w in v["wraps"].as_array().unwrap() {
+            let text = w["wrap"].as_str().unwrap();
+            assert_eq!(wrap(text, Purpose::LegacyContact, cleo), Ok(()));
+            assert_eq!(wrap(text, Purpose::OrganizationKey, cleo), Err(OTHER_PURPOSE));
+            assert_eq!(wrap(text, Purpose::LegacyContact, &public_key_of(&vectors(), "dev")), Err(OTHER_RECIPIENT));
+            assert_eq!(wrap(text, Purpose::LegacyContact, ""), Err(OTHER_RECIPIENT));
+        }
+        // The same contact key as hybrid-wrap-v1.json's Cleo.
+        assert_eq!(cleo, public_key_of(&vectors(), "cleo"));
+    }
+
     #[test]
     fn the_stand_ins_have_the_forms_the_server_takes() {
         let key = stand_in::public_key("ana");
@@ -381,5 +503,49 @@ mod tests {
             wrap(&stand_in::wrap(&key), Purpose::OrganizationKey, &stand_in::public_key("ben")),
             Err(OTHER_RECIPIENT)
         );
+        assert_eq!(recovery_key(&stand_in::recovery_wrap(&key), Some(&key)), Ok(()));
+        let marked = stand_in::recovery_wrap_marked(&key, "a");
+        assert_eq!(recovery_key(&marked, Some(&key)), Ok(()));
+        assert_ne!(marked, stand_in::recovery_wrap_marked(&key, "b"));
+        assert_eq!(recovery_key(&stand_in::wrap(&key), Some(&key)), Err(OTHER_PURPOSE));
+        let marked = stand_in::wrap_marked(&key, Purpose::LegacyContact, "one");
+        assert_eq!(wrap(&marked, Purpose::LegacyContact, &key), Ok(()));
+        assert_eq!(wrap(&marked, Purpose::OrganizationKey, &key), Err(OTHER_PURPOSE));
+        assert_ne!(marked, stand_in::wrap_marked(&key, Purpose::LegacyContact, "two"));
+        assert_eq!(stand_in::wrap_marked(&key, Purpose::OrganizationKey, "one").len(), stand_in::wrap(&key).len());
+    }
+
+    fn recovery_vectors() -> Value {
+        serde_json::from_str(include_str!("keykeeper_hybrid/vectors/recovery-at-unlock-v2.json")).unwrap()
+    }
+
+    /// docs/vectors/recovery-at-unlock-v2.json's `serverForms`: what the
+    /// server takes as a member's account recovery key in the organization,
+    /// and where it refuses the rest (DESIGN.md, "Account recovery (piece 2)").
+    #[test]
+    fn account_recovery_keys_the_server_takes() {
+        let v = recovery_vectors();
+        let organization = v["organization"]["publicKey"].as_str().unwrap();
+        // The same organization key as hybrid-wrap-v1.json's Acme.
+        assert_eq!(organization, public_key_of(&vectors(), "acme"));
+        for f in v["serverForms"].as_array().unwrap() {
+            let expected = match f["refused"].as_str() {
+                None => Ok(()),
+                Some("rsa") => Err(RSA_WRAP),
+                Some("form") => Err(NOT_A_WRAP),
+                Some("purpose") => Err(OTHER_PURPOSE),
+                Some("recipient") => Err(OTHER_ORGANIZATION_KEY),
+                Some(other) => panic!("a refusal the server doesn't name: {other}"),
+            };
+            assert_eq!(recovery_key(f["value"].as_str().unwrap(), Some(organization)), expected, "{}", f["name"]);
+        }
+        // The member's key isn't taken for another organization's key, nor by
+        // an organization without one.
+        let wrap = v["enrollment"]["resetPasswordKey"].as_str().unwrap();
+        assert_eq!(recovery_key(wrap, Some(v["other"]["publicKey"].as_str().unwrap())), Err(OTHER_ORGANIZATION_KEY));
+        assert_eq!(recovery_key(wrap, None), Err(NO_ORGANIZATION_KEY));
+        // RSA first, with or without a key.
+        assert_eq!(recovery_key(v["old"]["resetPasswordKey"].as_str().unwrap(), None), Err(RSA_WRAP));
+        assert_eq!(recovery_key("", Some(organization)), Err(NOT_A_WRAP));
     }
 }

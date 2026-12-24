@@ -1012,6 +1012,8 @@ table! {
         second_step_worked_at -> Nullable<Timestamp>,
         server_sent_email -> Nullable<Bool>,
         second_step_set_up_at -> Nullable<Timestamp>,
+        helper_list -> Nullable<Text>,
+        helper_list_counter -> BigInt,
     }
 }
 
@@ -1019,5 +1021,94 @@ table! {
     keykeeper_recovery_job (id) {
         id -> Integer,
         ran_at -> Timestamp,
+    }
+}
+
+table! {
+    keykeeper_helper_keys (helper_uuid, device_uuid) {
+        helper_uuid -> Text,
+        device_uuid -> Text,
+        public_key -> Text,
+        created_at -> Timestamp,
+    }
+}
+
+table! {
+    keykeeper_recovery_helpers (uuid) {
+        uuid -> Text,
+        person_uuid -> Text,
+        invited_email -> Nullable<Text>,
+        helper_uuid -> Nullable<Text>,
+        device_uuid -> Nullable<Text>,
+        kind -> Text,
+        org_uuid -> Nullable<Text>,
+        status -> Text,
+        helper_half_wrap -> Nullable<Text>,
+        server_half_sealed -> Nullable<Text>,
+        approval_key_sealed -> Nullable<Text>,
+        key_wrap -> Nullable<Text>,
+        pin -> Nullable<Text>,
+        confirmed_key_sha256 -> Nullable<Text>,
+        last_check_in -> Nullable<Timestamp>,
+        needs_new_halves -> Bool,
+        round -> Integer,
+        commitment -> Nullable<Text>,
+        comparison_key -> Nullable<Text>,
+        helper_nonce -> Nullable<Text>,
+        person_nonce -> Nullable<Text>,
+        started_at -> Nullable<Timestamp>,
+        ended -> Bool,
+    }
+}
+
+table! {
+    keykeeper_helper_challenges (entry_uuid) {
+        entry_uuid -> Text,
+        challenge -> Text,
+        expires_at -> Timestamp,
+    }
+}
+
+table! {
+    keykeeper_family_helper_choices (user_uuid, org_uuid) {
+        user_uuid -> Text,
+        org_uuid -> Text,
+        opted_out -> Bool,
+    }
+}
+
+table! {
+    keykeeper_helper_requests (request_uuid) {
+        request_uuid -> Text,
+        parent_uuid -> Nullable<Text>,
+        pending -> Nullable<Text>,
+        expires_at -> Nullable<Timestamp>,
+        public_key -> Text,
+        round -> Integer,
+        hand_off -> Nullable<Text>,
+    }
+}
+
+table! {
+    keykeeper_helper_handles (request_uuid, handle) {
+        request_uuid -> Text,
+        handle -> Text,
+        helper_uuid -> Text,
+        device_uuid -> Text,
+        dropped -> Bool,
+    }
+}
+
+table! {
+    keykeeper_helper_rounds (request_uuid, round) {
+        request_uuid -> Text,
+        round -> Integer,
+        commitment -> Text,
+        asker_nonce -> Nullable<Text>,
+        helper_nonce -> Nullable<Text>,
+        entry_uuid -> Nullable<Text>,
+        handle -> Nullable<Text>,
+        opened_at -> Nullable<Timestamp>,
+        ended -> Bool,
     }
 }

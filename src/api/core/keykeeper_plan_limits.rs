@@ -253,9 +253,10 @@ async fn ended_at(whose: &PlanOwner, at: NaiveDateTime, conn: &DbConn) -> ApiRes
 /// Whether the organization's plan has ended, so nothing new can be added to
 /// it ("What happens when payment stops"): new people by any route, new
 /// shared items and items moved or imported into it, new shared folders and
-/// groups, new attachments on shared items, and new event destinations.
-/// Everything else goes on: reading, editing, exporting, deleting, leaving,
-/// and removing and revoking people. Where plans aren't enforced, never.
+/// groups, new attachments on shared items, new event destinations, and new
+/// script tokens and items on them. Everything else goes on: reading,
+/// editing, exporting, deleting, leaving, and removing and revoking people.
+/// Where plans aren't enforced, never.
 pub async fn organization_has_ended(org: &OrganizationId, conn: &DbConn) -> ApiResult<bool> {
     if !CONFIG.plans_enforced() {
         return Ok(false);
@@ -408,7 +409,7 @@ pub async fn company_features_on(org: &OrganizationId, conn: &DbConn) -> ApiResu
 /// a family, with the design's sentence. The routes call it where a feature
 /// would be added or turned on: policies, groups, event destinations, single
 /// sign-on, provisioning, account recovery, custom roles, the install
-/// command, and the organization's API key. Turning one off, removing what's
+/// command, script tokens, and the organization's API key. Turning one off, removing what's
 /// there, and reading go on.
 pub async fn refuse_company_feature(org: &OrganizationId, conn: &DbConn) -> EmptyResult {
     if !company_features_on(org, conn).await? {
@@ -654,7 +655,7 @@ mod database_tests {
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 

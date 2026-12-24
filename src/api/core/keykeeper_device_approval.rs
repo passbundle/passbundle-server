@@ -5,11 +5,11 @@
 // to the request's own public key, which the server stores and never opens.
 // What's ours: the 15 minutes everything stops at, a device's new request
 // replacing its last, at most a few waiting per account, the shapes the
-// server stores, which sessions may approve, and no approval taken that its
-// sign-in couldn't use. See DESIGN.md, "Approving a sign-in from another
-// device".
+// server stores (a quantum-safe key and wrap, never RSA), which sessions may
+// approve, and no approval taken that its sign-in couldn't use. See
+// DESIGN.md, "Approving a sign-in from another device", and its "Quantum-safe
+// requests".
 
-use data_encoding::BASE64;
 use rocket::{
     Request,
     request::{FromRequest, Outcome},
@@ -26,6 +26,7 @@ use crate::{
         DbConn,
         models::{AuthRequest, Device, DeviceId, User},
     },
+    keykeeper_hybrid::{self, Purpose},
 };
 
 /// How the session making a call signed in, from its access token
@@ -116,11 +117,14 @@ impl<'r> FromRequest<'r> for SignInMethod {
     }
 }
 
-/// A request's public key as the server keeps it: base64 of a public key of
-/// a sensible size (an RSA-2048 key's SubjectPublicKeyInfo is 294 bytes).
-/// The apps check the key itself before they wrap anything to it.
-pub fn valid_public_key(public_key: &str) -> bool {
-    BASE64.decode(public_key.as_bytes()).is_ok_and(|der| (64..=1100).contains(&der.len()))
+/// A request's public key as the server keeps it: a quantum-safe one, in a
+/// hybrid public key's form (standard base64 of 1,668 bytes, format 1,
+/// MLKEM1024-P384; keykeeper_hybrid::public_key). An RSA key, as upstream's
+/// apps and earlier builds of ours send, is refused with the rest, with the
+/// words to update. The apps check both halves of the key before they wrap
+/// anything to it (DESIGN.md, "Quantum-safe requests").
+pub fn request_public_key(public_key: &str) -> Result<(), &'static str> {
+    keykeeper_hybrid::public_key(public_key).map(|_| ())
 }
 
 /// A request's access code: what the requesting device signs in with once
@@ -129,15 +133,23 @@ pub fn valid_access_code(code: &str) -> bool {
     (8..=128).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// An approval's wrapped key: the user key as an encrypted string of type 4
-/// (RSA-OAEP with SHA-1), what our apps and upstream's send, which the
-/// requesting device opens and the server stores as it came. Nothing else
-/// is taken.
-pub fn valid_approval_key(key: &str) -> bool {
-    key.strip_prefix("4.")
-        .and_then(|b64| BASE64.decode(b64.as_bytes()).ok())
-        .is_some_and(|ciphertext| (128..=512).contains(&ciphertext.len()))
+/// An approval's wrapped key: the user key in the quantum-safe wrap
+/// (keykeeper_hybrid::wrap), purpose 4, naming the request's own public key,
+/// which the requesting device opens and the server stores as it came. Types
+/// 3 to 6 (RSA) are refused with the words to update; anything else with
+/// piece 1's words. What the wrap's context names (the request's id and the
+/// account's email) only the requesting device can check, when it opens it.
+pub fn approval_key(key: &str, request_public_key: &str) -> Result<(), &'static str> {
+    keykeeper_hybrid::wrap(key, Purpose::SignInApproval, request_public_key).map_err(|why| match why {
+        keykeeper_hybrid::OTHER_RECIPIENT => ANOTHER_REQUESTS_KEY,
+        why => why,
+    })
 }
+
+/// An approval wrapped to another request's key (piece 1's words, "for this
+/// person's current key", are about an account's key).
+pub const ANOTHER_REQUESTS_KEY: &str =
+    "That approval was made for another sign-in request, so nothing was kept. Approve this request again.";
 
 /// A request's answer to the account's own devices, with where the request
 /// comes from added for their prompts, in the new-device check's fields and
@@ -224,6 +236,23 @@ pub async fn approval_can_sign_in(user: &User, conn: &DbConn) -> EmptyResult {
 pub fn redacts(path: &str) -> bool {
     let path = path.trim_end_matches('/');
     path.starts_with("/api/auth-requests/") && path.ends_with("/response")
+}
+
+/// A stand-in approval in the form the server takes (a purpose 4 wrap naming
+/// the request's public key, base64), for tests whose approvals the server
+/// never opens. Not a wrap: the bytes after its header are made up.
+#[cfg(test)]
+pub mod stand_in {
+    use data_encoding::BASE64;
+    use ring::digest;
+
+    pub fn approval(request_public_key: &str) -> String {
+        let recipient = BASE64.decode(request_public_key.as_bytes()).expect("a public key in base64");
+        let mut raw = vec![1u8, 0x00, 0x51, 0x00, 0x02, 0x00, 0x02, 4];
+        raw.extend_from_slice(digest::digest(&digest::SHA256, &recipient).as_ref());
+        raw.resize(1785, 0x5a);
+        format!("pq1.{}", BASE64.encode(&raw))
+    }
 }
 
 #[cfg(test)]
@@ -370,7 +399,7 @@ mod tests {
         conn: &DbConn,
     ) -> User {
         let mut user = User::new(&format!("{name}@contoso.example.test"), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         let mut member = crate::db::models::Membership::new(user.uuid.clone(), org.clone(), None);
         member.atype = atype as i32;
         member.status = status as i32;
@@ -519,30 +548,100 @@ mod tests {
     }
 
     #[test]
-    fn what_a_request_and_an_approval_may_hold() {
-        // An RSA-2048 key's SubjectPublicKeyInfo, as the apps send it.
-        let spki = BASE64.encode(&[0x30; 294]);
-        assert!(valid_public_key(&spki));
-        assert!(!valid_public_key("not base64!"));
-        assert!(!valid_public_key(""));
-        assert!(!valid_public_key(&BASE64.encode(&[0; 8])));
-        assert!(!valid_public_key(&BASE64.encode(&[0; 4096])));
+    fn the_stand_in_approval_has_the_form_the_server_takes() {
+        let key = keykeeper_hybrid::stand_in::public_key("request");
+        assert_eq!(approval_key(&stand_in::approval(&key), &key), Ok(()));
+        let other = keykeeper_hybrid::stand_in::public_key("other");
+        assert_eq!(approval_key(&stand_in::approval(&key), &other), Err(ANOTHER_REQUESTS_KEY));
+    }
 
+    #[test]
+    fn an_access_code_has_a_sensible_size() {
         assert!(valid_access_code("Zq3vXkP9wT2mLr8sYb4nHc6dJ"));
         assert!(!valid_access_code("short"));
         assert!(!valid_access_code("has a space in it"));
         assert!(!valid_access_code(&"x".repeat(129)));
+    }
 
-        assert!(valid_approval_key(&format!("4.{}", BASE64.encode(&[7; 256]))));
-        assert!(!valid_approval_key(""));
-        assert!(!valid_approval_key("not an encrypted string"));
-        assert!(!valid_approval_key("4."));
-        assert!(!valid_approval_key("4.not base64!"));
-        assert!(!valid_approval_key(&format!("4.{}", BASE64.encode(&[7; 64]))));
-        assert!(!valid_approval_key(&format!("4.{}", BASE64.encode(&[7; 1024]))));
-        // Only type 4: not a symmetric string, not OAEP with SHA-256.
-        for kind in ["2", "3", "6", "40"] {
-            assert!(!valid_approval_key(&format!("{kind}.{}", BASE64.encode(&[7; 256]))), "{kind}");
+    /// docs/vectors/device-approval-v2.json and device-signin-v2.json in the
+    /// meta repo (copies in keykeeper_hybrid/vectors), which Go's own HPKE
+    /// checks: what a request and an approval may hold (DESIGN.md,
+    /// "Quantum-safe requests").
+    fn vectors(name: &str) -> Value {
+        let text = match name {
+            "approval" => include_str!("../../keykeeper_hybrid/vectors/device-approval-v2.json"),
+            _ => include_str!("../../keykeeper_hybrid/vectors/device-signin-v2.json"),
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn a_request_holds_only_a_quantum_safe_public_key() {
+        let v = vectors("approval");
+        for name in ["request", "otherRequest"] {
+            assert_eq!(request_public_key(v[name]["publicKey"].as_str().unwrap()), Ok(()), "{name}");
         }
+        let signin = vectors("signin");
+        assert_eq!(request_public_key(signin["request"]["publicKey"].as_str().unwrap()), Ok(()));
+        // The server checks a key's form; the apps also check both of its
+        // halves, which the vectors say for each.
+        let refused = v["refusedPublicKeys"].as_array().unwrap();
+        assert!(refused.iter().any(|r| r["server"] == true) && refused.iter().any(|r| r["server"] == false));
+        for r in refused {
+            let checked = request_public_key(r["publicKey"].as_str().unwrap());
+            if r["server"].as_bool().unwrap() {
+                assert_eq!(checked, Err(keykeeper_hybrid::NOT_A_PUBLIC_KEY), "{}", r["why"]);
+            } else {
+                assert_eq!(checked, Ok(()), "{}", r["why"]);
+            }
+        }
+        // An RSA key, what requests carried before, says to update.
+        assert!(refused[0]["why"].as_str().unwrap().contains("RSA"));
+        assert!(keykeeper_hybrid::NOT_A_PUBLIC_KEY.contains("Update the app"));
+    }
+
+    #[test]
+    fn an_approval_holds_only_the_quantum_safe_wrap_to_its_requests_key() {
+        let approving = vectors("approval");
+        let asking = vectors("signin");
+        let request = asking["request"]["publicKey"].as_str().unwrap();
+        let other = approving["request"]["publicKey"].as_str().unwrap();
+        let approval = asking["approval"]["key"].as_str().unwrap();
+        assert_eq!(approval_key(approval, request), Ok(()));
+        // Not to another request's key.
+        assert_eq!(approval_key(approval, other), Err(ANOTHER_REQUESTS_KEY));
+        assert_eq!(
+            approval_key(approving["approval"]["key"].as_str().unwrap(), other),
+            Ok(()),
+            "the other request's own approval"
+        );
+        // Every refusal the asking device makes before opening, the server
+        // makes too; what only opening finds (the context, a changed byte),
+        // it can't.
+        let mut seen = std::collections::BTreeSet::new();
+        for r in asking["refused"].as_array().unwrap() {
+            let why = r["why"].as_str().unwrap();
+            let key = r["key"].as_str().unwrap();
+            let stage = r["refusedAt"].as_str().unwrap();
+            seen.insert(stage.to_owned());
+            let checked = approval_key(key, request);
+            match stage {
+                "open" => assert_eq!(checked, Ok(()), "{why}"),
+                "purpose" => assert_eq!(checked, Err(keykeeper_hybrid::OTHER_PURPOSE), "{why}"),
+                "recipient" => assert_eq!(checked, Err(ANOTHER_REQUESTS_KEY), "{why}"),
+                _ if keykeeper_hybrid::is_rsa_wrap(key) => {
+                    assert_eq!(checked, Err(keykeeper_hybrid::RSA_WRAP), "{why}");
+                }
+                _ => assert_eq!(checked, Err(keykeeper_hybrid::NOT_A_WRAP), "{why}"),
+            }
+        }
+        assert!(seen.len() >= 8, "{seen:?}");
+        // The type 4 string approvals carried before says to update.
+        let old = asking["refused"][0]["key"].as_str().unwrap();
+        assert!(old.starts_with("4."));
+        assert_eq!(approval_key(old, request), Err(keykeeper_hybrid::RSA_WRAP));
+        // And for a request whose key isn't a quantum-safe one, nothing.
+        let rsa_request = approving["refusedPublicKeys"][0]["publicKey"].as_str().unwrap();
+        assert_eq!(approval_key(approval, rsa_request), Err(ANOTHER_REQUESTS_KEY));
     }
 }

@@ -27,7 +27,10 @@ use crate::{
     api::{ApiResult, EmptyResult},
     db::{
         DbConn, DbConnInner,
-        schema::{attachments, auth_requests, ciphers, emergency_access, folders, sends, users, users_organizations},
+        schema::{
+            attachments, auth_requests, ciphers, devices, emergency_access, folders, org_policies, sends, twofactor,
+            users, users_organizations,
+        },
         write_locked,
     },
     error::{Error, MapResult},
@@ -35,15 +38,24 @@ use crate::{
 };
 
 use super::{
-    Attachment, AuthRequest, CipherId, EmergencyAccess, EmergencyAccessStatus, Folder, KeyId, Membership, Send, User,
-    UserId,
+    Attachment, AuthRequest, CipherId, EmergencyAccess, EmergencyAccessStatus, Folder, KeyId, Membership, MembershipId,
+    MembershipStatus, MembershipType, OrgPolicyType, OrganizationId, Send, TwoFactor, User, UserId,
     keykeeper_recovery::{AccountRecovery, CANCELED_BY_PASSWORD_CHANGE, RecoveryRequest},
     keykeeper_recovery_steps::{cancel_open, lock_open_requests},
+    keykeeper_roles::{self, Permission},
 };
 
 /// An account changed between a request's read and its save.
 pub const ACCOUNT_CHANGED: &str =
     "Your account changed while this was being saved, so nothing was saved. Sync and try again.";
+
+/// An account that was deleted between a request's read and its save: the
+/// save puts nothing back.
+pub const ACCOUNT_GONE: &str = "This account was deleted, so nothing was saved.";
+/// What account recovery answers when what allowed it changed while it was
+/// being done (`RecoveryAllowed`): nothing is changed.
+pub const RECOVERY_CHANGED: &str =
+    "That member's account recovery changed while this was being done, so nothing was changed. Reload, then try again.";
 
 /// What a write under an account's key answers when the session it comes
 /// from has ended since it signed in (another device changed the account's
@@ -120,27 +132,110 @@ pub(super) fn lock_account(user: &UserId, conn: &mut DbConnInner) -> QueryResult
     }
 }
 
+/// What an account's save found under its lock.
+enum Saved {
+    Done,
+    /// What only its own saves change isn't as the request read it.
+    Changed,
+    /// It isn't there any more.
+    Gone,
+}
+
 /// `User::save_from`'s writes, in the caller's transaction, which holds the
 /// account's lock: the account whole, if what only its own saves change is
-/// still `read`, with the end of its sessions for a new security stamp. From
-/// an older copy it's `NotFound`, which undoes the transaction. A new account
-/// is added.
-pub(super) fn write_account(user: &User, read: &Credentials, conn: &mut DbConnInner) -> QueryResult<()> {
+/// still `read`, with the end of its sessions for a new security stamp.
+/// Otherwise nothing is written. It never adds an account: one deleted since
+/// the request read it stays deleted, and a new one is added by
+/// `User::create`.
+fn write_found(user: &User, read: &Credentials, conn: &mut DbConnInner) -> QueryResult<Saved> {
     match users::table.filter(users::uuid.eq(&user.uuid)).first::<User>(conn).optional()? {
-        None => diesel::insert_into(users::table).values(user).execute(conn).map(drop),
+        // Deleted since the request read it: nothing comes back.
+        None => Ok(Saved::Gone),
         Some(stored) if Credentials::of(&stored) == *read => {
             // Sessions first: an email change then takes the stronger lock on
             // the account last.
             if user.security_stamp != read.security_stamp {
                 crate::api::core::end_sessions(&user.uuid, conn)?;
             }
+            if user.email != read.email {
+                use crate::db::keykeeper_schema::keykeeper_recovery_helpers as helpers;
+                diesel::delete(
+                    helpers::table
+                        .filter(helpers::person_uuid.eq(&user.uuid))
+                        .filter(helpers::invited_email.eq(&user.email)),
+                )
+                .execute(conn)?;
+            }
             diesel::update(users::table.filter(users::uuid.eq(&user.uuid))).set(user).execute(conn)?;
-            Ok(())
+            Ok(Saved::Done)
         }
         // Not as the request read it: nothing is saved.
-        Some(_) => Err(NotFound),
+        Some(_) => Ok(Saved::Changed),
     }
 }
+
+/// `write_found`, for a transaction that writes more with it (a recovery's
+/// finish, a reset): an account changed or deleted since it was read is
+/// `NotFound`, which undoes the transaction.
+pub(super) fn write_account(user: &User, read: &Credentials, conn: &mut DbConnInner) -> QueryResult<()> {
+    match write_found(user, read, conn)? {
+        Saved::Done => Ok(()),
+        Saved::Changed | Saved::Gone => Err(NotFound),
+    }
+}
+
+/// What a new master password or email cancels, in the save's transaction
+/// (`User::save_canceling`).
+fn cancel_requests(user: &User, cancel: Option<&str>, conn: &mut DbConnInner) -> QueryResult<Vec<RecoveryRequest>> {
+    let Some(by) = cancel else {
+        return Ok(Vec::new());
+    };
+    if by == CANCELED_BY_PASSWORD_CHANGE {
+        AccountRecovery::password_was_changed(&user.uuid, conn)?;
+    }
+    cancel_open(&user.uuid, by, |_| true, user.updated_at, conn)
+}
+
+/// What allowed an admin's account recovery of a member, as the request read
+/// it before its email was sent: the member's membership, confirmed in this
+/// role (for a custom role's recovery, with no custom role of their own), with
+/// this recovery key; the organization's account recovery policy,
+/// on; and the admin's own membership, confirmed in this role, and for a
+/// custom role, one that may still recover. The email takes time, so it's
+/// read again before anything is written (`check`), and once more as the new
+/// password is saved and two-step login reset, under the account's lock and
+/// both memberships' rows (`User::save_recovered`): a member who withdrew,
+/// left, was removed, or changed role meanwhile, a policy turned off, or an
+/// admin whose role or custom role changed, stops it.
+pub struct RecoveryAllowed {
+    pub member: MembershipId,
+    pub member_type: i32,
+    pub org: OrganizationId,
+    pub key: String,
+    /// The admin's own membership, and its stored type (a custom role's is
+    /// `User`, with its permissions beside it).
+    pub admin: MembershipId,
+    pub admin_type: i32,
+}
+
+/// Account recovery's reset of two-step login, written in the same
+/// transaction as the new password (`User::save_recovered`): every method
+/// and every remembered device go, and `email`, where the server falls back
+/// to two-step login by email, takes their place.
+pub struct TwoStepReset {
+    pub email: Option<TwoFactor>,
+}
+
+#[derive(Debug)]
+struct RecoveryChanged;
+
+impl std::fmt::Display for RecoveryChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("what allowed the account recovery changed")
+    }
+}
+
+impl std::error::Error for RecoveryChanged {}
 
 impl User {
     /// Saves the account whole, if what only its own saves change
@@ -148,8 +243,9 @@ impl User {
     /// change, a KDF or email change, a first password or key pair, a key's
     /// ID, a legacy contact's takeover, or account recovery. Read again under
     /// the lock, so two of them can't both be saved. Otherwise nothing is
-    /// saved, and the person is asked to sync and try again. A new account is
-    /// added. A new security stamp ends every session in the same
+    /// saved, and the person is asked to sync and try again. It never adds an
+    /// account: one deleted meanwhile stays deleted, and a new one is added
+    /// by `create`. A new security stamp ends every session in the same
     /// transaction, and the web vault tabs' reload keys once it's saved, so a
     /// refused save signs nobody out.
     pub async fn save_from(&mut self, read: &Credentials, conn: &DbConn) -> EmptyResult {
@@ -172,12 +268,13 @@ impl User {
     }
 
     /// `save_canceling` for a new master key: a new master password, KDF
-    /// settings, or email, a first master password, a legacy contact's
-    /// takeover, or an admin's account recovery. In the same transaction,
-    /// every legacy contact who asked for access, or was approved, goes back
-    /// to confirmed (`EmergencyAccess::back_to_confirmed`), so a refused
-    /// change leaves them as they were, and a saved one never leaves an
-    /// approval behind (DESIGN.md, "Legacy contacts").
+    /// settings, or email, a first master password, or a legacy contact's
+    /// takeover (an admin's account recovery does the same in
+    /// `save_recovered`). In the same transaction, every legacy contact who
+    /// asked for access, or was approved, goes back to confirmed
+    /// (`EmergencyAccess::back_to_confirmed`), so a refused change leaves them
+    /// as they were, and a saved one never leaves an approval behind
+    /// (DESIGN.md, "Legacy contacts").
     pub async fn save_new_master_key(
         &mut self,
         read: &Credentials,
@@ -198,13 +295,43 @@ impl User {
             if contacts_back {
                 EmergencyAccess::back_to_confirmed(&user.uuid, user.updated_at, conn)?;
             }
-            let Some(by) = cancel else {
-                return Ok(Vec::new());
-            };
-            if by == CANCELED_BY_PASSWORD_CHANGE {
-                AccountRecovery::password_was_changed(&user.uuid, conn)?;
+            cancel_requests(user, cancel, conn)
+        })
+        .await
+    }
+
+    /// `save_canceling`, for an admin's account recovery: saved only if what
+    /// allowed it still holds (`RecoveryAllowed`), read under the account's
+    /// lock and the membership's. Otherwise nothing is saved, and the answer
+    /// is `RECOVERY_CHANGED`. With a new master password (`cancel`), it's a
+    /// new master key, so every legacy contact who asked for access, or was
+    /// approved, goes back to confirmed in the same transaction, as
+    /// `save_new_master_key` does.
+    pub async fn save_recovered(
+        &mut self,
+        read: &Credentials,
+        cancel: Option<&str>,
+        allowed: RecoveryAllowed,
+        two_step: Option<TwoStepReset>,
+        conn: &DbConn,
+    ) -> ApiResult<Vec<RecoveryRequest>> {
+        self.save_with(read, cancel.is_some(), conn, move |user, conn| {
+            if !allowed.still(conn)? {
+                return Err(diesel::result::Error::QueryBuilderError(Box::new(RecoveryChanged)));
             }
-            cancel_open(&user.uuid, by, |_| true, user.updated_at, conn)
+            if let Some(reset) = &two_step {
+                diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(&user.uuid))).execute(conn)?;
+                diesel::update(devices::table.filter(devices::user_uuid.eq(&user.uuid)))
+                    .set(devices::twofactor_remember.eq::<Option<String>>(None))
+                    .execute(conn)?;
+                if let Some(email) = &reset.email {
+                    diesel::insert_into(twofactor::table).values(email).execute(conn)?;
+                }
+            }
+            if cancel.is_some() {
+                EmergencyAccess::back_to_confirmed(&user.uuid, user.updated_at, conn)?;
+            }
+            cancel_requests(user, cancel, conn)
         })
         .await
     }
@@ -238,23 +365,62 @@ impl User {
                         }
                         lock_account(&user.uuid, conn)
                     },
-                    |conn| {
-                        write_account(user, &read, conn)?;
-                        also(user, conn)
+                    |conn| match write_found(user, &read, conn)? {
+                        Saved::Done => also(user, conn).map(Ok),
+                        // Nothing was written, and nothing more is.
+                        refused => Ok(Err(refused)),
                     },
                 )
             })
             .await;
         match saved {
-            Ok(done) => {
+            Ok(Ok(done)) => {
                 if new_stamp {
                     crate::api::core::forget_reload_keys(&self.uuid);
                 }
                 Ok(done)
             }
-            Err(NotFound) => err!(ACCOUNT_CHANGED),
+            Ok(Err(Saved::Gone)) => err!(ACCOUNT_GONE),
+            Ok(Err(_)) | Err(NotFound) => err!(ACCOUNT_CHANGED),
+            Err(diesel::result::Error::QueryBuilderError(e)) if e.is::<RecoveryChanged>() => err!(RECOVERY_CHANGED),
             Err(e) => Err::<T, _>(e).map_res("Error saving user"),
         }
+    }
+
+    /// Adds a new account: sign-up, and every invitation that makes one (the
+    /// admin page, an organization's, a legacy contact's, an MSP's, SCIM,
+    /// directory import, single sign-on's first sign-in). Only ever a new
+    /// row: an address or id that's already there is refused, and it never
+    /// writes over an account. Saves after it are `save` and `save_from`.
+    pub async fn create(&mut self, conn: &DbConn) -> EmptyResult {
+        self.create_with(conn, |_, _| Ok(())).await
+    }
+
+    /// `create`, with what `also` writes in the same transaction, so both are
+    /// saved or neither: a sign-up's recovery code, or Strict.
+    pub async fn create_with<T: std::marker::Send + 'static>(
+        &mut self,
+        conn: &DbConn,
+        also: impl FnOnce(&Self, &mut DbConnInner) -> QueryResult<T> + std::marker::Send,
+    ) -> ApiResult<T> {
+        if !crate::util::is_valid_email(&self.email) {
+            err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
+        }
+        self.updated_at = Utc::now().naive_utc();
+        let user = &*self;
+        conn.run(move |conn| {
+            // A new row, which no other request can be saving: no lock to take.
+            write_locked(
+                conn,
+                |_| Ok(()),
+                |conn| {
+                    diesel::insert_into(users::table).values(user).execute(conn)?;
+                    also(user, conn)
+                },
+            )
+        })
+        .await
+        .map_res("Error adding user")
     }
 
     /// Ends every session of the account now: a new security stamp, saved by
@@ -536,6 +702,82 @@ macro_rules! lock_row {
 // (keykeeper_stale_memberships).
 pub(super) use lock_row;
 
+impl RecoveryAllowed {
+    /// Whether it's all still so. The membership's row is locked on
+    /// PostgreSQL (`lock_row!`, after the account's, in the order a
+    /// membership's own saves lock them), so whatever writes the row waits for
+    /// this, or this for it: a removal, an edit, and a withdrawal, which is a
+    /// plain update of the row (`forget_recovery_key`). On SQLite the
+    /// transaction holds the database's write lock.
+    fn still(&self, conn: &mut DbConnInner) -> QueryResult<bool> {
+        let member = lock_row!(
+            conn,
+            users_organizations,
+            users_organizations::uuid,
+            &self.member,
+            (
+                users_organizations::org_uuid,
+                users_organizations::status,
+                users_organizations::atype,
+                users_organizations::reset_password_key
+            ),
+            (String, i32, i32, Option<String>)
+        )?;
+        let confirmed = MembershipStatus::Confirmed as i32;
+        if member != Some((self.org.to_string(), confirmed, self.member_type, Some(self.key.clone()))) {
+            return Ok(false);
+        }
+        let policy_on = org_policies::table
+            .filter(org_policies::org_uuid.eq(&self.org))
+            .filter(org_policies::atype.eq(OrgPolicyType::ResetPassword as i32))
+            .select(org_policies::enabled)
+            .first::<bool>(conn)
+            .optional()?;
+        if policy_on != Some(true) {
+            return Ok(false);
+        }
+        // The admin's membership, held as an edit of it holds it, so a change
+        // of their role or custom role waits for this, or this for it.
+        let admin = lock_row!(
+            conn,
+            users_organizations,
+            users_organizations::uuid,
+            &self.admin,
+            (users_organizations::org_uuid, users_organizations::status, users_organizations::atype),
+            (String, i32, i32)
+        )?;
+        if admin != Some((self.org.to_string(), confirmed, self.admin_type)) {
+            return Ok(false);
+        }
+        // A custom role (stored as a regular member's type) recovers only
+        // regular members without a custom role of their own, as
+        // `keykeeper_roles::ensure_regular_target` asks (the member's row,
+        // held above, is the one an edit of their role holds), and only while
+        // its own permissions still say it may.
+        if self.admin_type == MembershipType::User as i32 {
+            if keykeeper_roles::read(&self.member, conn)?.is_some() {
+                return Ok(false);
+            }
+            let role = keykeeper_roles::read(&self.admin, conn)?;
+            return Ok(role.is_some_and(|role| role.has(Permission::ManageResetPassword)));
+        }
+        Ok(true)
+    }
+
+    /// Reads it all again, before anything is written. `RECOVERY_CHANGED`
+    /// if any of it changed.
+    pub async fn check(&self, conn: &DbConn) -> EmptyResult {
+        let still = conn
+            .run(move |conn| write_locked(conn, |_| Ok(()), |conn| self.still(conn)))
+            .await
+            .map_res("Error reading the account recovery")?;
+        if !still {
+            err!(RECOVERY_CHANGED)
+        }
+        Ok(())
+    }
+}
+
 /// Writes a whole row as its upstream upsert does: replaced if it's there,
 /// added if it isn't. The caller holds its lock.
 macro_rules! upsert {
@@ -808,19 +1050,41 @@ impl AuthRequest {
     /// An approval of a sign-in from another device, which carries the
     /// user key: saved only if the approving session hasn't ended since it
     /// signed in, so a device is never handed a key the account no longer
-    /// has.
-    pub async fn save_signed_in(&self, signed_in: &SignedIn, conn: &DbConn) -> EmptyResult {
-        let request = self;
+    /// has. Keykeeper: and only while the request is still unanswered and
+    /// unused, in one conditional update of the approval's own columns, so
+    /// two approvals that race (the app's prompt and the web vault's dialog)
+    /// can't both count, and the second can't make the first usable again or
+    /// replace the key the device already read; nor can an approval that
+    /// races a denial or a "Resend", which deleted the request, be saved.
+    /// False when this one wasn't (DESIGN.md, "Once").
+    pub async fn save_signed_in(&self, signed_in: &SignedIn, conn: &DbConn) -> ApiResult<bool> {
+        let uuid = self.uuid.clone();
+        let approved = self.approved;
+        let enc_key = self.enc_key.clone();
+        let master_password_hash = self.master_password_hash.clone();
+        let response_device_id = self.response_device_id.clone();
+        let response_date = self.response_date;
         write_signed_in(
             Some(signed_in),
             conn,
             "Error saving auth_request",
             |_| Ok(()),
-            |conn| {
-                diesel::update(auth_requests::table.filter(auth_requests::uuid.eq(&request.uuid)))
-                    .set(request)
-                    .execute(conn)
-                    .map(drop)
+            move |conn| {
+                diesel::update(
+                    auth_requests::table
+                        .filter(auth_requests::uuid.eq(uuid))
+                        .filter(auth_requests::approved.is_null())
+                        .filter(auth_requests::authentication_date.is_null()),
+                )
+                .set((
+                    auth_requests::approved.eq(approved),
+                    auth_requests::enc_key.eq(enc_key),
+                    auth_requests::master_password_hash.eq(master_password_hash),
+                    auth_requests::response_device_id.eq(response_device_id),
+                    auth_requests::response_date.eq(response_date),
+                ))
+                .execute(conn)
+                .map(|updated| updated == 1)
             },
         )
         .await

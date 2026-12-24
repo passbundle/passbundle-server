@@ -97,7 +97,8 @@ fn vaultwarden_css() -> EtagCached<String> {
         "mail_enabled": CONFIG.mail_enabled(),
         "sends_allowed": CONFIG.sends_allowed(),
         "remember_2fa_disabled": CONFIG.disable_2fa_remember(),
-        "password_hints_allowed": CONFIG.password_hints_allowed(),
+        // Keykeeper: never, whatever the setting says (DESIGN.md, "No master password hint (D64)").
+        "password_hints_allowed": false,
         "signup_disabled": CONFIG.is_signup_disabled(),
         "sso_enabled": CONFIG.sso_enabled(),
         "sso_only": CONFIG.sso_enabled() && CONFIG.sso_only(),

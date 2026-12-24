@@ -367,6 +367,20 @@ pub async fn find(member_id: &MembershipId, conn: &DbConn) -> Option<CustomPermi
     serde_json::from_str(&row.permissions).ok()
 }
 
+/// `find`, in a transaction the caller holds, which holds the membership's
+/// row (account recovery's recheck, keykeeper_stale_saves): a role that
+/// doesn't parse is none.
+pub(super) fn read(
+    member_id: &MembershipId,
+    conn: &mut crate::db::DbConnInner,
+) -> QueryResult<Option<CustomPermissions>> {
+    let row = membership_permissions::table
+        .filter(membership_permissions::membership_uuid.eq(member_id))
+        .first::<MembershipPermissions>(conn)
+        .optional()?;
+    Ok(row.and_then(|row| serde_json::from_str(&row.permissions).ok()))
+}
+
 /// Gives a membership a custom role, or takes it away with None.
 pub async fn set(member_id: &MembershipId, role: Option<&CustomPermissions>, conn: &DbConn) -> EmptyResult {
     let (id, role) = (member_id.clone(), role.cloned());
@@ -1162,7 +1176,7 @@ mod tests {
 
     async fn member(name: &str, org: &Organization, atype: MembershipType, conn: &DbConn) -> Membership {
         let mut user = User::new(&format!("{name}@example.test"), None);
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         let mut member = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
         member.status = MembershipStatus::Confirmed as i32;
         member.atype = atype as i32;

@@ -201,6 +201,26 @@ impl AuthRequest {
         .await
     }
 
+    /// Keykeeper: a denial, which deletes the request only while it's still
+    /// unanswered and unused, in one statement: a denial that races an
+    /// approval (or another denial) can't undo it. False when it wasn't
+    /// deleted.
+    pub async fn delete_unanswered(&self, conn: &DbConn) -> ApiResult<bool> {
+        let uuid = self.uuid.clone();
+        conn.run(move |conn| {
+            diesel::delete(
+                auth_requests::table
+                    .filter(auth_requests::uuid.eq(uuid))
+                    .filter(auth_requests::approved.is_null())
+                    .filter(auth_requests::authentication_date.is_null()),
+            )
+            .execute(conn)
+            .map(|deleted| deleted == 1)
+            .map_res("Error deleting auth request")
+        })
+        .await
+    }
+
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
             diesel::delete(auth_requests::table.filter(auth_requests::uuid.eq(&self.uuid)))

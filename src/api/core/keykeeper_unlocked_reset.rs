@@ -49,7 +49,8 @@ use crate::{
             EventType, SignedIn, TwoFactor, TwoFactorType, User,
             keykeeper_recovery::{
                 AccountRecovery, ChallengePurpose, MAX_SECOND_STEP_MISSES_PER_DAY, NewPassword, RecoveryAttempts,
-                RecoveryChallenge, RecoveryRequest, RequestKind, RequestSecondStep, Strict, Waits, wrap_form,
+                RecoveryChallenge, RecoveryRequest, RequestKind, RequestSecondStep, RequestState, Strict, Waits,
+                wrap_form,
             },
             keykeeper_recovery_resets::{ResetAsk, ResetCode, ResetRefused, ResetSaved},
             sso_hash, sso_random,
@@ -89,7 +90,8 @@ enum SecondStep {
     /// reset's own code by email stands for it, or on a server that sends
     /// none, the wait alone does (L-d).
     ItsOwnCode,
-    /// One of these methods, each with what it keeps.
+    /// One of these methods, each with what it keeps: never email codes to
+    /// the account's own address, the mailbox the reset's own code goes to.
     Asked(Vec<(i32, String)>),
 }
 
@@ -101,11 +103,40 @@ fn same_mailbox(user: &User, data: &str) -> bool {
     EmailTokenData::from_json(data).is_ok_and(|method| method.email.trim().eq_ignore_ascii_case(user.email.trim()))
 }
 
+/// The methods a reset offers for its second step, of those the account has
+/// and this server can use (`data_of` gives what each keeps), in the order a
+/// sign-in offers them, with email codes left out where a sign-in leaves them
+/// out (`email_refused`). Never email codes to the account's own address:
+/// the reset's own code by email goes to that mailbox, so one of theirs adds
+/// nothing to it. That code stands for the second step only where they're the
+/// account's only method (L-d, `SecondStep::ItsOwnCode`); beside an
+/// authenticator app, a security key or passkey, YubiKey, Duo, or email codes
+/// to another address, one of those is the second step.
+fn offered_methods<'a>(
+    user: &User,
+    data_of: impl Fn(i32) -> Option<&'a str>,
+    email_refused: bool,
+) -> Vec<(i32, String)> {
+    [
+        TwoFactorType::Authenticator,
+        TwoFactorType::Webauthn,
+        TwoFactorType::YubiKey,
+        TwoFactorType::Duo,
+        TwoFactorType::Email,
+    ]
+    .into_iter()
+    .map(|provider| provider as i32)
+    .filter(|provider| !(email_refused && *provider == EMAIL))
+    .filter_map(|provider| data_of(provider).map(|data| (provider, data.to_owned())))
+    .filter(|(provider, data)| !(*provider == EMAIL && same_mailbox(user, data)))
+    .collect()
+}
+
 impl SecondStep {
-    /// Any method the account has and this server can use, as at a sign-in,
-    /// with email codes left out where a sign-in leaves them out. Never a
-    /// remembered device (M2), or the two-step recovery code, which would
-    /// turn two-step login off.
+    /// Any method the account has and this server can use, as at a sign-in
+    /// (`offered_methods`), but never email codes to the account's own
+    /// address beside another method. Never a remembered device (M2), or the
+    /// two-step recovery code, which would turn two-step login off.
     async fn of(user: &User, conn: &DbConn) -> ApiResult<Self> {
         let steps: SecondSteps = second_steps(&user.uuid, conn).await;
         if steps.none() {
@@ -117,18 +148,7 @@ impl SecondStep {
             return Ok(Self::ItsOwnCode);
         }
         let email_refused = keykeeper_two_step::email_codes_refused(&user.uuid, conn).await;
-        let offered: Vec<(i32, String)> = [
-            TwoFactorType::Authenticator,
-            TwoFactorType::Webauthn,
-            TwoFactorType::YubiKey,
-            TwoFactorType::Duo,
-            TwoFactorType::Email,
-        ]
-        .into_iter()
-        .map(|provider| provider as i32)
-        .filter(|provider| !(email_refused && *provider == EMAIL))
-        .filter_map(|provider| steps.data_of(provider).map(|data| (provider, data.to_owned())))
-        .collect();
+        let offered = offered_methods(user, |provider| steps.data_of(provider), email_refused);
         if offered.is_empty() {
             err!("No enabled and usable two factor providers are available for this account")
         }
@@ -157,11 +177,7 @@ impl SecondStep {
                 json!({ "Nfc": keys.nfc })
             } else if *provider == EMAIL {
                 let method = EmailTokenData::from_json(data)?;
-                json!({
-                    "Email": obscure_email(&method.email),
-                    // Picked, the reset's own code is enough.
-                    "KeykeeperSameCode": same_mailbox(user, data),
-                })
+                json!({ "Email": obscure_email(&method.email) })
             } else {
                 Value::Null
             };
@@ -191,12 +207,6 @@ impl SecondStep {
         };
         let client_id = data.client_id.as_deref().unwrap_or(DEFAULT_CLIENT);
         let chosen = data.two_factor_provider.and_then(|p| offered.iter().find(|(provider, _)| *provider == p));
-        if let Some((EMAIL, kept)) = chosen
-            && same_mailbox(user, kept)
-        {
-            // The code by email this reset came with is the same mailbox's.
-            return Ok(RequestSecondStep::NotCounted);
-        }
         let token = data.two_factor_token.as_deref().filter(|token| !token.trim().is_empty());
         let (Some((provider, kept)), Some(token)) = (chosen, token) else {
             let mut asked = self.shown(user, headers, client_id, conn).await?;
@@ -441,7 +451,11 @@ fn refuse(refused: ResetRefused) -> crate::Error {
 /// the challenge, the code by email, and the second step. It takes effect
 /// after the recovery code's wait, and until then the old one works, the
 /// person's other sessions stay, and any of them, or the email's link,
-/// cancels it. With a wait of none it's saved at once.
+/// cancels it. With a wait of none it's saved at once. The answer's stage is
+/// where it is now: "waiting"; "done" once saved, here or by the scheduled
+/// job; or, for a wait of none that ended another way meanwhile, "canceled",
+/// with why (`canceledBy`, as in the devices' list of what ended), or
+/// "expired" (Strict was turned on).
 #[post("/keykeeper/password/without-current", data = "<data>")]
 pub async fn without_current(
     data: Json<ResetData>,
@@ -512,19 +526,31 @@ pub async fn without_current(
     };
     notices::started(user, &request, &cancel_token, &conn).await;
     let ended = request.ends_at.is_some_and(|end| end <= now);
-    let stage = if ended && save(&request, now, &conn).await? {
-        "done"
-    } else {
-        "waiting"
-    };
-    Ok(Json(json!({
+    let saved = ended && save(&request, now, &conn).await?;
+    let mut answer = json!({
         "id": request.uuid,
         "kind": request.kind,
-        "stage": stage,
+        "stage": if saved { "done" } else { "waiting" },
         "startedAt": request.started_at.as_ref().map(format_date),
         "endsAt": request.ends_at.as_ref().map(format_date),
         "object": "keykeeperReset",
-    })))
+    });
+    // Ended but not saved here: what's kept says how it ended. The server's
+    // own job may have saved it first (it leaves a wait of none to this route
+    // for a minute, `ended_resets`, but a route can be slower), its session
+    // may have ended meanwhile, which cancels it, or Strict may have been
+    // turned on. A cancel comes with why, as the devices' list of what ended
+    // says it, so the app shows the right sentence.
+    if ended
+        && !saved
+        && let Some(kept) = RecoveryRequest::find(&request.uuid, &conn).await?
+    {
+        answer["stage"] = json!(kept.state);
+        if kept.state() == Some(RequestState::Canceled) {
+            answer["canceledBy"] = notices::canceled_by_json(&kept, &conn).await;
+        }
+    }
+    Ok(Json(answer))
 }
 
 // ---------------------------------------------------------------------------

@@ -372,6 +372,94 @@ async fn the_second_step(pool: DbPool) {
 
 crate::on_each_database!(second_step, 2, the_second_step);
 
+/// An account with an authenticator app, and email codes to its own address
+/// too: the reset's own code by email goes to that same mailbox, so a code
+/// from those email codes adds nothing to it, and the reset's code stands for
+/// a second step only where email codes are the account's only method (L-d).
+/// So email isn't offered here, and picking it, with or without one of its
+/// codes, asks for the authenticator, which is what starts it.
+async fn email_codes_beside_an_authenticator(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let ana = account("ana@example.test", Some(&signer), &conn).await;
+    authenticator(&ana, &conn).await;
+    let kept = EmailTokenData::new("Ana@Example.test".to_owned(), None).to_json();
+    TwoFactor::new(ana.uuid.clone(), TwoFactorType::Email, kept).save(&conn).await.unwrap();
+    let asked = ask(&ana, "laptop", &pool, &conn).await.unwrap().into_inner();
+    assert_eq!(asked["TwoFactorProviders"], json!(["0"]), "{asked}");
+    let given = asked["challenge"].as_str().unwrap().to_owned();
+    let with = |provider, token: Option<&str>| ResetData {
+        two_factor_provider: provider,
+        two_factor_token: token.map(str::to_owned),
+        ..data(&signer, &ana.uuid, &given)
+    };
+    for (provider, token) in [(Some(1), None), (Some(1), Some("123456")), (None, None)] {
+        let (status, body) = refused(send(&ana, "laptop", with(provider, token), &pool, &conn).await);
+        assert_eq!((status, &body["TwoFactorProviders"]), (400, &json!(["0"])), "{provider:?}: {body}");
+    }
+    assert!(!RecoveryRequest::has_reset_waiting(&ana.uuid, &conn).await.unwrap(), "nothing started");
+    let answer = send(&ana, "laptop", with(Some(0), Some(&totp())), &pool, &conn).await.unwrap().into_inner();
+    let request = RecoveryRequest::find(answer["id"].as_str().unwrap(), &conn).await.unwrap().unwrap();
+    assert_eq!(request.second_step(), Some(RequestSecondStep::Authenticator));
+}
+
+crate::on_each_database!(email_beside_authenticator, 2, email_codes_beside_an_authenticator);
+
+/// The second step a reset offers, where this server sends email codes: never
+/// email codes to the account's own address beside another method, since the
+/// reset's own code goes to that mailbox (L-d); email codes to another
+/// address are a second mailbox, and count; and none where a sign-in leaves
+/// email codes out.
+#[test]
+fn email_codes_offered_only_from_another_mailbox() {
+    let user = User::new("ana@example.test", None);
+    let email = |address: &str| EmailTokenData::new(address.to_owned(), None).to_json();
+    let offered = |methods: &[(i32, String)], email_refused: bool| -> Vec<i32> {
+        let data_of = |provider: i32| methods.iter().find(|(p, _)| *p == provider).map(|(_, data)| data.as_str());
+        offered_methods(&user, data_of, email_refused).into_iter().map(|(provider, _)| provider).collect()
+    };
+    let (app, key, own, other) = (
+        (TwoFactorType::Authenticator as i32, "JBSWY3DPEHPK3PXP".to_owned()),
+        (TwoFactorType::Webauthn as i32, "[{}]".to_owned()),
+        (EMAIL, email("Ana@Example.test")),
+        (EMAIL, email("ana@other.test")),
+    );
+    assert_eq!(offered(&[app.clone(), own.clone()], false), [app.0], "beside an authenticator app");
+    assert_eq!(offered(&[key.clone(), own.clone()], false), [key.0], "beside a security key or passkey");
+    assert_eq!(offered(&[app.clone(), other.clone()], false), [app.0, EMAIL], "another mailbox counts");
+    assert_eq!(offered(&[app.clone(), other], true), [app.0], "where a sign-in leaves them out");
+}
+
+/// Email codes to the account's own address, should they ever be offered, are
+/// still a second step only with one of their own codes: the reset's code by
+/// email is never taken for them.
+async fn the_own_mailbox_never_passes_by_itself(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let ana = account("ana@example.test", Some(&signer), &conn).await;
+    let headers = session(&ana, "laptop", &conn).await;
+    let own = EmailTokenData::new("ana@example.test".to_owned(), None).to_json();
+    let asked =
+        SecondStep::Asked(vec![(TwoFactorType::Authenticator as i32, "JBSWY3DPEHPK3PXP".to_owned()), (EMAIL, own)]);
+    let request = RecoveryRequest::new(
+        &ana.uuid,
+        RequestKind::PinReset,
+        RequestState::SecondStep,
+        Some(&headers.device),
+        "203.0.113.7",
+        Utc::now().naive_utc(),
+    );
+    let sent = ResetData {
+        two_factor_provider: Some(EMAIL),
+        two_factor_token: None,
+        ..data(&signer, &ana.uuid, &challenged(&ana, "laptop", &pool, &conn).await)
+    };
+    let passed = asked.pass(&ana, &request, &sent, &headers, &conn).await;
+    assert!(passed.is_err(), "{:?}", passed.ok());
+}
+
+crate::on_each_database!(own_mailbox_alone, 2, the_own_mailbox_never_passes_by_itself);
+
 /// Whose codes the reset's own code by email stands for: the account's own
 /// address, however it's written, and no other.
 #[test]
@@ -593,7 +681,7 @@ async fn no_wait_and_this_wasnt_me(pool: DbPool) {
     let ana = account("ana@example.test", Some(&signer), &conn).await;
     let long_ago = Utc::now().naive_utc() - TimeDelta::days(4);
     let none = Some(WaitHours::try_from(0_i64).unwrap());
-    Waits::change(&SignedIn::of(&ana), none, None, long_ago, &conn).await.unwrap();
+    Waits::change(&SignedIn::of(&ana), none, None, None, long_ago, &conn).await.unwrap();
     let given = challenged(&ana, "laptop", &pool, &conn).await;
     let sent = data(&signer, &ana.uuid, &given);
     let answer = send(&ana, "laptop", sent, &pool, &conn).await.unwrap().into_inner();
@@ -603,7 +691,7 @@ async fn no_wait_and_this_wasnt_me(pool: DbPool) {
     // Another, whose link's token the test knows.
     let ana = fresh(&ana, &conn).await;
     let higher = Some(WaitHours::try_from(72_i64).unwrap());
-    Waits::change(&SignedIn::of(&ana), higher, None, long_ago, &conn).await.unwrap();
+    Waits::change(&SignedIn::of(&ana), higher, None, None, long_ago, &conn).await.unwrap();
     let ana = fresh(&ana, &conn).await;
     // The first one ended every session: the laptop signs in again.
     let mut laptop =
@@ -636,6 +724,68 @@ async fn no_wait_and_this_wasnt_me(pool: DbPool) {
 }
 
 crate::on_each_database!(no_wait, 2, no_wait_and_this_wasnt_me);
+
+/// The server's own job saves every reset whose wait has ended, once a second
+/// in the end-to-end tests' servers, and may run while the route is between
+/// a reset's start and its own save, which with a wait of none is at once.
+/// The job leaves a wait of none to the route for a minute, so the route
+/// saves it, and says "done"; and if the job saves it first (the route was
+/// that slow), the route says "done" too. Either way it's saved once, with
+/// one notice that it's being saved and one that it was.
+async fn no_wait_and_the_job_at_once(pool: DbPool) {
+    use super::super::keykeeper_recovery::tests::{WHILE_STARTING, WhileStarting, sent};
+    for (what, later) in [("at the same moment", TimeDelta::zero()), ("a minute later", TimeDelta::seconds(61))] {
+        let conn = pool.get().await.unwrap();
+        let signer = Signer::new();
+        // An address of this test's own: what was sent is kept by address.
+        let email = format!("ana-{}@example.test", crate::util::get_uuid());
+        let ana = account(&email, Some(&signer), &conn).await;
+        let long_ago = Utc::now().naive_utc() - TimeDelta::days(4);
+        let none = Some(WaitHours::try_from(0_i64).unwrap());
+        Waits::change(&SignedIn::of(&ana), none, None, None, long_ago, &conn).await.unwrap();
+        let given = challenged(&ana, "laptop", &pool, &conn).await;
+        let sent_data = data(&signer, &ana.uuid, &given);
+        let answer = WHILE_STARTING.scope(WhileStarting::Clock(later), send(&ana, "laptop", sent_data, &pool, &conn));
+        let answer = answer.await;
+        let answer = answer.unwrap().into_inner();
+        assert_eq!(answer["stage"], "done", "{what}: {answer}");
+        let request = RecoveryRequest::find(answer["id"].as_str().unwrap(), &conn).await.unwrap().unwrap();
+        assert_eq!(request.state(), Some(RequestState::Done), "{what}");
+        assert!(fresh(&ana, &conn).await.check_valid_password(NEW_PASSWORD), "{what}");
+        let told = sent(&email);
+        let count = |kind: &str| told.iter().filter(|notice| notice.starts_with(kind)).count();
+        assert_eq!((count("Finishing "), count("Finished ")), (1, 1), "{what}: {told:?}");
+    }
+}
+
+crate::on_each_database!(no_wait_job, 2, no_wait_and_the_job_at_once);
+
+/// If the session that started a reset with a wait of none ends before the
+/// route saves it (another device's "Deauthorize sessions" at that moment),
+/// it's canceled, not saved, and the route says so: "canceled", with why, as
+/// the devices' list of what ended says it, so the app shows the right
+/// sentence. Nothing is saved.
+async fn no_wait_and_its_session_ends_at_once(pool: DbPool) {
+    use super::super::keykeeper_recovery::tests::{WHILE_STARTING, WhileStarting};
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let ana = account("ana@example.test", Some(&signer), &conn).await;
+    let long_ago = Utc::now().naive_utc() - TimeDelta::days(4);
+    let none = Some(WaitHours::try_from(0_i64).unwrap());
+    Waits::change(&SignedIn::of(&ana), none, None, None, long_ago, &conn).await.unwrap();
+    let given = challenged(&ana, "laptop", &pool, &conn).await;
+    let sent_data = data(&signer, &ana.uuid, &given);
+    let answer = WHILE_STARTING.scope(WhileStarting::EndSessions, send(&ana, "laptop", sent_data, &pool, &conn));
+    let answer = answer.await.unwrap().into_inner();
+    assert_eq!(answer["stage"], "canceled", "{answer}");
+    assert_eq!(answer["canceledBy"], json!({ "by": CANCELED_BY_SIGN_OUT, "device": null }), "{answer}");
+    let request = RecoveryRequest::find(answer["id"].as_str().unwrap(), &conn).await.unwrap().unwrap();
+    assert_eq!(request.state(), Some(RequestState::Canceled));
+    assert!(request.new_password.is_none(), "its values are gone");
+    assert!(old_password_works(&ana, &conn).await);
+}
+
+crate::on_each_database!(no_wait_session_ends, 2, no_wait_and_its_session_ends_at_once);
 
 /// The code by email: sent once while it still works, again when asked, at
 /// most three times; a wrong one spends a try and nothing else, the right one

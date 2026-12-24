@@ -539,6 +539,10 @@ make_config! {
         rsa_key_filename:       String, false,  auto,   |c| storage::join_path(&c.data_folder, "rsa_key");
         /// Server secret file |> PassBundle: the file with the server's secret, 32 random bytes as one line of base64, from which it derives the key that signs its tokens and the keys that seal the secrets organizations give it (DESIGN.md, "The server's secret"). Made on the first start, beside the RSA key unless set. Keep it with rsa_key.pem and apart from the database's backups; servers that share a database share this file too
         server_secret_filename: String, false,  auto,   |c| storage::join_path(&storage::parent(&c.rsa_key_filename).unwrap_or_else(|| c.data_folder.clone()), "server_secret.key");
+        /// Recovery helpers' seal key |> A separate file outside DATA_FOLDER and its backups, readable only by this server's user. Keep a copy offline apart from those backups. Leave unset to turn helpers off.
+        recovery_seal_key_file: String, false, option;
+        /// Recovery helpers' seal key was replaced |> Set to true for one start after replacing RECOVERY_SEAL_KEY_FILE on purpose, when the old file is lost for good: that start clears the helpers' halves the new key can't open, and each person makes new ones at their next unlock. Without it, a seal key that doesn't open what's stored turns helpers off and changes nothing. Remove it after that start.
+        recovery_seal_key_replaced: bool, false, def, false;
         /// Web vault folder
         web_vault_folder:       String, false,  def,    "web-vault/".to_owned();
         /// IP location database |> PassBundle: an IP-to-location database file on this server's disk, in the MaxMind DB format (DB-IP's free IP to City Lite or IP to Country Lite), for showing roughly where a sign-in comes from. Without the file, no location is shown. Nothing is ever sent to another service. Replace it by moving a new file into place (tools/update-ip-location.sh).
@@ -742,12 +746,11 @@ make_config! {
         /// Password iterations |> Number of server-side passwords hashing iterations for the password hash.
         /// The default for new users. If changed, it will be updated during login for existing users.
         password_iterations:    i32,    true,   def,    600_000;
-        /// Allow password hints |> Controls whether users can set or show password hints. This setting applies globally to all users.
-        password_hints_allowed: bool,   true,   def,    true;
-        /// Show password hint (Know the risks!) |> Controls whether a password hint should be shown directly in the web page
-        /// if SMTP service is not configured and password hints are allowed. Not recommended for publicly-accessible instances
-        /// because this provides unauthenticated access to potentially sensitive data.
-        show_password_hint:     bool,   true,   def,    false;
+        /// Allow password hints (ignored) |> PassBundle keeps no master password hint, whatever this says (DESIGN.md, "No master password hint (D64)").
+        // Keykeeper: kept, unread, so a config.json or environment that names it still loads.
+        password_hints_allowed: bool,   false,  def,    false;
+        /// Show password hint (ignored) |> PassBundle keeps no master password hint, so there's none to show.
+        show_password_hint:     bool,   false,  def,    false;
 
         /// Admin token/Argon2 PHC |> The plain text token or Argon2 PHC string used to authenticate in this very same page. Changing it here will not deauthorize the current session!
         admin_token:            Pass,   true,   option;

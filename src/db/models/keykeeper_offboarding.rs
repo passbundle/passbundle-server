@@ -66,7 +66,11 @@ macro_rules! records_of {
 
 impl RemovedMember {
     /// Records that the organization removed someone, or for an MSP's person
-    /// (`msp`), removed or revoked them, replacing an earlier record.
+    /// (`msp`), removed or revoked them, replacing an earlier record. The
+    /// transaction holds the person's and the organization's locks from its
+    /// start (`crate::db::write_locked`, `lock_person_then_organization`), as
+    /// `record_with_msp`'s does, so two records of them at once go one after
+    /// the other.
     pub async fn record(
         org_uuid: &OrganizationId,
         user_uuid: &UserId,
@@ -75,7 +79,13 @@ impl RemovedMember {
         conn: &DbConn,
     ) -> EmptyResult {
         let row = Self::removed(org_uuid, user_uuid, msp, revoked);
-        conn.run(move |conn| conn.transaction(|conn| row.write(conn)).map_res("Error recording a removal")).await
+        conn.run(move |conn| {
+            crate::db::write_locked(conn, lock_person_then_organization(&row.user_uuid, &row.org_uuid), |conn| {
+                row.write(conn)
+            })
+            .map_res("Error recording a removal")
+        })
+        .await
     }
 
     /// The record `record` writes.
@@ -296,7 +306,7 @@ mod tests {
         let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
         org.save(conn).await.unwrap();
         let mut tech = User::new("tech@example.test", None);
-        tech.save(conn).await.unwrap();
+        tech.create(conn).await.unwrap();
         let msp = Msp::new("Acme Dental IT".to_owned());
         msp.insert(conn).await.unwrap();
         (org.uuid, tech.uuid, msp.uuid)
@@ -370,7 +380,7 @@ mod lock_order {
         let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
         org.save(&conn).await.unwrap();
         let mut tech = User::new("tech@example.test", None);
-        tech.save(&conn).await.unwrap();
+        tech.create(&conn).await.unwrap();
         let msp = Msp::new("Acme Dental IT".to_owned());
         msp.insert(&conn).await.unwrap();
 
@@ -476,7 +486,7 @@ mod kept_records {
         let org = Organization::new("Rivera family".to_owned(), "billing@example.test", None, None);
         org.save(&conn).await.unwrap();
         let mut evan = User::new("evan@example.test", None);
-        evan.save(&conn).await.unwrap();
+        evan.create(&conn).await.unwrap();
         let mut member = Membership::new(evan.uuid.clone(), org.uuid.clone(), None);
         member.status = MembershipStatus::Confirmed as i32;
         member.save(&conn).await.unwrap();
@@ -485,11 +495,11 @@ mod kept_records {
         evan.delete(&conn).await.unwrap();
 
         let mut again = User::new("Evan@Example.test", None);
-        again.save(&conn).await.unwrap();
+        again.create(&conn).await.unwrap();
         assert!(RemovedMember::exists(&org.uuid, &again.uuid, &conn).await, "the same address");
         assert_eq!(RemovedMember::try_find(&org.uuid, &again.uuid, &conn).await.unwrap().unwrap().user_uuid, gone);
         let mut someone = User::new("someone-else@example.test", None);
-        someone.save(&conn).await.unwrap();
+        someone.create(&conn).await.unwrap();
         assert!(!RemovedMember::exists(&org.uuid, &someone.uuid, &conn).await);
 
         RemovedMember::clear(&org.uuid, &again.uuid, &conn).await.unwrap();
@@ -497,4 +507,40 @@ mod kept_records {
     }
 
     crate::on_each_database!(a_removal_outlives_the_account, 1, a_removal_outlives_the_account_and_its_address);
+}
+
+/// Recording a removal while another request records one of the same person.
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use crate::db::{
+        DbPool,
+        models::{Organization, User},
+    };
+
+    /// How long the other request takes to commit: far longer than a write
+    /// takes, and far less than SQLite's busy timeout (5 seconds).
+    const ANOTHER_SAVE: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// Someone removed, then revoked, at the same moment (two admins): the
+    /// second record waits for the first and replaces it, instead of failing
+    /// on PostgreSQL on the first's key.
+    async fn two_records_at_once(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let mut dana = User::new("dana@example.test", None);
+        dana.create(&conn).await.unwrap();
+
+        let other = pool.another_request().await;
+        RemovedMember::record(&org.uuid, &dana.uuid, None, false, &other).await.unwrap();
+        let committed = other.commit_after(ANOTHER_SAVE);
+        let recorded = RemovedMember::record(&org.uuid, &dana.uuid, None, true, &conn).await;
+        committed.await.unwrap();
+        recorded.map_err(|e| e.message().to_owned()).expect("the second waits for the first, and replaces it");
+        let kept = RemovedMember::try_find(&org.uuid, &dana.uuid, &conn).await.unwrap().expect("her record");
+        assert!(kept.revoked, "the second record");
+    }
+
+    crate::on_each_database!(a_removal_recorded_twice_at_once, 2, two_records_at_once);
 }

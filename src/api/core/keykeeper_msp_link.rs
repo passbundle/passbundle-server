@@ -332,7 +332,7 @@ async fn link(org_id: OrganizationId, data: Json<CodeData>, headers: Headers, co
     // next to an event destination").
     let people = people_it_may_move(&org_id, &checked, &conn).await?;
     begin_write_after(&people, &org_id, &conn).await?;
-    let (answer, moved) = match join(&org_id, &checked, &people, &headers, &conn).await {
+    let (answer, moved, ended) = match join(&org_id, &checked, &people, &headers, &conn).await {
         Ok(joined) => joined,
         Err(e) => {
             rollback_write(&conn).await;
@@ -343,6 +343,7 @@ async fn link(org_id: OrganizationId, data: Json<CodeData>, headers: Headers, co
         rollback_write(&conn).await;
         return Err(e);
     }
+    super::keykeeper_recovery_helpers::notify_family_ended(&org_id, &ended, &conn).await;
     // Keykeeper: and their revision dates, once it's saved: writing their
     // accounts' rows in it could wait for something their own requests hold.
     for user in &moved {
@@ -428,7 +429,7 @@ async fn join(
     locked: &HashSet<UserId>,
     headers: &Headers,
     conn: &DbConn,
-) -> Result<(Value, Vec<UserId>), crate::error::Error> {
+) -> Result<(Value, Vec<UserId>, crate::db::models::keykeeper_recovery_helpers::Removed), crate::error::Error> {
     // The code is used up here, once: a second request with it, at the same
     // moment or later, finds nothing to use.
     if !checked.code.delete(conn).await? {
@@ -461,7 +462,11 @@ async fn join(
         OrgJoining::new(org_id.clone(), joining).save(conn).await?;
     }
     let msp_id = &checked.msp.uuid;
-    new_client(org_id, msp_id, conn).await?.insert(conn).await?;
+    let client = new_client(org_id, msp_id, conn).await?;
+    let ended = conn
+        .run(|conn| client.insert_locked(conn))
+        .await
+        .map_err(|_| crate::Error::new_msg("Error adding MSP client"))?;
 
     let org_name = checked.org.name.as_str();
     let mut used = Audit::by("link_code_used", headers).org(org_id, org_name).target(&checked.code.created_by_email);
@@ -507,7 +512,7 @@ async fn join(
         "added": added,
         "moved": moved,
     });
-    Ok((answer, people))
+    Ok((answer, people, ended))
 }
 
 #[cfg(test)]
@@ -530,7 +535,7 @@ mod tests {
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}@example.test"), None);
         user.public_key = Some(format!("public-key-{name}"));
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 

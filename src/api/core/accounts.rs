@@ -33,7 +33,7 @@ use crate::{
 use super::{
     ciphers::{CipherData, prepare_cipher_from_data},
     keykeeper_device_approval::{
-        SignInMethod, approval_can_sign_in, valid_access_code, valid_approval_key, valid_public_key, with_location,
+        SignInMethod, approval_can_sign_in, approval_key, request_public_key, valid_access_code, with_location,
     },
     keykeeper_whole_saves::{KeyChange, own_attachments},
     sends::SendData,
@@ -300,20 +300,16 @@ fn new_account_pair(public: Option<&str>, private: Option<&str>) -> ApiResult<(S
     Ok(pair)
 }
 
-/// Trims whitespace from password hints, and converts blank password hints to `None`.
-fn clean_password_hint(password_hint: Option<&String>) -> Option<String> {
-    match password_hint {
-        None => None,
-        Some(h) => match h.trim() {
-            "" => None,
-            ht => Some(ht.to_owned()),
-        },
-    }
-}
+/// Keykeeper: what's said to a request that sends a master password hint.
+const NO_HINTS: &str = "PassBundle doesn't keep a master password hint. Remove it and try again.";
 
-fn enforce_password_hint_setting(password_hint: Option<&String>) -> EmptyResult {
-    if password_hint.is_some() && !CONFIG.password_hints_allowed() {
-        err!("Password hints have been disabled by the administrator. Remove the hint and try again.");
+/// Keykeeper: a master password hint is never taken (DESIGN.md, "No master
+/// password hint (D64)"), whatever `PASSWORD_HINTS_ALLOWED` says: one that
+/// isn't blank refuses the request before anything is saved. Upstream's
+/// clients send a blank one, which is none.
+fn refuse_password_hint(password_hint: Option<&String>) -> EmptyResult {
+    if password_hint.is_some_and(|h| !h.trim().is_empty()) {
+        err!(NO_HINTS);
     }
     Ok(())
 }
@@ -465,8 +461,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
 
     // Check against the password hint setting here so if it fails, the user
     // can retry without losing their invitation below.
-    let password_hint = clean_password_hint(data.master_password_hint.as_ref());
-    enforce_password_hint_setting(password_hint.as_ref())?;
+    refuse_password_hint(data.master_password_hint.as_ref())?;
 
     // Keykeeper: a family's invite link, checked before anything is written.
     // Only with the sign-up form's own token: never with an invitation's,
@@ -476,6 +471,9 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         _ => None,
     };
 
+    // Keykeeper: whether this makes the account, or finishes one an invitation
+    // made (keykeeper_stale_saves: `create` or `save_from`).
+    let mut new_account = false;
     let mut user = match SsoUser::find_by_mail(&email, &conn).await {
         Some((user, sso_user)) => {
             // An account that an identity provider is linked to gets its master password after logging in with SSO
@@ -518,6 +516,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             // of other signup restrictions.
             // Keykeeper: with a family's link, never taken before its place is.
             if family.is_some() || Invitation::take(&email, &conn).await || CONFIG.is_signup_allowed(&email) {
+                new_account = true;
                 User::new(&email, None)
             } else {
                 err!("Registration not allowed or user already exists")
@@ -538,7 +537,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     set_kdf_data(&mut user, data.kdf())?;
 
     user.set_password(&data.hash(), Some(data.key()), true, None, &conn).await?;
-    user.password_hint = password_hint;
+    user.password_hint = None;
 
     // Add extra fields if present
     if let Some(name) = name {
@@ -571,16 +570,18 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     }
 
     // Keykeeper: with a personal account's recovery code, or Strict, which its
-    // sign-up carries, in the same transaction (keykeeper_recovery::sign_up).
-    // With a family's invite link, the account, its place in the family, and
-    // those are saved together, or none of them is.
+    // sign-up carries, in the same transaction (keykeeper_recovery::sign_up):
+    // a new account is added, and one an invitation made is set up only if
+    // it's still as read. With a family's invite link, the account, its place
+    // in the family, and those are saved together, or none of them is.
+    let read = (!new_account).then_some(&read);
     match family {
         Some(family) => {
             user.updated_at = Utc::now().naive_utc();
             let writes = super::keykeeper_recovery::SignUpWrites::of(&user, recovery)?;
-            super::keykeeper_family_link::sign_up(&user, &read, family, writes, &conn).await?;
+            super::keykeeper_family_link::sign_up(&user, read, family, writes, &conn).await?;
         }
-        None => super::keykeeper_recovery::sign_up(&mut user, &read, recovery, &conn).await?,
+        None => super::keykeeper_recovery::sign_up(&mut user, read, recovery, &conn).await?,
     }
 
     // accept any open emergency access invitations
@@ -623,8 +624,7 @@ pub(super) async fn post_set_password(data: Json<SetPasswordData>, headers: Head
 
     // Check against the password hint setting here so if it fails,
     // the user can retry without losing their invitation below.
-    let password_hint = clean_password_hint(data.master_password_hint.as_ref());
-    enforce_password_hint_setting(password_hint.as_ref())?;
+    refuse_password_hint(data.master_password_hint.as_ref())?;
 
     set_kdf_data(&mut user, &data.kdf)?;
     // Keykeeper: and its hybrid key pair.
@@ -638,7 +638,7 @@ pub(super) async fn post_set_password(data: Json<SetPasswordData>, headers: Head
         &conn,
     )
     .await?;
-    user.password_hint = password_hint;
+    user.password_hint = None;
 
     if let Some(keys) = data.keys {
         user.private_key = Some(keys.encrypted_private_key);
@@ -879,8 +879,8 @@ pub(super) async fn post_password(
 
     let mut user = user;
 
-    user.password_hint = clean_password_hint(data.master_password_hint.as_ref());
-    enforce_password_hint_setting(user.password_hint.as_ref())?;
+    refuse_password_hint(data.master_password_hint.as_ref())?;
+    user.password_hint = None;
 
     user.set_password(
         &new_master_password_hash,
@@ -1315,15 +1315,13 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
     }
 
     // Update emergency access data
-    for emergency_access_data in data.account_unlock_data.emergency_access_unlock_data {
-        let Some(saved_emergency_access) =
-            existing_emergency_access.iter_mut().find(|ea| ea.uuid == emergency_access_data.id)
-        else {
-            err!("Emergency access doesn't exist or is not owned by the user")
-        };
-
-        saved_emergency_access.key_encrypted = Some(emergency_access_data.key_encrypted);
-    }
+    // Keykeeper: each legacy contact's new key is the new user key wrapped to
+    // that contact's current quantum-safe key, never RSA, checked on the rows
+    // the change saves, before anything is written (DESIGN.md, "Legacy
+    // contacts", "On the hybrid wrap"; emergency_access::new_contact_keys).
+    let contact_keys =
+        data.account_unlock_data.emergency_access_unlock_data.into_iter().map(|c| (c.id, c.key_encrypted)).collect();
+    super::emergency_access::new_contact_keys(&mut existing_emergency_access, contact_keys, &conn).await?;
 
     // Update reset password data
     for reset_password_data in data.account_unlock_data.organization_account_recovery_unlock_data {
@@ -1333,6 +1331,9 @@ pub(super) async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: 
             err!("Reset password doesn't exist")
         };
 
+        // Keykeeper: the new user key, wrapped to the organization's current
+        // quantum-safe key; never RSA (DESIGN.md, "Account recovery (piece 2)").
+        super::check_recovery_key(&membership.org_uuid, &reset_password_data.reset_password_key, &conn).await?;
         membership.reset_password_key = Some(reset_password_data.reset_password_key);
     }
 
@@ -1746,53 +1747,14 @@ fn revision_date(headers: Headers) -> JsonResult {
     Ok(Json(json!(revision_date)))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PasswordHintData {
-    email: String,
-}
-
-#[post("/accounts/password-hint", data = "<data>")]
-async fn password_hint(data: Json<PasswordHintData>, ip: ClientIp, conn: DbConn) -> EmptyResult {
-    const NO_HINT: &str = "Sorry, you have no password hint...";
-
+#[post("/accounts/password-hint")]
+fn password_hint(ip: ClientIp) -> EmptyResult {
+    // Keykeeper: there are none (DESIGN.md, "No master password hint (D64)"):
+    // the same answer for every address, with nothing read, nothing looked up,
+    // and nothing sent, whatever PASSWORD_HINTS_ALLOWED says. The limit stays,
+    // as on the other requests anyone can make.
     crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
-
-    if !CONFIG.password_hints_allowed() || (!CONFIG.mail_enabled() && !CONFIG.show_password_hint()) {
-        err!("This server is not configured to provide password hints.");
-    }
-
-    let data: PasswordHintData = data.into_inner();
-    let email = &data.email;
-
-    match User::find_by_mail(email, &conn).await {
-        None => {
-            // To prevent user enumeration, act as if the user exists.
-            if CONFIG.mail_enabled() {
-                // There is still a timing side channel here in that the code
-                // paths that send mail take noticeably longer than ones that
-                // don't. Add a randomized sleep to mitigate this somewhat.
-                use rand::{RngExt, rngs::SmallRng};
-                let mut rng: SmallRng = rand::make_rng();
-                let sleep_ms: u64 = rng.random_range(900..=1100);
-                tokio::time::sleep(tokio::time::Duration::from_millis(sleep_ms)).await;
-                Ok(())
-            } else {
-                err!(NO_HINT);
-            }
-        }
-        Some(user) => {
-            let hint: Option<String> = user.password_hint;
-            if CONFIG.mail_enabled() {
-                mail::send_password_hint(email, hint).await?;
-                Ok(())
-            } else if let Some(hint) = hint {
-                err_silent!(format!("Your password hint is: {hint}"));
-            } else {
-                err!(NO_HINT);
-            }
-        }
-    }
+    err!("This server doesn't keep master password hints.")
 }
 
 #[derive(Deserialize)]
@@ -2111,9 +2073,15 @@ async fn post_auth_request(
 
     // Keykeeper: a request counts against the account's own login limits,
     // as a password would (DESIGN.md, "Login limits"), and holds what a
-    // request should: a public key and an access code of sensible sizes.
+    // request should: a quantum-safe public key, never an RSA one (DESIGN.md,
+    // "Quantum-safe requests"), and an access code of a sensible size. Both
+    // are checked before the account is looked up, so the answer says nothing
+    // about the email.
     crate::ratelimit::check_limit_login_account(&data.email, &client_headers.ip.ip)?;
-    if !valid_public_key(&data.public_key) || !valid_access_code(&data.access_code) {
+    if let Err(why) = request_public_key(&data.public_key) {
+        err!(why)
+    }
+    if !valid_access_code(&data.access_code) {
         err!("That sign-in request isn't one PassBundle can use")
     }
 
@@ -2272,8 +2240,9 @@ pub(super) async fn put_auth_request(
     // without a method that counts: the device that asked would be refused
     // anyway, so it says what to do instead (approval_can_sign_in).
     // Denying is open to any of the account's sessions: it hands nothing
-    // out. The key must be an encrypted string. See DESIGN.md, "Approving a
-    // sign-in from another device".
+    // out. The key must be the quantum-safe wrap to this request's own key,
+    // never RSA (approval_key). See DESIGN.md, "Approving a sign-in from
+    // another device", and its "Quantum-safe requests".
     if auth_request.request_device_identifier == headers.device.uuid {
         err!("A device can't answer its own sign-in request")
     }
@@ -2284,8 +2253,11 @@ pub(super) async fn put_auth_request(
             )
         }
         approval_can_sign_in(&headers.user, &conn).await?;
-        if !data.key.as_deref().is_some_and(valid_approval_key) {
+        let Some(key) = data.key.as_deref() else {
             err!("That approval doesn't carry a key PassBundle can use")
+        };
+        if let Err(why) = approval_key(key, &auth_request.public_key) {
+            err!(why)
         }
     }
 
@@ -2301,8 +2273,13 @@ pub(super) async fn put_auth_request(
         auth_request.response_device_id = Some(data.device_identifier.clone());
         auth_request.response_date = Some(response_date);
         // Keykeeper: it carries the user key, so it's saved only if this
-        // session hasn't ended since it signed in (keykeeper_stale_saves).
-        auth_request.save_signed_in(&SignedIn::of(&headers.user), &conn).await?;
+        // session hasn't ended since it signed in (keykeeper_stale_saves),
+        // and only while the request is still unanswered and unused: another
+        // device's answer that came first wins, and this one is told so,
+        // with nothing kept, sent, or logged.
+        if !auth_request.save_signed_in(&SignedIn::of(&headers.user), &conn).await? {
+            err_code!("This sign-in request has expired or was answered", 404)
+        }
 
         ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid).await;
         nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
@@ -2317,7 +2294,11 @@ pub(super) async fn put_auth_request(
         .await;
     } else {
         // If denied, there's no reason to keep the request
-        auth_request.delete(&conn).await?;
+        // Keykeeper: unless another device's approval came first: then it's
+        // answered, and this denial is told so (delete_unanswered).
+        if !auth_request.delete_unanswered(&conn).await? {
+            err_code!("This sign-in request has expired or was answered", 404)
+        }
         log_user_event(
             EventType::OrganizationUserRejectedAuthRequest,
             &headers.user.uuid,
@@ -2538,6 +2519,20 @@ mod tests {
         assert!(offered.is_empty(), "{offered:?}");
     }
 
+    /// Keykeeper: nor upstream's flags that send the key change, and legacy contacts'
+    /// confirm, View, and Takeover, through the SDK, which wraps a contact's key with RSA
+    /// (DESIGN.md, "Legacy contacts", "On the hybrid wrap"): the server never offers them,
+    /// even when an operator lists them.
+    #[test]
+    fn the_server_never_offers_upstreams_sdk_key_rotation_or_legacy_contacts() {
+        let flags = ["force-upgrade-v2-encryption", "pm-44303-emergency-access-sdk-api"];
+        let offered = crate::util::parse_experimental_client_feature_flags(
+            &flags.join(","),
+            &crate::util::FeatureFlagFilter::ValidOnly,
+        );
+        assert!(offered.is_empty(), "{offered:?}");
+    }
+
     /// What the prelogin answers for an email, as (type, iterations, memory, parallelism), and its salt.
     async fn prelogin_of(email: &str, conn: DbConn) -> ((i32, i32, Option<i32>, Option<i32>), Value) {
         crate::auth::signing_key_for_tests();
@@ -2595,10 +2590,10 @@ mod tests {
         let pool = DbPool::for_test_pool();
         let conn = pool.get().await.unwrap();
         let mut invited = User::new("invited-kdf@example.test", None);
-        invited.save(&conn).await.unwrap();
+        invited.create(&conn).await.unwrap();
         let mut sso = User::new("sso-only-kdf@example.test", Some("From the provider".to_owned()));
         sso.verified_at = Some(Utc::now().naive_utc());
-        sso.save(&conn).await.unwrap();
+        sso.create(&conn).await.unwrap();
         // The test's pool has one connection, which each prelogin takes.
         drop(conn);
         for email in [&invited.email, &sso.email] {
@@ -2725,7 +2720,7 @@ mod tests {
         let mut user = User::new(email, None).with_pbkdf2();
         user.password_iterations = 1_000;
         user.set_password(hash, Some("2.key".to_owned()), false, None, conn).await.unwrap();
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 
@@ -2816,7 +2811,7 @@ mod tests {
         org.save(&conn).await.unwrap();
         for (email, canceled) in [("canceled-org@example.test", true), ("invited-org@example.test", false)] {
             let mut invited = User::new(email, None);
-            invited.save(&conn).await.unwrap();
+            invited.create(&conn).await.unwrap();
             let mut member = Membership::new(invited.uuid.clone(), org.uuid.clone(), None);
             member.status = crate::db::models::MembershipStatus::Invited as i32;
             member.save(&conn).await.unwrap();
@@ -2845,7 +2840,7 @@ mod tests {
         // The operator's invitation from the admin page, which has no
         // membership, as it's sent where the server sends email.
         let mut invited = User::new("operator-invited@example.test", None);
-        invited.save(&conn).await.unwrap();
+        invited.create(&conn).await.unwrap();
         let fake = crate::api::admin::FAKE_ADMIN_UUID.to_owned();
         let claims = crate::auth::generate_invite_claims(
             invited.uuid.clone(),
@@ -2863,7 +2858,7 @@ mod tests {
         let grantor = account("grantor-canceled@example.test", "hash", &conn).await;
         for (email, canceled) in [("canceled-contact@example.test", true), ("invited-contact@example.test", false)] {
             let mut invited = User::new(email, None);
-            invited.save(&conn).await.unwrap();
+            invited.create(&conn).await.unwrap();
             let mut contact = EmergencyAccess::new(
                 grantor.uuid.clone(),
                 email.to_owned(),
@@ -2964,7 +2959,7 @@ mod tests {
         let pool = DbPool::for_test_pool();
         let conn = pool.get().await.unwrap();
         let mut sso = User::new("sso@example.test", None);
-        sso.save(&conn).await.unwrap();
+        sso.create(&conn).await.unwrap();
 
         let refused = post_set_password(first_password(599_999), headers(&sso.uuid, &conn).await, conn).await;
         assert_eq!(refusal(refused), TOO_FEW);
@@ -3137,7 +3132,7 @@ mod tests {
         let conn = pool.get().await.unwrap();
         let email = "canceled-operator@example.test";
         let mut invited = User::new(email, None);
-        invited.save(&conn).await.unwrap();
+        invited.create(&conn).await.unwrap();
         let fake = crate::api::admin::FAKE_ADMIN_UUID.to_owned();
         let claims = crate::auth::generate_invite_claims(
             invited.uuid.clone(),
@@ -3152,7 +3147,7 @@ mod tests {
         invited.delete(&conn).await.unwrap();
         // A place another invitation keeps for the address since.
         let mut later = User::new(email, None);
-        later.save(&conn).await.unwrap();
+        later.create(&conn).await.unwrap();
 
         let answer = register(invited_sign_up(email, &token), pool.get().await.unwrap()).await;
         assert_eq!(refusal(answer), INVITATION_CANCELED);
@@ -3260,7 +3255,7 @@ mod tests {
         let mut ivy = User::new("ivy@example.test", None);
         ivy.keykeeper_kem_public_key = Some(stand_in::public_key("ivy"));
         ivy.keykeeper_kem_private_key = Some(stand_in::private_form("ivy"));
-        ivy.save(&conn).await.unwrap();
+        ivy.create(&conn).await.unwrap();
         let profile = profile(headers(&ivy.uuid, &conn).await, conn).await.into_inner();
         assert_eq!(profile["keykeeperKemPublicKey"], stand_in::public_key("ivy"));
         assert_eq!(profile["keykeeperKemPrivateKey"], stand_in::private_form("ivy"));
@@ -3274,7 +3269,7 @@ mod tests {
         let pool = DbPool::for_test_pool_of(2);
         let conn = pool.get().await.unwrap();
         let mut sso = User::new("sso-kem@example.test", None);
-        sso.save(&conn).await.unwrap();
+        sso.create(&conn).await.unwrap();
         let (public, private) = (stand_in::public_key("sso"), stand_in::private_form("sso"));
         for (kem, why) in broken_pairs(&public, &private) {
             let mut data = json!({
@@ -3397,9 +3392,61 @@ mod tests {
         let mut ann = User::new("ann-kem@example.test", None);
         ann.public_key = Some("public-key".to_owned());
         ann.keykeeper_kem_public_key = Some(stand_in::public_key("ann"));
-        ann.save(&conn).await.unwrap();
+        ann.create(&conn).await.unwrap();
         let reader = account("reader-kem@example.test", "hash", &conn).await;
         let served = get_public_keys(ann.uuid.clone(), headers(&reader.uuid, &conn).await, conn).await.unwrap();
         assert_eq!(served.into_inner()["keykeeperKemPublicKey"], stand_in::public_key("ann"));
     }
+}
+
+/// Keykeeper: no master password hint (DESIGN.md, "No master password hint
+/// (D64)"): one is never taken, whatever the server's settings say, and the
+/// upgrade clears any kept from before.
+#[cfg(test)]
+mod keykeeper_no_password_hints {
+    use diesel::prelude::*;
+
+    use super::*;
+    use crate::db::{DbPool, schema::users};
+
+    /// The migration that clears them.
+    const VERSION: &str = "2026-12-21-222406";
+
+    #[test]
+    fn a_hint_is_refused_and_a_blank_one_is_none() {
+        for none in [None, Some(String::new()), Some("   ".to_owned())] {
+            assert!(refuse_password_hint(none.as_ref()).is_ok(), "{none:?}");
+        }
+        let refused = refuse_password_hint(Some(&"the blue door".to_owned())).unwrap_err();
+        assert_eq!(refused.message(), NO_HINTS);
+    }
+
+    /// The hint kept for an account, as the database has it.
+    async fn kept(conn: &DbConn, id: UserId) -> Option<String> {
+        conn.run(move |c| {
+            users::table.filter(users::uuid.eq(id)).select(users::password_hint).first::<Option<String>>(c)
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn a_kept_hint_is_cleared_by_the_upgrade(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let user = User::new(&format!("hint-{}@example.test", crate::util::get_uuid()), None);
+        let id = user.uuid.clone();
+        conn.run(move |c| diesel::insert_into(users::table).values(&user).execute(c)).await.unwrap();
+        let hinted = id.clone();
+        conn.run(move |c| {
+            diesel::update(users::table.filter(users::uuid.eq(hinted)))
+                .set(users::password_hint.eq(Some("the blue door")))
+                .execute(c)
+        })
+        .await
+        .unwrap();
+        assert_eq!(kept(&conn, id.clone()).await.as_deref(), Some("the blue door"));
+        conn.migrate_again_from(VERSION).await;
+        assert_eq!(kept(&conn, id).await, None);
+    }
+
+    crate::on_each_database!(a_kept_hint, 2, a_kept_hint_is_cleared_by_the_upgrade);
 }

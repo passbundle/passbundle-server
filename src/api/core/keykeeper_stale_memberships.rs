@@ -83,7 +83,7 @@ mod reproductions {
         // A hybrid key in the form the server takes, which organization keys
         // are wrapped to (keykeeper_hybrid).
         user.keykeeper_kem_public_key = Some(crate::keykeeper_hybrid::stand_in::public_key(name));
-        user.save(conn).await.unwrap();
+        user.create(conn).await.unwrap();
         user
     }
 
@@ -157,7 +157,9 @@ mod reproductions {
     }
 
     pub(super) async fn kit(who: &str, status: MembershipStatus, conn: &DbConn) -> Kit {
-        let acme = Organization::new(format!("Acme {who}"), "billing@example.test", None, None);
+        let mut acme = Organization::new(format!("Acme {who}"), "billing@example.test", None, None);
+        // Its quantum-safe key, which recovery keys are wrapped to (keykeeper_hybrid).
+        acme.keykeeper_kem_public_key = Some(crate::keykeeper_hybrid::stand_in::public_key(&format!("acme-{who}")));
         acme.save(conn).await.unwrap();
         let olivia = person(&format!("olivia-{who}"), conn).await;
         join(&olivia, &acme, MembershipType::Owner, MembershipStatus::Confirmed, conn).await;
@@ -382,6 +384,53 @@ mod reproductions {
     }
 
     crate::on_each_database!(an_accepted_invitation, 3, an_accepted_invitation_never_comes_back);
+
+    /// Keykeeper: accepting an invitation takes a recovery key only as a
+    /// quantum-safe wrap (purpose 2) to the organization's current key
+    /// (DESIGN.md, "Account recovery (piece 2)"): an RSA one, one to another
+    /// organization's key, one made for something else, one that isn't a wrap,
+    /// and any key where the organization has no quantum-safe key are refused,
+    /// with nothing saved. The install command's join and single sign-on's
+    /// first password accept through here too.
+    async fn an_invitation_takes_only_a_quantum_safe_recovery_key(pool: DbPool) {
+        use crate::keykeeper_hybrid::{
+            NO_ORGANIZATION_KEY, NOT_A_WRAP, OTHER_ORGANIZATION_KEY, OTHER_PURPOSE, RSA_WRAP, stand_in,
+        };
+        let conn = pool.get().await.unwrap();
+        let kit = kit("accept-keys", MembershipStatus::Invited, &conn).await;
+        let bo = User::find_by_uuid(&kit.bo.uuid, &conn).await.unwrap();
+        let acme_key = kit.acme.keykeeper_kem_public_key.clone().expect("Acme's quantum-safe key");
+        let accept = async |key: String| {
+            let copy = Membership::find_by_uuid(&kit.member.uuid, &conn).await.unwrap();
+            answer(accept_org_invite(&bo, copy, Some(key), false, &conn).await).map_err(|(_, why)| why)
+        };
+        let before = conn.every_row().await;
+        for (key, why) in [
+            (format!("4.{}", data_encoding::BASE64.encode(&[7u8; 256])), RSA_WRAP),
+            (stand_in::recovery_wrap(&stand_in::public_key("elsewhere")), OTHER_ORGANIZATION_KEY),
+            (stand_in::wrap(&acme_key), OTHER_PURPOSE),
+            ("2.AAAA|AAAA|AAAA".to_owned(), NOT_A_WRAP),
+        ] {
+            assert_eq!(accept(key).await, Err(why.to_owned()), "{why}");
+        }
+        assert_eq!(changed(&before, &conn.every_row().await), Vec::<String>::new());
+
+        // An organization without a quantum-safe key takes none.
+        let mut acme = Organization::find_by_uuid(&kit.acme.uuid, &conn).await.unwrap();
+        acme.keykeeper_kem_public_key = None;
+        acme.save(&conn).await.unwrap();
+        assert_eq!(accept(stand_in::recovery_wrap(&acme_key)).await, Err(NO_ORGANIZATION_KEY.to_owned()));
+        acme.keykeeper_kem_public_key = Some(acme_key.clone());
+        acme.save(&conn).await.unwrap();
+
+        // Its own: taken, as it came.
+        let key = stand_in::recovery_wrap(&acme_key);
+        assert_eq!(accept(key.clone()).await, Ok(()));
+        let stored = Membership::find_by_uuid(&kit.member.uuid, &conn).await.unwrap();
+        assert_eq!(stored.reset_password_key, Some(key));
+    }
+
+    crate::on_each_database!(an_invitation_recovery_key, 2, an_invitation_takes_only_a_quantum_safe_recovery_key);
 
     /// Mia and her legacy contact Kin, confirmed.
     pub(super) struct Contact {
@@ -1286,6 +1335,15 @@ mod checks {
 
         /// Bo's key change, from a session that signs in now: everything his
         /// key protects is his recovery key in Acme.
+        /// Bo's recovery key in Acme as his key change sends it: a purpose 2
+        /// stand-in to Acme's quantum-safe key (keykeeper_hybrid).
+        fn new_recovery_key(kit: &Kit) -> String {
+            crate::keykeeper_hybrid::stand_in::recovery_wrap_marked(
+                kit.acme.keykeeper_kem_public_key.as_deref().expect("Acme's quantum-safe key"),
+                "new:recovery",
+            )
+        }
+
         async fn change_key(kit: &Kit, pool: &DbPool) -> Result<(), (u16, String)> {
             let conn = pool.get().await.unwrap();
             let headers = signed_in(&kit.bo, &conn).await;
@@ -1304,7 +1362,7 @@ mod checks {
                     },
                     "emergencyAccessUnlockData": [],
                     "organizationAccountRecoveryUnlockData": [
-                        {"organizationId": kit.acme.uuid, "resetPasswordKey": "new:recovery"},
+                        {"organizationId": kit.acme.uuid, "resetPasswordKey": new_recovery_key(kit)},
                     ],
                 },
                 "accountKeys": {
@@ -1341,7 +1399,7 @@ mod checks {
             other.commit_after(Duration::ZERO).await.unwrap();
             assert_eq!(change.await.unwrap(), Ok(()), "the key change, after the save");
             assert!(waits, "the key change waits for the save");
-            let edited = Some((MembershipType::Manager as i32, Some("new:recovery".to_owned())));
+            let edited = Some((MembershipType::Manager as i32, Some(new_recovery_key(&kit))));
             assert_eq!(stored(&kit, &conn).await, edited);
 
             // The key change first: held up at its last write (its sessions'
@@ -1377,6 +1435,8 @@ mod checks {
             assert_eq!(change.await.unwrap(), Ok(()), "the key change");
             assert_eq!(saved.await.unwrap(), Ok(()), "the save, after the key change");
             assert!(waits, "the save waits for the key change");
+            // This kit's Acme has a quantum-safe key of its own.
+            let edited = Some((MembershipType::Manager as i32, Some(new_recovery_key(&kit))));
             assert_eq!(stored(&kit, &conn).await, edited);
         }
 
