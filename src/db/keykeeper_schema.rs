@@ -929,6 +929,7 @@ table! {
         reminder_reserved_at -> Nullable<Timestamp>,
         reminder_sent_at -> Nullable<Timestamp>,
         not_me_open -> Bool,
+        not_me_answered -> Bool,
     }
 }
 

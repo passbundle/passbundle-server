@@ -719,7 +719,9 @@ async fn no_wait_and_this_wasnt_me(pool: DbPool) {
     link.sign_out(now, &conn).await.unwrap().expect("it works once");
     assert!(link.sign_out(now, &conn).await.unwrap().is_none());
     assert!(Device::find_by_uuid_and_user(&link.device, &ana.uuid, &conn).await.is_none());
-    assert!(AccountRecovery::find(&ana.uuid, &conn).await.unwrap().unwrap().must_change_password);
+    // That device set the master password, which the person answering never
+    // knew, so nothing asks for it (review RW2-1).
+    assert!(!AccountRecovery::find(&ana.uuid, &conn).await.unwrap().unwrap().must_change_password);
     keykeeper_sign_in_history::clean_up(now, &conn).await.unwrap();
 }
 

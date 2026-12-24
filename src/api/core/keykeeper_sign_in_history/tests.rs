@@ -362,8 +362,11 @@ async fn this_wasnt_me(pool: DbPool) {
 crate::on_each_database!(wasnt_me, 2, this_wasnt_me);
 
 /// After someone else's recovery, the same link signs their device out and
-/// says a new master password was set. An account with no master password
-/// isn't asked to change one.
+/// says a new master password was set. Whoever recovered set that master
+/// password, and the person answering never knew it, so the account isn't
+/// marked: every unlock would go to a page that asks for it (review RW2-1).
+/// They set their own from a device that still unlocks instead. An account
+/// with no master password isn't asked to change one either.
 async fn after_a_recovery_and_without_a_password(pool: DbPool) {
     let conn = pool.get().await.unwrap();
     let ana = account("ana@example.test", None, &conn).await;
@@ -371,8 +374,9 @@ async fn after_a_recovery_and_without_a_password(pool: DbPool) {
     let now = Utc::now().naive_utc();
     let token = signed_in_at(&ana, &stranger, SignInHow::Recovery, now, &conn).await;
     let done = not_me(link(&token), ip(), pool.get().await.unwrap()).await.unwrap().into_inner();
-    assert_eq!((&done["newPasswordSet"], &done["mustChangePassword"]), (&json!(true), &json!(true)));
+    assert_eq!((&done["newPasswordSet"], &done["mustChangePassword"]), (&json!(true), &json!(false)));
     assert!(Device::find_by_uuid_and_user(&stranger.uuid, &ana.uuid, &conn).await.is_none());
+    assert!(!must_change(&ana.uuid, &conn).await, "nothing asks for a master password she never knew");
 
     let mut bo = User::new("bo@example.test", None);
     bo.create(&conn).await.unwrap();
@@ -408,11 +412,13 @@ async fn recovered_on(user: &User, kind: RequestKind, device: &Device, days: i64
 /// "This wasn't me" from a signed-in device, answering the notice its sign-in
 /// carried of a recovery another device finished, does what the email's link
 /// does for that device: it goes, with the token it's known by, every request
-/// is canceled, the account's next unlock asks for a new master password,
-/// and the email and every device hear of it. Asked again, it does the same
-/// again. Only for one of the account's own recoveries that finished in the
-/// last 90 days on another device: the same 404 for any other request, and
-/// nothing changes.
+/// is canceled, and the email and every device hear of it. The account's next
+/// unlock asks for a new master password only where that recovery set none
+/// (a lost second step's): a code's, a helper's, or a reset's set one the
+/// person never knew (review RW2-1). It acts once for each recovery: asked
+/// again, it answers as it did and does nothing more (review RW2-3). Only for
+/// one of the account's own recoveries that finished in the last 90 days on
+/// another device: the same 404 for any other request, and nothing changes.
 async fn this_wasnt_me_from_a_signed_in_device(pool: DbPool) {
     let conn = pool.get().await.unwrap();
     // An address of this test's own: what was sent is kept by address.
@@ -459,7 +465,7 @@ async fn this_wasnt_me_from_a_signed_in_device(pool: DbPool) {
     let done = recovered_not_me(&recovered.uuid, headers, pool.get().await.unwrap()).await.unwrap().into_inner();
     let answer = json!({
         "signedOut": "Web vault in Firefox",
-        "mustChangePassword": true,
+        "mustChangePassword": false,
         "newPasswordSet": true,
         "object": "keykeeperNotMe",
     });
@@ -472,7 +478,7 @@ async fn this_wasnt_me_from_a_signed_in_device(pool: DbPool) {
     assert!(Device::find_by_uuid_and_user(&bens_device.uuid, &ben.uuid, &conn).await.is_some());
     let open = RecoveryRequest::find(&open.uuid, &conn).await.unwrap().unwrap();
     assert_eq!((open.state(), open.canceled_by.as_deref()), (Some(RequestState::Canceled), Some(CANCELED_BY_NOT_ME)));
-    assert!(must_change(&ana.uuid, &conn).await);
+    assert!(!must_change(&ana.uuid, &conn).await, "the code's recovery set a master password she never knew");
     assert!(!must_change(&ben.uuid, &conn).await);
     let told = sent(email);
     assert!(
@@ -481,20 +487,33 @@ async fn this_wasnt_me_from_a_signed_in_device(pool: DbPool) {
     );
     assert!(told.iter().any(|notice| notice.starts_with("Canceled")), "{told:?}");
 
-    // Again, from another device: the same again.
+    // Again, from another device, with a request of hers waiting now and a
+    // tab that stays unlocked across a reload: it answers as it did, and
+    // nothing changes, nobody is told, nothing is canceled, no tab locks.
+    let waits = waiting(&ana, RequestKind::Code, Some(&phone), &conn).await;
+    let tab = crate::util::get_uuid().replace('-', "");
+    super::super::keykeeper_reload_keys::keep_for_test(&ana.uuid, &phone.uuid, &tab);
     let headers = session(&ana, "phone", &conn).await;
+    let told = sent(email).len();
+    let before = conn.every_row().await;
     let again = recovered_not_me(&recovered.uuid, headers, pool.get().await.unwrap()).await.unwrap().into_inner();
     assert_eq!(again, answer);
-    assert_eq!(sent(email).iter().filter(|notice| notice.starts_with("NotMe")).count(), 2);
+    assert_eq!(conn.every_row().await, before, "a second time does nothing");
+    assert_eq!(sent(email).len(), told, "nobody is told again");
+    assert_eq!(state(&waits, &conn).await, Some(RequestState::Waiting));
+    assert!(super::super::keykeeper_reload_keys::kept_for_test(&tab), "no tab locks");
 
-    // A lost second step's recovery set no new master password; a reset's did.
-    for (kind, new_password) in [(RequestKind::SecondStep, false), (RequestKind::PinReset, true)] {
+    // A lost second step's recovery set no new master password, so the
+    // person knows the current one and is asked for a new one; a reset's set
+    // one, which nobody asks her for.
+    for (kind, new_password) in [(RequestKind::PinReset, true), (RequestKind::SecondStep, false)] {
         let stranger = session(&ana, "stranger", &conn).await.device;
         let recovered = recovered_on(&ana, kind, &stranger, 89, &conn).await;
         let headers = session(&ana, "laptop", &conn).await;
         let done = recovered_not_me(&recovered.uuid, headers, pool.get().await.unwrap()).await.unwrap().into_inner();
         assert_eq!(done["newPasswordSet"], new_password, "{kind:?}");
-        assert_eq!(done["mustChangePassword"], true, "{kind:?}");
+        assert_eq!(done["mustChangePassword"], !new_password, "{kind:?}");
+        assert_eq!(must_change(&ana.uuid, &conn).await, !new_password, "{kind:?}");
         assert!(Device::find_by_uuid_and_user(&stranger.uuid, &ana.uuid, &conn).await.is_none(), "{kind:?}");
     }
 }
@@ -544,9 +563,10 @@ crate::on_each_database!(not_me_reload_keys, 2, not_me_ends_every_reload_key);
 /// Once the account's sessions end after a recovery (a new master password,
 /// "Sign out everywhere"), "This wasn't me" from a signed-in device can't
 /// answer that recovery any more, as its email's link can't: every device was
-/// signed out then, that one too, and answering again would only ask for yet
+/// signed out then, that one too, and answering now would only ask for yet
 /// another new master password and cancel what waits now. The person is told
-/// so, and nothing changes. A recovery that finished after can be answered.
+/// so, and nothing changes. One already answered answers as it did, and
+/// changes nothing either. A recovery that finished after can be answered.
 async fn not_me_for_a_recovery_ends_with_the_sessions(pool: DbPool) {
     use super::super::keykeeper_recovery::tests::{NEW_PASSWORD, fresh};
     use crate::db::models::{Credentials, keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE};
@@ -554,9 +574,11 @@ async fn not_me_for_a_recovery_ends_with_the_sessions(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let ana = account(&format!("{}@example.test", what.replace(' ', "-")), None, &conn).await;
         let stranger = session(&ana, "stranger", &conn).await.device;
-        let recovered = recovered_on(&ana, RequestKind::SecondStep, &stranger, 1, &conn).await;
+        let unanswered = recovered_on(&ana, RequestKind::SecondStep, &stranger, 1, &conn).await;
+        let other = session(&ana, "other", &conn).await.device;
+        let answered = recovered_on(&ana, RequestKind::SecondStep, &other, 1, &conn).await;
         let headers = session(&ana, "laptop", &conn).await;
-        recovered_not_me(&recovered.uuid, headers, pool.get().await.unwrap()).await.unwrap();
+        let first = recovered_not_me(&answered.uuid, headers, pool.get().await.unwrap()).await.unwrap().into_inner();
         assert!(must_change(&ana.uuid, &conn).await, "{what}");
 
         let mut changed = fresh(&ana, &conn).await;
@@ -572,13 +594,17 @@ async fn not_me_for_a_recovery_ends_with_the_sessions(pool: DbPool) {
         let headers = session(&ana, "laptop", &conn).await;
         let open = waiting(&ana, RequestKind::Code, Some(&headers.device), &conn).await;
         let before = conn.every_row().await;
-        let (status, body) = refused(recovered_not_me(&recovered.uuid, headers, pool.get().await.unwrap()).await);
+        let (status, body) = refused(recovered_not_me(&unanswered.uuid, headers, pool.get().await.unwrap()).await);
         assert_eq!((status, body["message"].as_str()), (400, Some(SESSIONS_ENDED_SINCE)), "{what}");
+        assert_eq!(conn.every_row().await, before, "{what}: nothing changes");
+        let headers = session(&ana, "laptop", &conn).await;
+        let again = recovered_not_me(&answered.uuid, headers, pool.get().await.unwrap()).await.unwrap().into_inner();
+        assert_eq!(again, first, "{what}: as it answered");
         assert_eq!(conn.every_row().await, before, "{what}: nothing changes");
         assert_eq!(state(&open, &conn).await, Some(RequestState::Waiting), "{what}");
 
         let thief = session(&ana, "thief", &conn).await.device;
-        let later = recovered_on(&ana, RequestKind::Code, &thief, 0, &conn).await;
+        let later = recovered_on(&ana, RequestKind::SecondStep, &thief, 0, &conn).await;
         let headers = session(&ana, "laptop", &conn).await;
         let done = recovered_not_me(&later.uuid, headers, pool.get().await.unwrap()).await.unwrap().into_inner();
         assert_eq!(done["mustChangePassword"], true, "{what}: one after works");

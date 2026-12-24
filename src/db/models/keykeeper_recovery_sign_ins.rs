@@ -401,7 +401,7 @@ impl NotMeLink {
             )
             .set(keykeeper_recovery_requests::cancel_token_hash.eq(None::<String>))
             .execute(conn)?;
-            wasnt_me(&link.user, &link.device, now, conn).map(Some)
+            wasnt_me(&link.user, &link.device, link.new_password_set(), now, conn).map(Some)
         })
         .await
     }
@@ -411,14 +411,24 @@ impl NotMeLink {
 /// which holds the account's locks: the device is signed out, with every one
 /// that got in on its approval, no sign-in another device asked for goes on,
 /// every request to get back in is canceled, and the account's next unlock
-/// asks for a new master password, where it has one. Gives back the requests
-/// it canceled and the devices it signed out.
-fn wasnt_me(user: &UserId, device: &DeviceId, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<Ended> {
+/// asks for a new master password, where it has one that the person knows.
+/// Not where that device set it (`new_password_set`: it finished getting back
+/// in, or its reset was saved): the change page asks for the current one,
+/// which the person never knew, so every unlock would lock them out (review
+/// RW2-1). They set their own from a device that still unlocks instead.
+/// Gives back the requests it canceled and the devices it signed out.
+fn wasnt_me(
+    user: &UserId,
+    device: &DeviceId,
+    new_password_set: bool,
+    now: NaiveDateTime,
+    conn: &mut DbConnInner,
+) -> QueryResult<Ended> {
     let devices = end_device(user, device, conn)?;
     // Someone else is in: nothing they started that lets a device in goes on.
     end_ways_in(user, conn)?;
     let password = users::table.filter(users::uuid.eq(user)).select(users::password_hash).first::<Vec<u8>>(conn)?;
-    if !password.is_empty() {
+    if !password.is_empty() && !new_password_set {
         AccountRecovery::must_change_password(user, conn)?;
     }
     let canceled = cancel_open(user, CANCELED_BY_NOT_ME, |_| true, now, conn)?;
@@ -439,6 +449,8 @@ pub enum RecoveredNotMe {
     SessionsEndedSince,
     /// Answered: the recovery, and what it ended.
     Answered(Box<RecoveryRequest>, Ended),
+    /// Answered before: nothing happened now.
+    AnsweredBefore(Box<RecoveryRequest>),
 }
 
 /// "This wasn't me" from a session of the account on `caller`, for the
@@ -447,8 +459,8 @@ pub enum RecoveredNotMe {
 /// with no end of the account's sessions since (`not_me_open`), as its
 /// email's link has none. It does what the email's link does about that
 /// recovery's device (`wasnt_me`), under the same locks, in one transaction,
-/// and uses nothing up, so asked again it does the same again. For any other
-/// request nothing happens.
+/// once: asked again, it does nothing more (`not_me_answered`, review
+/// RW2-3), whatever happened since. For any other request nothing happens.
 pub async fn not_me_for_recovery(
     user: &UserId,
     id: &str,
@@ -472,10 +484,17 @@ pub async fn not_me_for_recovery(
         let Some(device) = request.device_uuid.clone() else {
             return Ok(RecoveredNotMe::NotAnswerable);
         };
+        if request.not_me_answered {
+            return Ok(RecoveredNotMe::AnsweredBefore(Box::new(request)));
+        }
         if !request.not_me_open {
             return Ok(RecoveredNotMe::SessionsEndedSince);
         }
-        let ended = wasnt_me(&owner, &device, now, conn)?;
+        let new_password_set = request.kind() != Some(RequestKind::SecondStep);
+        let ended = wasnt_me(&owner, &device, new_password_set, now, conn)?;
+        diesel::update(keykeeper_recovery_requests::table.filter(keykeeper_recovery_requests::uuid.eq(&request.uuid)))
+            .set(keykeeper_recovery_requests::not_me_answered.eq(true))
+            .execute(conn)?;
         Ok(RecoveredNotMe::Answered(Box::new(request), ended))
     })
     .await

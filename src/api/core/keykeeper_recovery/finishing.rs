@@ -251,7 +251,17 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
     }
     if ends_two_step {
         log_user_event(EventType::UserRecovered2fa, &user.uuid, device.atype, &ip.ip, conn).await;
-        enforce_2fa_policy(&user, &user.uuid, device.atype, &ip.ip, conn).await?;
+        let enforced = enforce_2fa_policy(&user, &user.uuid, device.atype, &ip.ip, conn).await;
+        #[cfg(test)]
+        let enforced = super::tests::after_the_save(enforced);
+        // Saved by now: what follows a saved recovery runs as far as it can,
+        // and a failure (the mail service refusing an organization's notice)
+        // is logged, never answered, so the device isn't told the new master
+        // password and recovery code weren't saved when they were (review
+        // RW2-2), as the admin's account recovery runs what follows its save.
+        if let Err(e) = enforced {
+            error!("A finished recovery's two-step rule didn't all go through: {e:#?}");
+        }
     }
     recovered_sign_in(&user, &mut device, data.client_id.clone(), ip, conn).await
 }

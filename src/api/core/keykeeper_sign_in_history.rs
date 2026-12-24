@@ -257,8 +257,8 @@ async fn not_me_about(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonR
 /// unlock on any device ask for a new master password. The email and every
 /// device hear of it. `newPasswordSet` says the device had set a new master
 /// password (it finished getting back in, or a reset of its was saved), so
-/// the person can't be asked for the current one: the page takes them to get
-/// back in their own way.
+/// the person can't be asked for the current one: nothing asks, and the page
+/// sends them to set their own from a device that still unlocks.
 #[post("/keykeeper/not-me", data = "<data>")]
 async fn not_me(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult {
     let now = Utc::now().naive_utc();
@@ -267,7 +267,7 @@ async fn not_me(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult 
         err_code!(LINK_DOESNT_WORK, 404)
     };
     let device = describe_device(link.device_type, &link.device_name);
-    let must_change = told_not_me(&link.user, &device, &ended, &conn).await;
+    let must_change = told_not_me(&link.user, &device, &ended, link.new_password_set(), &conn).await;
     Ok(Json(json!({
         "signedOut": device,
         "mustChangePassword": must_change,
@@ -276,15 +276,21 @@ async fn not_me(data: Json<LinkData>, ip: ClientIp, conn: DbConn) -> JsonResult 
     })))
 }
 
+/// Whether "This wasn't me" about a device has the account's next unlock ask
+/// for a new master password: where it has one, and that device didn't set it
+/// (`new_password_set`), so the person knows the current one.
+async fn asks_for_a_new_one(user: &UserId, new_password_set: bool, conn: &DbConn) -> bool {
+    !new_password_set && User::find_by_uuid(user, conn).await.is_some_and(|user| !user.password_hash.is_empty())
+}
+
 /// "This wasn't me" was saved about `device`, and `ended` is what it ended:
 /// the email and every device hear of it, and then the open connections of
 /// the devices signed out close. Gives back whether the account's next unlock
-/// asks for a new master password: where it has one.
-async fn told_not_me(user: &UserId, device: &str, ended: &Ended, conn: &DbConn) -> bool {
+/// asks for a new master password (`asks_for_a_new_one`).
+async fn told_not_me(user: &UserId, device: &str, ended: &Ended, new_password_set: bool, conn: &DbConn) -> bool {
     crate::api::core::forget_reload_keys(user);
-    let mut must_change = false;
+    let must_change = asks_for_a_new_one(user, new_password_set, conn).await;
     if let Some(user) = User::find_by_uuid(user, conn).await {
-        must_change = !user.password_hash.is_empty();
         notices::canceled(&user.email, &ended.canceled, CanceledBy::NotMe, None).await;
         let notice = RecoveryNotice::NotMe {
             device,
@@ -308,26 +314,35 @@ async fn told_not_me(user: &UserId, device: &str, ended: &Ended, conn: &DbConn) 
 /// another recovery, "Deauthorize sessions"), it's refused with what
 /// happened, and changes nothing: that device was signed out then, as every
 /// device was, and the recovery's email link ended with them. Answering again
-/// would only ask for yet another new master password. Until then it uses
-/// nothing up: asked again, it does the same again. `newPasswordSet` says
-/// whether the recovery set a new master password, as every kind but a lost
-/// second step does, so the person can't be asked for the current one.
+/// would only ask for yet another new master password. It acts once for each
+/// recovery: asked again, it answers as it did and does nothing more, so a
+/// session can't send the email again and again or lock every tab again and
+/// again (review RW2-3); and it's limited by address, as the email's links
+/// are. `newPasswordSet` says whether the recovery set a new master password,
+/// as every kind but a lost second step does: then the person can't be asked
+/// for the current one, and nothing asks.
 #[post("/keykeeper/recovered/<id>/not-me")]
 async fn recovered_not_me(id: &str, headers: Headers, conn: DbConn) -> JsonResult {
+    ratelimit::check_limit_recovery(&headers.ip.ip)?;
     let now = Utc::now().naive_utc();
     let user = &headers.user.uuid;
-    let (request, ended) = match not_me_for_recovery(user, id, &headers.device.uuid, now, &conn).await? {
-        RecoveredNotMe::Answered(request, ended) => (request, ended),
+    let found = not_me_for_recovery(user, id, &headers.device.uuid, now, &conn).await?;
+    let request = match &found {
+        RecoveredNotMe::Answered(request, _) | RecoveredNotMe::AnsweredBefore(request) => request,
         RecoveredNotMe::SessionsEndedSince => err!(SESSIONS_ENDED_SINCE),
         RecoveredNotMe::NotAnswerable => err_code!(NOT_ANSWERABLE, 404),
     };
     let name = request.device_name.as_deref().unwrap_or_default();
     let device = describe_device(request.device_type.unwrap_or(-1), name);
-    let must_change = told_not_me(user, &device, &ended, &conn).await;
+    let new_password_set = request.kind() != Some(RequestKind::SecondStep);
+    let must_change = match &found {
+        RecoveredNotMe::Answered(_, ended) => told_not_me(user, &device, ended, new_password_set, &conn).await,
+        _ => asks_for_a_new_one(user, new_password_set, &conn).await,
+    };
     Ok(Json(json!({
         "signedOut": device,
         "mustChangePassword": must_change,
-        "newPasswordSet": request.kind() != Some(RequestKind::SecondStep),
+        "newPasswordSet": new_password_set,
         "object": "keykeeperNotMe",
     })))
 }

@@ -721,6 +721,9 @@ pub struct RecoveryRequest {
     /// cleared when they end again (`close_not_me_answers`), since every
     /// device, its own too, was signed out then.
     pub not_me_open: bool,
+    /// A signed-in device answered it with "This wasn't me": it acts once
+    /// (`not_me_for_recovery`).
+    pub not_me_answered: bool,
 }
 
 /// A new master password waiting with its request (D47.5), as a password
@@ -851,6 +854,7 @@ impl RecoveryRequest {
             reminder_reserved_at: None,
             reminder_sent_at: None,
             not_me_open: false,
+            not_me_answered: false,
         }
     }
 

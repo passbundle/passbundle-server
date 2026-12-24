@@ -65,6 +65,18 @@ tokio::task_local! {
     /// What happens elsewhere while a request's start is being told
     /// (`notices::started`).
     pub static WHILE_STARTING: WhileStarting;
+    /// What runs after a finish is saved fails, as an organization's notice
+    /// may when the mail service refuses it (`after_the_save`).
+    static FAILS_AFTER_THE_SAVE: bool;
+}
+
+/// What runs after a finish is saved, failing if the test asked
+/// (`FAILS_AFTER_THE_SAVE`).
+pub fn after_the_save(done: EmptyResult) -> EmptyResult {
+    if FAILS_AFTER_THE_SAVE.try_with(|fails| *fails).unwrap_or(false) {
+        err!("SMTP client error: the mail service refused it")
+    }
+    done
 }
 
 /// What a test has happen while a request's start is being told.
@@ -767,6 +779,30 @@ async fn two_step_login_at_the_end(pool: DbPool) {
 }
 
 crate::on_each_database!(two_step_at_the_end, 1, two_step_login_at_the_end);
+
+/// What runs after a finish is saved (an organization's two-step rule and its
+/// notice, the sign-out push, the event log) can fail, as when the mail
+/// service refuses the notice. The recovery is saved by then: the new master
+/// password and recovery code are what the server keeps, so the device is
+/// answered as a saved finish is, and never told it wasn't.
+async fn a_failure_after_the_save(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let mut user = account("ana@example.test", Some(&signer), &conn).await;
+    authenticator(&user, &conn).await;
+    user.save_recovery_code(Some("h1.kept".to_owned()), false, &conn).await.unwrap();
+    // Two-step login ends with this one, so the organizations' two-step rule runs.
+    let (request, session, challenge) = released(&user, RequestSecondStep::NotCounted, &conn).await;
+    let data = finish_data(&signer, &user.uuid, &request.uuid, &challenge, 1);
+    let answer = FAILS_AFTER_THE_SAVE.scope(true, finish_with(&session, &data, &ip(), &conn)).await;
+    let answer = answer.expect("answered as saved").into_inner();
+    assert!(answer["access_token"].is_string(), "{answer}");
+    assert_eq!(state(&request, &conn).await, Some(RequestState::Done));
+    assert!(fresh(&user, &conn).await.check_valid_password(NEW_PASSWORD));
+}
+
+crate::on_each_database!(failure_after_save, 1, a_failure_after_the_save);
 
 /// A Cancel, Strict, or a new master password after the release: the request
 /// can't finish, its recovery sessions end, and nothing of it is saved.
