@@ -419,6 +419,25 @@ fn api_not_found(request: &rocket::Request<'_>) -> Json<Value> {
     }))
 }
 
+/// Keykeeper: a member's account recovery key, wherever one is stored, is
+/// a quantum-safe wrap (purpose 2) to the organization's current hybrid
+/// public key; RSA is refused (keykeeper_hybrid::recovery_key; DESIGN.md,
+/// "Account recovery (piece 2)"). The server can't open it or check whose
+/// user key it holds: only its form and recipient.
+pub(super) async fn check_recovery_key(
+    org_id: &crate::db::models::OrganizationId,
+    key: &str,
+    conn: &DbConn,
+) -> EmptyResult {
+    let Some(org) = Organization::find_by_uuid(org_id, conn).await else {
+        err!("Organization not found")
+    };
+    if let Err(why) = crate::keykeeper_hybrid::recovery_key(key, org.keykeeper_kem_public_key.as_deref()) {
+        err!(why)
+    }
+    Ok(())
+}
+
 async fn accept_org_invite(
     user: &User,
     member: Membership,
@@ -460,6 +479,12 @@ async fn accept_org_invite_as(
         err!(
             "MSP staff can't join an organization's account recovery. Ask its admins to turn off automatic enrollment for you, or join with another account."
         )
+    }
+    // Keykeeper: only a quantum-safe recovery key, to the organization's
+    // current key (accepting an invitation, the install command's join, and
+    // single sign-on's first password all come through here).
+    if let Some(key) = &reset_password_key {
+        check_recovery_key(&member.org_uuid, key, conn).await?;
     }
     // Keykeeper: joining may bring them under two-step login for admins.
     let watch = keykeeper_two_step::Watch::user(&user.uuid, conn).await?;

@@ -657,6 +657,14 @@ async fn the_migration_deletes_links_to_another_organizations_folder(pool: DbPoo
         seen
     };
     assert!(seen_by_zoe(&conn).await.contains(&moved.uuid), "the stale link shows Zoe Beta's item");
+    // The hybrid keys' migration (2026-12-15) comes after this one, so
+    // running them again drops and adds those columns: the organizations
+    // here have none, as before it, so only what this migration does shows.
+    for org in [&mia.acme.uuid, &beta.uuid] {
+        let mut org = Organization::find_by_uuid(org, &conn).await.unwrap();
+        org.keykeeper_kem_public_key = None;
+        org.save(&conn).await.unwrap();
+    }
 
     let before = conn.every_row().await;
     conn.migrate_again_from("2026-12-02-000000").await;

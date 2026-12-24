@@ -98,7 +98,9 @@ mod reproductions {
     }
 
     pub(super) async fn kit(who: &str, conn: &DbConn) -> Kit {
-        let acme = Organization::new(format!("Acme {who}"), "billing@example.test", None, None);
+        let mut acme = Organization::new(format!("Acme {who}"), "billing@example.test", None, None);
+        // Its quantum-safe key, which recovery keys are wrapped to (keykeeper_hybrid).
+        acme.keykeeper_kem_public_key = Some(crate::keykeeper_hybrid::stand_in::public_key(&format!("acme-{who}")));
         acme.save(conn).await.unwrap();
         let olivia = person(&format!("olivia-{who}"), conn).await;
         join(&olivia, &acme, MembershipType::Owner, conn).await;
@@ -686,7 +688,12 @@ mod checks {
                     },
                     "emergencyAccessUnlockData": [],
                     "organizationAccountRecoveryUnlockData": [
-                        {"organizationId": e.kit.acme.uuid, "resetPasswordKey": "new:recovery"},
+                        {
+                            "organizationId": e.kit.acme.uuid,
+                            "resetPasswordKey": crate::keykeeper_hybrid::stand_in::recovery_wrap(
+                                e.kit.acme.keykeeper_kem_public_key.as_deref().expect("Acme's quantum-safe key"),
+                            ),
+                        },
                     ],
                 },
                 "accountKeys": {"userKeyEncryptedAccountPrivateKey": "new:private-key", "accountPublicKey": "public-key"},

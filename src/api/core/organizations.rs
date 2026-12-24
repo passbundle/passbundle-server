@@ -19,10 +19,11 @@ use crate::{
         DbConn,
         models::{
             Cipher, CipherId, Collection, CollectionCipher, CollectionGroup, CollectionId, CollectionUser, Credentials,
-            Device, EventType, FillAssistPolicyData, GrantsRemoved, Group, GroupId, GroupUser, Invitation,
-            MemberColumn, MemberEdit, MemberRead, Membership, MembershipId, MembershipStatus, MembershipType,
-            OrgPolicy, OrgPolicyType, Organization, OrganizationApiKey, OrganizationId, RevokedUntilAccepted,
-            RoleChange, SignedIn, TwoFactor, TwoFactorType, User, UserId, exempt_from_member_policies, invite_hours,
+            EventType, FillAssistPolicyData, GrantsRemoved, Group, GroupId, GroupUser, Invitation, MemberColumn,
+            MemberEdit, MemberRead, Membership, MembershipId, MembershipStatus, MembershipType, OrgPolicy,
+            OrgPolicyType, Organization, OrganizationApiKey, OrganizationId, RecoveryAllowed, RevokedUntilAccepted,
+            RoleChange, SignedIn, TwoFactor, TwoFactorType, TwoStepReset, User, UserId, exempt_from_member_policies,
+            invite_hours,
             keykeeper_folder_permissions::{self as folder_permissions, Access, Extras, Grid},
             keykeeper_roles::{self, FolderAccess, GroupState, Reach},
         },
@@ -3923,12 +3924,24 @@ async fn recover_account(
 
     check_reset_password_applicable_and_permissions(&org_id, &member_id, &headers, &conn).await?;
 
-    if member.reset_password_key.is_none() {
-        err!("Password reset not or not correctly enrolled");
-    }
+    // Keykeeper: only a recovery key the server would take now
+    // (`usable_recovery_key`).
+    let key = usable_recovery_key(&org_id, &member, &conn).await?;
     if member.status != (MembershipStatus::Confirmed as i32) {
         err!("Organization user must be confirmed for password reset functionality");
     }
+    // The admin's own role as stored (a custom role's is its own type).
+    let Some(admin) = Membership::find_by_user_and_org(&headers.user.uuid, &org_id, &conn).await else {
+        err!("Organization not found")
+    };
+    let allowed = RecoveryAllowed {
+        member: member.uuid.clone(),
+        member_type: member.atype,
+        org: org_id.clone(),
+        key,
+        admin: admin.uuid,
+        admin_type: admin.atype,
+    };
 
     let fallback_2fa_email = req.reset_two_factor
         && CONFIG.mail_enabled()
@@ -3974,6 +3987,11 @@ async fn recover_account(
         err!(format!("Error sending user reset password email: {e:#?}"));
     }
 
+    // Keykeeper: the email took time. What allowed this is read again before
+    // anything is written, and once more as the account is saved, under its
+    // lock and the membership's (`RecoveryAllowed`).
+    allowed.check(&conn).await?;
+
     let new_master_key = new_password.is_some();
     if let Some((new_master_password_hash, new_key)) = new_password {
         user.set_password(&new_master_password_hash, Some(new_key), true, None, &conn).await?;
@@ -3983,27 +4001,37 @@ async fn recover_account(
     // from someone two-step login for admins covers, which ends their sessions
     // (a new master password ends them anyway).
     let watch = super::keykeeper_two_step::Watch::user(&user.uuid, &conn).await?;
-    if req.reset_two_factor {
-        TwoFactor::delete_all_by_user(&user.uuid, &conn).await?;
-        Device::clear_twofactor_remember_by_user(&user.uuid, &conn).await?;
-        if !fallback_2fa_email || two_factor::email::find_and_activate_email_2fa(&user.uuid, &conn).await.is_err() {
-            two_factor::enforce_2fa_policy(&user, &headers.user.uuid, headers.device.atype, &headers.ip.ip, &conn)
-                .await?;
-        }
-    }
+    // Keykeeper: two-step login is reset in the same transaction as the new
+    // password, after what allowed this is read again there
+    // (`User::save_recovered`): its methods and remembered devices go, and
+    // two-step login by email takes their place where the server falls back
+    // to it (`fallback_2fa_email` asks for a verified address, as
+    // `activate_email_2fa` does).
+    let two_step = req.reset_two_factor.then(|| TwoStepReset {
+        email: fallback_2fa_email.then(|| {
+            let data = two_factor::email::EmailTokenData::new(user.email.clone(), None);
+            TwoFactor::new(user.uuid.clone(), TwoFactorType::Email, data.to_json())
+        }),
+    });
 
     // Keykeeper: a new master password cancels every request to get back in,
     // and puts every one of the member's legacy contacts who asked for access,
     // or was approved, back to confirmed, in the same transaction
-    // (keykeeper_recovery::password_changed; DESIGN.md, "Legacy contacts").
-    // Resetting only two-step login does neither.
-    let canceled = if new_master_key {
-        let cancel = Some(super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE);
-        user.save_new_master_key(&read, cancel, &conn).await?
+    // (keykeeper_recovery::password_changed; DESIGN.md, "Legacy contacts";
+    // `User::save_recovered`). Resetting only two-step login does neither.
+    let cancel = new_master_key.then_some(super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE);
+    let canceled = user.save_recovered(&read, cancel, allowed, two_step, &conn).await?;
+    // Keykeeper: the recovery is saved, so what follows a saved one all runs
+    // (the two-step watch, the notices, the sign-out push, the event log),
+    // and only then is an error from any of it answered.
+    // Without a method left, organizations that require two-step login revoke
+    // them, as upstream does once it's reset.
+    let enforced = if req.reset_two_factor && !fallback_2fa_email {
+        two_factor::enforce_2fa_policy(&user, &headers.user.uuid, headers.device.atype, &headers.ip.ip, &conn).await
     } else {
-        user.save_canceling(&read, None, &conn).await?
+        Ok(())
     };
-    watch.settle(&conn).await?;
+    let settled = watch.settle(&conn).await;
     super::keykeeper_recovery::password_changed(&user, &canceled).await;
 
     nt.send_logout(&user, None, &conn).await;
@@ -4016,7 +4044,8 @@ async fn recover_account(
         headers.log_event(EventType::OrganizationUserAdminResetTwoFactor, &member_id, &org_id, &conn).await;
     }
 
-    Ok(())
+    enforced?;
+    settled
 }
 
 #[get("/organizations/<org_id>/users/<member_id>/reset-password-details")]
@@ -4043,6 +4072,12 @@ async fn get_reset_password_details(
 
     check_reset_password_applicable_and_permissions(&org_id, &member_id, &headers, &conn).await?;
 
+    // Keykeeper: a recovery key is served only if the server would take it
+    // now (`usable_recovery_key`). None is served as none, as upstream does.
+    if member.reset_password_key.is_some() {
+        usable_recovery_key(&org_id, &member, &conn).await?;
+    }
+
     // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/Organizations/OrganizationUserResponseModel.cs#L190
     Ok(Json(json!({
         "object": "organizationUserResetPasswordDetails",
@@ -4053,8 +4088,28 @@ async fn get_reset_password_details(
         "kdfParallelism": user.client_kdf_parallelism,
         "masterPasswordSalt": user.master_password_salt(),
         "resetPasswordKey": member.reset_password_key,
-        "encryptedPrivateKey": org.private_key,
+        // Keykeeper: the organization's quantum-safe private form, which opens
+        // the member's recovery key, and the member's user id, which it's bound
+        // to, in place of upstream's RSA private key, which opens nothing a
+        // recovery uses (DESIGN.md, "Account recovery (piece 2)").
+        "keykeeperKemPrivateKey": org.keykeeper_kem_private_key,
+        "keykeeperUserId": member.user_uuid,
     })))
+}
+
+/// What account recovery answers for a member who isn't enrolled.
+const NOT_ENROLLED: &str = "Password reset not or not correctly enrolled";
+
+/// Keykeeper: the member's recovery key, if the server would take it now
+/// (`check_recovery_key`): quantum-safe, purpose 2, to the organization's
+/// current key. One stored before that isn't (an RSA wrap, or one to another
+/// key) is neither served nor used, and none is `NOT_ENROLLED`.
+async fn usable_recovery_key(org_id: &OrganizationId, member: &Membership, conn: &DbConn) -> ApiResult<String> {
+    let Some(key) = member.reset_password_key.clone() else {
+        err!(NOT_ENROLLED)
+    };
+    super::check_recovery_key(org_id, &key, conn).await?;
+    Ok(key)
 }
 
 async fn check_reset_password_applicable_and_permissions(
@@ -4150,6 +4205,13 @@ pub(super) async fn put_reset_password_enrollment(
             || crate::db::models::MspStaff::is_staff_anywhere(&membership.user_uuid, &conn).await)
     {
         err!("MSP staff can't join an organization's account recovery")
+    }
+
+    // Keykeeper: only a quantum-safe recovery key, to the organization's
+    // current key, before anything else is checked or kept (DESIGN.md,
+    // "Account recovery (piece 2)").
+    if let Some(key) = &reset_password_key {
+        super::check_recovery_key(&org_id, key, &conn).await?;
     }
 
     if reset_password_key.is_some() {
@@ -4318,7 +4380,10 @@ mod keykeeper_tests {
     use super::*;
     use crate::db::{
         DbPool,
-        models::{DeviceId, OrgAdminTwoStep, RevokedUntilAccepted, TwoStepScope, UnacceptedMembership},
+        models::{
+            Device, DeviceId, OrgAdminTwoStep, RECOVERY_CHANGED, RevokedUntilAccepted, TwoStepScope,
+            UnacceptedMembership,
+        },
     };
 
     async fn person(name: &str, conn: &DbConn) -> User {
@@ -4727,4 +4792,213 @@ mod keykeeper_tests {
         assert_eq!(org.keykeeper_kem_public_key, Some(stand_in::public_key("acme")));
         assert_eq!(Organization::get_all(&conn).await.len(), 1);
     }
+
+    /// Keykeeper: account recovery serves and uses only a recovery key the
+    /// server would take now (`check_recovery_key`): quantum-safe, purpose 2,
+    /// to the organization's current key. One stored before that isn't (an
+    /// RSA wrap, or one to another key) is neither served nor used.
+    #[rocket::async_test]
+    async fn account_recovery_serves_and_uses_only_a_quantum_safe_recovery_key() {
+        use crate::keykeeper_hybrid::{OTHER_ORGANIZATION_KEY, RSA_WRAP, stand_in};
+        let conn = DbPool::for_test().await;
+        let mut org = Organization::new("Acme".to_owned(), "billing@example.test", None, None);
+        org.keykeeper_kem_public_key = Some(stand_in::public_key("acme"));
+        org.save(&conn).await.unwrap();
+        let mia = person_with_key("mia", &conn).await;
+        let mut member = join(&mia, &org, MembershipType::User, &conn).await;
+        let mut usable = async |key: Option<String>| {
+            member.reset_password_key = key;
+            usable_recovery_key(&org.uuid, &member, &conn).await.map_err(|e| e.message().to_owned())
+        };
+        assert_eq!(usable(None).await, Err(NOT_ENROLLED.to_owned()));
+        assert_eq!(usable(Some(format!("4.{}", "A".repeat(344)))).await, Err(RSA_WRAP.to_owned()));
+        assert_eq!(
+            usable(Some(stand_in::recovery_wrap(&stand_in::public_key("fabrikam")))).await,
+            Err(OTHER_ORGANIZATION_KEY.to_owned())
+        );
+        let key = stand_in::recovery_wrap(&stand_in::public_key("acme"));
+        assert_eq!(usable(Some(key.clone())).await, Ok(key));
+    }
+
+    /// Keykeeper: what allowed account recovery, read before its email was
+    /// sent, must still hold when the new password is saved and two-step
+    /// login reset, or nothing is saved and nothing reset: the member still
+    /// confirmed in the same role and enrolled with the same recovery key, the
+    /// organization's account recovery still on, and the admin still
+    /// confirmed in the same role, a custom role's permissions still letting
+    /// it recover.
+    async fn account_recovery_saves_only_what_is_still_allowed(pool: DbPool) {
+        use crate::db::models::keykeeper_roles::CustomPermissions;
+        use crate::keykeeper_hybrid::stand_in;
+        let conn = pool.get().await.unwrap();
+        let mut org = Organization::new("Acme".to_owned(), "billing@example.test", None, None);
+        org.keykeeper_kem_public_key = Some(stand_in::public_key("acme"));
+        org.save(&conn).await.unwrap();
+        let mut policy = OrgPolicy::new(org.uuid.clone(), OrgPolicyType::ResetPassword, true, "{}".to_owned());
+        policy.save(&conn).await.unwrap();
+        let olivia = person_with_key("olivia", &conn).await;
+        let mut admin = join(&olivia, &org, MembershipType::Admin, &conn).await;
+        let key = stand_in::recovery_wrap(&stand_in::public_key("acme"));
+        let enrolled = async |name: &str| {
+            let user = person_with_key(name, &conn).await;
+            let mut member = join(&user, &org, MembershipType::User, &conn).await;
+            // Enrolled from her own session, as only that writes the key.
+            member.reset_password_key = Some(key.clone());
+            member.save_signed_in(&SignedIn::of(&user), &conn).await.unwrap();
+            // With an authenticator app for two-step login.
+            TwoFactor::new(user.uuid.clone(), TwoFactorType::Authenticator, "{}".to_owned()).save(&conn).await.unwrap();
+            (user, member)
+        };
+        // By whom, as read: their membership and its stored type.
+        let allowed_by = |member: &Membership, by: &(MembershipId, i32)| RecoveryAllowed {
+            member: member.uuid.clone(),
+            member_type: member.atype,
+            org: org.uuid.clone(),
+            key: key.clone(),
+            admin: by.0.clone(),
+            admin_type: by.1,
+        };
+        let as_admin = (admin.uuid.clone(), admin.atype);
+        let allowed = |member: &Membership| allowed_by(member, &as_admin);
+        // The admin's recovery, new password and two-step login, with what it
+        // read before the email: (its answer, whether the new password is
+        // stored, the two-step login methods left).
+        let recover_with = async |user: &User, allowed: RecoveryAllowed, email: bool| {
+            let mut user = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+            let read = Credentials::of(&user);
+            user.set_password("recovered-hash", Some("recovered:user-key".to_owned()), true, None, &conn)
+                .await
+                .unwrap();
+            let two_step = TwoStepReset {
+                email: email.then(|| TwoFactor::new(user.uuid.clone(), TwoFactorType::Email, "{}".to_owned())),
+            };
+            let saved = user
+                .save_recovered(
+                    &read,
+                    Some(super::super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE),
+                    allowed,
+                    Some(two_step),
+                    &conn,
+                )
+                .await
+                .map(drop)
+                .map_err(|e| e.message().to_owned());
+            let stored = User::find_by_uuid(&user.uuid, &conn).await.unwrap();
+            let methods: Vec<i32> = TwoFactor::find_by_user(&user.uuid, &conn).await.iter().map(|t| t.atype).collect();
+            (saved, stored.password_hash == user.password_hash, methods)
+        };
+        let recover = async |user: &User, allowed: RecoveryAllowed| recover_with(user, allowed, false).await;
+        let saved = (Ok(()), true, vec![]);
+        let refused = (Err(RECOVERY_CHANGED.to_owned()), false, vec![TwoFactorType::Authenticator as i32]);
+
+        // Still allowed: saved, and two-step login reset with it, to email
+        // where the server falls back to it.
+        let (mia, member) = enrolled("mia").await;
+        assert_eq!(recover(&mia, allowed(&member)).await, saved);
+        let (ian, member) = enrolled("ian").await;
+        assert_eq!(recover_with(&ian, allowed(&member), true).await, (Ok(()), true, vec![TwoFactorType::Email as i32]));
+
+        // She withdrew while the email was sent: nothing saved, and her
+        // two-step login as it was.
+        // (put_reset_password_enrollment's withdrawal, `forget_recovery_key`.)
+        let (bo, mut member) = enrolled("bo").await;
+        let read = allowed(&member);
+        member.forget_recovery_key(&conn).await.unwrap();
+        assert_eq!(recover(&bo, read).await, refused, "withdrew");
+
+        // Enrolled again meanwhile, with another recovery key.
+        let (cy, mut member) = enrolled("cy").await;
+        let read = allowed(&member);
+        member.reset_password_key = Some(stand_in::recovery_wrap_marked(&stand_in::public_key("acme"), "again"));
+        member.save_signed_in(&SignedIn::of(&cy), &conn).await.unwrap();
+        assert_eq!(recover(&cy, read).await, refused, "another recovery key");
+
+        // He left, or was removed.
+        let (dev, member) = enrolled("dev").await;
+        let read = allowed(&member);
+        member.delete(&conn).await.unwrap();
+        assert_eq!(recover(&dev, read).await, refused, "left");
+
+        // Revoked.
+        let (eve, mut member) = enrolled("eve").await;
+        let read = allowed(&member);
+        member.status = MembershipStatus::Revoked as i32;
+        member.save(&conn).await.unwrap();
+        assert_eq!(recover(&eve, read).await, refused, "revoked");
+
+        // Made an owner, whom an admin doesn't recover.
+        let (jo, mut member) = enrolled("jo").await;
+        let read = allowed(&member);
+        member.atype = MembershipType::Owner as i32;
+        member.save(&conn).await.unwrap();
+        assert_eq!(recover(&jo, read).await, refused, "the member's role changed");
+
+        // The admin was made a regular member.
+        let (fay, member) = enrolled("fay").await;
+        let read = allowed(&member);
+        admin.atype = MembershipType::User as i32;
+        admin.save(&conn).await.unwrap();
+        assert_eq!(recover(&fay, read).await, refused, "the admin's role changed");
+        admin.atype = MembershipType::Admin as i32;
+        admin.save(&conn).await.unwrap();
+
+        // The organization turned account recovery off.
+        let (gus, member) = enrolled("gus").await;
+        let read = allowed(&member);
+        policy.enabled = false;
+        policy.save(&conn).await.unwrap();
+        assert_eq!(recover(&gus, read).await, refused, "account recovery off");
+        policy.enabled = true;
+        policy.save(&conn).await.unwrap();
+
+        // A custom role that may recover: saved while it still may, and not
+        // once its account recovery permission, or the role, is taken away.
+        let carl = person_with_key("carl", &conn).await;
+        let custom = join(&carl, &org, MembershipType::User, &conn).await;
+        let role = |recovers: bool| CustomPermissions {
+            manage_users: true,
+            manage_reset_password: recovers,
+            ..CustomPermissions::default()
+        };
+        keykeeper_roles::set(&custom.uuid, Some(&role(true)), &conn).await.unwrap();
+        let as_custom = (custom.uuid.clone(), custom.atype);
+        let (kim, member) = enrolled("kim").await;
+        assert_eq!(recover(&kim, allowed_by(&member, &as_custom)).await, saved, "a custom role that recovers");
+        let (lee, member) = enrolled("lee").await;
+        let read = allowed_by(&member, &as_custom);
+        keykeeper_roles::set(&custom.uuid, Some(&role(false)), &conn).await.unwrap();
+        assert_eq!(recover(&lee, read).await, refused, "the custom role's account recovery taken away");
+        keykeeper_roles::set(&custom.uuid, Some(&role(true)), &conn).await.unwrap();
+        let (max, member) = enrolled("max").await;
+        let read = allowed_by(&member, &as_custom);
+        keykeeper_roles::set(&custom.uuid, None, &conn).await.unwrap();
+        assert_eq!(recover(&max, read).await, refused, "the custom role taken away");
+
+        // A custom role recovers only regular members without a custom role
+        // of their own (`ensure_regular_target`): not one given a role
+        // meanwhile, which keeps a regular member's stored type.
+        keykeeper_roles::set(&custom.uuid, Some(&role(true)), &conn).await.unwrap();
+        let (ned, member) = enrolled("ned").await;
+        let read = allowed_by(&member, &as_custom);
+        let help_desk = CustomPermissions {
+            manage_users: true,
+            ..CustomPermissions::default()
+        };
+        keykeeper_roles::set(&member.uuid, Some(&help_desk), &conn).await.unwrap();
+        assert!(keykeeper_roles::ensure_regular_target(Some(&role(true)), &carl.uuid, &member, &conn).await.is_err());
+        assert_eq!(recover(&ned, read).await, refused, "the member given a custom role");
+        // An owner or admin still recovers them.
+        let (oz, member) = enrolled("oz").await;
+        keykeeper_roles::set(&member.uuid, Some(&help_desk), &conn).await.unwrap();
+        assert_eq!(recover(&oz, allowed(&member)).await, saved, "an admin, a member with a custom role");
+
+        // And the check before anything is written says the same.
+        let (hal, mut member) = enrolled("hal").await;
+        assert!(allowed(&member).check(&conn).await.is_ok());
+        let read = allowed(&member);
+        member.forget_recovery_key(&conn).await.unwrap();
+        assert_eq!(read.check(&conn).await.map_err(|e| e.message().to_owned()), Err(RECOVERY_CHANGED.to_owned()));
+        assert_eq!(recover(&hal, allowed(&member)).await, refused);
+    }
+    crate::on_each_database!(account_recovery_saves, 1, account_recovery_saves_only_what_is_still_allowed);
 }

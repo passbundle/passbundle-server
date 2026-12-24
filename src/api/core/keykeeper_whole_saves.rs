@@ -874,7 +874,9 @@ mod tests {
     }
 
     async fn organization(name: &str, conn: &DbConn) -> Organization {
-        let org = Organization::new(name.to_owned(), "billing@example.test", None, None);
+        let mut org = Organization::new(name.to_owned(), "billing@example.test", None, None);
+        // Its quantum-safe key, which recovery keys are wrapped to (keykeeper_hybrid).
+        org.keykeeper_kem_public_key = Some(crate::keykeeper_hybrid::stand_in::public_key(name));
         org.save(conn).await.unwrap();
         org
     }
@@ -1063,6 +1065,15 @@ mod tests {
             stand_in::wrap_marked(&kin, Purpose::LegacyContact, &format!("{mark}:legacy"))
         }
 
+        /// Her recovery key in Acme as a key change marked `mark` sends it: a
+        /// purpose 2 stand-in to Acme's quantum-safe key (keykeeper_hybrid).
+        fn recovery(&self, mark: &str) -> String {
+            crate::keykeeper_hybrid::stand_in::recovery_wrap_marked(
+                self.acme.keykeeper_kem_public_key.as_deref().expect("Acme's quantum-safe key"),
+                &format!("{mark}:recovery"),
+            )
+        }
+
         /// Turns on "Remove individual vault" in Acme.
         async fn without_a_personal_vault(&self, conn: &DbConn) {
             OrgPolicy::new(self.acme.uuid.clone(), OrgPolicyType::PersonalOwnership, true, "{}".to_owned())
@@ -1107,7 +1118,7 @@ mod tests {
                     },
                     "emergencyAccessUnlockData": [{"id": self.legacy.uuid, "keyEncrypted": self.legacy_key(mark)}],
                     "organizationAccountRecoveryUnlockData": [
-                        {"organizationId": self.acme.uuid, "resetPasswordKey": new("recovery")},
+                        {"organizationId": self.acme.uuid, "resetPasswordKey": self.recovery(mark)},
                     ],
                 },
                 "accountKeys": {
@@ -1193,12 +1204,13 @@ mod tests {
         mia.without_a_personal_vault(&conn).await;
         assert_eq!(change_key(&mia, mia.key_change("new"), &pool).await, Ok(()));
         let saved = conn.every_row().await;
+        let recovery = mia.recovery("new");
         let legacy = mia.legacy_key("new");
         for (table, value) in [
             ("users", "new:user-key"),
             ("folders", "new:bills"),
             ("emergency_access", legacy.as_str()),
-            ("users_organizations", "new:recovery"),
+            ("users_organizations", recovery.as_str()),
             ("sends", "new:send"),
             ("ciphers", "new:name"),
         ] {
@@ -1301,7 +1313,7 @@ mod tests {
         assert_eq!(key_of(&mia.legacy.uuid), Some(mia.legacy_key("new")));
         assert_eq!(key_of(&mia.waiting.uuid).as_deref(), Some("old:legacy"), "not confirmed yet");
         let in_acme = Membership::find_by_uuid_and_org(&mia.in_acme.uuid, &mia.acme.uuid, &conn).await.unwrap();
-        assert_eq!(in_acme.reset_password_key.as_deref(), Some("new:recovery"));
+        assert_eq!(in_acme.reset_password_key, Some(mia.recovery("new")));
         let saved = Send::find_by_uuid(&mia.send.uuid, &conn).await.unwrap();
         assert_eq!((saved.akey.as_str(), saved.name.as_str(), saved.disabled), ("new:send", "send", false));
         for item in [&mia.bank, &mia.note, &mia.card] {
@@ -1447,6 +1459,31 @@ mod tests {
                 "/accountUnlockData/organizationAccountRecoveryUnlockData/-",
                 json!({"organizationId": mia.in_beta.org_uuid, "resetPasswordKey": "new:x"}),
                 "Reset password doesn't exist".into(),
+            ),
+            // Her recovery key only as a quantum-safe wrap to Acme's current
+            // key: never RSA, another organization's key, or another purpose
+            // (DESIGN.md, "Account recovery (piece 2)").
+            (
+                "/accountUnlockData/organizationAccountRecoveryUnlockData/0/resetPasswordKey",
+                json!(format!("4.{}", data_encoding::BASE64.encode(&[7u8; 256]))),
+                crate::keykeeper_hybrid::RSA_WRAP.into(),
+            ),
+            (
+                "/accountUnlockData/organizationAccountRecoveryUnlockData/0/resetPasswordKey",
+                json!(crate::keykeeper_hybrid::stand_in::recovery_wrap(
+                    &crate::keykeeper_hybrid::stand_in::public_key("Beta")
+                )),
+                crate::keykeeper_hybrid::OTHER_ORGANIZATION_KEY.into(),
+            ),
+            (
+                "/accountUnlockData/organizationAccountRecoveryUnlockData/0/resetPasswordKey",
+                json!(crate::keykeeper_hybrid::stand_in::wrap(mia.acme.keykeeper_kem_public_key.as_deref().unwrap())),
+                crate::keykeeper_hybrid::OTHER_PURPOSE.into(),
+            ),
+            (
+                "/accountUnlockData/organizationAccountRecoveryUnlockData/0/resetPasswordKey",
+                json!("new:x"),
+                crate::keykeeper_hybrid::NOT_A_WRAP.into(),
             ),
             (
                 "/accountData/sends/-",
@@ -1790,10 +1827,12 @@ mod tests {
         let rows = conn.every_row().await;
         let all: Vec<&String> = rows.values().flatten().collect();
         assert!(!all.iter().any(|row| row.contains(&format!("{refused}:"))), "nothing of the refused one");
+        assert!(!all.iter().any(|row| row.contains(&mia.recovery(refused))), "not the refused one's recovery key");
         assert!(!all.iter().any(|row| row.contains(&mia.legacy_key(refused))), "not the refused one's legacy key");
-        for what in ["user-key", "private-key", "bills", "travel", "recovery", "send", "name", "photo-key"] {
+        for what in ["user-key", "private-key", "bills", "travel", "send", "name", "photo-key"] {
             assert!(all.iter().any(|row| row.contains(&format!("{saved}:{what}"))), "{what} of the saved one");
         }
+        assert!(all.iter().any(|row| row.contains(&mia.recovery(saved))), "the saved one's recovery key");
         assert!(all.iter().any(|row| row.contains(&mia.legacy_key(saved))), "legacy of the saved one");
         let user = User::find_by_uuid(&mia.user.uuid, &conn).await.unwrap();
         assert!(user.check_valid_password(&format!("{saved}-hash")));
