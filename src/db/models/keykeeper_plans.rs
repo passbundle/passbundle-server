@@ -358,6 +358,20 @@ impl Plan {
             _ => None,
         }
     }
+
+    /// Keykeeper: the last moment the plan was in effect, when a provider has
+    /// just said at `at` that nothing is paid any more: the end of what was
+    /// paid (with the grace of a plan set to renew), or `at` itself, whichever
+    /// came first. So a card removed from a plan billed by the day ends it
+    /// when that's first seen, and a later read finds the same end. None for
+    /// a plan nothing was paid for.
+    pub fn last_in_effect(&self, at: NaiveDateTime, grace_days: i64) -> Option<NaiveDateTime> {
+        match (self.standing(), self.until) {
+            (Standing::Open, _) => Some(at),
+            (Standing::Until, Some(until)) => Some(self.grace_ends(grace_days).unwrap_or(until).min(at)),
+            _ => None,
+        }
+    }
 }
 
 /// How long a plan's standing keeps it in effect.

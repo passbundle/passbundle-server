@@ -529,8 +529,8 @@ mod tests {
     use crate::{
         api::core::keykeeper_msp_seats::hundredths,
         db::models::{
-            Billed, FreeWhy, Membership, MembershipStatus, Msp, MspClient, Organization, PlanWrite, ProviderAnswer,
-            SetBy, Standing, User, write_provider_answer,
+            Billed, FreeWhy, Membership, MembershipStatus, Msp, MspClient, Organization, PlanState, PlanWrite,
+            ProviderAnswer, SetBy, Standing, User, write_provider_answer,
         },
         keykeeper_billing::{Event, PayPage},
     };
@@ -1154,6 +1154,143 @@ mod tests {
         assert_eq!(row.amount_cents, 400);
         assert!(description(&row).starts_with("Business, November 2026: 60 seat-days"));
     }
+
+    /// Keykeeper: an organization's own readings for each day of `month`
+    /// (`days` of them), each day's seats and whether the plan was in effect.
+    async fn days_of(org: &Organization, month: &str, days: u32, day: impl Fn(u32) -> (i32, bool), conn: &DbConn) {
+        let rows = (1..=days)
+            .map(|n| {
+                let (seats, in_effect) = day(n);
+                OrgSeats {
+                    org_uuid: org.uuid.clone(),
+                    day: format!("{month}-{n:02}"),
+                    seats,
+                    in_effect,
+                }
+            })
+            .collect();
+        OrgSeats::record(rows, conn).await.unwrap();
+    }
+
+    /// Keykeeper: three people on Business, billed by the day over two month
+    /// ends as the month job bills them, on each database. A trial that ended
+    /// on October's 11th, with a card put on file before it, and a fourth
+    /// person in from the 15th to the 20th; a payment that failed on November
+    /// 1st and was paid on the 3rd; November whole; and the card removed on
+    /// December's 5th, after which nothing is billed. Each month once.
+    async fn three_people_over_two_month_ends(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let acme = Organization::new("Acme".to_owned(), "billing@example.test", None, None);
+        acme.save(&conn).await.unwrap();
+        let whose = PlanOwner::Organization(acme.uuid.clone());
+        let trial = PlanWrite {
+            plan: PlanName::Business,
+            free_until: Some(at(10, 11, 0)),
+            free_why: Some(FreeWhy::Trial),
+            standing: Standing::None,
+            until: None,
+            renews: false,
+            billed: Billed::ByHand,
+        };
+        Plan::set(&whose, trial, SetBy::Server, &conn).await.unwrap();
+        assert!(BillingCustomer::record("standin", "cus_acme", &whose, at(10, 5, 0), &conn).await.unwrap());
+        let answer = async |standing: Standing, until: Option<NaiveDateTime>, renews: bool, at: NaiveDateTime| {
+            let said =
+                ProviderAnswer::new(PlanName::Business, standing, until, renews, Billed::ByTheDay, None).unwrap();
+            write_provider_answer(&whose, "standin", "cus_acme", Some(&said), at, &conn).await.unwrap();
+        };
+        answer(Standing::Open, None, true, at(10, 5, 0)).await;
+
+        let fake = Fake::default();
+        let invoice = async |month: &str, now: NaiveDateTime| {
+            let plan = Plan::find(&whose, &conn).await.unwrap().unwrap();
+            let rates = Rates {
+                prices: &by_the_day(),
+                own_company: None,
+            };
+            let invoiced = invoice_plan("standin", &fake, rates, &plan, month, now, &conn).await;
+            (invoiced, PlanInvoice::find(&whose, month, &conn).await.unwrap())
+        };
+
+        // October: its first 10 days free, then three people, four from the
+        // 15th to the 20th: 69 seat-days over 31 days, 2.23 seats.
+        days_of(
+            &acme,
+            "2026-10",
+            31,
+            |day| {
+                (
+                    if (15..=20).contains(&day) {
+                        4
+                    } else {
+                        3
+                    },
+                    true,
+                )
+            },
+            &conn,
+        )
+        .await;
+        let (invoiced, october) = invoice("2026-10", at(11, 1, 0)).await;
+        assert_eq!(invoiced, Invoiced::Sent);
+        let october = october.unwrap();
+        assert_eq!(
+            (october.seat_days, october.free_days, october.prorated, october.price_cents, october.amount_cents),
+            (69, 10, 223, 200, 446)
+        );
+        assert_eq!(
+            description(&october),
+            "Business, October 2026: 69 seat-days over the month's 31 days (its first 10 days free), 2.23 seats at $2.00 a seat"
+        );
+
+        // Its payment failed as the invoice was made, and was paid two days
+        // later: in grace meanwhile, and in effect throughout.
+        answer(Standing::Until, Some(at(11, 1, 0)), true, at(11, 1, 1)).await;
+        let row = Plan::find(&whose, &conn).await.unwrap().unwrap();
+        assert_eq!(row.state_at(at(11, 2, 0), 7), PlanState::PaymentDue);
+        answer(Standing::Open, None, true, at(11, 3, 0)).await;
+        assert_eq!(Plan::find(&whose, &conn).await.unwrap().unwrap().state_at(at(11, 3, 1), 7), PlanState::Active);
+
+        // November whole: 90 seat-days, three seats.
+        days_of(&acme, "2026-11", 30, |_| (3, true), &conn).await;
+        let (invoiced, november) = invoice("2026-11", at(12, 1, 0)).await;
+        assert_eq!(invoiced, Invoiced::Sent);
+        let november = november.unwrap();
+        assert_eq!(
+            (november.seat_days, november.free_days, november.ended_days, november.prorated, november.amount_cents),
+            (90, 0, 0, 300, 600)
+        );
+
+        // The card removed on December's 5th: the plan ends then, and the
+        // days after aren't billed.
+        let removed = at(12, 5, 12);
+        let nothing =
+            ProviderAnswer::new(PlanName::Business, Standing::None, None, false, Billed::ByTheDay, None).unwrap();
+        write_provider_answer(&whose, "standin", "cus_acme", Some(&nothing), removed, &conn).await.unwrap();
+        let row = Plan::find(&whose, &conn).await.unwrap().unwrap();
+        assert_eq!((row.standing(), row.until, row.renews), (Standing::Until, Some(removed), false));
+        days_of(&acme, "2026-12", 31, |day| (3, day <= 5), &conn).await;
+        let new_year = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        let (invoiced, december) = invoice("2026-12", new_year).await;
+        assert_eq!(invoiced, Invoiced::Sent);
+        let december = december.unwrap();
+        assert_eq!(
+            (december.seat_days, december.ended_days, december.prorated, december.amount_cents),
+            (15, 26, 48, 96)
+        );
+        assert_eq!(
+            description(&december),
+            "Business, December 2026: 15 seat-days over the month's 31 days (26 days the plan had ended, not billed), 0.48 seats at $2.00 a seat"
+        );
+
+        // Each month once, however often the job runs.
+        for (month, now) in [("2026-10", at(11, 2, 0)), ("2026-11", at(12, 2, 0)), ("2026-12", new_year)] {
+            assert_eq!(invoice(month, now).await.0, Invoiced::Sent);
+        }
+        assert_eq!(fake.made(), 3);
+    }
+
+    crate::on_each_database!(a_business_over_two_month_ends, 1, three_people_over_two_month_ends);
 
     #[rocket::async_test]
     async fn no_customer_no_invoice_and_the_seats_job_reads_organizations_billed_on_their_own() {
