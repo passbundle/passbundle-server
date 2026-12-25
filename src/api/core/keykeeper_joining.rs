@@ -21,8 +21,8 @@ use crate::{
         models::{
             EnrollmentDomains, INVITE_HOURS, JoinSeal, Joining, JoiningSeal, JoiningSealSource, JoiningSource,
             Membership, MembershipStatus, MembershipType, Msp, MspClient, MspEnrollmentJoin, MspId, MspJoining,
-            MspMembership, OrgJoining, OrgPolicy, OrgSetup, Organization, OrganizationId, SealKind, UnacceptedMembership,
-            User, confirms_automatically, effective_joining, msp_default, valid_expiring_seal,
+            MspMembership, OrgJoining, OrgPolicy, OrgSetup, Organization, OrganizationId, SealKind,
+            UnacceptedMembership, User, confirms_automatically, effective_joining, msp_default, valid_expiring_seal,
         },
     },
 };
@@ -510,8 +510,7 @@ mod tests {
     };
 
     const PROOF: &str = "v2.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    const JOINING_SEAL: &str =
-        "v3.own.1766000000.AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const JOINING_SEAL: &str = "v3.own.1766000000.AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     async fn person(name: &str, conn: &DbConn) -> User {
         let mut user = User::new(&format!("{name}-{}@example.test", crate::util::get_uuid()), None);

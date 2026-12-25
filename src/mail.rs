@@ -1146,10 +1146,7 @@ fn hand_over(only_owner_of: &[String]) -> String {
 fn cant_sign_in() -> String {
     let domain = CONFIG.domain();
     let host = url::Url::parse(&domain).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or(domain);
-    format!(
-        "If you can't sign in to do that, ask the people who run {}, at {host}.",
-        CONFIG.invitation_org_name()
-    )
+    format!("If you can't sign in to do that, ask the people who run {}, at {host}.", CONFIG.invitation_org_name())
 }
 
 const OTHER_DEVICES_CANCEL: &str = "Any of your signed-in devices can cancel it too.";
@@ -2472,7 +2469,10 @@ mod tests {
                 },
             ] {
                 let (_, text) = words(notice);
-                assert!(text.contains("If you can't sign in to do that, ask the people who run PassBundle, at "), "{text}");
+                assert!(
+                    text.contains("If you can't sign in to do that, ask the people who run PassBundle, at "),
+                    "{text}"
+                );
             }
         }
     }
