@@ -534,12 +534,15 @@ const KEEP_EVENTS_FOR: TimeDelta = TimeDelta::days(35);
 
 /// Whether the provider is asked again about a plan it set, last answered at
 /// `checked_at` and good through `until`, at `now`: once its last answer is a
-/// day old, and once `until` has passed since that answer.
+/// day old, and once `until` has passed since that answer. An answer given at
+/// `until` itself already says what came after: a plan the server ended the
+/// moment it first saw nothing paid has both at that moment, and asking again
+/// a second later asked the provider for nothing new.
 pub fn due_a_look(checked_at: Option<NaiveDateTime>, until: Option<NaiveDateTime>, now: NaiveDateTime) -> bool {
     let Some(checked_at) = checked_at else {
         return true;
     };
-    checked_at <= now - TimeDelta::days(1) || until.is_some_and(|until| until < now && checked_at <= until)
+    checked_at <= now - TimeDelta::days(1) || until.is_some_and(|until| until < now && checked_at < until)
 }
 
 /// The billing job (BILLING_LOOK_SCHEDULE): asks the provider again about
@@ -1189,8 +1192,11 @@ mod tests {
         let checked = now - TimeDelta::hours(2);
         assert!(!due_a_look(Some(checked), Some(now), now));
         assert!(due_a_look(Some(checked), Some(now - second), now));
-        assert!(due_a_look(Some(checked), Some(checked), now));
-        // Answered since it passed: the answer already says what came after.
+        assert!(due_a_look(Some(checked), Some(checked + second), now));
+        // Answered when it passed, or since: the answer already says what came
+        // after. A plan ended the moment nothing paid was first seen has both
+        // at that moment, and isn't asked about again a second later.
+        assert!(!due_a_look(Some(checked), Some(checked), now));
         assert!(!due_a_look(Some(checked), Some(checked - second), now));
         assert!(!due_a_look(Some(checked), Some(now + TimeDelta::days(30)), now));
     }
@@ -1202,17 +1208,19 @@ mod tests {
     /// provider a second time (billing.spec.ts, "a webhook that never came",
     /// failed on a slow runner with a second look at a customer nothing was
     /// owed for). Decided at its turn, nothing is owed.
-    async fn the_jobs_look_is_decided_when_its_its_turn(pool: crate::db::DbPool) {
+    async fn the_jobs_look_is_decided_when_its_its_turn(pool: DbPool) {
         let conn = pool.get().await.unwrap();
         let mut user = crate::db::models::User::new(&format!("{}@example.test", crate::util::get_uuid()), None);
         user.create(&conn).await.unwrap();
         let ana = PlanOwner::User(user.uuid.clone());
         let now = Utc::now().naive_utc();
         let second = TimeDelta::seconds(1);
-        assert!(BillingCustomer::record("standin", "cus_turn", &ana, now - 60 * second, &conn).await.unwrap());
+        assert!(
+            BillingCustomer::record("standin", "cus_turn", &ana, now - TimeDelta::seconds(60), &conn).await.unwrap()
+        );
 
         // A webhook comes, and its look writes the provider's answer.
-        let came = now - 10 * second;
+        let came = now - TimeDelta::seconds(10);
         assert!(BillingEvent::record("standin", "evt_turn", Some("cus_turn"), came, &conn).await.unwrap());
         let paid = ProviderAnswer::new(
             PlanName::Premium,
@@ -1223,7 +1231,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let answered = now - 5 * second;
+        let answered = now - TimeDelta::seconds(5);
         write_provider_answer(&ana, "standin", "cus_turn", Some(&paid), answered, &conn).await.unwrap();
         // A run begins now, after that answer, and before the webhook is
         // noted answered: what it reads says a look is owed.
