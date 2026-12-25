@@ -34,7 +34,8 @@ async fn server(pool: &DbPool) -> Client {
         rocket::build()
             .manage(pool.clone())
             .mount("/identity", crate::api::identity_routes())
-            .mount("/api", crate::api::core::two_factor::routes()),
+            .mount("/api", crate::api::core::two_factor::routes())
+            .mount("/api", super::routes()),
     )
     .await
     .unwrap()
@@ -476,3 +477,45 @@ async fn the_refusal_names_who_can_help(pool: DbPool) {
 }
 
 crate::on_each_database!(names_who_can_help, 4, the_refusal_names_who_can_help);
+
+/// The setup page's details, for a session the code started, name who
+/// requires it and say no method counts yet, though the old ones still stand.
+async fn the_code_s_session_is_described_as_one_to_set_up(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let (ana, _) = ana(&conn).await;
+    let session = setup_session(&with_code(&server, &ana, PASSWORD, CODE, "browser", 10).await, "the code");
+    let answer = server
+        .get("/api/keykeeper/two-step-setup")
+        .header(Header::new("Authorization", format!("Bearer {session}")))
+        .dispatch()
+        .await;
+    assert_eq!(answer.status().code, 200);
+    let info: Value = answer.into_json().await.unwrap();
+    assert_eq!(info["requiredBy"], json!(["Acme Dental"]), "{info}");
+    assert_eq!(info["qualifying"], false, "{info}");
+}
+
+crate::on_each_database!(setup_info, 4, the_code_s_session_is_described_as_one_to_set_up);
+
+/// A session from the code starts only while the account's security stamp
+/// and code are still the ones the sign-in checked the code on: one made
+/// again in between ties no session to itself.
+async fn a_code_made_again_meanwhile_starts_nothing(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let (ana, _) = ana(&conn).await;
+    let checked = User::find_by_uuid(&ana.uuid, &conn).await.unwrap();
+    assert!(TwoStepSetupSession::generate_recovery(&checked, 10, &conn).await.is_ok());
+
+    let mut fresh = User::find_by_uuid(&ana.uuid, &conn).await.unwrap();
+    fresh.save_recovery_code(Some(User::two_step_recovery_hash("made-again")), false, &conn).await.unwrap();
+    let refused = TwoStepSetupSession::generate_recovery(&checked, 10, &conn).await;
+    assert!(refused.is_err(), "a new code meanwhile");
+
+    let checked = User::find_by_uuid(&ana.uuid, &conn).await.unwrap();
+    fresh = User::find_by_uuid(&ana.uuid, &conn).await.unwrap();
+    fresh.end_sessions_now(&conn).await.unwrap();
+    assert!(TwoStepSetupSession::generate_recovery(&checked, 10, &conn).await.is_err(), "a new stamp meanwhile");
+}
+
+crate::on_each_database!(code_made_again, 4, a_code_made_again_meanwhile_starts_nothing);

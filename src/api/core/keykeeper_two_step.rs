@@ -505,7 +505,7 @@ pub async fn check_sign_in(
     // whose save takes the old ones (`finish_recovery_setup`).
     if by_recovery_code {
         let names = requirer_names(&requirements(&user.uuid, conn).await?);
-        let (token, row) = TwoStepSetupSession::generate_recovery(&user.uuid, device_type, conn).await?;
+        let (token, row) = TwoStepSetupSession::generate_recovery(user, device_type, conn).await?;
         row.insert(conn).await?;
         recovery_setup_started(user, conn).await;
         return setup_answer(user, &names, &token, None);
@@ -1056,11 +1056,19 @@ pub async fn finish_recovery_setup(
 /// or an MSP).
 #[get("/keykeeper/two-step-setup")]
 async fn setup_info(headers: SetupHeaders, conn: DbConn) -> JsonResult {
-    let unmet = unmet(&headers.user.uuid, &[], &conn).await?;
+    // A setup session the two-step recovery code started sets up a new method
+    // whatever the old ones are: it names everyone who requires it, and the
+    // old methods don't count for it.
+    let recovery = headers.session.as_ref().is_some_and(TwoStepSetupSession::is_recovery);
+    let required = if recovery {
+        requirements(&headers.user.uuid, &conn).await?
+    } else {
+        unmet(&headers.user.uuid, &[], &conn).await?
+    };
     Ok(Json(json!({
         "email": headers.user.email,
-        "requiredBy": requirer_names(&unmet),
-        "qualifying": has_qualifying(&headers.user.uuid, &conn).await,
+        "requiredBy": requirer_names(&required),
+        "qualifying": !recovery && has_qualifying(&headers.user.uuid, &conn).await,
         "hasMasterPassword": !headers.user.password_hash.is_empty(),
         "methods": {
             "authenticator": true,

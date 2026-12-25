@@ -580,21 +580,31 @@ impl TwoStepSetupSession {
 
     /// A setup session the two-step recovery code started for someone a rule
     /// covers: nothing is taken yet, and what decides its save is read now
-    /// (`finish_recovery`).
-    pub async fn generate_recovery(user_uuid: &UserId, device_type: i32, conn: &DbConn) -> ApiResult<(String, Self)> {
-        let (token, mut row) = Self::generate(user_uuid.clone(), device_type);
-        let user = user_uuid.clone();
+    /// (`finish_recovery`), in one transaction. Only while the account's
+    /// security stamp and code are still the ones the sign-in checked the
+    /// code on (`checked`): a code made again meanwhile ties no session to
+    /// itself.
+    pub async fn generate_recovery(
+        checked: &super::User,
+        device_type: i32,
+        conn: &DbConn,
+    ) -> ApiResult<(String, Self)> {
+        let (token, mut row) = Self::generate(checked.uuid.clone(), device_type);
+        let user = checked.uuid.clone();
         let (stamp, code, methods) = conn
             .run(move |conn| {
-                let (stamp, code): (String, Option<String>) = users::table
-                    .filter(users::uuid.eq(&user))
-                    .select((users::security_stamp, users::totp_recover))
-                    .first(conn)?;
-                Ok::<_, diesel::result::Error>((stamp, code, methods_hash_in(&user, conn)?))
+                conn.transaction(|conn| {
+                    let (stamp, code): (String, Option<String>) = users::table
+                        .filter(users::uuid.eq(&user))
+                        .select((users::security_stamp, users::totp_recover))
+                        .first(conn)?;
+                    Ok::<_, diesel::result::Error>((stamp, code, methods_hash_in(&user, conn)?))
+                })
             })
             .await
             .map_res("Error starting two-step login setup")?;
-        let Some(code) = code else {
+        let still = stamp == checked.security_stamp && code.is_some() && code == checked.totp_recover;
+        let Some(code) = code.filter(|_| still) else {
             err!("Two-step token is invalid. Try again.")
         };
         row.recovery_stamp = Some(stamp);
