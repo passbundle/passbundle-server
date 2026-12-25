@@ -588,7 +588,11 @@ impl EventDestination {
     /// soonest first, at most `limit`, as (id, scope, who set it up): one
     /// query on the destinations' `next_due_at` index, never a scan of the
     /// queue. A destination held back (failing or slow) has `next_due_at` no
-    /// earlier than its `retry_at`, so it's outside the range until then.
+    /// earlier than its `retry_at`, so it's outside the range until then. One
+    /// that a worker is sending to, on this server or another, is left out
+    /// until it's let go or its lease runs out: nobody else can take it, and
+    /// picking it would spend a turn that a destination nobody holds is
+    /// waiting for.
     pub async fn due(limit: i64, conn: &DbConn) -> Vec<(String, String, Option<UserId>)> {
         let now = Utc::now().naive_utc();
         conn.run(move |conn| {
@@ -596,6 +600,7 @@ impl EventDestination {
                 .filter(event_destinations::next_due_at.le(now))
                 .filter(event_destinations::enabled.eq(true))
                 .filter(event_destinations::retry_at.is_null().or(event_destinations::retry_at.le(now)))
+                .filter(event_destinations::lease_until.is_null().or(event_destinations::lease_until.lt(now)))
                 .order(event_destinations::next_due_at.asc())
                 .select((
                     event_destinations::uuid,
@@ -2265,6 +2270,45 @@ mod queue_tests {
         for t in times {
             assert_eq!(t.and_utc().timestamp_subsec_nanos() % 1_000, 0, "{t}");
         }
+    }
+
+    /// Two servers on one database: a look for work leaves out what the other
+    /// server is sending to, so its turns go to destinations it can take.
+    /// What the other server lets go of is there again, and so is what it
+    /// held when it died, once the lease runs out.
+    #[rocket::async_test]
+    async fn a_look_for_work_leaves_out_what_another_server_is_sending_to() {
+        async fn due(conn: &DbConn) -> Vec<String> {
+            let mut due: Vec<String> =
+                EventDestination::due(500, conn).await.into_iter().map(|(uuid, _, _)| uuid).collect();
+            due.sort();
+            due
+        }
+        let lease = TimeDelta::seconds(120);
+        let conn = DbPool::for_test().await;
+        let mut all = Vec::new();
+        for _ in 0..3 {
+            let d = of_organization(&conn).await;
+            let org = d.org_uuid.clone().unwrap().to_string();
+            queue(&d, "e01", LOW, &org, &conn).await;
+            all.push(d.uuid);
+        }
+        all.sort();
+        assert_eq!(due(&conn).await, all);
+
+        // The other server sends to the first two: only the third is left.
+        let first = EventDestination::claim(&all[0], lease, &conn).await.expect("free");
+        let second = EventDestination::claim(&all[1], lease, &conn).await.expect("free");
+        assert_eq!(due(&conn).await, all[2..]);
+
+        // It lets go of the first.
+        EventDestination::release(&all[0], first, &conn).await;
+        assert_eq!(due(&conn).await, [all[0].clone(), all[2].clone()]);
+
+        // It died while it held the second, whose lease ran out.
+        EventDestination::release(&all[1], second, &conn).await;
+        EventDestination::claim(&all[1], TimeDelta::seconds(-1), &conn).await.expect("free");
+        assert_eq!(due(&conn).await, all);
     }
 
     /// Two servers on one database each run a worker. When several reach for

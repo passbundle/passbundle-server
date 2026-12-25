@@ -24,7 +24,7 @@ use super::{
         },
     },
     super::keykeeper_two_step::{
-        API_KEY_REFUSED, must_accept_first, require_accepted_to_confirm, require_accepted_to_promote,
+        API_KEY_REFUSED, api_key_refused, must_accept_first, require_accepted_to_confirm, require_accepted_to_promote,
         restore_waits_for_them, set_org_scope,
     },
     super::organizations::{PolicyData, set_policy},
@@ -1551,6 +1551,22 @@ async fn without_table<T>(table: &str, conn: &DbConn, ask: impl Future<Output = 
     answer
 }
 
+/// Runs `ask` while it can be told who didn't come from an MSP, and not who
+/// did: a database that goes away partway through.
+async fn without_who_came_from_an_msp<T>(conn: &DbConn, ask: impl Future<Output = T>) -> T {
+    let run = async |sql: &'static str| {
+        conn.run(move |conn| diesel::connection::SimpleConnection::batch_execute(conn, sql)).await.unwrap();
+    };
+    // The smallest number has no absolute value: an error for each row read.
+    run("ALTER TABLE msp_memberships RENAME TO away; \
+         CREATE VIEW msp_memberships AS SELECT * FROM away \
+         WHERE abs(CASE WHEN msp_uuid = '' THEN 0 ELSE CAST('-9223372036854775808' AS BIGINT) END) = 0")
+    .await;
+    let answer = ask.await;
+    run("DROP VIEW msp_memberships; ALTER TABLE away RENAME TO msp_memberships").await;
+    answer
+}
+
 /// While the database can't be asked or can't write, a refresh says "try
 /// again later", and the same refresh token works once it can: nobody is
 /// signed out by an outage. What it was doing when the database failed
@@ -1614,6 +1630,16 @@ async fn an_outage_ends_no_session(pool: DbPool) {
         let answer = refresh_answer(&endpoint, &token).await;
         conn.writes_work_again("UPDATE ON devices").await;
         assert_not_now(&answer, how);
+        // Its use is noted, and noting it once more, just before the answer,
+        // fails: the session goes on all the same.
+        let long_ago = "UPDATE devices SET updated_at = '2020-01-01 00:00:00'";
+        conn.run(move |conn| diesel::sql_query(long_ago).execute(conn)).await.unwrap();
+        conn.make_writes_fail_when("UPDATE ON devices", "OLD.updated_at > '2021-01-01 00:00:00'").await;
+        let answer = refresh_answer(&endpoint, &token).await;
+        conn.writes_work_again("UPDATE ON devices").await;
+        assert_not_now(&answer, &format!("{how}, the second time"));
+        let noted = Device::find_by_uuid_and_user(&device.uuid, &ana.uuid, &conn).await.unwrap().updated_at;
+        assert!(noted > Utc::now().naive_utc() - TimeDelta::hours(1), "{how}: the first time was noted, {noted}");
         let (status, body) = refresh_answer(&endpoint, &token).await;
         assert_eq!(status, 200, "{how}: {body}");
         // The refresh token it already had goes on, as does the one it gets.
@@ -1863,10 +1889,11 @@ async fn an_unread_member_is_changed_by_no_policy(pool: DbPool) {
         user
     };
     let place = async |user: &User, org: &Organization, atype, from_msp| {
-        let place = member_of(user, org, atype, &conn).await;
+        let place = member_of(user, org, atype, &conn).await.uuid;
         if from_msp {
-            MspMembership::new(place.uuid, northwind.uuid.clone()).insert(&conn).await.unwrap();
+            MspMembership::new(place.clone(), northwind.uuid.clone()).insert(&conn).await.unwrap();
         }
+        place
     };
     let is_strict = async |user: &User| Strict::of(&user.uuid, &conn).await.unwrap().on;
     let has_code = async |user: &User| RecoveryCode::find(&user.uuid, &conn).await.unwrap().is_some();
@@ -1888,11 +1915,11 @@ async fn an_unread_member_is_changed_by_no_policy(pool: DbPool) {
         place(&olive, &org, MembershipType::Owner, false).await;
         // Before the MSP's people, so what covers him is known first.
         let ben = person(format!("{name}-ben")).await;
-        place(&ben, &org, MembershipType::User, false).await;
+        let bens = place(&ben, &org, MembershipType::User, false).await;
         let tess = person(format!("{name}-tess")).await;
         place(&tess, &org, MembershipType::User, true).await;
         let tom = person(format!("{name}-tom")).await;
-        place(&tom, &org, MembershipType::Admin, true).await;
+        let toms = place(&tom, &org, MembershipType::Admin, true).await;
         let save = async || {
             let data = PolicyData {
                 enabled: true,
@@ -1901,17 +1928,32 @@ async fn an_unread_member_is_changed_by_no_policy(pool: DbPool) {
             set_policy(&org.uuid, policy, data, &olive.uuid, 9, &ip().ip, &conn).await.map(|_| ())
         };
 
-        let before = conn.every_row().await;
-        let answer = without_table("msp_memberships", &conn, save()).await;
-        let after = conn.every_row().await;
-        for (table, rows) in &before {
-            check(after[table] == *rows, format!("{name}: {table} changed"));
-        }
-        let said = answer.as_ref().map_err(|e| (e.status_code(), e.message().to_owned()));
-        let not_now = (503, "The server can't do this just now. Try again in a moment.".to_owned());
-        check(said == Err(not_now), format!("{name}: {said:?}"));
-        for user in [&tess, &tom] {
-            check(has_code(user).await && !is_strict(user).await, format!("{name}: {} is set to Strict", user.email));
+        // From the first question, then only once Ben is known to be covered.
+        for from in ["the start", "partway"] {
+            let before = conn.every_row().await;
+            let answer = if from == "partway" {
+                without_who_came_from_an_msp(&conn, async {
+                    let known = MspMembership::try_is_msp_membership(&bens, &conn).await;
+                    check(matches!(known, Ok(false)), format!("{name}: it can't be told that Ben didn't"));
+                    let unknown = MspMembership::try_is_msp_membership(&toms, &conn).await;
+                    check(unknown.is_err(), format!("{name}: it can be told that Tom did"));
+                    save().await
+                })
+                .await
+            } else {
+                without_table("msp_memberships", &conn, save()).await
+            };
+            let after = conn.every_row().await;
+            for (table, rows) in &before {
+                check(after[table] == *rows, format!("{name}, from {from}: {table} changed"));
+            }
+            let said = answer.as_ref().map_err(|e| (e.status_code(), e.message().to_owned()));
+            let not_now = (503, "The server can't do this just now. Try again in a moment.".to_owned());
+            check(said == Err(not_now), format!("{name}, from {from}: {said:?}"));
+            for user in [&tess, &tom] {
+                let as_was = has_code(user).await && !is_strict(user).await;
+                check(as_was, format!("{name}, from {from}: {} is set to Strict", user.email));
+            }
         }
 
         // Once it's back.
@@ -2247,6 +2289,22 @@ fn says<'r, T: for<'x> FromRequest<'x, Error = &'static str>>(
 
 const LET_IN: &str = "let in";
 
+/// The manager guards' way of turning someone away, by itself: it asks for
+/// their role again, after a guard that couldn't has answered already.
+struct TurnedAway;
+
+const TURNED_AWAY: &str = "Not one of their folders";
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for TurnedAway {
+    type Error = &'static str;
+
+    async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+        let headers = rocket::outcome::try_outcome!(crate::auth::OrgHeaders::from_request(request).await);
+        keykeeper_roles::refuse_on_manager_route(request, &headers.membership, TURNED_AWAY).await
+    }
+}
+
 /// Every guard a signed-in request passes, on paths of its own or, where a
 /// custom role's permissions go by the path, on one they cover, then the real
 /// endpoints of an account and of the notifications hub.
@@ -2265,6 +2323,7 @@ async fn guarded(pool: Option<&DbPool>) -> Client {
         get("/organizations/<org_id>/admin", says::<AdminHeaders>),
         get("/organizations/<org_id>/collections/details", says::<ManagerHeadersLoose>),
         get("/organizations/<org_id>/collections/<col_id>/details", says::<ManagerHeaders>),
+        get("/organizations/<org_id>/turned-away", says::<TurnedAway>),
     ];
     let mut server = rocket::build()
         .mount("/api", guards)
@@ -2428,6 +2487,10 @@ async fn a_guard_that_cant_ask_signs_nobody_out(pool: DbPool) {
     for path in [owner, admin] {
         check(path, &asking.custom, "membership_permissions", &format!("404 {CANT_DO_THAT_HERE}")).await;
     }
+    // Turning a member away asks for their role too.
+    let turned_away = format!("/api/organizations/{}/turned-away", asking.org);
+    check(&turned_away, &asking.custom, "membership_permissions", &format!("404 {CANT_DO_THAT_HERE}")).await;
+    check(&turned_away, &asking.member, "membership_permissions", &format!("404 {TURNED_AWAY}")).await;
     // An API key's token, where admins act.
     for path in [&anyone[1], owner, users, folders] {
         check(path, &asking.owner_key, "org_admin_two_step", LET_IN).await;
@@ -2442,6 +2505,10 @@ async fn a_guard_that_cant_ask_signs_nobody_out(pool: DbPool) {
     for path in anyone.iter().chain(&in_org) {
         assert_eq!(asked(&away, path, &asking.owner).await.1, not_now, "{path}: no connection");
     }
+    // Nor one by the time a guard asks whether an API key's token may do this.
+    let by_key = away.get("/").header(Header::new("Authorization", format!("Bearer {}", asking.owner_key)));
+    let answer = api_key_refused(by_key.inner(), &UserId::from("ana".to_owned())).await;
+    assert_eq!(answer.map_err(|e| e.status_code()), Err(503), "an API key, no connection");
 
     // The endpoints themselves answer with that status, and so does the
     // notifications hub.
