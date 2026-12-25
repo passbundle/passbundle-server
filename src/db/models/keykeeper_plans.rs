@@ -1269,6 +1269,9 @@ impl Plan {
                     provider_subscription: old.as_ref().and_then(|old| old.provider_subscription.clone()),
                     checked_at: old.as_ref().and_then(|old| old.checked_at),
                     updated_at: now,
+                    // The provider's word as of its last answer stays until it answers again.
+                    bank_unconfirmed: old.as_ref().is_some_and(|old| old.bank_unconfirmed),
+                    payment_note: old.as_ref().and_then(|old| old.payment_note.clone()),
                 };
                 if let Some(old) = &old {
                     diesel::delete(plans::table.filter(plans::uuid.eq(&old.uuid))).execute(conn)?;
