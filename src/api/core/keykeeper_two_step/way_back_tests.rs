@@ -824,6 +824,11 @@ crate::on_each_database!(own_reset, 4, the_own_reset_is_refused);
 
 // A legacy contact's takeover (DESIGN.md, "Legacy contacts").
 
+/// Device IDs as long as real ones, where a test compares them with what the
+/// database keeps: PostgreSQL pads a shorter one.
+const LEO_LAPTOP: &str = "5b0c2e4a-7d31-4f68-9a2e-c4b71d08e93f";
+const OTHER_BROWSER: &str = "e1a94c37-28b5-4d0f-b6c2-7f3e905a1d84";
+
 /// The account's KDF settings, as a request carries them.
 fn kdf_of(user: &User) -> Value {
     json!({
@@ -951,6 +956,12 @@ async fn a_takeover_s_methods_go_with_its_password(pool: DbPool) {
     assert!(Device::find_by_uuid_and_user(&laptop.uuid, &ivy.uuid, &conn).await.is_none(), "failed: no device");
 
     // Saved, through the takeover itself: the new password, and no method.
+    // Her organization had given her the master password she had: the
+    // contact's new one is nobody's given one, so nobody is asked to choose
+    // another (DESIGN.md, "Someone recovered chooses their own").
+    let mut row = AccountRecovery::new(&ivy.uuid);
+    (row.must_change_password, row.password_given) = (true, true);
+    row.save(&conn).await.unwrap();
     let access = approved_contact(&ivy, &jack, &conn).await;
     let ivy = User::find_by_uuid(&ivy.uuid, &conn).await.unwrap();
     password_emergency_access(
@@ -964,6 +975,9 @@ async fn a_takeover_s_methods_go_with_its_password(pool: DbPool) {
     .unwrap();
     assert!(User::find_by_uuid(&ivy.uuid, &conn).await.unwrap().check_valid_password("taken"));
     assert!(methods_of(&ivy, &conn).await.is_empty(), "saved: no method");
+    let row = AccountRecovery::find(&ivy.uuid, &conn).await.unwrap().unwrap();
+    assert_eq!((row.must_change_password, row.password_given), (false, false), "not a given password");
+    assert!(!AccountRecovery::password_is_given(&ivy.uuid, &conn).await.unwrap());
 }
 
 crate::on_each_database!(takeover_together, 4, a_takeover_s_methods_go_with_its_password);
@@ -994,12 +1008,12 @@ async fn a_takeover_gives_the_contact_s_device_a_token(pool: DbPool) {
     authenticator(&kim, &conn).await;
     signed_in(&kim, "kim-phone", &conn).await;
     let leo = account("leo@example.test", None, &conn).await;
-    let laptop = DeviceId::from("leo-laptop".to_owned());
+    let laptop = DeviceId::from(LEO_LAPTOP.to_owned());
     let take_over = async |access: &EmergencyAccess, body| {
         password_emergency_access(
             access.uuid.clone(),
             body,
-            signed_in(&leo, "leo-laptop", &conn).await,
+            signed_in(&leo, LEO_LAPTOP, &conn).await,
             SignInMethod::master_password(),
             pool.get().await.unwrap(),
         )
@@ -1033,27 +1047,27 @@ async fn a_takeover_gives_the_contact_s_device_a_token(pool: DbPool) {
         "authenticationData": {"salt": salt, "kdf": kdf_of(&kim_now), "masterPasswordAuthenticationHash": "taken"},
         "unlockData": {"salt": salt, "kdf": kdf_of(&kim_now), "masterKeyWrappedUserKey": "2.new-key"},
     });
-    named["deviceIdentifier"] = json!("other-browser");
+    named["deviceIdentifier"] = json!(OTHER_BROWSER);
     let named = rocket::serde::json::Json(serde_json::from_value(named).unwrap());
     let answer = take_over(&access, named).await.unwrap().into_inner();
     let token = answer["TwoFactorToken"].as_str().expect("the takeover's device token").to_owned();
     let listed = Device::find_by_uuid_and_user(&laptop, &kim.uuid, &conn).await.expect("Kim's account lists it");
     assert!(listed.is_new(), "a device that hasn't finished a sign-in");
     assert!(KnownDeviceToken::matches(&kim.uuid, &laptop, &token, &conn).await);
-    let other = DeviceId::from("other-browser".to_owned());
+    let other = DeviceId::from(OTHER_BROWSER.to_owned());
     assert_eq!(token_rows(&kim, &other, &conn).await, 0, "nothing for the device the body named");
 
     // From Leo's laptop, with it: past the check, to set up two-step login.
     // Without "has to set up two-step login", which lets a new device in by
     // email for a while, so only the token gets it past.
     SetupMark::end(&kim.uuid, &conn).await.unwrap();
-    setup_session(&with_password(&server, &kim, "taken", "leo-laptop", Some(&token)).await, "Leo's laptop");
-    let (status, body) = with_password(&server, &kim, "taken", "leo-laptop", None).await;
+    setup_session(&with_password(&server, &kim, "taken", LEO_LAPTOP, Some(&token)).await, "Leo's laptop");
+    let (status, body) = with_password(&server, &kim, "taken", LEO_LAPTOP, None).await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["message"], NOBODY, "without the token: {body}");
 
     // From another device, or for another account: no token.
-    let (status, body) = with_password(&server, &kim, "taken", "other-browser", Some(&token)).await;
+    let (status, body) = with_password(&server, &kim, "taken", OTHER_BROWSER, Some(&token)).await;
     assert_eq!(status, 400, "{body}");
     assert!(body["KeykeeperTwoStepSetup"].is_null(), "another device: {body}");
     assert!(!KnownDeviceToken::matches(&kim.uuid, &other, &token, &conn).await);
@@ -1065,7 +1079,7 @@ async fn a_takeover_gives_the_contact_s_device_a_token(pool: DbPool) {
     OrgAdminTwoStep::set(&wren.uuid, TwoStepScope::Admins, &conn).await.unwrap();
     setup_session(&with_password(&server, &mia, PASSWORD, "mia-phone", None).await, "Mia's first sign-in");
     SetupMark::end(&mia.uuid, &conn).await.unwrap();
-    let (status, body) = with_password(&server, &mia, PASSWORD, "leo-laptop", Some(&token)).await;
+    let (status, body) = with_password(&server, &mia, PASSWORD, LEO_LAPTOP, Some(&token)).await;
     assert_eq!(status, 400, "{body}");
     assert!(body["KeykeeperTwoStepSetup"].is_null(), "another account: {body}");
 
@@ -1080,7 +1094,7 @@ async fn a_takeover_gives_the_contact_s_device_a_token(pool: DbPool) {
     Device::delete_all_by_user(&kim.uuid, &conn).await.unwrap();
     assert!(!KnownDeviceToken::matches(&kim.uuid, &laptop, &token, &conn).await);
     SetupMark::end(&kim.uuid, &conn).await.unwrap();
-    let (status, body) = with_password(&server, &kim, "taken", "leo-laptop", Some(&token)).await;
+    let (status, body) = with_password(&server, &kim, "taken", LEO_LAPTOP, Some(&token)).await;
     assert_eq!(status, 400, "{body}");
     assert!(body["KeykeeperTwoStepSetup"].is_null(), "after Deauthorize sessions: {body}");
 }
@@ -1121,3 +1135,224 @@ async fn a_takeover_marks_the_grantor(pool: DbPool) {
 }
 
 crate::on_each_database!(takeover_marks, 4, a_takeover_marks_the_grantor);
+
+// Both marks at once (DESIGN.md, "Someone recovered chooses their own", and
+// "Has to set up two-step login").
+
+/// The hash of the master password an owner typed for the member.
+const GIVEN: &str = "Z2l2ZW4gcGFzc3dvcmQ=";
+/// Device IDs as long as real ones (above).
+const MIAS_LAPTOP: &str = "3d5e7a90-6c14-4f2b-8b71-c0a94e6d2f58";
+const MIAS_PHONE: &str = "8a1f6c1e-2b7d-4c53-9d0e-5f3a7b2c9e14";
+
+/// The whole server, as it starts (main.rs, `with_routes`), on this database.
+async fn whole_server(pool: &DbPool) -> Client {
+    crate::auth::signing_key_for_tests();
+    let server = crate::with_routes(rocket::build(), "")
+        .manage(pool.clone())
+        .manage(std::sync::Arc::clone(&crate::api::WS_USERS))
+        .manage(std::sync::Arc::clone(&crate::api::WS_ANONYMOUS_SUBSCRIPTIONS));
+    Client::untracked(server).await.unwrap()
+}
+
+/// A sign-in with `password`, from the web vault, which asks for a new master
+/// password, or from an app that doesn't; with `more` (a second step).
+async fn app_signs_in(
+    server: &Client,
+    user: &User,
+    password: &str,
+    device: &str,
+    asks: bool,
+    more: &str,
+) -> (u16, Value) {
+    let asks = if asks {
+        "&keykeeperChoosesPassword=1"
+    } else {
+        ""
+    };
+    let form = format!(
+        "grant_type=password&username={}&password={}&scope=api%20offline_access&client_id=web&device_identifier={device}&device_name=firefox&device_type=10{asks}{more}",
+        user.email.replace('@', "%40"),
+        password.replace('=', "%3D"),
+    );
+    let answer =
+        server.post("/identity/connect/token").header(ContentType::Form).body(form).remote(address()).dispatch().await;
+    let status = answer.status().code;
+    (status, answer.into_json::<Value>().await.unwrap_or_default())
+}
+
+/// A new authenticator key's code `offset` seconds from now.
+fn code_at(key: &str, offset: i64) -> String {
+    let at = u64::try_from(chrono::Utc::now().timestamp() + offset).unwrap();
+    totp_lite::totp_custom::<totp_lite::Sha1>(30, 6, &BASE32.decode(key.to_uppercase().as_bytes()).unwrap(), at)
+}
+
+/// A request with a session's access token: the status and the body.
+async fn with_session(
+    server: &Client,
+    method: rocket::http::Method,
+    path: &str,
+    access: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let mut request = server
+        .req(method, path.to_owned())
+        .header(Header::new("Authorization", format!("Bearer {access}")))
+        .remote(address());
+    if let Some(body) = body {
+        request = request.header(ContentType::JSON).body(body.to_string());
+    }
+    let answer = request.dispatch().await;
+    let status = answer.status().code;
+    let text = answer.into_string().await.unwrap_or_default();
+    (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+/// An owner's "Recover account" with a new master password and a two-step
+/// reset at once, for a member a rule covers: she sets up two-step login first,
+/// then chooses her own master password, then her vault opens. An app that
+/// doesn't ask for a new master password is told to use the web vault, before
+/// and after she's set it up, never that a code is wrong.
+/// Mia is a member of Acme Dental, which requires two-step login of everyone
+/// and has account recovery on; she has an authenticator app and something in
+/// her vault, and Olivia, its owner, recovers her account.
+async fn recovered_with_both_marks(pool: DbPool) {
+    use crate::{
+        db::models::{Cipher, Credentials, OrgPolicy, OrgPolicyType, RecoveryAllowed, SignedIn, TwoStepReset},
+        keykeeper_hybrid::stand_in,
+    };
+    use rocket::http::Method;
+    let conn = pool.get().await.unwrap();
+    let server = whole_server(&pool).await;
+    let mut acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    acme.keykeeper_kem_public_key = Some(stand_in::public_key("acme"));
+    acme.save(&conn).await.unwrap();
+    OrgPolicy::new(acme.uuid.clone(), OrgPolicyType::ResetPassword, true, "{}".to_owned()).save(&conn).await.unwrap();
+    let olivia = account("olivia@example.test", None, &conn).await;
+    let owner = member_of(&olivia, &acme, MembershipType::Owner, &conn).await;
+    let mia = account("mia@example.test", None, &conn).await;
+    let mut member = member_of(&mia, &acme, MembershipType::User, &conn).await;
+    let key = stand_in::recovery_wrap(&stand_in::public_key("acme"));
+    member.reset_password_key = Some(key.clone());
+    member.save_signed_in(&SignedIn::of(&mia), &conn).await.unwrap();
+    OrgAdminTwoStep::set(&acme.uuid, TwoStepScope::Everyone, &conn).await.unwrap();
+    authenticator(&mia, &conn).await;
+    let mut login = Cipher::new(1, "2.a login of hers".to_owned());
+    login.user_uuid = Some(mia.uuid.clone());
+    login.data = "{}".to_owned();
+    login.save(&conn).await.unwrap();
+    // Her laptop, signed in with her authenticator app.
+    let first = app_signs_in(
+        &server,
+        &mia,
+        PASSWORD,
+        MIAS_LAPTOP,
+        true,
+        &format!("&twoFactorProvider=0&twoFactorToken={}", totp()),
+    )
+    .await;
+    assert_eq!(first.0, 200, "{}", first.1);
+
+    // Olivia: a new master password and two-step login reset, in one save.
+    let mut user = User::find_by_uuid(&mia.uuid, &conn).await.unwrap();
+    let read = Credentials::of(&user);
+    user.set_password(GIVEN, Some("2.recovered-key".to_owned()), true, None, &conn).await.unwrap();
+    let allowed = RecoveryAllowed {
+        member: member.uuid.clone(),
+        member_type: member.atype,
+        org: acme.uuid.clone(),
+        key,
+        admin: owner.uuid.clone(),
+        admin_type: owner.atype,
+    };
+    user.save_recovered(
+        &read,
+        Some(CANCELED_BY_PASSWORD_CHANGE),
+        allowed,
+        Some(TwoStepReset {
+            email: None,
+        }),
+        &conn,
+    )
+    .await
+    .unwrap();
+    assert!(AccountRecovery::password_is_given(&mia.uuid, &conn).await.unwrap(), "the first mark");
+    assert!(SetupMark::stands(&mia.uuid, &conn).await.unwrap(), "the second mark");
+    assert!(methods_of(&mia, &conn).await.is_empty());
+
+    // An app that doesn't ask for a new master password: the web vault, in
+    // words, and no session to set up two-step login.
+    let older = app_signs_in(&server, &mia, GIVEN, MIAS_PHONE, false, "").await;
+    assert_eq!(older.0, 400, "{}", older.1);
+    assert_eq!(older.1["KeykeeperChoosePassword"], true, "{}", older.1);
+    assert!(older.1["KeykeeperTwoStepSetup"].is_null(), "{}", older.1);
+    assert!(!older.1.to_string().contains("code didn't work"), "{}", older.1);
+
+    // The web vault, on her laptop: first a session to set up two-step login.
+    let session = setup_session(&app_signs_in(&server, &mia, GIVEN, MIAS_LAPTOP, true, "").await, "the web vault");
+    let (status, got) = setup(&server, &session, "get-authenticator", json!({ "masterPasswordHash": GIVEN })).await;
+    assert_eq!(status, 200, "{got}");
+    let new_key = got["authenticator"]["key"].as_str().unwrap().to_owned();
+    let body = json!({
+        "key": new_key,
+        "token": code_at(&new_key, -30),
+        "userVerificationToken": got["userVerificationToken"],
+    });
+    let (status, saved) = setup(&server, &session, "authenticator", body).await;
+    assert_eq!(status, 200, "set up between the two marks: {saved}");
+
+    // The app that doesn't ask, now with her new method: still the web vault,
+    // not a wrong code.
+    let older = app_signs_in(
+        &server,
+        &mia,
+        GIVEN,
+        MIAS_PHONE,
+        false,
+        &format!("&twoFactorProvider=0&twoFactorToken={}", code_at(&new_key, 0)),
+    )
+    .await;
+    assert_eq!((older.0, &older.1["KeykeeperChoosePassword"]), (400, &json!(true)), "{}", older.1);
+
+    // Then she signs in with it, and chooses her own master password.
+    let signed_in = app_signs_in(
+        &server,
+        &mia,
+        GIVEN,
+        MIAS_LAPTOP,
+        true,
+        &format!("&twoFactorProvider=0&twoFactorToken={}", code_at(&new_key, 0)),
+    )
+    .await;
+    assert_eq!(signed_in.0, 200, "{}", signed_in.1);
+    assert_eq!(signed_in.1["ForcePasswordReset"], true);
+    let access = signed_in.1["access_token"].as_str().unwrap().to_owned();
+    let kdf = kdf_of(&User::find_by_uuid(&mia.uuid, &conn).await.unwrap());
+    let choose = json!({
+        "masterPasswordHash": GIVEN,
+        "authenticationData": { "kdf": kdf, "masterPasswordAuthenticationHash": NEW_PASSWORD, "salt": mia.email },
+        "unlockData": { "kdf": kdf, "masterKeyWrappedUserKey": "2.her-own-key", "salt": mia.email },
+    });
+    let (status, chose) = with_session(&server, Method::Post, "/api/accounts/password", &access, Some(choose)).await;
+    assert_eq!(status, 200, "{chose}");
+    assert!(!AccountRecovery::password_is_given(&mia.uuid, &conn).await.unwrap());
+
+    // Her vault, with her own master password and her new method.
+    let own = app_signs_in(
+        &server,
+        &mia,
+        NEW_PASSWORD,
+        MIAS_LAPTOP,
+        true,
+        &format!("&twoFactorProvider=0&twoFactorToken={}", code_at(&new_key, 30)),
+    )
+    .await;
+    assert_eq!(own.0, 200, "{}", own.1);
+    assert_eq!(own.1["ForcePasswordReset"], false);
+    let (status, sync) =
+        with_session(&server, Method::Get, "/api/sync", own.1["access_token"].as_str().unwrap(), None).await;
+    assert_eq!(status, 200, "{sync}");
+    assert_eq!(sync["ciphers"][0]["name"].as_str(), Some("2.a login of hers"), "{sync}");
+}
+
+crate::on_each_database!(both_marks, 6, recovered_with_both_marks);
