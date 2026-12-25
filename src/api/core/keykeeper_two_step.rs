@@ -64,15 +64,17 @@ use crate::{
     api::{ApiResult, EmptyResult, JsonResult, PasswordOrOtpData, WS_USERS},
     auth::{ClientIp, Headers, decode_login},
     db::{
-        DbConn,
+        DbConn, DbConnInner,
         models::{
-            Device, EventType, Membership, MembershipStatus, MembershipType, Msp, MspClient, MspId, MspMembership,
-            MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy, Organization, OrganizationId, RevokedUntilAccepted,
-            TwoFactor, TwoFactorType, TwoStepNudgeDismissal, TwoStepScope, TwoStepSetupSession, UnacceptedMembership,
-            User, UserId, keykeeper_roles, qualifying_two_step,
+            Device, EventType, Membership, MembershipId, MembershipStatus, MembershipType, Msp, MspClient, MspId,
+            MspMembership, MspRole, MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy, Organization,
+            OrganizationId, RevokedUntilAccepted, TwoFactor, TwoFactorType, TwoStepNudgeDismissal, TwoStepScope,
+            TwoStepSetupSession, UnacceptedMembership, User, UserId, keykeeper_roles, qualifying_two_step,
         },
     },
+    error::MapResult,
 };
+use diesel::QueryResult;
 
 pub fn routes() -> Vec<Route> {
     routes![
@@ -202,29 +204,172 @@ async fn covered_role(member: &Membership, conn: &DbConn) -> ApiResult<bool> {
 /// Everything that requires two-step login of this person. A database error
 /// is an error, so nothing is let through on one.
 pub async fn requirements(user_id: &UserId, conn: &DbConn) -> ApiResult<Vec<Requirement>> {
+    let user_id = user_id.clone();
+    conn.run(move |conn| requirements_in(&user_id, conn)).await.map_res("Error reading two-step login's rules")
+}
+
+/// `requirements`, read in the caller's transaction, with the same rules:
+/// what a recovery that ends without a second step checks again under its
+/// locks as it's saved (keykeeper_recovery_steps, R2), and what every other
+/// check of the rule reads. Each read that fails is an error.
+pub fn requirements_in(user_id: &UserId, conn: &mut DbConnInner) -> QueryResult<Vec<Requirement>> {
+    use crate::db::{
+        keykeeper_schema::{
+            msp_memberships, msp_staff, msp_staff_two_step, msps, org_admin_two_step, unaccepted_memberships,
+        },
+        schema::{organizations, users_organizations},
+    };
+    use diesel::prelude::*;
+
     let mut out = Vec::new();
-    for (msp, staff) in Msp::find_by_staff_user(user_id, conn).await? {
-        if staff.role().is_some() && MspStaffTwoStep::required(&msp.uuid, conn).await? {
+    let staff: Vec<(MspId, i32)> = msp_staff::table
+        .filter(msp_staff::user_uuid.eq(user_id))
+        .select((msp_staff::msp_uuid, msp_staff::role))
+        .load(conn)?;
+    for (msp, role) in staff {
+        // A place on the staff of an MSP that's gone counts for nothing.
+        let Some(name) = msps::table.filter(msps::uuid.eq(&msp)).select(msps::name).first::<String>(conn).optional()?
+        else {
+            continue;
+        };
+        // Nor does a role that doesn't parse (`MspStaff::role`). Without its
+        // row, an MSP requires it of its staff (`MspStaffTwoStep::required`).
+        if MspRole::from_i32(role).is_none() {
+            continue;
+        }
+        let required = msp_staff_two_step::table
+            .filter(msp_staff_two_step::msp_uuid.eq(&msp))
+            .select(msp_staff_two_step::required)
+            .first::<bool>(conn)
+            .optional()?
+            .unwrap_or(true);
+        if required {
             out.push(Requirement::MspStaff {
-                msp: msp.uuid,
-                name: msp.name,
+                msp,
+                name,
             });
         }
     }
-    for member in Membership::find_by_user(user_id, conn).await {
-        let scope = OrgAdminTwoStep::scope(&member.org_uuid, conn).await?;
-        if !covered_membership(&member, scope, conn).await? {
+    let members: Vec<Membership> =
+        users_organizations::table.filter(users_organizations::user_uuid.eq(user_id)).load(conn)?;
+    for member in members {
+        // Without its row, an organization requires it of nobody.
+        let scope = org_admin_two_step::table
+            .filter(org_admin_two_step::org_uuid.eq(&member.org_uuid))
+            .select((org_admin_two_step::required, org_admin_two_step::everyone))
+            .first::<(bool, bool)>(conn)
+            .optional()?
+            .map_or(TwoStepScope::Off, |(required, everyone)| TwoStepScope::of(required, everyone));
+        if !scope.required() || member.status < MembershipStatus::Accepted as i32 {
             continue;
         }
-        let name = Organization::find_by_uuid(&member.org_uuid, conn).await.map(|o| o.name).unwrap_or_default();
+        let unaccepted = unaccepted_memberships::table
+            .filter(unaccepted_memberships::membership_uuid.eq(&member.uuid))
+            .count()
+            .get_result::<i64>(conn)?
+            > 0;
+        if unaccepted {
+            continue;
+        }
+        let through_msp = msp_memberships::table
+            .filter(msp_memberships::membership_uuid.eq(&member.uuid))
+            .count()
+            .get_result::<i64>(conn)?
+            > 0;
+        let covered = match scope {
+            TwoStepScope::Off => false,
+            TwoStepScope::Everyone => true,
+            // `covered_role`.
+            TwoStepScope::Admins => {
+                member.atype == MembershipType::Owner as i32
+                    || member.atype == MembershipType::Admin as i32
+                    || through_msp
+                    || (member.atype == MembershipType::User as i32
+                        && keykeeper_roles::read(&member.uuid, conn)?.is_some_and(|p| elevated_permissions(&p)))
+            }
+        };
+        if !covered {
+            continue;
+        }
+        let name = organizations::table
+            .filter(organizations::uuid.eq(&member.org_uuid))
+            .select(organizations::name)
+            .first::<String>(conn)
+            .optional()?
+            .unwrap_or_default();
         out.push(Requirement::Organization {
             owner: member.atype == MembershipType::Owner as i32,
-            through_msp: MspMembership::try_is_msp_membership(&member.uuid, conn).await?,
+            through_msp,
             org: member.org_uuid,
             name,
         });
     }
     Ok(out)
+}
+
+/// On PostgreSQL, locks what decides whether the rule covers this person,
+/// `FOR SHARE`: the organizations they have a place in, in the order of their
+/// ids, then the MSPs whose staff they are, then their memberships. Changing
+/// an organization's or an MSP's rule holds its row `FOR NO KEY UPDATE`
+/// (`OrgAdminTwoStep::set`, `MspStaffTwoStep::set`), and a role's change
+/// holds the membership `FOR UPDATE`, so either is waited for and read, or
+/// waits for the caller's transaction. Taken after the account's lock, as
+/// every transaction that locks a person and an organization takes them, and
+/// the organization before its MSP. A new membership made at that moment
+/// isn't held, only read. On SQLite the transaction holds the write lock
+/// already.
+pub fn lock_rules_in(user_id: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+    match conn {
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(pg) => {
+            use crate::db::{
+                keykeeper_schema::{msp_staff, msps},
+                schema::{organizations, users_organizations},
+            };
+            use diesel::prelude::*;
+            let mut places: Vec<(MembershipId, OrganizationId)> = users_organizations::table
+                .filter(users_organizations::user_uuid.eq(user_id))
+                .select((users_organizations::uuid, users_organizations::org_uuid))
+                .load(pg)?;
+            let mut orgs: Vec<&OrganizationId> = places.iter().map(|(_, org)| org).collect();
+            orgs.sort_by_cached_key(ToString::to_string);
+            orgs.dedup();
+            for org in orgs {
+                organizations::table
+                    .filter(organizations::uuid.eq(org))
+                    .select(organizations::uuid)
+                    .for_share()
+                    .first::<OrganizationId>(pg)
+                    .optional()?;
+            }
+            let mut staff: Vec<MspId> =
+                msp_staff::table.filter(msp_staff::user_uuid.eq(user_id)).select(msp_staff::msp_uuid).load(pg)?;
+            staff.sort_by_cached_key(ToString::to_string);
+            for msp in staff {
+                msps::table.filter(msps::uuid.eq(msp)).select(msps::uuid).for_share().first::<MspId>(pg).optional()?;
+            }
+            places.sort_by_cached_key(|(id, _)| id.to_string());
+            for (id, _) in places {
+                users_organizations::table
+                    .filter(users_organizations::uuid.eq(id))
+                    .select(users_organizations::uuid)
+                    .for_share()
+                    .first::<MembershipId>(pg)
+                    .optional()?;
+            }
+        }
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(_) => {
+            let _ = user_id;
+        }
+    }
+    Ok(())
+}
+
+/// Who requires two-step login of this person, read in the caller's
+/// transaction (`requirements_in`), each named once.
+pub fn required_by_in(user_id: &UserId, conn: &mut DbConnInner) -> QueryResult<Vec<String>> {
+    Ok(requirer_names(&requirements_in(user_id, conn)?))
 }
 
 /// Whether someone has set up a method that counts and this server can use.
@@ -1016,7 +1161,7 @@ async fn msp_view(msp_id: &MspId, caller: &MspStaff, conn: &DbConn) -> ApiResult
                 "userId": user.uuid,
                 "email": user.email,
                 "name": user.name,
-                "role": s.role().map(crate::db::models::MspRole::as_str),
+                "role": s.role().map(MspRole::as_str),
             }));
         }
     }
@@ -1112,7 +1257,7 @@ async fn put_msp_setting(
 /// that sends no email (upstream's invitation of an existing account, a
 /// resent one, directory provisioning, and an invited address's sign-up).
 /// The rule doesn't count them until the person accepts (accept_membership).
-pub async fn accepted_without_them(ids: Vec<crate::db::models::MembershipId>, conn: &DbConn) -> EmptyResult {
+pub async fn accepted_without_them(ids: Vec<MembershipId>, conn: &DbConn) -> EmptyResult {
     if CONFIG.mail_enabled() {
         return Ok(());
     }
@@ -1205,15 +1350,19 @@ async fn hold_unaccepted_roles(
             continue;
         }
         // Keykeeper: the status and the hold in one save, compared with what
-        // this read (keykeeper_stale_memberships).
+        // this read (keykeeper_stale_memberships), and an owner's counted
+        // again there, under the organization's lock: the last stays.
         let read = crate::db::models::MemberRead::of(&member, conn).await?;
         member.revoke();
         let id = member.uuid.clone();
-        member
-            .save_from_with(&read, &[crate::db::models::MemberColumn::Status], None, conn, |c| {
-                RevokedUntilAccepted::hold_in(&id, c)
-            })
+        let columns = [crate::db::models::MemberColumn::Status];
+        let keep = crate::db::models::KeepOwner::Another;
+        let held = member
+            .save_from_with_keeping(&read, &columns, keep, conn, |c| RevokedUntilAccepted::hold_in(&id, c))
             .await?;
+        if held.is_err() {
+            continue;
+        }
         log_event(EventType::OrganizationUserRevoked, &member.uuid, org_id, actor, device_type, ip, conn).await;
     }
     Ok(())
@@ -1850,10 +1999,7 @@ mod tests {
         email_codes(&tech, &conn).await;
         let msp = Msp::new("Northwind IT".to_owned());
         msp.insert(&conn).await.unwrap();
-        MspStaff::new(msp.uuid.clone(), tech.uuid.clone(), crate::db::models::MspRole::Technician)
-            .insert(&conn)
-            .await
-            .unwrap();
+        MspStaff::new(msp.uuid.clone(), tech.uuid.clone(), MspRole::Technician).insert(&conn).await.unwrap();
         assert_eq!(nudge_of(&tech.uuid, &conn).await.unwrap(), None);
         MspStaffTwoStep::set(&msp.uuid, false, &conn).await.unwrap();
         assert_eq!(nudge_of(&tech.uuid, &conn).await.unwrap(), Some(Nudge::Stronger));

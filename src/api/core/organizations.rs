@@ -17,14 +17,14 @@ use crate::{
         decode_invite,
     },
     db::{
-        DbConn,
+        DbConn, DbConnInner,
         models::{
             Cipher, CipherId, Collection, CollectionCipher, CollectionGroup, CollectionId, CollectionUser, Credentials,
-            EventType, FillAssistPolicyData, GrantsRemoved, Group, GroupId, GroupUser, Invitation, MemberColumn,
-            MemberEdit, MemberRead, Membership, MembershipId, MembershipStatus, MembershipType, OrgPolicy,
-            OrgPolicyType, Organization, OrganizationApiKey, OrganizationId, RecoveryAllowed, RevokedUntilAccepted,
-            RoleChange, SignedIn, TwoFactor, TwoFactorType, TwoStepReset, User, UserId, exempt_from_member_policies,
-            invite_hours,
+            EventType, FillAssistPolicyData, GrantsRemoved, Group, GroupId, GroupUser, Invitation, KeepOwner,
+            MemberColumn, MemberEdit, MemberRead, Membership, MembershipId, MembershipStatus, MembershipType,
+            NoOwnerLeft, OrgPolicy, OrgPolicyType, Organization, OrganizationApiKey, OrganizationId, RecoveryAllowed,
+            RevokedUntilAccepted, RoleChange, SignedIn, TwoFactor, TwoFactorType, TwoStepReset, User, UserId,
+            exempt_from_member_policies, invite_hours,
             keykeeper_folder_permissions::{self as folder_permissions, Access, Extras, Grid},
             keykeeper_roles::{self, FolderAccess, GroupState, Reach},
         },
@@ -35,6 +35,12 @@ use crate::{
 };
 
 use super::accounts::{AuthenticationData, UnlockData};
+
+/// Upstream's answers to a change that would leave an organization without a
+/// confirmed owner.
+const LAST_OWNER_LEAVING: &str = "The last owner can't leave";
+const LAST_OWNER_REMOVED: &str = "Can't delete the last owner";
+const NO_CONFIRMED_OWNER: &str = "Organization must have at least one confirmed owner";
 
 pub fn routes() -> Vec<Route> {
     routes![
@@ -350,7 +356,7 @@ async fn leave_organization(
     if membership.atype == MembershipType::Owner
         && Membership::count_confirmed_by_org_and_type(&org_id, MembershipType::Owner, &conn).await <= 1
     {
-        err!("The last owner can't leave")
+        err!(LAST_OWNER_LEAVING)
     }
     // Keykeeper: an MSP's client keeps one owner of its own (DESIGN.md, "Every
     // client names one of its own people as an owner").
@@ -369,8 +375,16 @@ async fn leave_organization(
         &conn,
     )
     .await;
-    if !membership.remove(Some(super::keykeeper_offboarding::LEAVING), &conn).await? {
-        return Ok(());
+    // Keykeeper: and counted again in the removal, under the organization's
+    // lock, so two owners leaving at once never both go
+    // (keykeeper_stale_memberships, `KeepOwner`).
+    let keep = super::keykeeper_offboarding::owner_kept(&membership, &conn).await;
+    match membership.remove_keeping(Some(super::keykeeper_offboarding::LEAVING), Some(keep), &conn).await? {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(NoOwnerLeft) => {
+            return super::keykeeper_offboarding::no_owner_left(&membership, keep, LAST_OWNER_LEAVING, &conn).await;
+        }
     }
     membership.after_removed(&conn).await?;
     left.log(&conn).await;
@@ -2163,7 +2177,7 @@ pub(super) async fn edit_member(
     {
         // Removing owner permission, check that there is at least one other confirmed owner
         if Membership::count_confirmed_by_org_and_type(&org_id, MembershipType::Owner, &conn).await <= 1 {
-            err!("Can't delete the last owner")
+            err!(LAST_OWNER_REMOVED)
         }
     }
 
@@ -2228,7 +2242,14 @@ pub(super) async fn edit_member(
 
     // Keykeeper: keep the custom role in step with the edit.
     edit.role = RoleChange::Set(custom_role);
-    member_to_edit.save_edit(&read, &[MemberColumn::Type, MemberColumn::AllItems], &edit, &conn).await?;
+    // Keykeeper: an owner's role taken away keeps the organization an owner,
+    // counted again in the save, under its lock (keykeeper_stale_memberships,
+    // `KeepOwner`).
+    let keep = super::keykeeper_offboarding::owner_kept(&member_to_edit, &conn).await;
+    let columns = [MemberColumn::Type, MemberColumn::AllItems];
+    if member_to_edit.save_edit_keeping(&read, &columns, &edit, keep, &conn).await?.is_err() {
+        return super::keykeeper_offboarding::no_owner_left(&member_to_edit, keep, LAST_OWNER_REMOVED, &conn).await;
+    }
 
     log_event(
         EventType::OrganizationUserUpdated,
@@ -2324,7 +2345,7 @@ pub(super) async fn delete_member_impl(
     {
         // Removing owner, check that there is at least one other confirmed owner
         if Membership::count_confirmed_by_org_and_type(org_id, MembershipType::Owner, conn).await <= 1 {
-            err!("Can't delete the last owner")
+            err!(LAST_OWNER_REMOVED)
         }
     }
     // Keykeeper: an MSP's people don't remove the client's own owners, and a
@@ -2347,8 +2368,12 @@ pub(super) async fn delete_member_impl(
         conn,
     )
     .await;
-    if !member_to_delete.remove(removal.record(), conn).await? {
-        return Ok(());
+    // Keykeeper: and counted again in the removal, under the organization's
+    // lock (keykeeper_stale_memberships, `KeepOwner`).
+    match member_to_delete.remove_keeping(removal.record(), Some(KeepOwner::Another), conn).await? {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(NoOwnerLeft) => err!(LAST_OWNER_REMOVED),
     }
     member_to_delete.after_removed(conn).await?;
     removal.after(conn).await?;
@@ -3166,7 +3191,7 @@ pub(super) async fn revoke_member_impl(
                 && member.atype == MembershipType::Owner
                 && Membership::count_confirmed_by_org_and_type(org_id, MembershipType::Owner, conn).await <= 1
             {
-                err!("Organization must have at least one confirmed owner")
+                err!(NO_CONFIRMED_OWNER)
             }
             // Keykeeper: an MSP's people don't revoke the client's own owners,
             // and a revoke of the MSP's people holds (keykeeper_offboarding.rs).
@@ -3184,7 +3209,13 @@ pub(super) async fn revoke_member_impl(
             };
             let id = member.uuid.clone();
             let read = read.as_ref().expect("read with the membership");
-            member.save_from_with(read, columns, None, conn, |c| RevokedUntilAccepted::end_in(&id, c)).await?;
+            // Keykeeper: an owner's revoke counts the owners again in the
+            // save, under the organization's lock (keykeeper_stale_memberships,
+            // `KeepOwner`).
+            let end_hold = |c: &mut DbConnInner| RevokedUntilAccepted::end_in(&id, c);
+            if member.save_from_with_keeping(read, columns, KeepOwner::Another, conn, end_hold).await?.is_err() {
+                err!(NO_CONFIRMED_OWNER)
+            }
             // Keykeeper: once it's saved, so a refused revoke records nothing.
             super::keykeeper_offboarding::before_revoke(
                 &member,

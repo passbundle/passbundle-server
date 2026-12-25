@@ -17,6 +17,13 @@
 //   shared folders, groups, single sign-on link, membership, and the
 //   organization's record of it, holding the membership's row from its
 //   start, so an edit at the same moment comes wholly before or after it.
+// - A change that ends someone's place as a confirmed owner, where the
+//   organization must keep one (`KeepOwner`), holds the organization's row
+//   `FOR NO KEY UPDATE` (where a removal holds it `FOR KEY SHARE`), so two
+//   such changes in one organization go one at a time while other removals
+//   don't wait for them, and counts the owners left in the same transaction.
+//   Of two owners leaving at once, the second is refused with nothing saved
+//   (`NoOwnerLeft`), where both used to count two and both go.
 //
 // See DESIGN.md, "Key changes and imports: everything or nothing",
 // "Memberships and legacy contacts from an old copy" and "Removing someone
@@ -31,7 +38,7 @@ use crate::{
     api::{ApiResult, EmptyResult},
     db::{
         DbConn, DbConnInner,
-        keykeeper_schema::{keykeeper_sso_links, membership_permissions, revoked_until_accepted},
+        keykeeper_schema::{keykeeper_sso_links, membership_permissions, msp_memberships, revoked_until_accepted},
         schema::{collections, emergency_access, groups_users, users_collections, users_organizations},
         write_locked,
     },
@@ -68,6 +75,34 @@ fn changed() -> diesel::result::Error {
     diesel::result::Error::QueryBuilderError(Box::new(Changed))
 }
 
+/// Which owner an organization keeps through a change that ends someone's
+/// place as its confirmed owner: a removal, a revoke, or another role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeepOwner {
+    /// Another confirmed owner, as upstream always keeps one.
+    Another,
+    /// Another confirmed owner of its own, one its MSP didn't add
+    /// (keykeeper_offboarding, `is_own_owner`).
+    AnotherOwn,
+}
+
+/// A change refused, with nothing saved, because the organization would be
+/// left without the owner it keeps (`KeepOwner`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoOwnerLeft;
+
+impl std::fmt::Display for NoOwnerLeft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the organization would be left without its owner")
+    }
+}
+
+impl std::error::Error for NoOwnerLeft {}
+
+fn no_owner_left() -> diesel::result::Error {
+    diesel::result::Error::QueryBuilderError(Box::new(NoOwnerLeft))
+}
+
 /// A save's answer: `changed_meanwhile` when the row wasn't as read, an ended
 /// session's when `check_signed_in` refused it, or `failed` for any other
 /// error.
@@ -76,6 +111,42 @@ fn answer<T>(written: QueryResult<T>, changed_meanwhile: &str, failed: &str) -> 
         Err(diesel::result::Error::QueryBuilderError(e)) if e.is::<Changed>() => err!(changed_meanwhile),
         written => super::answer(written, failed),
     }
+}
+
+/// `answer`, for a change that keeps an owner: `NoOwnerLeft` when it would
+/// have left none.
+fn answer_keeping<T>(written: QueryResult<T>, failed: &str) -> ApiResult<Result<T, NoOwnerLeft>> {
+    match written {
+        Err(diesel::result::Error::QueryBuilderError(e)) if e.is::<NoOwnerLeft>() => Ok(Err(NoOwnerLeft)),
+        written => answer(written, MEMBERSHIP_CHANGED, failed).map(Ok),
+    }
+}
+
+/// Whether the organization still has the owner `keep` names, counted in the
+/// caller's transaction, after its change: on PostgreSQL that transaction
+/// holds the organization's row `FOR NO KEY UPDATE`, as every change that
+/// ends an owner's place and keeps one holds it, so none of them is saved
+/// in between. On SQLite the transaction holds the write lock.
+fn keeps_owner(org: &OrganizationId, keep: KeepOwner, conn: &mut DbConnInner) -> QueryResult<bool> {
+    let owners: Vec<MembershipId> = users_organizations::table
+        .filter(users_organizations::org_uuid.eq(org))
+        .filter(users_organizations::atype.eq(MembershipType::Owner as i32))
+        .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+        .select(users_organizations::uuid)
+        .load(conn)?;
+    if keep == KeepOwner::Another || owners.is_empty() {
+        return Ok(!owners.is_empty());
+    }
+    let added_by_msp = msp_memberships::table
+        .filter(msp_memberships::membership_uuid.eq_any(owners.iter().map(ToString::to_string)))
+        .count()
+        .get_result::<i64>(conn)?;
+    Ok(usize::try_from(added_by_msp).is_ok_and(|n| n < owners.len()))
+}
+
+/// Whether a membership, as it's stored or read, is a confirmed owner's place.
+fn confirmed_owner(status: i32, atype: i32) -> bool {
+    status == MembershipStatus::Confirmed as i32 && atype == MembershipType::Owner as i32
 }
 
 /// A membership's save's answer, for the saves that write it elsewhere (a
@@ -215,20 +286,42 @@ pub enum RemovalRecord {
 /// someone taken out with one, an event destination) waits for a removal
 /// that holds the membership. On SQLite the transaction holds the write
 /// lock already.
-fn lock_for_removal(user: &UserId, org: &OrganizationId, conn: &mut DbConnInner) -> QueryResult<()> {
+///
+/// A change that ends an owner's place and keeps one (`owner_change`) holds
+/// the organization's row `FOR NO KEY UPDATE` instead, at the same point:
+/// that conflicts with itself, so two such changes in one organization go one
+/// at a time and the second counts the owners the first left, and not with
+/// `FOR KEY SHARE`, so other removals and saves don't wait for them.
+fn lock_for_removal(
+    user: &UserId,
+    org: &OrganizationId,
+    owner_change: bool,
+    conn: &mut DbConnInner,
+) -> QueryResult<()> {
     lock_person(user, conn)?;
+    lock_organization(org, owner_change, conn)
+}
+
+/// The organization's row on PostgreSQL, after the people's: `FOR NO KEY
+/// UPDATE` for an owner's change that keeps one, `FOR KEY SHARE` otherwise
+/// (`lock_for_removal`). On SQLite the transaction holds the write lock
+/// already.
+fn lock_organization(org: &OrganizationId, owner_change: bool, conn: &mut DbConnInner) -> QueryResult<()> {
     match conn {
         #[cfg(postgresql)]
-        DbConnInner::Postgresql(pg) => crate::db::schema::organizations::table
-            .filter(crate::db::schema::organizations::uuid.eq(org))
-            .select(crate::db::schema::organizations::uuid)
-            .for_key_share()
-            .first::<OrganizationId>(pg)
-            .optional()
-            .map(drop),
+        DbConnInner::Postgresql(pg) => {
+            let row = crate::db::schema::organizations::table
+                .filter(crate::db::schema::organizations::uuid.eq(org))
+                .select(crate::db::schema::organizations::uuid);
+            if owner_change {
+                row.for_no_key_update().first::<OrganizationId>(pg).optional().map(drop)
+            } else {
+                row.for_key_share().first::<OrganizationId>(pg).optional().map(drop)
+            }
+        }
         #[cfg(sqlite)]
         DbConnInner::Sqlite(_) => {
-            let _ = org;
+            let _ = (org, owner_change);
             Ok(())
         }
     }
@@ -303,6 +396,36 @@ impl Membership {
         conn: &DbConn,
         also: impl FnOnce(&mut DbConnInner) -> QueryResult<()> + Send,
     ) -> EmptyResult {
+        // Nothing is kept, so nothing is refused for it.
+        self.save_keeping(read, columns, signed_in, None, conn, also).await.map(drop)
+    }
+
+    /// `save_from_with`, for a change that may end the member's place as a
+    /// confirmed owner (a revoke, another role): the organization must still
+    /// have the owner `keep` names once it's saved, counted in the same
+    /// transaction, which holds the organization's row as every such change
+    /// holds it (`lock_for_removal`). Otherwise nothing is saved, and the
+    /// answer is `NoOwnerLeft`.
+    pub async fn save_from_with_keeping(
+        &self,
+        read: &MemberRead,
+        columns: &[MemberColumn],
+        keep: KeepOwner,
+        conn: &DbConn,
+        also: impl FnOnce(&mut DbConnInner) -> QueryResult<()> + Send,
+    ) -> ApiResult<Result<(), NoOwnerLeft>> {
+        self.save_keeping(read, columns, None, Some(keep), conn, also).await
+    }
+
+    async fn save_keeping(
+        &self,
+        read: &MemberRead,
+        columns: &[MemberColumn],
+        signed_in: Option<&SignedIn>,
+        keep: Option<KeepOwner>,
+        conn: &DbConn,
+        also: impl FnOnce(&mut DbConnInner) -> QueryResult<()> + Send,
+    ) -> ApiResult<Result<(), NoOwnerLeft>> {
         let member = self;
         let member_ending = columns.contains(&MemberColumn::Status)
             && read.status == MembershipStatus::Confirmed as i32
@@ -310,6 +433,9 @@ impl Membership {
         let owner_ending = columns.contains(&MemberColumn::Type)
             && read.atype == MembershipType::Owner as i32
             && member.atype != MembershipType::Owner as i32;
+        // A confirmed owner's place ends (`read` is what's stored, or nothing
+        // is saved), in an organization that keeps one.
+        let keeping = keep.filter(|_| confirmed_owner(read.status, read.atype) && (member_ending || owner_ending));
         let written = conn
             .run(move |conn| {
                 let people = (member_ending || owner_ending)
@@ -319,7 +445,7 @@ impl Membership {
                     conn,
                     |conn| {
                         if let Some(people) = people {
-                            member.lock_family_change(signed_in, &people, conn)
+                            member.lock_family_change(signed_in, &people, keeping.is_some(), conn)
                         } else if let Some(session) = signed_in {
                             super::check_signed_in(session, conn)
                         } else {
@@ -329,6 +455,11 @@ impl Membership {
                     |conn| {
                         member.write_from(read, columns, signed_in.is_some(), conn)?;
                         also(conn)?;
+                        if let Some(keep) = keeping
+                            && !keeps_owner(&member.org_uuid, keep, conn)?
+                        {
+                            return Err(no_owner_left());
+                        }
                         if member_ending {
                             super::keykeeper_recovery_helpers::end_family_membership_in(
                                 &member.org_uuid,
@@ -348,7 +479,9 @@ impl Membership {
                 )
             })
             .await;
-        let ended = answer(written, MEMBERSHIP_CHANGED, "Error saving a membership")?;
+        let Ok(ended) = answer_keeping(written, "Error saving a membership")? else {
+            return Ok(Err(NoOwnerLeft));
+        };
         if member_ending {
             crate::api::core::keykeeper_recovery_helpers::notify_family_membership_ended(
                 &self.user_uuid,
@@ -370,9 +503,9 @@ impl Membership {
         // someone already revoked, which only ends their hold) moves nothing,
         // as before.
         if columns.is_empty() {
-            return Ok(());
+            return Ok(Ok(()));
         }
-        self.after_saved(conn).await
+        self.after_saved(conn).await.map(Ok)
     }
 
     /// What upstream's `save` does besides the row, once it's saved: the
@@ -470,6 +603,7 @@ impl Membership {
         &self,
         signed_in: Option<&SignedIn>,
         people: &[UserId],
+        owner_change: bool,
         conn: &mut DbConnInner,
     ) -> QueryResult<()> {
         let affected = Affected::Membership(&self.org_uuid, &self.user_uuid);
@@ -477,7 +611,7 @@ impl Membership {
         if let Some(session) = signed_in {
             super::check_signed_in(session, conn)?;
         }
-        lock_for_removal(&self.user_uuid, &self.org_uuid, conn)?;
+        lock_for_removal(&self.user_uuid, &self.org_uuid, owner_change, conn)?;
         if !affected.covered(people, conn)? {
             return Err(changed());
         }
@@ -494,18 +628,39 @@ impl Membership {
     /// once it's saved (`after_removed`). Inside a transaction the caller
     /// holds (a move to another MSP), it's a savepoint in it.
     pub async fn remove(&self, record: Option<RemovalRecord>, conn: &DbConn) -> ApiResult<bool> {
+        // Nothing is kept, so nothing is refused for it.
+        Ok(self.remove_keeping(record, None, conn).await?.unwrap_or(false))
+    }
+
+    /// `remove`, keeping the owner `keep` names, when it's given and the
+    /// member is one of the organization's confirmed owners: the owners left
+    /// are counted in the same transaction, which holds the organization's
+    /// row `FOR NO KEY UPDATE` as every such change holds it
+    /// (`lock_for_removal`), and with none left nothing is removed and the
+    /// answer is `NoOwnerLeft`. A copy that isn't a confirmed owner's place
+    /// while the stored row is (made one meanwhile) removes nothing, and the
+    /// answer asks to reload and try again.
+    pub async fn remove_keeping(
+        &self,
+        record: Option<RemovalRecord>,
+        keep: Option<KeepOwner>,
+        conn: &DbConn,
+    ) -> ApiResult<Result<bool, NoOwnerLeft>> {
         let member = self;
+        let owner_change = keep.is_some() && confirmed_owner(member.status, member.atype);
         let result = conn
             .run(move |conn| {
                 let people = Affected::Membership(&member.org_uuid, &member.user_uuid).before(conn)?;
                 write_locked(
                     conn,
-                    |conn| member.lock_family_change(None, &people, conn),
-                    |conn| member.delete_whole(record.as_ref(), conn),
+                    |conn| member.lock_family_change(None, &people, owner_change, conn),
+                    |conn| member.delete_whole(record.as_ref(), keep.map(|keep| (keep, owner_change)), conn),
                 )
             })
             .await;
-        let (removed, ended) = answer_saved(result, "Error removing user from organization")?;
+        let Ok((removed, ended)) = answer_keeping(result, "Error removing user from organization")? else {
+            return Ok(Err(NoOwnerLeft));
+        };
         if !ended.is_empty() {
             crate::api::core::keykeeper_recovery_helpers::notify_family_membership_ended(
                 &self.user_uuid,
@@ -515,7 +670,83 @@ impl Membership {
             )
             .await;
         }
-        Ok(removed)
+        Ok(Ok(removed))
+    }
+
+    /// Removes every place of the person's as a confirmed owner, in one
+    /// transaction, before their account is deleted (`User::delete`): it
+    /// holds each of those organizations' rows `FOR NO KEY UPDATE`, in the
+    /// order of their ids, as every change that ends an owner's place and
+    /// keeps one holds it, and counts the owners each has left. If any would
+    /// have none, nothing is removed and the answer is `NoOwnerLeft`. Read
+    /// errors are errors, never "no places". Their other memberships go with
+    /// the rest of the account.
+    pub async fn remove_owner_places(user: &UserId, conn: &DbConn) -> ApiResult<Result<(), NoOwnerLeft>> {
+        let id = user.clone();
+        let result = conn
+            .run(move |conn| {
+                let mut places: Vec<Membership> = users_organizations::table
+                    .filter(users_organizations::user_uuid.eq(&id))
+                    .filter(users_organizations::atype.eq(MembershipType::Owner as i32))
+                    .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                    .load(conn)?;
+                // Their organizations are locked in the order of their ids.
+                places.sort_by_key(|place| place.org_uuid.to_string());
+                if places.is_empty() {
+                    return Ok((places, Vec::new()));
+                }
+                let mut people = Vec::new();
+                for place in &places {
+                    people.extend(Affected::Membership(&place.org_uuid, &id).before(conn)?);
+                }
+                people.sort_by_key(ToString::to_string);
+                people.dedup();
+                let removed = write_locked(
+                    conn,
+                    |conn| {
+                        super::keykeeper_recovery_helpers::lock_requests(&people, conn)?;
+                        lock_person(&id, conn)?;
+                        for place in &places {
+                            lock_organization(&place.org_uuid, true, conn)?;
+                        }
+                        for place in &places {
+                            if !Affected::Membership(&place.org_uuid, &id).covered(&people, conn)? {
+                                return Err(changed());
+                            }
+                        }
+                        Ok(())
+                    },
+                    |conn| {
+                        let mut removed = Vec::new();
+                        for (n, place) in places.iter().enumerate() {
+                            let (gone, ended) = place.delete_whole(None, Some((KeepOwner::Another, true)), conn)?;
+                            if gone {
+                                removed.push((n, ended));
+                            }
+                        }
+                        Ok(removed)
+                    },
+                )?;
+                Ok((places, removed))
+            })
+            .await;
+        let Ok((places, removed)) = answer_keeping(result, "Error removing user from organization")? else {
+            return Ok(Err(NoOwnerLeft));
+        };
+        for (n, ended) in removed {
+            let place = &places[n];
+            if !ended.is_empty() {
+                crate::api::core::keykeeper_recovery_helpers::notify_family_membership_ended(
+                    &place.user_uuid,
+                    &place.org_uuid,
+                    &ended,
+                    conn,
+                )
+                .await;
+            }
+            place.after_removed(conn).await?;
+        }
+        Ok(Ok(()))
     }
 
     /// `remove` inside a transaction that already holds the organization's
@@ -530,12 +761,12 @@ impl Membership {
             .run(move |conn| {
                 write_locked(
                     conn,
-                    |conn| lock_for_removal(&member.user_uuid, &member.org_uuid, conn),
+                    |conn| lock_for_removal(&member.user_uuid, &member.org_uuid, false, conn),
                     |conn| {
                         if super::keykeeper_recovery_helpers::has_family_entries(&member.org_uuid, conn)? {
                             return Err(changed());
                         }
-                        member.delete_whole(None, conn)
+                        member.delete_whole(None, None, conn)
                     },
                 )
             })
@@ -546,10 +777,14 @@ impl Membership {
 
     /// `remove`'s writes, past its first locks: the membership's row
     /// (`FOR UPDATE` on PostgreSQL, as a save takes it), and then everything
-    /// that goes with it.
+    /// that goes with it. With `keeping`, the owner to keep and whether the
+    /// organization's row is held for an owner's change (`lock_for_removal`):
+    /// a stored confirmed owner's place goes only with that hold, and only if
+    /// the owner is still there after it.
     fn delete_whole(
         &self,
         record: Option<&RemovalRecord>,
+        keeping: Option<(KeepOwner, bool)>,
         conn: &mut DbConnInner,
     ) -> QueryResult<(bool, super::keykeeper_recovery_helpers::Removed)> {
         let row = lock_row!(
@@ -557,12 +792,18 @@ impl Membership {
             users_organizations,
             users_organizations::uuid,
             &self.uuid,
-            users_organizations::uuid,
-            MembershipId
+            (users_organizations::status, users_organizations::atype),
+            (i32, i32)
         )?;
-        if row.is_none() {
+        let Some((status, atype)) = row else {
             return Ok((false, super::keykeeper_recovery_helpers::Removed::default()));
-        }
+        };
+        let keep = match keeping {
+            Some((keep, true)) if confirmed_owner(status, atype) => Some(keep),
+            // An owner's place now, which this didn't hold the organization for.
+            Some((_, false)) if confirmed_owner(status, atype) => return Err(changed()),
+            _ => None,
+        };
         // Their grants to the organization's shared folders, as they are now
         // (`CollectionUser::delete_all_by_user_and_org`). Our grid's row goes
         // with each (ON DELETE CASCADE).
@@ -610,6 +851,11 @@ impl Membership {
         if record.is_some() {
             super::FamilyLink::one_tap_in(&self.org_uuid, conn)?;
         }
+        if let Some(keep) = keep
+            && !keeps_owner(&self.org_uuid, keep, conn)?
+        {
+            return Err(no_owner_left());
+        }
         Ok((true, ended))
     }
 
@@ -633,6 +879,20 @@ impl Membership {
     ) -> EmptyResult {
         let member = self;
         self.save_from_with(read, columns, None, conn, move |conn| edit.write(member, conn)).await
+    }
+
+    /// `save_edit`, keeping an owner as `save_from_with_keeping` does, for an
+    /// edit that may take away a confirmed owner's role.
+    pub async fn save_edit_keeping(
+        &self,
+        read: &MemberRead,
+        columns: &[MemberColumn],
+        edit: &MemberEdit,
+        keep: KeepOwner,
+        conn: &DbConn,
+    ) -> ApiResult<Result<(), NoOwnerLeft>> {
+        let member = self;
+        self.save_from_with_keeping(read, columns, keep, conn, move |conn| edit.write(member, conn)).await
     }
 }
 

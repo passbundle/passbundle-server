@@ -926,3 +926,126 @@ mod checks {
         }
     }
 }
+
+// Keykeeper: an organization keeps a confirmed owner when two of its owners'
+// places end at the same moment, each from the admin console: each checked
+// that another owner was there before the other's change was saved. The
+// change that's saved first goes; the other counts the owners again as it's
+// saved, under the organization's lock, and is refused with nothing saved
+// (keykeeper_stale_memberships, `KeepOwner`). Uses only what the code before
+// this had too, so it runs on both.
+#[cfg(test)]
+mod owners {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    use rocket::serde::json::Json;
+    use serde_json::json;
+
+    use super::{
+        super::organizations::{delete_member_impl, edit_member, revoke_member_impl},
+        reproductions::{admin, answer, join, person},
+    };
+    use crate::{
+        api::Notify,
+        db::{
+            DbConn, DbPool,
+            models::{
+                Membership, MembershipId, MembershipStatus, MembershipType, Organization, OrganizationId, User, UserId,
+            },
+        },
+    };
+
+    fn nt() -> Notify<'static> {
+        (&*crate::api::WS_USERS).into()
+    }
+
+    /// What each owner does to the other: Olivia demotes Ann to admin, or
+    /// revokes her; Ann removes Olivia.
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Demote,
+        Revoke,
+        Remove,
+    }
+
+    /// `by` makes `what` change to the membership `of` in `org`, as read now.
+    async fn change(
+        what: Change,
+        by: UserId,
+        of: MembershipId,
+        org: OrganizationId,
+        conn: DbConn,
+    ) -> Result<(), (u16, String)> {
+        let (by, org) =
+            (User::find_by_uuid(&by, &conn).await.unwrap(), Organization::find_by_uuid(&org, &conn).await.unwrap());
+        let headers = admin(&by, &org, MembershipType::Owner, &conn).await;
+        let done = match what {
+            Change::Demote => {
+                let data =
+                    json!({ "type": MembershipType::Admin as i32, "collections": [], "groups": [], "permissions": {} });
+                edit_member(org.uuid.clone(), of, Json(serde_json::from_value(data).unwrap()), headers, conn).await
+            }
+            Change::Revoke => revoke_member_impl(&org.uuid, &of, &headers, &conn).await,
+            Change::Remove => delete_member_impl(&org.uuid, &of, &headers, &conn, &nt()).await,
+        };
+        answer(done)
+    }
+
+    /// Ann and Olivia own Acme: Olivia demotes Ann to admin, or revokes her,
+    /// and Ann removes Olivia. The first change is held just after it counted
+    /// two owners, outside any lock, while the second goes all the way; then
+    /// the first goes on, and is refused with its own answer: one confirmed
+    /// owner is left. Before, both were saved, and Acme had none.
+    async fn two_owners_changed_at_once(pool: DbPool) {
+        let cases = [
+            (Change::Demote, Change::Remove, "Can't delete the last owner"),
+            (Change::Revoke, Change::Remove, "Organization must have at least one confirmed owner"),
+            (Change::Remove, Change::Revoke, "Can't delete the last owner"),
+        ];
+        for (n, (first, second, refused)) in cases.into_iter().enumerate() {
+            let conn = pool.get().await.unwrap();
+            let acme = Organization::new(format!("Acme {n}"), "billing@example.test", None, None);
+            acme.save(&conn).await.unwrap();
+            let olivia = person(&format!("olivia-{n}"), &conn).await;
+            let ann = person(&format!("ann-{n}"), &conn).await;
+            let olivias = join(&olivia, &acme, MembershipType::Owner, &conn).await;
+            let anns = join(&ann, &acme, MembershipType::Owner, &conn).await;
+            let whose = |what| match what {
+                Change::Remove => (ann.uuid.clone(), olivias.uuid.clone()),
+                Change::Demote | Change::Revoke => (olivia.uuid.clone(), anns.uuid.clone()),
+            };
+
+            let (held, other) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+            let seen = AtomicUsize::new(0);
+            // The count of the organization's confirmed owners
+            // (`count_confirmed_by_org_and_type`).
+            let counted = move |sql: &str| {
+                sql.starts_with("SELECT COUNT(*) FROM users_organizations")
+                    && sql.contains(".atype")
+                    && sql.contains(".status")
+                    && seen.fetch_add(1, SeqCst) == 0
+            };
+            let (there, go) = held.pause_at(counted, true).await;
+            let (by, of) = whose(first);
+            let first_task = tokio::spawn(change(first, by, of, acme.uuid.clone(), held));
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(60), there).await;
+            waited.expect("it reached the count it's held after").unwrap();
+            let (by, of) = whose(second);
+            let second_answer = change(second, by, of, acme.uuid.clone(), other).await;
+            go.send(()).unwrap();
+            let first_answer = first_task.await.unwrap();
+
+            let what = format!("{first:?} then {second:?}: {first_answer:?}, {second_answer:?}");
+            assert_eq!(second_answer, Ok(()), "{what}");
+            assert_eq!(first_answer, Err((400, refused.to_owned())), "{what}");
+            let owners = Membership::find_by_org(&acme.uuid, &conn)
+                .await
+                .into_iter()
+                .filter(|m| m.atype == MembershipType::Owner as i32 && m.status == MembershipStatus::Confirmed as i32)
+                .count();
+            assert_eq!(owners, 1, "{what}");
+        }
+    }
+
+    crate::on_each_database!(owners_changed_at_once, 3, two_owners_changed_at_once);
+}

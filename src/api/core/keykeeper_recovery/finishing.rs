@@ -143,10 +143,10 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
     if data.master_password_hash.is_empty() || !wrap_form(&data.key) {
         err!("That isn't a new master password this server can keep. Update the app, then try again.")
     }
+    // What rests on email (R5) doesn't finish while the server sends none, as
+    // the job that cancels it at its next run decides.
+    super::email_still_sent(&request)?;
     let replacement = if request.kind() == Some(RequestKind::Helper) {
-        if !super::sends_email() {
-            err!(super::NO_EMAIL)
-        }
         if !data.recovery_code_proof_hash.is_empty() || !data.recovery_code_wrap.is_empty() {
             err!("A helper request keeps your recovery code.")
         }

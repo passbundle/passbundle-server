@@ -299,9 +299,7 @@ async fn go_on_with_email(
     conn: &DbConn,
 ) -> JsonResult {
     // The job cancels it at its next run.
-    if !sends_email() {
-        err!(EMAIL_STOPPED)
-    }
+    super::email_still_sent(request)?;
     let now = Utc::now().naive_utc();
     let Some(code) = fields.email_code.map(str::trim).filter(|code| !code.is_empty()) else {
         ratelimit::check_limit_recovery_email(&user.uuid, &ip.ip)?;
@@ -382,9 +380,10 @@ async fn begin_with_code(fields: &GrantFields<'_>, asking: &AskingDevice, ip: &C
         Some(RequestSecondStep::NotCounted)
     } else if fields.lost_second_step() {
         // "I lost my second step too" rests on the email code, and never
-        // skips a second step an organization requires (L-k, R2).
+        // skips a second step an organization requires (L-k, R2). The
+        // request keeps that it was chosen (`LostToo`).
         may_lose_second_step(&user, conn).await?;
-        Some(RequestSecondStep::NotCounted)
+        Some(RequestSecondStep::LostToo)
     } else {
         None
     };
@@ -552,9 +551,14 @@ async fn release(user: &User, request: &RecoveryRequest, proof: &str, ip: &Clien
         err!(ENDED)
     };
     let request = &request;
+    // "I lost my second step too" rests on email (R5), as the job that
+    // cancels it at its next run decides.
+    super::email_still_sent(request)?;
     if request.ends_at.is_some_and(|end| end <= now) {
         may_still_skip(request, conn).await?;
     }
+    #[cfg(test)]
+    super::tests::while_releasing().await;
     let cancel_token = sso_random();
     let released = RecoveryRequest::release_code(&request.uuid, proof, sso_hash(&cancel_token), now, conn).await?;
     match released {
@@ -674,9 +678,7 @@ async fn finish_second_step(
     refuse_unless_done(RecoveryRequest::may_finish(&request.uuid, now, conn).await?)?;
     // It rests on email (R5), and on no rule covering them, one that came
     // since the request started included (R2).
-    if !sends_email() {
-        err!(EMAIL_STOPPED)
-    }
+    super::email_still_sent(request)?;
     no_rule_covers(&user.uuid, conn).await?;
     let from = ip.ip.to_string();
     notices::finishing(user, request, &from, now, conn).await;
@@ -911,8 +913,10 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
                 no_rule_covers(&user.uuid, conn).await?;
                 if steps.none() {
                     RequestSecondStep::NoTwoStep
-                } else {
+                } else if steps.counting.is_empty() {
                     RequestSecondStep::NotCounted
+                } else {
+                    RequestSecondStep::LostToo
                 }
             } else {
                 pass_second_step(&user, &request, fields, ip, conn).await?

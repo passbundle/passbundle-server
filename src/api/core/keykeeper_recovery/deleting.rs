@@ -13,7 +13,7 @@ use rocket::serde::json::Json;
 use super::notices;
 use crate::{
     CONFIG,
-    api::{EmptyResult, JsonResult, WS_USERS, push_logout_to_relay},
+    api::{ApiResult, EmptyResult, JsonResult, WS_USERS, push_logout_to_relay},
     auth::DeleteJwtClaims,
     db::{
         DbConn,
@@ -72,16 +72,19 @@ pub async fn send_delete_link(email: &str, conn: &DbConn) -> EmptyResult {
 }
 
 /// An organization the person is the only owner of, which can't lose them:
-/// upstream never leaves one without an owner.
-async fn only_owner_of(user: &UserId, conn: &DbConn) -> Option<String> {
-    for member in Membership::find_confirmed_by_user(user, conn).await {
+/// upstream never leaves one without an owner. A membership read that fails
+/// is an error, never "none". The deletion counts again under the
+/// organization's lock (`User::delete`).
+async fn only_owner_of(user: &UserId, conn: &DbConn) -> ApiResult<Option<String>> {
+    for member in Membership::try_find_confirmed_by_user(user, conn).await? {
         if member.atype == MembershipType::Owner as i32
             && Membership::count_confirmed_by_org_and_type(&member.org_uuid, MembershipType::Owner, conn).await <= 1
         {
-            return Some(Organization::find_by_uuid(&member.org_uuid, conn).await.map(|o| o.name).unwrap_or_default());
+            let name = Organization::find_by_uuid(&member.org_uuid, conn).await.map(|o| o.name).unwrap_or_default();
+            return Ok(Some(name));
         }
     }
-    None
+    Ok(None)
 }
 
 /// The emailed link `claims` came from was followed, from `ip`: its request
@@ -108,7 +111,8 @@ pub async fn delete_link_followed(user: &User, claims: DeleteJwtClaims, ip: &IpA
     let request = match request.start_delete(link, sso_hash(&token), now, conn).await? {
         Started::Waiting(request) => {
             let ends = request.ends_at.unwrap_or(now);
-            let only_owner = only_owner_of(&user.uuid, conn).await;
+            // Only the first email's warning: the request has started.
+            let only_owner = only_owner_of(&user.uuid, conn).await.ok().flatten();
             let notice = RecoveryNotice::DeleteStarted {
                 ip: &request.ip,
                 at: &now,
@@ -149,13 +153,7 @@ pub async fn finish_delete(request: &RecoveryRequest, now: NaiveDateTime, conn: 
     let Some(user) = User::find_by_uuid(&request.user_uuid, conn).await else {
         return Ok(());
     };
-    if let Some(family) = only_owner_of(&user.uuid, conn).await {
-        if RecoveryRequest::end_delete(&request.uuid, ENDED_ONLY_OWNER, now, conn).await? {
-            let notice = RecoveryNotice::NotDeleted {
-                family: &family,
-            };
-            notices::tell(&user, &notice, conn).await;
-        }
+    if kept_as_only_owner(request, &user, now, conn).await? {
         return Ok(());
     }
     if request.state() == Some(RequestState::Waiting) && !RecoveryRequest::take_delete(&request.uuid, now, conn).await?
@@ -164,7 +162,15 @@ pub async fn finish_delete(request: &RecoveryRequest, now: NaiveDateTime, conn: 
     }
     // The devices are deleted together with the user, so check for push devices beforehand
     let has_push_device = CONFIG.push_enabled() && Device::check_user_has_push_device(&user.uuid, conn).await;
-    user.delete(conn).await?;
+    if let Err(e) = user.delete(conn).await {
+        // Another owner left at the same moment, which the deletion counts
+        // under the organization's lock, before anything of theirs changed:
+        // kept and told, as above.
+        if kept_as_only_owner(request, &user, now, conn).await? {
+            return Ok(());
+        }
+        return Err(e);
+    }
     WS_USERS.send_logout(&user, None, conn).await;
     if has_push_device {
         push_logout_to_relay(&user, None);
@@ -178,4 +184,24 @@ pub async fn finish_delete(request: &RecoveryRequest, now: NaiveDateTime, conn: 
     };
     notices::send(&user.email, &notice).await;
     Ok(())
+}
+
+/// An organization's only owner isn't deleted: the request ends, and the
+/// person is told why. Whether they're one.
+async fn kept_as_only_owner(
+    request: &RecoveryRequest,
+    user: &User,
+    now: NaiveDateTime,
+    conn: &DbConn,
+) -> ApiResult<bool> {
+    let Some(family) = only_owner_of(&user.uuid, conn).await? else {
+        return Ok(false);
+    };
+    if RecoveryRequest::end_delete(&request.uuid, ENDED_ONLY_OWNER, now, conn).await? {
+        let notice = RecoveryNotice::NotDeleted {
+            family: &family,
+        };
+        notices::tell(user, &notice, conn).await;
+    }
+    Ok(true)
 }
