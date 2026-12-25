@@ -153,8 +153,11 @@ pub use self::keykeeper_stale_memberships::{
 };
 // Keykeeper: the trial clock and the reminders (`src/api/core/keykeeper_plan_clock.rs`).
 pub use self::keykeeper_plan_clock::{
-    DueReminder, PlanNotice, Reminder, after_leaving_msp, run_clock, start_trial_at, start_trial_now,
+    BeforeSending, DueReminder, Reminder, ReminderSend, after_leaving_msp, run_clock, start_trial_at, start_trial_now,
 };
+// The reminders' words are tested with a recipient of their own.
+#[cfg(test)]
+pub use self::keykeeper_plan_clock::Recipient;
 // Keykeeper: invoices by the day (`src/keykeeper_billing/invoices.rs`).
 pub use self::keykeeper_plan_invoices::{OrgSeats, PlanInvoice, business_orgs_of_their_own, plans_billed_by_the_day};
 // Keykeeper: what the plan limits ask (`src/api/core/keykeeper_plan_limits.rs`).

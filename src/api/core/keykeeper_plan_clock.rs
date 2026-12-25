@@ -25,7 +25,7 @@ use crate::{
     api::notifications::WebSocketUsers,
     db::{
         DbConn, DbPool,
-        models::{DueReminder, FreeWhy, PlanName, PlanNotice, PlanOwner, Reminder, run_clock},
+        models::{BeforeSending, DueReminder, FreeWhy, PlanName, PlanOwner, Reminder, ReminderSend, run_clock},
     },
     mail,
 };
@@ -45,6 +45,9 @@ pub async fn plan_clock_job(pool: DbPool) {
 }
 
 async fn run(at: NaiveDateTime, conn: &DbConn, ws: &WebSocketUsers) {
+    // The run's own time, `at` and however long it has taken since.
+    let started = std::time::Instant::now();
+    let now = || at + TimeDelta::from_std(started.elapsed()).unwrap_or_default();
     let (changed, due) = match run_clock(at, conn).await {
         Ok(found) => found,
         Err(e) => {
@@ -58,19 +61,32 @@ async fn run(at: NaiveDateTime, conn: &DbConn, ws: &WebSocketUsers) {
     let grace_days = CONFIG.plan_grace_days();
     for reminder in due {
         let (subject, paragraphs) = words(&reminder, grace_days);
-        let mut reached = false;
-        for address in &reminder.to {
-            match mail::send_plan_reminder(address, &subject, &paragraphs).await {
-                Ok(()) => reached = true,
-                Err(e) => warn!("A plan's reminder couldn't be sent to {address}: {e:#?}"),
+        // Taken to send before it went, so it never goes twice, and looked at
+        // again just before it goes. Each one that went is marked so; one
+        // that didn't, or that isn't due to that person any more, is let go
+        // and tried again at the next run while it's still due, and so is one
+        // this run never got to. Its Message-ID is the same each time it's
+        // sent to that person.
+        for to in &reminder.to {
+            let noted = match ReminderSend::check(&reminder, &to.user, now(), grace_days, conn).await {
+                Ok(BeforeSending::Send(address)) => {
+                    let id = reminder.delivery_id(&to.user);
+                    match mail::send_plan_reminder(&address, &subject, &paragraphs, &id).await {
+                        Ok(()) => ReminderSend::sent(&reminder, &to.user, now(), conn).await,
+                        Err(e) => {
+                            warn!("A plan's reminder couldn't be sent to {address}: {e:#?}");
+                            ReminderSend::release(&reminder, &to.user, conn).await
+                        }
+                    }
+                }
+                Ok(BeforeSending::LetGo) => ReminderSend::release(&reminder, &to.user, conn).await,
+                Ok(BeforeSending::NotOurs) => Ok(()),
+                // Left taken: a later run takes it again once `CLAIM_FOR` has passed.
+                Err(e) => Err(e),
+            };
+            if let Err(e) = noted {
+                error!("Whether a plan's reminder went to {} couldn't be checked or noted: {e:#?}", to.email);
             }
-        }
-        // Noted as sent before it went, so it never goes twice. One that
-        // reached nobody is tried again at the next run while it's due.
-        if !reached
-            && let Err(e) = PlanNotice::forget(&reminder.plan_uuid, reminder.reminder, reminder.about, conn).await
-        {
-            error!("A plan's reminder that wasn't sent couldn't be forgotten, so it won't be tried again: {e:#?}");
         }
     }
 }
@@ -168,6 +184,11 @@ fn words(due: &DueReminder, grace_days: i64) -> (String, Vec<String>) {
     match due.reminder {
         Reminder::TrialSevenDays | Reminder::TrialOneDay => {
             let (subject, first) = match (person, offer) {
+                // Keykeeper: days the operator recorded as paid by hand.
+                _ if due.row.free_why() == Some(FreeWhy::Paid) => (
+                    format!("What was paid for PassBundle for {name} ends on {}", day(ends)),
+                    format!("What was paid for {name} lasts until {}.{pool}", moment(ends)),
+                ),
                 (true, false) => (
                     format!("Your PassBundle Premium trial ends on {}", day(ends)),
                     format!("Your free trial of Premium ends on {}.", moment(ends)),
@@ -194,6 +215,19 @@ fn words(due: &DueReminder, grace_days: i64) -> (String, Vec<String>) {
                 ],
             )
         }
+        // Keykeeper: only a plan billed by the day has it (`reminder_due`):
+        // an organization's or an MSP's pool, billed after each month.
+        Reminder::PaymentFailed => (
+            format!("The payment for {name}'s PassBundle invoice didn't go through"),
+            vec![
+                format!(
+                    "The payment for {name}'s PassBundle invoice didn't go through.{pool} Everything keeps working until {}, and the plan ends then unless the invoice is paid. To pay it, or to change how it's paid, open the plan's page in the web vault and choose Manage payment.",
+                    moment(ends)
+                ),
+                what_stops(&due.whose, due.row.name(), name, true),
+                what_keeps(&due.whose, name, &owners_only),
+            ],
+        ),
         Reminder::GraceThreeDays => {
             let paid = due.row.until.map(|until| moment(&until)).unwrap_or_default();
             let (subject, first) = if person {
@@ -298,7 +332,11 @@ mod tests {
             row,
             name: name.map(str::to_owned),
             clients: 3,
-            to: vec!["owner@example.test".to_owned()],
+            to: vec![crate::db::models::Recipient {
+                user: "owner".to_owned().into(),
+                email: "owner@example.test".to_owned(),
+            }],
+            taken_at: noon(),
         }
     }
 
