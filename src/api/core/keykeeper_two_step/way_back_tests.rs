@@ -478,6 +478,44 @@ async fn the_refusal_names_who_can_help(pool: DbPool) {
 
 crate::on_each_database!(names_who_can_help, 4, the_refusal_names_who_can_help);
 
+/// "Deauthorize sessions" (accounts.rs, `post_sstamp`), and the admin page's
+/// deauthorize, delete every device, and with them what their tokens were
+/// worth: a removed laptop with its token is a new device again, its sign-in
+/// held for approval, and still on its second try, when its row is there
+/// again.
+async fn a_removed_device_is_new_again(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    for (n, how) in ["Deauthorize sessions", "the admin page"].into_iter().enumerate() {
+        let mut gus = account(&format!("gus{n}@example.test"), None, &conn).await;
+        let first = with_device_token(&server, &gus, "laptop", None).await;
+        assert_eq!(first.0, 200, "{how}: {}", first.1);
+        let token = first.1["TwoFactorToken"].as_str().expect("the device's token").to_owned();
+        let known = with_device_token(&server, &gus, "laptop", Some(&token)).await;
+        assert_eq!(known.0, 200, "{how}: {}", known.1);
+
+        gus = User::find_by_uuid(&gus.uuid, &conn).await.unwrap();
+        if n == 0 {
+            gus.end_sessions_now(&conn).await.unwrap();
+            Device::delete_all_by_user(&gus.uuid, &conn).await.unwrap();
+        } else {
+            Device::delete_all_by_user(&gus.uuid, &conn).await.unwrap();
+            gus.end_sessions_now(&conn).await.unwrap();
+        }
+        // A desktop signs in since, so there's a device that can approve.
+        let desktop = with_device_token(&server, &gus, "desktop", None).await;
+        assert_eq!(desktop.0, 200, "{how}: {}", desktop.1);
+
+        for attempt in ["first", "second"] {
+            let (status, body) = with_device_token(&server, &gus, "laptop", Some(&token)).await;
+            assert_eq!(status, 400, "{how}, {attempt} try: {body}");
+            assert!(body["KeykeeperNewDeviceCheck"].is_object(), "{how}, {attempt} try: {body}");
+        }
+    }
+}
+
+crate::on_each_database!(removed_device, 4, a_removed_device_is_new_again);
+
 /// The setup page's details, for a session the code started, name who
 /// requires it and say no method counts yet, though the old ones still stand.
 async fn the_code_s_session_is_described_as_one_to_set_up(pool: DbPool) {
