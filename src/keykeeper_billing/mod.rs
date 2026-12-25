@@ -51,8 +51,8 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            BillingCustomer, BillingEvent, Plan, PlanName, PlanOwner, PlanState, ProviderAnswer, SetBy, Standing,
-            plans_a_provider_set, write_provider_answer,
+            Billed, BillingCustomer, BillingEvent, Plan, PlanName, PlanNow, PlanOwner, PlanState, ProviderAnswer,
+            SetBy, Standing, Terms, UserId, may_manage_plan, plan_at, plans_a_provider_set, write_provider_answer,
         },
     },
 };
@@ -637,18 +637,54 @@ pub fn not_yet(plan: PlanName) -> &'static str {
 /// at `at`: in good standing, or in grace while a payment is retried. Someone
 /// with such a plan already pays for it, so asking to pay again gets the page
 /// to manage it, never a second subscription.
+///
+/// Keykeeper: and a plan billed by the day that the provider can still
+/// charge, whatever its state: a card on file, or a month's invoice that
+/// failed and is still unpaid, even once its grace has ended. Paying that
+/// invoice, or putting another card in its place, happens on the page to
+/// manage it: a new card put on file from a page to pay would never be the
+/// one charged while the old one is the default. A card removed (the plan
+/// ended when that was seen, `renews` false) can't be charged, so asking
+/// gets a page to put one on file.
 fn paid_through_provider(row: &Plan, provider: &str, at: NaiveDateTime, grace_days: i64) -> bool {
-    row.set_by == SetBy::Provider.as_str()
-        && row.provider.as_deref() == Some(provider)
+    let theirs = row.set_by == SetBy::Provider.as_str() && row.provider.as_deref() == Some(provider);
+    let can_charge = match row.standing() {
+        Standing::Open => true,
+        Standing::Until => row.renews,
+        Standing::None => false,
+    };
+    theirs
         && row.standing() != Standing::None
-        && matches!(row.state_at(at, grace_days), PlanState::Active | PlanState::PaymentDue)
+        && (matches!(row.state_at(at, grace_days), PlanState::Active | PlanState::PaymentDue)
+            || (row.billed == Billed::ByTheDay.as_str() && can_charge))
+}
+
+/// Keykeeper: whether `asker` may still be sent to the provider for `whose`
+/// plan: they manage it, payments are on, and no MSP's pool covers it
+/// (`PlanNow::can_pay`), read now. Pay and Manage ask it again once the
+/// provider has answered, with `ONE_AT_A_TIME` held, before anything is
+/// written or handed over, so someone removed while the provider answered
+/// (an owner taken out of the organization) gets nothing, and their card
+/// never becomes the organization's.
+pub async fn may_pay(asker: &UserId, whose: &PlanOwner, conn: &DbConn) -> bool {
+    if !may_manage_plan(asker, whose, conn).await.unwrap_or(false) {
+        return false;
+    }
+    let plan: ApiResult<PlanNow> = plan_at(whose, Some(asker), Utc::now().naive_utc(), conn).await;
+    plan.is_ok_and(|plan| billing().is_some() && plan.can_pay(&Terms::from_config()))
 }
 
 /// The page to manage `whose` plan, when a provider already bills them for
 /// one that's in effect. The provider is asked first, so a payment whose
 /// webhook hasn't come yet counts too; when it can't be asked, its last
 /// answer is what counts.
-async fn already_paid(billing: &Billing, whose: &PlanOwner, back: &str, conn: &DbConn) -> ApiResult<Option<String>> {
+async fn already_paid(
+    billing: &Billing,
+    whose: &PlanOwner,
+    back: &str,
+    asker: &UserId,
+    conn: &DbConn,
+) -> ApiResult<Option<String>> {
     let Some(customer) = BillingCustomer::of(billing.name, whose, conn).await? else {
         return Ok(None);
     };
@@ -661,7 +697,7 @@ async fn already_paid(billing: &Billing, whose: &PlanOwner, back: &str, conn: &D
         return Ok(None);
     }
     info!("The plan of {whose} is paid for already, so asking to pay again gets the page to manage it.");
-    manage_page(billing, whose, back, conn).await
+    manage_page(billing, whose, back, asker, conn).await
 }
 
 /// A page to pay for `plan` (call 1), for `whose` plan. The provider's
@@ -676,15 +712,22 @@ pub async fn pay_page(
     whose: &PlanOwner,
     plan: PlanName,
     back: &str,
+    asker: &UserId,
     conn: &DbConn,
 ) -> ApiResult<String> {
-    if let Some(url) = already_paid(billing, whose, back, conn).await? {
+    if let Some(url) = already_paid(billing, whose, back, asker, conn).await? {
         return Ok(url);
     }
     if !billing.provider().takes(plan) {
         err!(not_yet(plan))
     }
     let _one = ONE_AT_A_TIME.lock().await;
+    // Keykeeper: whoever asked may still pay once their turn came, and again
+    // once the provider has answered, before its customer is written down or
+    // its page handed over (`may_pay`).
+    if !may_pay(asker, whose, conn).await {
+        err_code!("Plan not found", rocket::http::Status::NotFound.code)
+    }
     let known = BillingCustomer::of(billing.name, whose, conn).await?;
     let Ok(page) = billing.provider().pay_page(whose, plan, known.as_deref(), back).await else {
         err!(PROVIDER_UNREACHABLE)
@@ -692,6 +735,12 @@ pub async fn pay_page(
     if !plain_id(&page.customer) || !web_page(&page.url) {
         error!("The payment provider's page to pay for the plan of {whose} couldn't be used.");
         err!(PROVIDER_UNREACHABLE)
+    }
+    if !may_pay(asker, whose, conn).await {
+        info!(
+            "Whoever asked for a page to pay for the plan of {whose} may no longer pay for it, so it wasn't handed over."
+        );
+        err_code!("Plan not found", rocket::http::Status::NotFound.code)
     }
     match known {
         Some(known) if known != page.customer => {
@@ -711,11 +760,24 @@ pub async fn pay_page(
 
 /// A page to manage `whose` plan (call 2): its card, past invoices, and
 /// canceling. None when nothing has been paid for it at this provider.
-pub async fn manage_page(billing: &Billing, whose: &PlanOwner, back: &str, conn: &DbConn) -> ApiResult<Option<String>> {
+/// Keykeeper: asked for with `ONE_AT_A_TIME` held, and handed over only if
+/// `asker` may still pay once the provider has answered (`may_pay`).
+pub async fn manage_page(
+    billing: &Billing,
+    whose: &PlanOwner,
+    back: &str,
+    asker: &UserId,
+    conn: &DbConn,
+) -> ApiResult<Option<String>> {
     let Some(customer) = BillingCustomer::of(billing.name, whose, conn).await? else {
         return Ok(None);
     };
-    match billing.provider().manage_page(&customer, back).await {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let answer = billing.provider().manage_page(&customer, back).await;
+    if !may_pay(asker, whose, conn).await {
+        err_code!("Plan not found", rocket::http::Status::NotFound.code)
+    }
+    match answer {
         Ok(url) if web_page(&url) => Ok(Some(url)),
         Ok(_) => {
             error!("The payment provider's page to manage the plan of {whose} couldn't be used.");

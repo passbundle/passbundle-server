@@ -111,6 +111,10 @@ impl PlanName {
 pub enum FreeWhy {
     Trial,
     Offer,
+    /// Keykeeper: days the operator recorded as paid by hand through a date,
+    /// kept as free time when billing by the day takes the plan over, so the
+    /// month job never bills them again (DESIGN.md, "Learning who has paid").
+    Paid,
 }
 
 impl FreeWhy {
@@ -118,6 +122,7 @@ impl FreeWhy {
         match self {
             Self::Trial => "trial",
             Self::Offer => "offer",
+            Self::Paid => "paid",
         }
     }
 
@@ -125,6 +130,7 @@ impl FreeWhy {
         match value {
             "trial" => Some(Self::Trial),
             "offer" => Some(Self::Offer),
+            "paid" => Some(Self::Paid),
             _ => None,
         }
     }
@@ -355,6 +361,20 @@ impl Plan {
                 grace_through,
                 ..
             } if self.renews => Some(grace_through),
+            _ => None,
+        }
+    }
+
+    /// Keykeeper: the last moment the plan was in effect, when a provider has
+    /// just said at `at` that nothing is paid any more: the end of what was
+    /// paid (with the grace of a plan set to renew), or `at` itself, whichever
+    /// came first. So a card removed from a plan billed by the day ends it
+    /// when that's first seen, and a later read finds the same end. None for
+    /// a plan nothing was paid for.
+    pub fn last_in_effect(&self, at: NaiveDateTime, grace_days: i64) -> Option<NaiveDateTime> {
+        match (self.standing(), self.until) {
+            (Standing::Open, _) => Some(at),
+            (Standing::Until, Some(until)) => Some(self.grace_ends(grace_days).unwrap_or(until).min(at)),
             _ => None,
         }
     }
@@ -2122,7 +2142,7 @@ mod tests {
         let ends = left + TimeDelta::days(30);
         leave(&clinic, &conn).await;
         let id = clinic.uuid.clone();
-        conn.run(move |conn| super::super::keykeeper_plan_clock::left_msp(conn, &id, left, 30)).await.unwrap();
+        conn.run(move |conn| super::super::keykeeper_plan_clock::left_msp(conn, &id, left, 30, 30)).await.unwrap();
 
         let gets = gets_with(&owner, left, trials(), &conn).await;
         let plan = &gets.organizations[&clinic.uuid];
@@ -2652,6 +2672,67 @@ mod tests {
         let terms = site_terms();
         conn.run(move |conn| closed_to(conn, &user.uuid, at, &terms)).await.unwrap()
     }
+
+    /// Keykeeper: a client whose own trial ended before it became one leaves
+    /// its MSP, which is often its MSP's choice: it gets 30 days from that
+    /// moment (PLAN_LEFT_MSP_DAYS) to make its own arrangement, with the 30
+    /// days after them in which its members still read its shared items. Day
+    /// 0 and day 29: in effect for everyone. Day 31: ended, and its members
+    /// still open them. Day 61: only its own owners. Leaving again later
+    /// gives 30 days again; one that never had a trial gets the trial's 60.
+    async fn leaving_an_msp_after_a_trial(pool: DbPool) {
+        async fn left_at(at: NaiveDateTime, org: &Organization, conn: &DbConn) {
+            let id = org.uuid.clone();
+            conn.run(move |conn| super::super::keykeeper_plan_clock::left_msp(conn, &id, at, 60, 30)).await.unwrap();
+        }
+        let conn = pool.get().await.unwrap();
+        let terms = site_terms();
+        let northwind = msp("Northwind IT", &conn).await;
+        let acme = organization("Acme", &conn).await;
+        let owner = person("owner", &conn).await;
+        let member = person("member", &conn).await;
+        join(&owner, &acme, MembershipType::Owner, MembershipStatus::Confirmed, &conn).await;
+        join(&member, &acme, MembershipType::User, MembershipStatus::Confirmed, &conn).await;
+        let whose = of_org(&acme);
+        // Its own trial ended 200 days before it leaves.
+        set(&whose, free(PlanName::Business, noon() - TimeDelta::days(200), FreeWhy::Trial), &conn).await;
+        take_on(&northwind, &acme, &conn).await;
+        leave(&acme, &conn).await;
+        left_at(noon(), &acme, &conn).await;
+
+        let look = async |at: NaiveDateTime| {
+            let state = {
+                let asker = member.uuid.clone();
+                let whose = whose.clone();
+                conn.run(move |conn| plan_now(conn, &whose, Some(&asker), at, &terms)).await.unwrap()
+            };
+            let member_closed = closed_at(&member, at, &conn).await.contains(&acme.uuid);
+            let owner_closed = closed_at(&owner, at, &conn).await.contains(&acme.uuid);
+            (state.state, state.shared_items_open, member_closed, owner_closed)
+        };
+        let day = |n: i64| noon() + TimeDelta::days(n);
+        assert_eq!(look(day(0)).await, (Some(PlanState::Trial), true, false, false));
+        assert_eq!(look(day(29)).await, (Some(PlanState::Trial), true, false, false));
+        assert_eq!(look(day(31)).await, (Some(PlanState::Ended), true, false, false));
+        assert_eq!(look(day(61)).await, (Some(PlanState::Ended), false, true, false));
+
+        // It comes back, and leaves again a year on: 30 days again.
+        take_on(&northwind, &acme, &conn).await;
+        leave(&acme, &conn).await;
+        left_at(day(400), &acme, &conn).await;
+        assert_eq!(Plan::find(&whose, &conn).await.unwrap().unwrap().free_until, Some(day(430)));
+        assert_eq!(look(day(429)).await, (Some(PlanState::Trial), true, false, false));
+        assert_eq!(look(day(461)).await, (Some(PlanState::Ended), false, true, false));
+
+        // A client that never had a trial gets the trial's 60 days.
+        let fresh = organization("Fresh", &conn).await;
+        take_on(&northwind, &fresh, &conn).await;
+        leave(&fresh, &conn).await;
+        left_at(noon(), &fresh, &conn).await;
+        assert_eq!(Plan::find(&of_org(&fresh), &conn).await.unwrap().unwrap().free_until, Some(day(60)));
+    }
+
+    crate::on_each_database!(leaving_its_msp_after_a_trial, 1, leaving_an_msp_after_a_trial);
 
     #[rocket::async_test]
     async fn after_the_30_days_only_its_own_owners_open_its_shared_items() {

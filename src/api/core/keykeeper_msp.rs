@@ -1683,8 +1683,10 @@ pub(super) async fn detach_msp(
     }
     let client_pays = client.client_pays;
     client.delete(conn).await?;
-    // Keykeeper: it has 30 days (PLAN_TRIAL_DAYS) from now to make its own
-    // arrangement, where plans are enforced (DESIGN.md, "The trial clock").
+    // Keykeeper: it has time from now to make its own arrangement, where
+    // plans are enforced: the trial's days (PLAN_TRIAL_DAYS) if it never had
+    // a trial, and PLAN_LEFT_MSP_DAYS if it had one (DESIGN.md, "The trial
+    // clock").
     // One that paid directly already had a plan of its own, which stays as
     // it is (DESIGN.md, "Who pays for a client").
     if !client_pays {

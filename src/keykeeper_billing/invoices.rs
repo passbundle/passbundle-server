@@ -240,10 +240,17 @@ pub fn description(invoice: &PlanInvoice) -> String {
         "Business"
     };
     let mut not_billed = Vec::new();
+    // Keykeeper: days the operator recorded as paid by hand are already paid,
+    // not free.
+    let why = if invoice.free_why.as_deref() == Some(crate::db::models::FreeWhy::Paid.as_str()) {
+        "already paid"
+    } else {
+        "free"
+    };
     match invoice.free_days {
         0 => {}
-        1 => not_billed.push("its first day free".to_owned()),
-        days => not_billed.push(format!("its first {days} days free")),
+        1 => not_billed.push(format!("its first day {why}")),
+        days => not_billed.push(format!("its first {days} days {why}")),
     }
     match invoice.ended_days {
         0 => {}
@@ -348,10 +355,10 @@ async fn own_company_rule(
     Ok(Some(OwnCompanyRule::new(terms, MspOwnCompany::msp_made_at(msp, conn).await?, first)))
 }
 
-/// The month job for one plan billed by the day: first any month of its the
-/// provider doesn't have yet, oldest first, then `month` (`YYYY-MM`, one that
-/// has ended), worked out from the readings and the row's free days, written,
-/// sent, and completed. Every step can be run again: the row is found, its
+/// The month job for one plan billed by the day: `month` (`YYYY-MM`, one that
+/// has ended), worked out from the readings and the row's free days and
+/// written, then every month of its the provider doesn't have yet, oldest
+/// first, sent and completed. Every step can be run again: the row is found, its
 /// figures are sent as they were written, and the key is the same.
 pub async fn invoice_plan<P: Provider>(
     provider_name: &str,
@@ -376,8 +383,13 @@ pub async fn invoice_plan<P: Provider>(
         }
     };
 
-    // A month written down and never sent goes first, so the provider gets
-    // them in order.
+    // The month that has just ended is written down first, whatever happens
+    // to the months before it: a month the provider couldn't be asked about
+    // never keeps a later one from being worked out. Each month's row is
+    // written once, by its plan and month.
+    let prepared = prepare_month(provider_name, rates, plan, &whose, name, customer, month, now, conn).await;
+    // Then every month written down and not sent, oldest first, so the
+    // provider gets them in order.
     match PlanInvoice::unsent(&whose, conn).await {
         Ok(unsent) => {
             for invoice in unsent {
@@ -391,48 +403,80 @@ pub async fn invoice_plan<P: Provider>(
             return Invoiced::Failed;
         }
     }
-    match PlanInvoice::find(&whose, month, conn).await {
-        Ok(Some(_)) => return Invoiced::Sent,
+    match prepared {
+        Month::Written => Invoiced::Sent,
+        Month::Nothing => Invoiced::Nothing,
+        Month::Failed => Invoiced::Failed,
+    }
+}
+
+/// What working out a month came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Month {
+    /// Its row is written down, now or before.
+    Written,
+    /// Nothing to bill for it.
+    Nothing,
+    /// It couldn't be worked out or written, and the next run tries again.
+    Failed,
+}
+
+/// Works out `month` for `whose` plan and writes its row, once, without
+/// sending it.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_month(
+    provider_name: &str,
+    rates: Rates<'_>,
+    plan: &Plan,
+    whose: &PlanOwner,
+    name: PlanName,
+    customer: String,
+    month: &str,
+    now: NaiveDateTime,
+    conn: &DbConn,
+) -> Month {
+    match PlanInvoice::find(whose, month, conn).await {
+        Ok(Some(_)) => return Month::Written,
         Ok(None) => {}
         Err(e) => {
             error!("Couldn't load the {month} invoice of {whose}: {e:#?}");
-            return Invoiced::Failed;
+            return Month::Failed;
         }
     }
 
-    let readings = match readings(&whose, month, conn).await {
+    let readings = match readings(whose, month, conn).await {
         Ok(readings) => readings,
         Err(e) => {
             error!("Couldn't load the seats of {whose} for {month}: {e:#?}");
-            return Invoiced::Failed;
+            return Month::Failed;
         }
     };
     // If it can't be read, the month waits for the next run rather than being
     // billed without its free seats.
-    let rule = match own_company_rule(&whose, month, rates.own_company, conn).await {
+    let rule = match own_company_rule(whose, month, rates.own_company, conn).await {
         Ok(rule) => rule,
         Err(e) => {
             error!("Couldn't work out {month} for {whose}: {e:#?}");
-            return Invoiced::Failed;
+            return Month::Failed;
         }
     };
     let Some(figures) = month_to_invoice(month, &readings, plan.free_until, rule) else {
-        return Invoiced::Nothing;
+        return Month::Nothing;
     };
     if figures.seat_days <= 0 {
-        return Invoiced::Nothing;
+        return Month::Nothing;
     }
     let Some(prices) = rates.prices.prices(name) else {
-        return Invoiced::Nothing;
+        return Month::Nothing;
     };
     let Some((price, amount)) = prices.charge(&figures) else {
         error!("The {month} invoice of {whose} comes to more than the server can bill, so it wasn't sent.");
-        return Invoiced::Failed;
+        return Month::Failed;
     };
-    let (org_uuid, msp_uuid) = match &whose {
+    let (org_uuid, msp_uuid) = match whose {
         PlanOwner::Organization(id) => (Some(id.clone()), None),
         PlanOwner::Msp(id) => (None, Some(id.clone())),
-        PlanOwner::User(_) => return Invoiced::Nothing,
+        PlanOwner::User(_) => return Month::Nothing,
     };
     let row = PlanInvoice {
         uuid: crate::util::get_uuid(),
@@ -454,20 +498,17 @@ pub async fn invoice_plan<P: Provider>(
         created_at: now,
         sent_at: None,
         own_free_seat_days: figures.own_free_seat_days,
+        free_why: plan.free_why.clone().filter(|_| figures.free_days > 0),
     };
     // Written before the provider is asked: from here on, every run sends
     // this row and nothing else for the month.
-    let row = match PlanInvoice::write_once(row, conn).await {
-        Ok(row) => row,
+    match PlanInvoice::write_once(row, conn).await {
+        Ok(_) => Month::Written,
         Err(e) => {
             error!("The {month} invoice of {whose} couldn't be written down, so it wasn't sent: {e:#?}");
-            return Invoiced::Failed;
+            Month::Failed
         }
-    };
-    if row.sent() {
-        return Invoiced::Sent;
     }
-    send(provider, &row, now, conn).await
 }
 
 /// One run of the month job at a time: a run that's still going when the
@@ -529,8 +570,8 @@ mod tests {
     use crate::{
         api::core::keykeeper_msp_seats::hundredths,
         db::models::{
-            Billed, FreeWhy, Membership, MembershipStatus, Msp, MspClient, Organization, PlanWrite, ProviderAnswer,
-            SetBy, Standing, User, write_provider_answer,
+            Billed, FreeWhy, Membership, MembershipStatus, Msp, MspClient, Organization, PlanState, PlanWrite,
+            ProviderAnswer, SetBy, Standing, User, write_provider_answer,
         },
         keykeeper_billing::{Event, PayPage},
     };
@@ -673,6 +714,7 @@ mod tests {
             sent_at: None,
             own_free_seat_days: 0,
             ended_days: 0,
+            free_why: None,
         }
     }
 
@@ -694,6 +736,15 @@ mod tests {
             description(&business),
             "Business, November 2026: 311 seat-days over the month's 30 days (its first day free), 0.07 seats at $2.00 a seat"
         );
+        // Keykeeper: days the operator recorded as paid by hand are already paid.
+        business.free_days = 12;
+        business.free_why = Some("paid".to_owned());
+        assert_eq!(
+            description(&business),
+            "Business, November 2026: 311 seat-days over the month's 30 days (its first 12 days already paid), 0.07 seats at $2.00 a seat"
+        );
+        business.free_days = 1;
+        assert!(description(&business).contains("(its first day already paid)"));
         // Days the plan had ended aren't billed, and the line says how many.
         let mut ended = invoice("2026-11", 4);
         ended.ended_days = 10;
@@ -1097,6 +1148,69 @@ mod tests {
         );
     }
 
+    /// The provider couldn't be asked from November to the start of January:
+    /// each month is still written down when it ends, and January's run sends
+    /// October, November, and December, once each, in that order.
+    #[rocket::async_test]
+    async fn a_month_is_written_down_however_long_an_earlier_one_waits() {
+        let conn = DbPool::for_test().await;
+        let msp = msp(&conn).await;
+        let client = Organization::new("Acme".to_owned(), "billing@example.test", None, None);
+        client.save(&conn).await.unwrap();
+        take_on(&msp, &client, &conn).await;
+        let mut rows = Vec::new();
+        for (month, days) in [("2026-10", 31), ("2026-11", 30), ("2026-12", 31)] {
+            for day in 1..=days {
+                rows.push(ClientSeats {
+                    msp_uuid: msp.uuid.clone(),
+                    org_uuid: client.uuid.clone(),
+                    day: format!("{month}-{day:02}"),
+                    seats: 10,
+                    org_name: "Acme".to_owned(),
+                    own_company: false,
+                    in_effect: true,
+                });
+            }
+        }
+        ClientSeats::record(rows, &conn).await.unwrap();
+        let (whose, plan) = card_on_file(&PlanOwner::Msp(msp.uuid.clone()), PlanName::Msp, None, &conn).await;
+        let rates = Rates {
+            prices: &by_the_day(),
+            own_company: None,
+        };
+        let january = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap().and_hms_opt(0, 35, 0).unwrap();
+        let fake = Fake::default();
+        fake.fail_before.store(usize::MAX, Ordering::SeqCst);
+        for (month, now) in [("2026-10", at(11, 1, 0)), ("2026-11", at(12, 1, 0)), ("2026-12", january)] {
+            let ran = invoice_plan("standin", &fake, rates, &plan, month, now, &conn).await;
+            assert_eq!(ran, Invoiced::Failed, "{month}");
+        }
+        let written = PlanInvoice::of(&whose, &conn).await.unwrap();
+        assert_eq!(
+            written.iter().map(|row| (row.month.as_str(), row.sent())).collect::<Vec<_>>(),
+            vec![("2026-12", false), ("2026-11", false), ("2026-10", false)]
+        );
+        assert_eq!(fake.made(), 0);
+
+        fake.fail_before.store(0, Ordering::SeqCst);
+        let later = january + chrono::TimeDelta::hours(1);
+        assert_eq!(invoice_plan("standin", &fake, rates, &plan, "2026-12", later, &conn).await, Invoiced::Sent);
+        assert_eq!(invoice_plan("standin", &fake, rates, &plan, "2026-12", later, &conn).await, Invoiced::Sent);
+        let made = fake.made.lock().unwrap();
+        assert_eq!(made.len(), 3);
+        let id_of = |month: &str| {
+            let row = written.iter().find(|row| row.month == month).unwrap();
+            made.get(&row.key()).unwrap().0.clone()
+        };
+        assert_eq!(
+            (id_of("2026-10"), id_of("2026-11"), id_of("2026-12")),
+            ("in_1".into(), "in_2".into(), "in_3".into())
+        );
+        drop(made);
+        let sent = PlanInvoice::of(&whose, &conn).await.unwrap();
+        assert!(sent.iter().all(PlanInvoice::sent));
+    }
+
     #[rocket::async_test]
     async fn an_earlier_month_still_to_send_goes_first() {
         let conn = DbPool::for_test().await;
@@ -1109,10 +1223,10 @@ mod tests {
         };
         let october = PlanInvoice::write_once(october, &conn).await.unwrap();
         let fake = Fake::default();
-        // October can't be sent: November waits for it.
+        // October can't be sent: November is written down, and waits for it.
         fake.fail_before.store(1, Ordering::SeqCst);
         assert_eq!(run(&fake, &plan, &conn).await, Invoiced::Failed);
-        assert_eq!(PlanInvoice::find(&whose, "2026-11", &conn).await.unwrap(), None);
+        assert!(!PlanInvoice::find(&whose, "2026-11", &conn).await.unwrap().unwrap().sent());
         assert_eq!(run(&fake, &plan, &conn).await, Invoiced::Sent);
         let sent = PlanInvoice::of(&whose, &conn).await.unwrap();
         assert_eq!(
@@ -1154,6 +1268,145 @@ mod tests {
         assert_eq!(row.amount_cents, 400);
         assert!(description(&row).starts_with("Business, November 2026: 60 seat-days"));
     }
+
+    /// Keykeeper: an organization's own readings for each day of `month`
+    /// (`days` of them), each day's seats and whether the plan was in effect.
+    async fn days_of(org: &Organization, month: &str, days: u32, day: impl Fn(u32) -> (i32, bool), conn: &DbConn) {
+        let rows = (1..=days)
+            .map(|n| {
+                let (seats, in_effect) = day(n);
+                OrgSeats {
+                    org_uuid: org.uuid.clone(),
+                    day: format!("{month}-{n:02}"),
+                    seats,
+                    in_effect,
+                }
+            })
+            .collect();
+        OrgSeats::record(rows, conn).await.unwrap();
+    }
+
+    /// Keykeeper: three people on Business, billed by the day over two month
+    /// ends as the month job bills them, on each database. A trial that ended
+    /// on October's 11th, with a card put on file before it, and a fourth
+    /// person in from the 15th to the 20th; a payment that failed on November
+    /// 1st and was paid on the 3rd; November whole; and the card removed on
+    /// December's 5th, after which nothing is billed. Each month once.
+    async fn three_people_over_two_month_ends(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let acme = Organization::new("Acme".to_owned(), "billing@example.test", None, None);
+        acme.save(&conn).await.unwrap();
+        let whose = PlanOwner::Organization(acme.uuid.clone());
+        let trial = PlanWrite {
+            plan: PlanName::Business,
+            free_until: Some(at(10, 11, 0)),
+            free_why: Some(FreeWhy::Trial),
+            standing: Standing::None,
+            until: None,
+            renews: false,
+            billed: Billed::ByHand,
+        };
+        Plan::set(&whose, trial, SetBy::Server, &conn).await.unwrap();
+        assert!(BillingCustomer::record("standin", "cus_acme", &whose, at(10, 5, 0), &conn).await.unwrap());
+        let answer = async |standing: Standing, until: Option<NaiveDateTime>, renews: bool, at: NaiveDateTime| {
+            let said =
+                ProviderAnswer::new(PlanName::Business, standing, until, renews, Billed::ByTheDay, None).unwrap();
+            write_provider_answer(&whose, "standin", "cus_acme", Some(&said), at, &conn).await.unwrap();
+        };
+        answer(Standing::Open, None, true, at(10, 5, 0)).await;
+
+        let fake = Fake::default();
+        let invoice = async |month: &str, now: NaiveDateTime| {
+            let plan = Plan::find(&whose, &conn).await.unwrap().unwrap();
+            let rates = Rates {
+                prices: &by_the_day(),
+                own_company: None,
+            };
+            let invoiced = invoice_plan("standin", &fake, rates, &plan, month, now, &conn).await;
+            (invoiced, PlanInvoice::find(&whose, month, &conn).await.unwrap())
+        };
+
+        // October: its first 10 days free, then three people, four from the
+        // 15th to the 20th: 69 seat-days over 31 days, 2.23 seats.
+        days_of(
+            &acme,
+            "2026-10",
+            31,
+            |day| {
+                (
+                    if (15..=20).contains(&day) {
+                        4
+                    } else {
+                        3
+                    },
+                    true,
+                )
+            },
+            &conn,
+        )
+        .await;
+        let (invoiced, october) = invoice("2026-10", at(11, 1, 0)).await;
+        assert_eq!(invoiced, Invoiced::Sent);
+        let october = october.unwrap();
+        assert_eq!(
+            (october.seat_days, october.free_days, october.prorated, october.price_cents, october.amount_cents),
+            (69, 10, 223, 200, 446)
+        );
+        assert_eq!(
+            description(&october),
+            "Business, October 2026: 69 seat-days over the month's 31 days (its first 10 days free), 2.23 seats at $2.00 a seat"
+        );
+        assert_eq!(october.to_json()["freeWhy"], "trial");
+
+        // Its payment failed as the invoice was made, and was paid two days
+        // later: in grace meanwhile, and in effect throughout.
+        answer(Standing::Until, Some(at(11, 1, 0)), true, at(11, 1, 1)).await;
+        let row = Plan::find(&whose, &conn).await.unwrap().unwrap();
+        assert_eq!(row.state_at(at(11, 2, 0), 7), PlanState::PaymentDue);
+        answer(Standing::Open, None, true, at(11, 3, 0)).await;
+        assert_eq!(Plan::find(&whose, &conn).await.unwrap().unwrap().state_at(at(11, 3, 1), 7), PlanState::Active);
+
+        // November whole: 90 seat-days, three seats.
+        days_of(&acme, "2026-11", 30, |_| (3, true), &conn).await;
+        let (invoiced, november) = invoice("2026-11", at(12, 1, 0)).await;
+        assert_eq!(invoiced, Invoiced::Sent);
+        let november = november.unwrap();
+        assert_eq!(
+            (november.seat_days, november.free_days, november.ended_days, november.prorated, november.amount_cents),
+            (90, 0, 0, 300, 600)
+        );
+        assert_eq!(november.to_json()["freeWhy"], serde_json::Value::Null);
+
+        // The card removed on December's 5th: the plan ends then, and the
+        // days after aren't billed.
+        let removed = at(12, 5, 12);
+        let nothing =
+            ProviderAnswer::new(PlanName::Business, Standing::None, None, false, Billed::ByTheDay, None).unwrap();
+        write_provider_answer(&whose, "standin", "cus_acme", Some(&nothing), removed, &conn).await.unwrap();
+        let row = Plan::find(&whose, &conn).await.unwrap().unwrap();
+        assert_eq!((row.standing(), row.until, row.renews), (Standing::Until, Some(removed), false));
+        days_of(&acme, "2026-12", 31, |day| (3, day <= 5), &conn).await;
+        let new_year = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap();
+        let (invoiced, december) = invoice("2026-12", new_year).await;
+        assert_eq!(invoiced, Invoiced::Sent);
+        let december = december.unwrap();
+        assert_eq!(
+            (december.seat_days, december.ended_days, december.prorated, december.amount_cents),
+            (15, 26, 48, 96)
+        );
+        assert_eq!(
+            description(&december),
+            "Business, December 2026: 15 seat-days over the month's 31 days (26 days the plan had ended, not billed), 0.48 seats at $2.00 a seat"
+        );
+
+        // Each month once, however often the job runs.
+        for (month, now) in [("2026-10", at(11, 2, 0)), ("2026-11", at(12, 2, 0)), ("2026-12", new_year)] {
+            assert_eq!(invoice(month, now).await.0, Invoiced::Sent);
+        }
+        assert_eq!(fake.made(), 3);
+    }
+
+    crate::on_each_database!(a_business_over_two_month_ends, 1, three_people_over_two_month_ends);
 
     #[rocket::async_test]
     async fn no_customer_no_invoice_and_the_seats_job_reads_organizations_billed_on_their_own() {

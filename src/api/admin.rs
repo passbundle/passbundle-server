@@ -469,7 +469,7 @@ impl PlanData {
             plan: PlanName::parse(&self.plan).ok_or("plan is premium, families, business, or msp")?,
             free_until: date(self.free_until, "freeUntil is a date and time, like 2027-01-31T00:00:00Z")?,
             free_why: match self.free_why.as_deref() {
-                Some(why) => Some(FreeWhy::parse(why).ok_or("freeWhy is trial or offer")?),
+                Some(why) => Some(FreeWhy::parse(why).ok_or("freeWhy is trial, offer, or paid")?),
                 None => None,
             },
             standing: Standing::parse(&self.standing).ok_or("standing is none, until, or open")?,
