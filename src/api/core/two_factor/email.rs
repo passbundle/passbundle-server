@@ -278,8 +278,8 @@ async fn email(data: Json<EmailData>, headers: Headers, conn: DbConn) -> JsonRes
 #[delete("/two-factor/email", data = "<data>")]
 async fn disable_email(data: Json<VerificationTokenData>, headers: Headers, conn: DbConn) -> EmptyResult {
     let user = headers.user;
-    // Keykeeper: as for every method that goes (keykeeper_two_step::Watch).
-    let watch = crate::api::core::keykeeper_two_step::Watch::user(&user.uuid, &conn).await?;
+    // Keykeeper: as for every method that goes.
+    let watch = super::before_removing(&user.uuid, &conn).await?;
 
     if let Some(twofactor) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Email, &conn).await {
         let twofactor_data = EmailTokenData::from_json(&twofactor.data)?;

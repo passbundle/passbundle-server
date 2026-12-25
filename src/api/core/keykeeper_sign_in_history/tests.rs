@@ -39,8 +39,8 @@ use crate::{
         models::{
             AuthRequest, KnownDeviceToken, Membership, MembershipStatus, MembershipType, Msp, MspClient, MspMembership,
             MspRole, MspStaff, MspStaffTwoStep, NewDeviceCheck, OrgAdminTwoStep, OrgPolicy, OrgPolicyType,
-            Organization, OrganizationId, RevokedUntilAccepted, SsoConfig, SsoLink, TwoStepScope, UnacceptedMembership,
-            UserId,
+            Organization, OrganizationId, RevokedUntilAccepted, SsoConfig, SsoLink, TwoFactor, TwoStepScope,
+            UnacceptedMembership, UserId,
             keykeeper_recovery::{
                 AccountRecovery, CANCELED_BY_NOT_ME, RecoveryCode, RecoveryRequest, RecoverySession, RequestKind,
                 RequestState, StateChange, StateChanged, Strict,
@@ -2098,6 +2098,72 @@ async fn an_outage_is_no_wrong_password(pool: DbPool) {
 }
 
 crate::on_each_database!(outage_is_no_wrong_password, 2, an_outage_is_no_wrong_password);
+
+/// A two-step login method isn't removed while what someone's organizations
+/// require can't be read: removed anyway, it left them in one that requires
+/// two-step login without any. The same request works once it can be, and
+/// revokes them there.
+async fn an_unread_rule_keeps_the_method(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let server = guarded(Some(&pool)).await;
+    let conn = pool.get().await.unwrap();
+    let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    acme.save(&conn).await.unwrap();
+    let mut policy = OrgPolicy::new(acme.uuid.clone(), OrgPolicyType::TwoFactorAuthentication, true, "null".to_owned());
+    policy.save(&conn).await.unwrap();
+    let northwind = Msp::new("Northwind IT".to_owned());
+    northwind.insert(&conn).await.unwrap();
+    // An MSP's admin is under the rule and the client's own admin isn't, which
+    // is what the last table says.
+    let tom = account("tom@example.test", None, &conn).await;
+    let place = member_of(&tom, &acme, MembershipType::Admin, &conn).await;
+    MspMembership::new(place.uuid, northwind.uuid).insert(&conn).await.unwrap();
+    let ben = account("ben@example.test", None, &conn).await;
+    member_of(&ben, &acme, MembershipType::User, &conn).await;
+    let mut wrong = Vec::new();
+    for (user, tables) in [(&tom, &["org_policies", "msp_memberships"][..]), (&ben, &["org_policies"][..])] {
+        authenticator(user, &conn).await;
+        let token = signs_in_with_password(user, "laptop", &conn).await.access_token();
+        let bearer = || Header::new("Authorization", format!("Bearer {token}"));
+        let shown = server
+            .post("/real/two-factor/get-authenticator")
+            .header(ContentType::JSON)
+            .header(bearer())
+            .body(json!({ "masterPasswordHash": PASSWORD }).to_string());
+        let shown: Value = serde_json::from_str(&shown.dispatch().await.into_string().await.unwrap()).unwrap();
+        let body = json!({
+            "key": shown["authenticator"]["key"],
+            "userVerificationToken": shown["userVerificationToken"],
+        });
+        let remove = async || {
+            let request = server.delete("/real/two-factor/authenticator").header(ContentType::JSON).header(bearer());
+            let answer = request.body(body.to_string()).dispatch().await;
+            (answer.status().code, answer.into_string().await.unwrap_or_default())
+        };
+        let left = async || {
+            let member = Membership::find_by_user_and_org(&user.uuid, &acme.uuid, &conn).await.unwrap();
+            let methods = TwoFactor::find_by_user(&user.uuid, &conn).await.len();
+            (methods, member.status == MembershipStatus::Confirmed as i32)
+        };
+        for table in tables {
+            let answer = without_table(table, &conn, remove()).await;
+            let left = left().await;
+            if answer.0 != 503 || left != (1, true) {
+                wrong.push(format!("{} without {table}: {answer:?}, left with {left:?}", user.email));
+            }
+            if left.0 == 0 {
+                authenticator(user, &conn).await;
+            }
+        }
+        let answer = remove().await;
+        if answer.0 != 200 || left().await != (0, false) {
+            wrong.push(format!("{} once it's back: {answer:?}, left with {:?}", user.email, left().await));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+crate::on_each_database!(outage_keeps_the_method, 2, an_unread_rule_keeps_the_method);
 
 /// A session that's really over is over, in the one answer it always was,
 /// whatever the reason, so it tells a stranger nothing: a token that isn't

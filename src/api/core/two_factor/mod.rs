@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::{
     CONFIG,
     api::{
-        EmptyResult, JsonResult, PasswordOrOtpData,
+        ApiResult, EmptyResult, JsonResult, PasswordOrOtpData,
         core::{keykeeper_recovery, log_event},
     },
     auth::Headers,
@@ -179,6 +179,22 @@ fn show_recovery_code(answer: &mut Value, made: Option<String>) {
     }
 }
 
+/// Keykeeper: call before a 2FA provider, or one of its keys, is removed. What
+/// their organizations require is read first, so if it can't be, nothing is
+/// removed, rather than someone left in one that requires a second step
+/// without one. One of these methods may be their last that counts for
+/// two-step login for admins, which ends their sessions: `settle` the answer
+/// once it's gone (keykeeper_two_step::Watch).
+async fn before_removing(user: &UserId, conn: &DbConn) -> ApiResult<super::keykeeper_two_step::Watch> {
+    let read = async {
+        for member in Membership::find_by_user_and_policy(user, OrgPolicyType::TwoFactorAuthentication, conn).await? {
+            exempt_from_two_step_policy(&member, conn).await?;
+        }
+        super::keykeeper_two_step::Watch::user(user, conn).await
+    };
+    read.await.map_err(crate::api::identity::try_again)
+}
+
 /// Call after a 2FA provider, or one of its keys, was removed. No remembered device may keep skipping
 /// the providers that are left, and once every provider is gone the 2FA policy applies.
 pub async fn check_2fa_state(user: &User, device_type: i32, ip: &std::net::IpAddr, conn: &DbConn) -> EmptyResult {
@@ -196,7 +212,7 @@ pub async fn enforce_2fa_policy(
     ip: &std::net::IpAddr,
     conn: &DbConn,
 ) -> EmptyResult {
-    for member in Membership::find_by_user_and_policy(&user.uuid, OrgPolicyType::TwoFactorAuthentication, conn).await {
+    for member in Membership::find_by_user_and_policy(&user.uuid, OrgPolicyType::TwoFactorAuthentication, conn).await? {
         // Policy only applies to non-Owner/non-Admin members who have accepted joining the org
         // Keykeeper: and to an MSP's staff, except an MSP's owners, so a
         // client is never left without one; they can't be confirmed again

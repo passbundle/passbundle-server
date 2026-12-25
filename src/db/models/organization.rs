@@ -1102,7 +1102,12 @@ impl Membership {
         .await
     }
 
-    pub async fn find_by_user_and_policy(user_uuid: &UserId, policy_type: OrgPolicyType, conn: &DbConn) -> Vec<Self> {
+    /// Keykeeper: a database error is an error, not "no organization has it".
+    pub async fn find_by_user_and_policy(
+        user_uuid: &UserId,
+        policy_type: OrgPolicyType,
+        conn: &DbConn,
+    ) -> ApiResult<Vec<Self>> {
         conn.run(move |conn| {
             users_organizations::table
                 .inner_join(
@@ -1115,7 +1120,7 @@ impl Membership {
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                 .select(users_organizations::all_columns)
                 .load::<Self>(conn)
-                .unwrap_or_default()
+                .map_res("Error loading memberships")
         })
         .await
     }

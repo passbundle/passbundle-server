@@ -278,8 +278,16 @@ async fn policy_on(org_id: &OrganizationId, policy: OrgPolicyType, conn: &DbConn
 // ---------------------------------------------------------------------------
 // The settings page.
 
+/// The page. Each change reads it before it saves anything as well as after,
+/// so one the page can't be shown after is refused ("try again later"), and
+/// never saved and answered with an error, whose second try would say the
+/// domain is already there or the link is gone.
 async fn view(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Value> {
-    let config = SsoConfig::find(org_id, conn).await;
+    read_view(org_id, conn).await.map_err(crate::api::identity::try_again)
+}
+
+async fn read_view(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Value> {
+    let config = SsoConfig::try_find(org_id, conn).await?;
     let mut domains = Vec::new();
     for d in SsoDomain::find_by_org(org_id, conn).await {
         let elsewhere = d.verified_at.is_none()
@@ -369,6 +377,7 @@ struct SsoSettings {
 #[put("/keykeeper/organizations/<org_id>/sso", data = "<data>")]
 async fn put_sso(org_id: OrganizationId, data: Json<SsoSettings>, headers: Headers, conn: DbConn) -> JsonResult {
     require_admin(&org_id, &headers, &conn).await?;
+    view(&org_id, &conn).await?;
     let data = data.into_inner();
     // Keykeeper: single sign-on is a company feature, which a family doesn't
     // have. Turning it off goes on.
@@ -514,6 +523,7 @@ struct DomainData {
 #[post("/keykeeper/organizations/<org_id>/sso/domains", data = "<data>")]
 async fn add_domain(org_id: OrganizationId, data: Json<DomainData>, headers: Headers, conn: DbConn) -> JsonResult {
     require_admin(&org_id, &headers, &conn).await?;
+    view(&org_id, &conn).await?;
     // Keykeeper: not for a family (company features). Removing one goes on.
     crate::api::core::keykeeper_plan_limits::refuse_company_feature(&org_id, &conn).await?;
     let raw = data.into_inner().domain;
@@ -553,6 +563,7 @@ async fn add_domain(org_id: OrganizationId, data: Json<DomainData>, headers: Hea
 #[post("/keykeeper/organizations/<org_id>/sso/domains/<domain_id>/verify")]
 async fn verify_domain(org_id: OrganizationId, domain_id: &str, headers: Headers, conn: DbConn) -> JsonResult {
     require_admin(&org_id, &headers, &conn).await?;
+    view(&org_id, &conn).await?;
     // Keykeeper: not for a family (company features).
     crate::api::core::keykeeper_plan_limits::refuse_company_feature(&org_id, &conn).await?;
     let Some(d) = SsoDomain::find(domain_id, &org_id, &conn).await else {
@@ -611,6 +622,7 @@ async fn verify_domain(org_id: OrganizationId, domain_id: &str, headers: Headers
 #[delete("/keykeeper/organizations/<org_id>/sso/domains/<domain_id>")]
 async fn remove_domain(org_id: OrganizationId, domain_id: &str, headers: Headers, conn: DbConn) -> JsonResult {
     require_admin(&org_id, &headers, &conn).await?;
+    view(&org_id, &conn).await?;
     let Some(d) = SsoDomain::find(domain_id, &org_id, &conn).await else {
         err_code!("Domain not found", Status::NotFound.code)
     };
@@ -636,6 +648,7 @@ async fn remove_domain(org_id: OrganizationId, domain_id: &str, headers: Headers
 #[delete("/keykeeper/organizations/<org_id>/sso/links/<user_id>")]
 async fn unlink(org_id: OrganizationId, user_id: UserId, headers: Headers, conn: DbConn) -> JsonResult {
     require_admin(&org_id, &headers, &conn).await?;
+    view(&org_id, &conn).await?;
     let Some(link) = SsoLink::find_by_user(&org_id, &user_id, &conn).await else {
         err_code!("Link not found", Status::NotFound.code)
     };
@@ -673,6 +686,7 @@ async fn unlink(org_id: OrganizationId, user_id: UserId, headers: Headers, conn:
 #[post("/keykeeper/organizations/<org_id>/sso/rotate-api-keys")]
 async fn rotate_api_keys(org_id: OrganizationId, headers: Headers, conn: DbConn) -> JsonResult {
     require_admin(&org_id, &headers, &conn).await?;
+    view(&org_id, &conn).await?;
     if !policy_on(&org_id, OrgPolicyType::RequireSso, &conn).await? {
         err!("Turn on the Require single sign-on policy first.")
     }
@@ -2175,6 +2189,94 @@ mod tests {
     }
 
     crate::on_each_database!(outage_of_a_requirement, 3, an_unread_requirement_is_neither_yes_nor_no);
+
+    /// A change on the settings page is refused before anything is saved
+    /// while the page can't be read, never saved and answered with an error:
+    /// a second try would hear that the domain is already there, or that it
+    /// or the link isn't found. The same change goes through once it can be.
+    async fn a_change_the_page_cant_show_isnt_made(pool: DbPool) {
+        use crate::api::core::keykeeper_recovery::tests::{account, member_of, signed_in};
+        let conn = pool.get().await.unwrap();
+        let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+        acme.save(&conn).await.unwrap();
+        let mut sso = SsoConfig::new(acme.uuid.clone(), "owner@example.test");
+        sso.enabled = true;
+        sso.identifier = "acme".to_owned();
+        sso.tenant_id = "tenant".to_owned();
+        sso.client_id = "client".to_owned();
+        sso.client_secret = Some("sealed".to_owned());
+        sso.save(&conn).await.unwrap();
+        for policy in [OrgPolicyType::SingleOrg, OrgPolicyType::RequireSso] {
+            OrgPolicy::new(acme.uuid.clone(), policy, true, "null".to_owned()).save(&conn).await.unwrap();
+        }
+        let owner = account("owner@example.test", None, &conn).await;
+        member_of(&owner, &acme, MembershipType::Owner, &conn).await;
+        let ana = account("ana@example.test", None, &conn).await;
+        member_of(&ana, &acme, MembershipType::User, &conn).await;
+        let ben = account("ben@example.test", None, &conn).await;
+        member_of(&ben, &acme, MembershipType::User, &conn).await;
+        let link = SsoLink::new(acme.uuid.clone(), "tenant".into(), "ana".into(), ana.uuid.clone(), ana.email.clone());
+        assert!(link.insert(&conn).await);
+        let old = SsoDomain::new(acme.uuid.clone(), "old.example.test".to_owned(), &owner.email);
+        let old_id = old.uuid.clone();
+        old.insert(&conn).await.unwrap();
+
+        let headers = async || signed_in(&owner, "laptop", &conn).await;
+        let domains = async || {
+            let mut domains: Vec<String> =
+                SsoDomain::find_by_org(&acme.uuid, &conn).await.into_iter().map(|d| d.domain).collect();
+            domains.sort();
+            domains
+        };
+        let answers = async |without: Option<&'static str>| {
+            // Whoever asks is known before the table goes.
+            let (adding, removing, unlinking) = (headers().await, headers().await, headers().await);
+            let away = async |from: &str, to: &str| {
+                let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+                conn.run(move |conn| diesel::RunQueryDsl::execute(diesel::sql_query(sql), conn)).await.unwrap();
+            };
+            if let Some(table) = without {
+                away(table, "away").await;
+            }
+            let new = Json(DomainData {
+                domain: "new.example.test".to_owned(),
+            });
+            let answers = [
+                ("adding a domain", add_domain(acme.uuid.clone(), new, adding, pool.get().await.unwrap()).await),
+                (
+                    "removing a domain",
+                    remove_domain(acme.uuid.clone(), &old_id, removing, pool.get().await.unwrap()).await,
+                ),
+                ("unlinking", unlink(acme.uuid.clone(), ana.uuid.clone(), unlinking, pool.get().await.unwrap()).await),
+            ];
+            if let Some(table) = without {
+                away("away", table).await;
+            }
+            answers.map(|(what, answer)| (what, answer.map(Json::into_inner)))
+        };
+
+        headers().await;
+        let before = conn.every_row().await;
+        let mut wrong = Vec::new();
+        for table in ["org_policies", "msp_memberships", "keykeeper_sso"] {
+            for (what, answer) in answers(Some(table)).await {
+                if !answer.as_ref().is_err_and(|e| e.status_code() == 503) {
+                    wrong.push(format!("{what} without {table}: {:?}", answer.map(|_| "saved")));
+                }
+            }
+            let after = conn.every_row().await;
+            wrong.extend(before.iter().filter(|(t, rows)| after[*t] != **rows).map(|(t, _)| format!("{t}, {table}")));
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+
+        for (what, answer) in answers(None).await {
+            assert!(answer.is_ok(), "{what}: {answer:?}");
+        }
+        assert_eq!(domains().await, ["new.example.test"]);
+        assert!(SsoLink::find_by_user(&acme.uuid, &ana.uuid, &conn).await.is_none());
+    }
+
+    crate::on_each_database!(outage_of_the_page, 2, a_change_the_page_cant_show_isnt_made);
 
     #[rocket::async_test]
     async fn ending_sessions_ends_the_access_tokens_too() {
