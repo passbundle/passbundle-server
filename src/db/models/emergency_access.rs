@@ -80,7 +80,7 @@ impl EmergencyAccess {
             "waitTimeDays": self.wait_time_days,
             "grantorId": grantor_user.uuid,
             "email": grantor_user.email,
-            "name": grantor_user.name,
+            "name": grantor_user.given_name(),
             "avatarColor": grantor_user.avatar_color,
             "object": "emergencyAccessGrantorDetails",
         })
@@ -107,7 +107,7 @@ impl EmergencyAccess {
             "waitTimeDays": self.wait_time_days,
             "granteeId": grantee_user.uuid,
             "email": grantee_user.email,
-            "name": grantee_user.name,
+            "name": grantee_user.given_name(),
             "avatarColor": grantee_user.avatar_color,
             "object": "emergencyAccessGranteeDetails",
         }))

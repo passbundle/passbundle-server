@@ -53,6 +53,7 @@ mod keykeeper_stale_memberships;
 mod keykeeper_stale_saves;
 mod keykeeper_two_step;
 mod keykeeper_user_settings;
+mod keykeeper_way_back;
 mod org_policy;
 mod organization;
 mod send;
@@ -175,6 +176,7 @@ pub use self::keykeeper_seals::{
 pub use self::keykeeper_site_fixes::{
     Fix, FixField, MspSiteFixReport, MspSiteRule, ProblemField, SiteFix, SiteProblem, init_reporter_key,
 };
+// Keykeeper: whether someone has a way back in (`src/api/core/keykeeper_way_back.rs`).
 pub use self::keykeeper_sso::{
     CONSUMER_TENANT, SSO_AUTH_MINUTES, SSO_LINK_TICKET_MINUTES, SsoAuthRow, SsoConfig, SsoDomain, SsoLink,
     SsoLinkSession, SsoLinkTicket, email_domain, normalize_domain, normalize_guid, normalize_identifier,
@@ -185,7 +187,10 @@ pub use self::keykeeper_two_step::{
     UnacceptedMembership, qualifying_two_step,
 };
 pub use self::keykeeper_user_settings::{UserSettings, valid_settings};
-pub use self::org_policy::{FillAssistPolicyData, OrgPolicy, OrgPolicyId, OrgPolicyType, StrictPolicyData, StrictRule};
+pub use self::keykeeper_way_back::WayBackReminder;
+pub use self::org_policy::{
+    FillAssistPolicyData, OrgPolicy, OrgPolicyId, OrgPolicyType, ResetPasswordDataModel, StrictPolicyData, StrictRule,
+};
 #[cfg(test)]
 pub use self::organization::ORGANIZATION_ID_TAKEN;
 pub use self::organization::{

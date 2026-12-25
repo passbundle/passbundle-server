@@ -2335,6 +2335,7 @@ where
     reg!("email/send_org_invite", ".html");
     // Keykeeper
     reg!("email/keykeeper_msp_invite", ".html");
+    reg!("email/keykeeper_operator_invite", ".html");
     reg!("email/keykeeper_member_joined", ".html");
     reg!("email/keykeeper_event_stream_paused", ".html");
     reg!("email/keykeeper_plan_reminder", ".html");
