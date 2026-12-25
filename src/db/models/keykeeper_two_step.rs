@@ -14,7 +14,7 @@ use crate::{
         DbConn, DbConnInner,
         keykeeper_schema::{
             msp_staff_two_step, org_admin_two_step, revoked_until_accepted, two_step_nudge_dismissals,
-            two_step_setup_sessions, unaccepted_memberships,
+            two_step_setup_marks, two_step_setup_sessions, unaccepted_memberships,
         },
         schema::{twofactor, users},
     },
@@ -403,6 +403,111 @@ fn hides_since(at: NaiveDateTime, since: NaiveDateTime) -> bool {
 
 /// How long a setup session lasts.
 pub const TWO_STEP_SETUP_MINUTES: i64 = 15;
+
+/// Why someone has to set up two-step login (`SetupMark`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupCause {
+    /// An organization's admin reset their two-step login ("Recover account").
+    Reset,
+    /// The rule came to cover them without a method that counts: turned on,
+    /// joining, or a role it covers.
+    Rule,
+    /// Their own last method that counts was removed.
+    Removed,
+    /// A recovery ended with two-step login off.
+    Recovery,
+    /// A sign-in that passed the new-device check was answered with a session
+    /// to set it up.
+    SetUpAnswer,
+}
+
+impl SetupCause {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Reset => "reset",
+            Self::Rule => "rule",
+            Self::Removed => "removed",
+            Self::Recovery => "recovery",
+            Self::SetUpAnswer => "set-up answer",
+        }
+    }
+}
+
+/// "Has to set up two-step login": the server left someone without a method
+/// that counts, where a rule may cover them. For `SETUP_MARK_DAYS`, or until
+/// they finish a sign-in, the new-device check takes a code by email from
+/// them at once, though a rule covers them (keykeeper_new_device). A new
+/// cause sets it anew; the same one again, while it stands, doesn't move it.
+/// See DESIGN.md, "Has to set up two-step login".
+pub struct SetupMark;
+
+/// How long the mark stands.
+pub const SETUP_MARK_DAYS: i64 = 7;
+
+impl SetupMark {
+    /// Sets the mark, in the caller's transaction.
+    pub fn set_in(user: &UserId, cause: SetupCause, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<()> {
+        let kept: Option<(String, NaiveDateTime)> = two_step_setup_marks::table
+            .filter(two_step_setup_marks::user_uuid.eq(user))
+            .select((two_step_setup_marks::cause, two_step_setup_marks::set_at))
+            .first(conn)
+            .optional()?;
+        let live = |at: NaiveDateTime| at >= now - TimeDelta::days(SETUP_MARK_DAYS);
+        match kept {
+            Some((kept, at)) if kept == cause.word() && live(at) => Ok(()),
+            Some(_) => diesel::update(two_step_setup_marks::table.filter(two_step_setup_marks::user_uuid.eq(user)))
+                .set((two_step_setup_marks::cause.eq(cause.word()), two_step_setup_marks::set_at.eq(now)))
+                .execute(conn)
+                .map(drop),
+            None => diesel::insert_into(two_step_setup_marks::table)
+                .values((
+                    two_step_setup_marks::user_uuid.eq(user),
+                    two_step_setup_marks::cause.eq(cause.word()),
+                    two_step_setup_marks::set_at.eq(now),
+                ))
+                .execute(conn)
+                .map(drop),
+        }
+    }
+
+    /// Sets the mark, in a transaction of its own.
+    pub async fn set(user: &UserId, cause: SetupCause, conn: &DbConn) -> EmptyResult {
+        let user = user.clone();
+        conn.run(move |conn| {
+            conn.transaction(|conn| Self::set_in(&user, cause, Utc::now().naive_utc(), conn))
+                .map_res("Error keeping that two-step login has to be set up")
+        })
+        .await
+    }
+
+    /// Whether the mark stands for this person now. A read that fails is an
+    /// error, never "it doesn't".
+    pub async fn stands(user: &UserId, conn: &DbConn) -> ApiResult<bool> {
+        let (user, oldest) = (user.clone(), Utc::now().naive_utc() - TimeDelta::days(SETUP_MARK_DAYS));
+        conn.run(move |conn| {
+            two_step_setup_marks::table
+                .filter(two_step_setup_marks::user_uuid.eq(user))
+                .filter(two_step_setup_marks::set_at.ge(oldest))
+                .count()
+                .get_result::<i64>(conn)
+                .map(|n| n > 0)
+                .map_res("Error reading whether two-step login has to be set up")
+        })
+        .await
+    }
+
+    /// A sign-in finished: the mark ends.
+    pub async fn end(user: &UserId, conn: &DbConn) -> EmptyResult {
+        let user = user.clone();
+        conn.run(move |conn| {
+            diesel::delete(two_step_setup_marks::table.filter(two_step_setup_marks::user_uuid.eq(user)))
+                .execute(conn)
+                .map(drop)
+                .map_res("Error ending that two-step login has to be set up")
+        })
+        .await
+    }
+}
 
 /// A setup session: what a sign-in gets instead of a login when the person's
 /// role requires two-step login and they haven't set up a method that counts.

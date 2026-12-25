@@ -68,9 +68,9 @@ use crate::{
         models::{
             Device, EventType, Membership, MembershipId, MembershipStatus, MembershipType, Msp, MspClient, MspId,
             MspMembership, MspRole, MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy, Organization,
-            OrganizationId, RecoverySetup, RevokedUntilAccepted, TwoFactor, TwoFactorType, TwoStepNudgeDismissal,
-            TwoStepScope, TwoStepSetupSession, UnacceptedMembership, User, UserId, keykeeper_roles,
-            qualifying_two_step,
+            OrganizationId, RecoverySetup, RevokedUntilAccepted, SetupCause, SetupMark, TwoFactor, TwoFactorType,
+            TwoStepNudgeDismissal, TwoStepScope, TwoStepSetupSession, UnacceptedMembership, User, UserId,
+            keykeeper_roles, qualifying_two_step,
         },
     },
     error::MapResult,
@@ -521,6 +521,13 @@ pub async fn check_sign_in(
     let names = requirer_names(&unmet);
     let (token, row) = TwoStepSetupSession::generate(user.uuid.clone(), device_type);
     row.insert(conn).await?;
+    // A device that passed the new-device check is told to set it up: until
+    // they do, that check takes an emailed code from them, so a set-up given
+    // up halfway, or one the apps send to the web vault, never leaves them
+    // refused on every device (SetupMark).
+    if device_token.is_some() {
+        SetupMark::set(&user.uuid, SetupCause::SetUpAnswer, conn).await?;
+    }
     setup_answer(user, &names, &token, device_token)
 }
 
@@ -772,7 +779,12 @@ impl Watch {
                 Device::clear_twofactor_remember_by_user(&user_id, conn).await?;
             }
             if !now.qualifying && !now.requirements.is_empty() && (newly || before.qualifying) {
-                end_sessions(&user_id, conn).await?;
+                let cause = if before.qualifying {
+                    SetupCause::Removed
+                } else {
+                    SetupCause::Rule
+                };
+                end_sessions(&user_id, Some(cause), conn).await?;
             }
         }
         Ok(())
@@ -783,15 +795,16 @@ impl Watch {
 /// token, refresh token, and setup session (User::reset_security_stamp), and
 /// the apps hear it at once where they listen. An account without a master
 /// password yet is left alone, as at sign-in (check_sign_in).
-async fn end_sessions(user_id: &UserId, conn: &DbConn) -> EmptyResult {
+async fn end_sessions(user_id: &UserId, cause: Option<SetupCause>, conn: &DbConn) -> EmptyResult {
     let Some(mut user) = User::find_by_uuid(user_id, conn).await else {
         return Ok(());
     };
     if user.password_hash.is_empty() {
         return Ok(());
     }
-    // The new stamp by itself, which nothing refuses (keykeeper_stale_saves).
-    user.end_sessions_now(conn).await?;
+    // The new stamp by itself, which nothing refuses (keykeeper_stale_saves),
+    // and the mark that they have to set it up (SetupMark).
+    user.end_sessions_marked(cause, conn).await?;
     WS_USERS.send_logout(&user, None, conn).await;
     Ok(())
 }

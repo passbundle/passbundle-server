@@ -44,7 +44,7 @@ use crate::{
         DbConn,
         models::{
             AuthRequest, AuthRequestId, Device, DeviceId, EventType, Invitation, KnownDeviceToken,
-            OIDCCodeResponseError, OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser, TwoFactor,
+            OIDCCodeResponseError, OrganizationApiKey, OrganizationId, SendId, SetupMark, SsoAuth, SsoUser, TwoFactor,
             TwoFactorIncomplete, TwoFactorType, User, UserId,
             keykeeper_recovery::RequestSecondStep,
             keykeeper_recovery_sign_ins::{self, KeptSignIn},
@@ -850,6 +850,9 @@ async fn authenticated_response(
     // (keykeeper_sign_in_history::signing_in). Upstream's email goes only when
     // that one couldn't.
     let method = &auth_tokens.refresh_claims.sub;
+    // Keykeeper: a sign-in finishes, so "has to set up two-step login" ends
+    // (SetupMark).
+    SetupMark::end(&user.uuid, conn).await?;
     let told = keykeeper_sign_in_history::signing_in(user, device, method, shown, &ip.ip, conn).await;
     if !told.by_email && CONFIG.mail_enabled() && told.fresh {
         let now = Utc::now().naive_utc();
@@ -901,6 +904,7 @@ pub async fn recovered_sign_in(
         )
     }
     keykeeper_two_step::check_sign_in(user, None, device.atype, false, None, conn).await?;
+    SetupMark::end(&user.uuid, conn).await?;
     let device_token = KnownDeviceToken::issue(&user.uuid, &device.uuid, Utc::now().naive_utc(), conn).await;
     let auth_tokens = auth::AuthTokens::new(device, user, AuthMethod::Password, client_id);
     let answer = signed_in_answer(user, device, &auth_tokens, Some(device_token), None, conn, ip).await?;

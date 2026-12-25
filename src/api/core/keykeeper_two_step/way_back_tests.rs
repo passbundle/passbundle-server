@@ -15,8 +15,8 @@ use super::super::keykeeper_recovery::tests::{PASSWORD, account, authenticator, 
 use crate::db::{
     DbConn, DbPool,
     models::{
-        Device, DeviceId, MembershipType, OrgAdminTwoStep, Organization, OrganizationId, TwoFactor, TwoFactorType,
-        TwoStepScope, TwoStepSetupSession, User, keykeeper_recovery::AccountRecovery,
+        Device, DeviceId, MembershipType, OrgAdminTwoStep, Organization, OrganizationId, SetupCause, SetupMark,
+        TwoFactor, TwoFactorType, TwoStepScope, TwoStepSetupSession, User, keykeeper_recovery::AccountRecovery,
     },
 };
 
@@ -341,9 +341,98 @@ async fn a_set_up_answer_carries_the_device_token(pool: DbPool) {
     setup_session(&again, "the same browser with its token");
     assert!(again.1["TwoFactorToken"].is_null(), "nothing new to keep: {}", again.1);
 
+    // Without "has to set up two-step login", which lets a new device in by
+    // email for a while (`the_mark_lets_a_new_device_in`).
+    SetupMark::end(&carla.uuid, &conn).await.unwrap();
     let (status, body) = with_device_token(&server, &carla, "other-browser", Some(&token)).await;
     assert_eq!(status, 400, "{body}");
     assert!(body["KeykeeperTwoStepSetup"].is_null(), "another device's token is no token: {body}");
 }
 
 crate::on_each_database!(device_token, 4, a_set_up_answer_carries_the_device_token);
+
+/// When the mark was set, if it's there at all, whether it stands or not.
+async fn marked_at(user: &User, conn: &DbConn) -> Option<chrono::NaiveDateTime> {
+    use crate::db::keykeeper_schema::two_step_setup_marks;
+    use diesel::prelude::*;
+    let user = user.uuid.clone();
+    conn.run(move |conn| {
+        two_step_setup_marks::table
+            .filter(two_step_setup_marks::user_uuid.eq(user))
+            .select(two_step_setup_marks::set_at)
+            .first(conn)
+            .optional()
+            .unwrap()
+    })
+    .await
+}
+
+/// "Has to set up two-step login" stands for 7 days; the same cause again
+/// doesn't move it, a new one sets it anew, and a finished sign-in ends it.
+async fn the_mark_stands_for_a_while(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let ben = account("ben@example.test", None, &conn).await;
+    let at = |days: i64| chrono::Utc::now().naive_utc() - chrono::TimeDelta::days(days);
+    let set = async |cause: SetupCause, when: chrono::NaiveDateTime| {
+        let id = ben.uuid.clone();
+        conn.run(move |conn| SetupMark::set_in(&id, cause, when, conn)).await.unwrap();
+    };
+    set(SetupCause::Reset, at(3)).await;
+    assert!(SetupMark::stands(&ben.uuid, &conn).await.unwrap());
+    let first = marked_at(&ben, &conn).await;
+    set(SetupCause::Reset, at(1)).await;
+    assert_eq!(marked_at(&ben, &conn).await, first, "the same cause doesn't move it");
+    set(SetupCause::Rule, at(8)).await;
+    assert!(marked_at(&ben, &conn).await < first, "a new cause sets it anew");
+    assert!(!SetupMark::stands(&ben.uuid, &conn).await.unwrap(), "7 days, no more");
+    set(SetupCause::Rule, at(0)).await;
+    assert!(SetupMark::stands(&ben.uuid, &conn).await.unwrap(), "the same cause after it ended sets it anew");
+
+    // A sign-in that finishes ends it: Ben is someone no rule covers, on a
+    // server without email, so his new device goes through.
+    let (status, body) = with_device_token(&server, &ben, "browser", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(marked_at(&ben, &conn).await, None);
+}
+
+crate::on_each_database!(mark_stands, 4, the_mark_stands_for_a_while);
+
+/// A sign-in that passed the new-device check and got a session to set up two-step
+/// login marks them; then a new device is let in as for someone no rule
+/// covers (here, a server without email, so it goes through), and gets a
+/// set-up answer with its own token. Without the mark it's refused. The
+/// rule turned on for someone without a method that counts marks them too.
+async fn the_mark_lets_a_new_device_in(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let carla = account("carla@example.test", None, &conn).await;
+    let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    acme.save(&conn).await.unwrap();
+    member_of(&carla, &acme, MembershipType::Owner, &conn).await;
+    OrgAdminTwoStep::set(&acme.uuid, TwoStepScope::Admins, &conn).await.unwrap();
+
+    setup_session(&with_device_token(&server, &carla, "browser", None).await, "the first sign-in");
+    assert!(SetupMark::stands(&carla.uuid, &conn).await.unwrap(), "a set-up answer to a device that passed");
+    let other = with_device_token(&server, &carla, "other-browser", None).await;
+    setup_session(&other, "another browser, by the mark");
+    assert!(other.1["TwoFactorToken"].is_string(), "{}", other.1);
+
+    SetupMark::end(&carla.uuid, &conn).await.unwrap();
+    let (status, body) = with_device_token(&server, &carla, "third-browser", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["KeykeeperTwoStepSetup"].is_null(), "without the mark: {body}");
+    assert!(!SetupMark::stands(&carla.uuid, &conn).await.unwrap(), "a refused sign-in never sets it");
+
+    // Dana is an admin of Contoso, which turns the rule on: she has no method.
+    let dana = account("dana@example.test", None, &conn).await;
+    let contoso = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
+    contoso.save(&conn).await.unwrap();
+    member_of(&dana, &contoso, MembershipType::Admin, &conn).await;
+    let watch = super::Watch::user(&dana.uuid, &conn).await.unwrap();
+    OrgAdminTwoStep::set(&contoso.uuid, TwoStepScope::Admins, &conn).await.unwrap();
+    watch.settle(&conn).await.unwrap();
+    assert!(SetupMark::stands(&dana.uuid, &conn).await.unwrap(), "the rule turned on");
+}
+
+crate::on_each_database!(mark_lets_in, 4, the_mark_lets_a_new_device_in);

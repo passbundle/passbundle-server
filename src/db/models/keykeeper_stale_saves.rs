@@ -327,6 +327,10 @@ impl User {
                 if let Some(email) = &reset.email {
                     diesel::insert_into(twofactor::table).values(email).execute(conn)?;
                 }
+                // Keykeeper: they have to set up two-step login again; where a
+                // rule covers them, the new-device check takes an emailed code
+                // from them for a while (SetupMark).
+                super::SetupMark::set_in(&user.uuid, super::SetupCause::Reset, Utc::now().naive_utc(), conn)?;
             }
             if cancel.is_some() {
                 EmergencyAccess::back_to_confirmed(&user.uuid, user.updated_at, conn)?;
@@ -428,6 +432,13 @@ impl User {
     /// sessions", an admin's, and two-step login for admins). It writes nothing
     /// from the copy, so nothing older comes back, and nothing refuses it.
     pub async fn end_sessions_now(&mut self, conn: &DbConn) -> EmptyResult {
+        self.end_sessions_marked(None, conn).await
+    }
+
+    /// `end_sessions_now`, for someone a two-step rule now covers without a
+    /// method that counts, with the mark that they have to set it up in the
+    /// same transaction (SetupMark).
+    pub async fn end_sessions_marked(&mut self, cause: Option<super::SetupCause>, conn: &DbConn) -> EmptyResult {
         self.security_stamp = get_uuid();
         self.updated_at = Utc::now().naive_utc();
         let (id, stamp, at) = (self.uuid.clone(), self.security_stamp.clone(), self.updated_at);
@@ -437,6 +448,9 @@ impl User {
                 |conn| lock_account(&id, conn),
                 |conn| {
                     crate::api::core::end_sessions(&id, conn)?;
+                    if let Some(cause) = cause {
+                        super::SetupMark::set_in(&id, cause, at, conn)?;
+                    }
                     diesel::update(users::table.filter(users::uuid.eq(&id)))
                         .set((users::security_stamp.eq(stamp), users::updated_at.eq(at)))
                         .execute(conn)

@@ -334,6 +334,8 @@ pub struct Finish {
 /// method, the code itself, and (with the account's sessions, which the
 /// caller ends) the remembered devices.
 fn turn_two_step_off(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+    // Where a rule covers them, they have to set it up again (SetupMark).
+    super::SetupMark::set_in(user, super::SetupCause::Recovery, chrono::Utc::now().naive_utc(), conn)?;
     diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(user))).execute(conn)?;
     diesel::update(users::table.filter(users::uuid.eq(user)))
         .set(users::totp_recover.eq(None::<String>))

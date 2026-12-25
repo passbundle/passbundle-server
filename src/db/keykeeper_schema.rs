@@ -614,6 +614,14 @@ table! {
 }
 
 table! {
+    two_step_setup_marks (user_uuid) {
+        user_uuid -> Text,
+        cause -> Text,
+        set_at -> Timestamp,
+    }
+}
+
+table! {
     two_step_nudge_dismissals (user_uuid) {
         user_uuid -> Text,
         dismissed_at -> Timestamp,
