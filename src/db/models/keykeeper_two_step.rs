@@ -11,7 +11,7 @@ use diesel::prelude::*;
 use crate::{
     api::{ApiResult, EmptyResult},
     db::{
-        DbConn,
+        DbConn, DbConnInner,
         keykeeper_schema::{
             msp_staff_two_step, org_admin_two_step, revoked_until_accepted, two_step_nudge_dismissals,
             two_step_setup_sessions, unaccepted_memberships,
@@ -105,6 +105,11 @@ impl OrgAdminTwoStep {
         .await
     }
 
+    /// Keykeeper: in one transaction that holds the organization's row `FOR
+    /// NO KEY UPDATE` on PostgreSQL, so a recovery that skips a second step
+    /// and checks the rule as it's saved, holding the row `FOR SHARE`
+    /// (keykeeper_two_step, `lock_rules_in`), sees this change or comes
+    /// before it whole.
     pub async fn set(org_uuid: &OrganizationId, scope: TwoStepScope, conn: &DbConn) -> EmptyResult {
         let row = Self {
             org_uuid: org_uuid.clone(),
@@ -112,14 +117,16 @@ impl OrgAdminTwoStep {
             everyone: scope.everyone(),
         };
         conn.run(move |conn| {
-            diesel::delete(org_admin_two_step::table.filter(org_admin_two_step::org_uuid.eq(&row.org_uuid)))
-                .execute(conn)
-                .map_res("Error saving an organization's two-step login setting")
-                .map(|_: usize| ())?;
-            diesel::insert_into(org_admin_two_step::table)
-                .values(&row)
-                .execute(conn)
-                .map_res("Error saving an organization's two-step login setting")
+            crate::db::write_locked(
+                conn,
+                |conn| lock_organization_rule(conn, &row.org_uuid),
+                |conn| {
+                    diesel::delete(org_admin_two_step::table.filter(org_admin_two_step::org_uuid.eq(&row.org_uuid)))
+                        .execute(conn)?;
+                    diesel::insert_into(org_admin_two_step::table).values(&row).execute(conn).map(drop)
+                },
+            )
+            .map_res("Error saving an organization's two-step login setting")
         })
         .await
     }
@@ -150,22 +157,74 @@ impl MspStaffTwoStep {
         .await
     }
 
+    /// Keykeeper: in one transaction that holds the MSP's row `FOR NO KEY
+    /// UPDATE` on PostgreSQL, as `OrgAdminTwoStep::set` holds its
+    /// organization's.
     pub async fn set(msp_uuid: &MspId, required: bool, conn: &DbConn) -> EmptyResult {
         let row = Self {
             msp_uuid: msp_uuid.clone(),
             required,
         };
         conn.run(move |conn| {
-            diesel::delete(msp_staff_two_step::table.filter(msp_staff_two_step::msp_uuid.eq(&row.msp_uuid)))
-                .execute(conn)
-                .map_res("Error saving an MSP's two-step login setting")
-                .map(|_: usize| ())?;
-            diesel::insert_into(msp_staff_two_step::table)
-                .values(&row)
-                .execute(conn)
-                .map_res("Error saving an MSP's two-step login setting")
+            crate::db::write_locked(
+                conn,
+                |conn| lock_msp_rule(conn, &row.msp_uuid),
+                |conn| {
+                    diesel::delete(msp_staff_two_step::table.filter(msp_staff_two_step::msp_uuid.eq(&row.msp_uuid)))
+                        .execute(conn)?;
+                    diesel::insert_into(msp_staff_two_step::table).values(&row).execute(conn).map(drop)
+                },
+            )
+            .map_res("Error saving an MSP's two-step login setting")
         })
         .await
+    }
+}
+
+/// The lock a change of an organization's two-step rule takes on
+/// PostgreSQL: its row, `FOR NO KEY UPDATE`, which a recovery that checks the
+/// rule as it's saved holds `FOR SHARE` (keykeeper_two_step,
+/// `lock_rules_in`). On SQLite the transaction holds the write lock already.
+fn lock_organization_rule(conn: &mut DbConnInner, org: &OrganizationId) -> QueryResult<()> {
+    match conn {
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(pg) => {
+            use crate::db::schema::organizations;
+            organizations::table
+                .filter(organizations::uuid.eq(org))
+                .select(organizations::uuid)
+                .for_no_key_update()
+                .first::<OrganizationId>(pg)
+                .optional()
+                .map(drop)
+        }
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(_) => {
+            let _ = org;
+            Ok(())
+        }
+    }
+}
+
+/// `lock_organization_rule`, for an MSP's rule: the MSP's row.
+fn lock_msp_rule(conn: &mut DbConnInner, msp: &MspId) -> QueryResult<()> {
+    match conn {
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(pg) => {
+            use crate::db::keykeeper_schema::msps;
+            msps::table
+                .filter(msps::uuid.eq(msp))
+                .select(msps::uuid)
+                .for_no_key_update()
+                .first::<MspId>(pg)
+                .optional()
+                .map(drop)
+        }
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(_) => {
+            let _ = msp;
+            Ok(())
+        }
     }
 }
 
@@ -243,7 +302,7 @@ impl RevokedUntilAccepted {
 
     /// `hold`, in a transaction the caller holds (a save of the membership,
     /// keykeeper_stale_memberships).
-    pub fn hold_in(id: &MembershipId, conn: &mut crate::db::DbConnInner) -> QueryResult<()> {
+    pub fn hold_in(id: &MembershipId, conn: &mut DbConnInner) -> QueryResult<()> {
         diesel::delete(revoked_until_accepted::table.filter(revoked_until_accepted::membership_uuid.eq(id)))
             .execute(conn)?;
         diesel::insert_into(revoked_until_accepted::table)
@@ -273,7 +332,7 @@ impl RevokedUntilAccepted {
 
     /// `end`, in a transaction the caller holds (a save of the membership,
     /// keykeeper_stale_memberships).
-    pub fn end_in(id: &MembershipId, conn: &mut crate::db::DbConnInner) -> QueryResult<()> {
+    pub fn end_in(id: &MembershipId, conn: &mut DbConnInner) -> QueryResult<()> {
         diesel::delete(revoked_until_accepted::table.filter(revoked_until_accepted::membership_uuid.eq(id)))
             .execute(conn)
             .map(drop)

@@ -28,7 +28,10 @@ use crate::{
     crypto::ct_eq,
     db::{
         DbConn,
-        models::{EventType, TwoFactor, TwoFactorType, UserId},
+        models::{
+            EventType, TwoFactor, TwoFactorType, UserId, keykeeper_recovery::AccountRecovery,
+            keykeeper_recovery_steps::KeysRemoved,
+        },
     },
     error::Error,
 };
@@ -348,7 +351,7 @@ async fn delete_webauthns(data: Json<VerificationTokenData>, headers: Headers, c
     inner_delete_webauthns(&data.user_verification_token, |_| false, headers, &conn).await
 }
 
-async fn inner_delete_webauthns(
+pub(in crate::api::core) async fn inner_delete_webauthns(
     token: &str,
     retain: impl Fn(&WebauthnRegistration) -> bool,
     headers: Headers,
@@ -356,7 +359,7 @@ async fn inner_delete_webauthns(
 ) -> JsonResult {
     let user = headers.user;
 
-    let Some(mut tf) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Webauthn, conn).await else {
+    let Some(tf) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Webauthn, conn).await else {
         err!("Webauthn data not found!")
     };
 
@@ -390,13 +393,22 @@ async fn inner_delete_webauthns(
         err!("Webauthn entry not found")
     }
 
-    if keys.is_empty() {
-        tf.delete(conn).await?;
-        log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, conn).await;
+    // Keykeeper: saved under the account's lock, with the tick read again
+    // there, as Strict's tick reads the keys under it (keykeeper_recovery):
+    // a tick and the removal of the last key at the same moment never both
+    // go through.
+    let kept = if keys.is_empty() {
+        None
     } else {
-        tf.data = serde_json::to_string(&keys)?;
-        tf.save(conn).await?;
-        drop(tf);
+        Some(serde_json::to_string(&keys)?)
+    };
+    match AccountRecovery::remove_webauthn_keys(&user.uuid, tf.data, kept, conn).await? {
+        KeysRemoved::Done => {}
+        KeysRemoved::LastKeyStays => err!(crate::api::core::keykeeper_recovery::LAST_KEY_STAYS),
+        KeysRemoved::Changed => err!("Your passkeys or security keys changed meanwhile. Reload and try again."),
+    }
+    if keys.is_empty() {
+        log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, conn).await;
     }
 
     // If entry is migrated from u2f, delete the u2f entry as well

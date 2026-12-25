@@ -39,7 +39,7 @@ use crate::{
                 StateChange, StateChanged, Strict, Wait, WaitChange, WaitHours, Waits, canceled_by_device,
             },
             keykeeper_recovery_sign_ins::DeviceProof,
-            keykeeper_recovery_steps::{NotMade, Started},
+            keykeeper_recovery_steps::{ADD_A_KEY_FIRST, NotMade, Started},
             sso_hash, sso_random,
         },
     },
@@ -470,8 +470,10 @@ pub(super) async fn put_strict(
     let before = Strict::of(&user.uuid, &conn).await?;
     if data.passkey_only && !before.passkey_only {
         let webauthn = TwoFactorType::Webauthn as i32;
+        // Checked again under the account's lock as the tick is saved, which
+        // a removal of the last key holds too (keykeeper_recovery_steps).
         if !second_steps(&user.uuid, &conn).await.counting.iter().any(|(provider, _)| *provider == webauthn) {
-            err!("Add a passkey or security key first, in Settings, Two-step login.")
+            err!(ADD_A_KEY_FIRST)
         }
         let Some(token) = data.two_factor_token.as_deref().filter(|t| !t.trim().is_empty()) else {
             let asked = second_step_asked(user, &[webauthn], ChallengeFor::SignIn, &conn).await?;
