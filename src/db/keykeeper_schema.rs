@@ -1035,6 +1035,7 @@ table! {
         second_step_set_up_at -> Nullable<Timestamp>,
         helper_list -> Nullable<Text>,
         helper_list_counter -> BigInt,
+        password_given -> Bool,
     }
 }
 

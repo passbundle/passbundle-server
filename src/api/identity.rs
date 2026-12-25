@@ -13,6 +13,7 @@ use crate::{
     CONFIG,
     // Keykeeper: signing in with a device's approval.
     api::core::keykeeper_device_approval,
+    api::core::keykeeper_given_password,
     // Keykeeper: the new-device check.
     api::core::keykeeper_new_device,
     // Keykeeper: getting back into a personal account.
@@ -46,7 +47,7 @@ use crate::{
             AuthRequest, AuthRequestId, Device, DeviceId, EventType, Invitation, KnownDeviceToken,
             OIDCCodeResponseError, OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser, TwoFactor,
             TwoFactorIncomplete, TwoFactorType, User, UserId,
-            keykeeper_recovery::RequestSecondStep,
+            keykeeper_recovery::{AccountRecovery, RequestSecondStep},
             keykeeper_recovery_sign_ins::{self, KeptSignIn},
         },
     },
@@ -413,6 +414,8 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
         Some((mut user, sso_user)) => {
             let mut device = get_device_for_session(&data, conn, &user).await?;
 
+            // Keykeeper: as for a password (password_login).
+            keykeeper_given_password::check_sign_in(&user, data.keykeeper_chooses_password.as_deref(), conn).await?;
             let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
 
             if user.private_key.is_none() {
@@ -479,6 +482,8 @@ async fn keykeeper_sso_login(
     *user_id = Some(user.uuid.clone());
 
     let mut device = get_device_for_session(&data, conn, &user).await?;
+    // Keykeeper: as for a password (password_login).
+    keykeeper_given_password::check_sign_in(&user, data.keykeeper_chooses_password.as_deref(), conn).await?;
     let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
     // Keykeeper: past two-step login, the code is used up, whether this ends
     // in a login or in a session to set up two-step login, so it makes one
@@ -637,6 +642,11 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
             format!("IP: {}. Username: {log_username}. Single sign-on required.", ip.ip)
         )
     }
+
+    // Keykeeper: someone whose organization gave them this master password
+    // chooses their own where the app asks for it, or else in the web vault.
+    // Before two-step login (keykeeper_given_password::check_sign_in).
+    keykeeper_given_password::check_sign_in(&user, data.keykeeper_chooses_password.as_deref(), conn).await?;
 
     // Change the KDF Iterations (only when not logging in with an auth request)
     if data.auth_request.is_none() {
@@ -906,8 +916,13 @@ async fn signed_in_answer(
     conn: &DbConn,
     ip: &ClientIp,
 ) -> JsonResult {
+    // Keykeeper: whether they were given this master password, before anything
+    // is saved, so a database that can't say signs nobody in. Until they've
+    // chosen their own, the device isn't told of changes to the vault either.
+    let password_given = AccountRecovery::password_is_given(&user.uuid, conn).await?;
+
     // register push device
-    if !device.is_new() {
+    if !device.is_new() && !password_given {
         register_push_device(device, conn).await?;
     }
 
@@ -963,7 +978,7 @@ async fn signed_in_answer(
         "KdfIterations": user.client_kdf_iter,
         "KdfMemory": user.client_kdf_memory,
         "KdfParallelism": user.client_kdf_parallelism,
-        "ForcePasswordReset": false,
+        "ForcePasswordReset": password_given,
         "MasterPasswordPolicy": master_password_policy,
         "scope": auth_tokens.scope(),
         "AccountKeys": account_keys,
@@ -1057,6 +1072,9 @@ async fn user_api_key_login(
     // Nor, with Strict's tick, someone who takes only a passkey or security
     // key: the API key would be a way past it (keykeeper_recovery).
     keykeeper_recovery::check_api_key(&user, conn).await?;
+    // Nor someone whose organization gave them their master password, until
+    // they've chosen their own (keykeeper_given_password).
+    keykeeper_given_password::check_api_key(&user, conn).await?;
 
     let mut device = get_device(&data, conn, &user).await?;
 
@@ -1335,10 +1353,7 @@ async fn twofactor_auth(
             // takes too (keykeeper_recovery_steps).
             let taken = match recovery_code {
                 Some(code) if user.check_valid_recovery_code(&code) => {
-                    crate::db::models::keykeeper_recovery::AccountRecovery::take_two_step_recovery_code(
-                        &user.uuid, code, conn,
-                    )
-                    .await?
+                    AccountRecovery::take_two_step_recovery_code(&user.uuid, code, conn).await?
                 }
                 _ => false,
             };
@@ -1710,6 +1725,10 @@ struct ConnectData {
     keykeeper_recovery_email_code: Option<String>,
     #[field(name = uncased("keykeeperlostsecondstep"))]
     keykeeper_lost_second_step: Option<String>,
+    // Keykeeper: "1" from an app that asks someone whose organization gave
+    // them their master password to choose their own (keykeeper_given_password).
+    #[field(name = uncased("keykeeperchoosespassword"))]
+    keykeeper_chooses_password: Option<String>,
 
     // Needed for authorization code
     #[field(name = uncased("code"))]
