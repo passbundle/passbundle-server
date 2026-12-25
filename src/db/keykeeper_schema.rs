@@ -813,6 +813,7 @@ table! {
         sent_at -> Nullable<Timestamp>,
         own_free_seat_days -> BigInt,
         ended_days -> Integer,
+        free_why -> Nullable<Text>,
     }
 }
 

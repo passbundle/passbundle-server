@@ -1900,6 +1900,7 @@ mod tests {
             sent_at: None,
             own_free_seat_days: 100,
             ended_days: 0,
+            free_why: Some("trial".to_owned()),
         };
         let report = OwnCompanyReport::new(&summary, rule(), None, Some(&invoice), false);
         assert_eq!((report.free_days, report.others, report.own, report.free), (1, 1800, 240, 100));

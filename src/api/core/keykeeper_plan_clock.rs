@@ -184,6 +184,11 @@ fn words(due: &DueReminder, grace_days: i64) -> (String, Vec<String>) {
     match due.reminder {
         Reminder::TrialSevenDays | Reminder::TrialOneDay => {
             let (subject, first) = match (person, offer) {
+                // Keykeeper: days the operator recorded as paid by hand.
+                _ if due.row.free_why() == Some(FreeWhy::Paid) => (
+                    format!("What was paid for PassBundle for {name} ends on {}", day(ends)),
+                    format!("What was paid for {name} lasts until {}.{pool}", moment(ends)),
+                ),
                 (true, false) => (
                     format!("Your PassBundle Premium trial ends on {}", day(ends)),
                     format!("Your free trial of Premium ends on {}.", moment(ends)),

@@ -139,31 +139,46 @@ pub async fn start_trial_at(whose: &PlanOwner, at: NaiveDateTime, days: i64, con
     conn.run(move |conn| start_trial(conn, whose, at, days).map(|_| ()).map_res("Error starting a trial")).await
 }
 
-/// A client that leaves its MSP gets `days` from `at` to make its own
-/// arrangement: its own row's `free_until` moves out to then, unless it was
-/// later already, and it gets a trial if it has no row. A plan of its own
-/// that's paid for stays paid for. Keykeeper: one whose row says it had a
-/// trial already (its own, or the days it got for leaving before) gets none
-/// again, so leaving and rejoining never gives a second trial (decided by the
-/// owner, December 24, 2026, with the trial at 60 days for everyone).
-pub(super) fn left_msp(conn: &mut DbConnInner, org: &OrganizationId, at: NaiveDateTime, days: i64) -> Query<()> {
+/// A client that leaves its MSP gets time from `at` to make its own
+/// arrangement: `trial_days` (the trial's, PLAN_TRIAL_DAYS) if it never had a
+/// trial, and `again_days` (PLAN_LEFT_MSP_DAYS) if its row says it had one
+/// already (its own, or the days from leaving before), each time it leaves.
+/// Its own row's `free_until` moves out to then, unless it was later already,
+/// and it gets a trial if it has no row. A plan of its own that's paid for
+/// stays paid for.
+pub(super) fn left_msp(
+    conn: &mut DbConnInner,
+    org: &OrganizationId,
+    at: NaiveDateTime,
+    trial_days: i64,
+    again_days: i64,
+) -> Query<()> {
     let whose = PlanOwner::Organization(org.clone());
-    let Some(until) = TimeDelta::try_days(days).and_then(|days| at.checked_add_signed(days)) else {
-        return Ok(());
-    };
+    let until = |days: i64| TimeDelta::try_days(days).and_then(|days| at.checked_add_signed(days));
     writing_plan(conn, &whose, |conn| match find_row(conn, &whose)? {
-        Some(row) if row.free_until.is_some_and(|free_until| free_until >= until) => Ok(()),
-        Some(row) if row.free_why() == Some(FreeWhy::Trial) => Ok(()),
-        Some(row) => diesel::update(plans::table.filter(plans::uuid.eq(&row.uuid)))
-            .set((
-                plans::free_until.eq(Some(until)),
-                plans::free_why.eq(Some(FreeWhy::Trial.as_str())),
-                plans::set_by.eq(SetBy::Server.as_str()),
-                plans::updated_at.eq(at),
-            ))
-            .execute(conn)
-            .map(|_| ()),
-        None => start_trial(conn, &whose, at, days).map(|_| ()),
+        Some(row) => {
+            let days = if row.free_why() == Some(FreeWhy::Trial) {
+                again_days
+            } else {
+                trial_days
+            };
+            let Some(until) = until(days) else {
+                return Ok(());
+            };
+            if row.free_until.is_some_and(|free_until| free_until >= until) {
+                return Ok(());
+            }
+            diesel::update(plans::table.filter(plans::uuid.eq(&row.uuid)))
+                .set((
+                    plans::free_until.eq(Some(until)),
+                    plans::free_why.eq(Some(FreeWhy::Trial.as_str())),
+                    plans::set_by.eq(SetBy::Server.as_str()),
+                    plans::updated_at.eq(at),
+                ))
+                .execute(conn)
+                .map(|_| ())
+        }
+        None => start_trial(conn, &whose, at, trial_days).map(|_| ()),
     })
 }
 
@@ -172,9 +187,10 @@ pub async fn after_leaving_msp(org: &OrganizationId, conn: &DbConn) -> ApiResult
     if !CONFIG.plans_enforced() {
         return Ok(());
     }
-    let (at, days) = (Utc::now().naive_utc(), CONFIG.plan_trial_days());
+    let (at, trial_days, again_days) = (Utc::now().naive_utc(), CONFIG.plan_trial_days(), CONFIG.plan_left_msp_days());
     conn.run(move |conn| {
-        left_msp(conn, org, at, days).map_res("Error starting a trial for an organization that left its MSP")
+        left_msp(conn, org, at, trial_days, again_days)
+            .map_res("Error starting a trial for an organization that left its MSP")
     })
     .await
 }
@@ -1027,7 +1043,7 @@ mod database_tests {
 
         // No row of its own: a trial, from the moment it leaves.
         let id = bare.uuid.clone();
-        conn.run(move |conn| left_msp(conn, &id, left, 30)).await.unwrap();
+        conn.run(move |conn| left_msp(conn, &id, left, 30, 30)).await.unwrap();
         let row = row_of(&of_org(&bare), &conn).await.unwrap();
         assert_eq!(
             (row.plan.as_str(), row.free_until, row.free_why.as_deref()),
@@ -1048,7 +1064,7 @@ mod database_tests {
         };
         Plan::set(&of_org(&ended), old.clone(), SetBy::Operator, &conn).await.unwrap();
         let id = ended.uuid.clone();
-        conn.run(move |conn| left_msp(conn, &id, left, 30)).await.unwrap();
+        conn.run(move |conn| left_msp(conn, &id, left, 30, 30)).await.unwrap();
         let row = row_of(&of_org(&ended), &conn).await.unwrap();
         assert_eq!(
             (row.free_until, row.free_why.as_deref(), row.set_by.as_str()),
@@ -1066,7 +1082,7 @@ mod database_tests {
         };
         Plan::set(&of_org(&paying), paid_for, SetBy::Operator, &conn).await.unwrap();
         let id = paying.uuid.clone();
-        conn.run(move |conn| left_msp(conn, &id, left, 30)).await.unwrap();
+        conn.run(move |conn| left_msp(conn, &id, left, 30, 30)).await.unwrap();
         assert_eq!(
             row_of(&of_org(&paying), &conn).await.unwrap().state_at(until + days(100), GRACE),
             PlanState::Active
@@ -1082,44 +1098,45 @@ mod database_tests {
         };
         let written = Plan::set(&of_org(&offered), later, SetBy::Operator, &conn).await.unwrap().unwrap().1;
         let id = offered.uuid.clone();
-        conn.run(move |conn| left_msp(conn, &id, left, 30)).await.unwrap();
+        conn.run(move |conn| left_msp(conn, &id, left, 30, 30)).await.unwrap();
         assert_eq!(row_of(&of_org(&offered), &conn).await.unwrap(), written);
     }
 
-    /// Keykeeper: the days for leaving an MSP are the trial's, 60 by default
-    /// (decided by the owner, December 24, 2026), and an organization that
-    /// had a trial already gets none again: not one whose own trial ended
-    /// before it became a client, and not one that left, came back, and left
-    /// again.
+    /// Keykeeper: a client that leaves its MSP and never had a trial gets the
+    /// trial's days (PLAN_TRIAL_DAYS, 60 by default); one that had a trial
+    /// already, its own before it became a client or the days from leaving
+    /// before, gets PLAN_LEFT_MSP_DAYS (30 by default) from the moment it
+    /// leaves, each time it leaves. Who can open its shared items through those
+    /// days is `keykeeper_plans.rs`'s test of leaving after a trial.
     #[rocket::async_test]
-    async fn leaving_and_coming_back_never_gives_a_second_trial() {
+    async fn leaving_gives_the_trials_days_once_and_30_days_each_time_after() {
         let conn = DbPool::for_test().await;
-        let trial = CONFIG.plan_trial_days();
-        assert_eq!(trial, 60, "the shipped default");
+        let (trial, again) = (CONFIG.plan_trial_days(), CONFIG.plan_left_msp_days());
+        assert_eq!((trial, again), (60, 30), "the shipped defaults");
         let left = noon();
 
         // A client with no plan of its own: the trial's days, from then.
         let bare = organization("Bare", &conn).await;
         let id = bare.uuid.clone();
-        conn.run(move |conn| left_msp(conn, &id, left, trial)).await.unwrap();
+        conn.run(move |conn| left_msp(conn, &id, left, trial, again)).await.unwrap();
         let first = row_of(&of_org(&bare), &conn).await.unwrap();
         assert_eq!((first.free_until, first.free_why.as_deref()), (Some(left + days(60)), Some("trial")));
-        // It comes back, and leaves again a year on: nothing more.
+        // It comes back, and leaves again a year on: 30 days from then.
+        let later = left + days(365);
         let id = bare.uuid.clone();
-        conn.run(move |conn| left_msp(conn, &id, left + days(365), trial)).await.unwrap();
-        let again = row_of(&of_org(&bare), &conn).await.unwrap();
-        assert_eq!(again.free_until, Some(left + days(60)));
-        assert_eq!(again.state_at(left + days(365), GRACE), PlanState::Ended);
+        conn.run(move |conn| left_msp(conn, &id, later, trial, again)).await.unwrap();
+        let again_row = row_of(&of_org(&bare), &conn).await.unwrap();
+        assert_eq!(again_row.free_until, Some(later + days(30)));
+        assert_eq!(again_row.state_at(later + days(29), GRACE), PlanState::Trial);
+        assert_eq!(again_row.state_at(later + days(30), GRACE), PlanState::Ended);
 
-        // An organization whose own trial ended before it joined an MSP.
+        // An organization whose own trial ended before it joined an MSP: 30 days.
         let used = organization("Used", &conn).await;
         let whose = of_org(&used);
         conn.run(move |conn| start_trial(conn, &whose, left - days(200), trial)).await.unwrap();
         let id = used.uuid.clone();
-        conn.run(move |conn| left_msp(conn, &id, left, trial)).await.unwrap();
-        let row = row_of(&of_org(&used), &conn).await.unwrap();
-        assert_eq!(row.free_until, Some(left - days(140)));
-        assert_eq!(row.state_at(left, GRACE), PlanState::Ended);
+        conn.run(move |conn| left_msp(conn, &id, left, trial, again)).await.unwrap();
+        assert_eq!(row_of(&of_org(&used), &conn).await.unwrap().free_until, Some(left + days(30)));
     }
 
     /// A client leaving its MSP has its 30 days written in a transaction that
@@ -1147,7 +1164,7 @@ mod database_tests {
         for org in [&ended, &bare] {
             let released = pool.hold_write_lock(std::time::Duration::from_millis(300)).await;
             let id = org.uuid.clone();
-            let written = conn.run(move |conn| left_msp(conn, &id, left, 30)).await;
+            let written = conn.run(move |conn| left_msp(conn, &id, left, 30, 30)).await;
             released.await.unwrap();
             written.expect("leaving waits for the other write, and is written");
             let row = row_of(&of_org(org), &conn).await.unwrap();
@@ -1159,7 +1176,7 @@ mod database_tests {
         let undone = conn
             .run(move |conn| {
                 conn.transaction(|conn| {
-                    left_msp(conn, &id, left, 30)?;
+                    left_msp(conn, &id, left, 30, 30)?;
                     Err::<(), _>(diesel::result::Error::RollbackTransaction)
                 })
             })
@@ -1167,7 +1184,7 @@ mod database_tests {
         assert!(matches!(undone, Err(diesel::result::Error::RollbackTransaction)));
         assert_eq!(row_of(&of_org(&moved), &conn).await, None);
         let id = moved.uuid.clone();
-        conn.run(move |conn| conn.transaction(|conn| left_msp(conn, &id, left, 30))).await.unwrap();
+        conn.run(move |conn| conn.transaction(|conn| left_msp(conn, &id, left, 30, 30))).await.unwrap();
         assert_eq!(row_of(&of_org(&moved), &conn).await.unwrap().free_until, Some(left + days(30)));
     }
 

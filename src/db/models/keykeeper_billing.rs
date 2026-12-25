@@ -362,7 +362,7 @@ fn write_answer(
             .filter(|paid_through| row.free_until.is_none_or(|free_until| free_until < *paid_through));
         if let Some(paid_through) = paid_by_hand {
             diesel::update(plans::table.filter(plans::uuid.eq(&row.uuid)))
-                .set((plans::free_until.eq(Some(paid_through)), plans::free_why.eq(Some(FreeWhy::Offer.as_str()))))
+                .set((plans::free_until.eq(Some(paid_through)), plans::free_why.eq(Some(FreeWhy::Paid.as_str()))))
                 .execute(conn)?;
         }
         let changed = paid_by_hand.is_some()
@@ -625,7 +625,7 @@ mod tests {
                 (row.set_by.as_str(), row.standing(), row.billed.as_str()),
                 ("provider", Standing::Open, "by_the_day")
             );
-            assert_eq!((row.free_until, row.free_why()), (Some(paid_through), Some(FreeWhy::Offer)));
+            assert_eq!((row.free_until, row.free_why()), (Some(paid_through), Some(FreeWhy::Paid)));
             // Read again: nothing moves.
             assert!(!write(&acme, Some(&by_the_day()), noon() + TimeDelta::hours(1), &conn).await);
             assert_eq!(Plan::find(&acme, &conn).await.unwrap().unwrap().free_until, Some(paid_through));

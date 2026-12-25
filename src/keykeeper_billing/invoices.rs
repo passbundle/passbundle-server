@@ -240,10 +240,17 @@ pub fn description(invoice: &PlanInvoice) -> String {
         "Business"
     };
     let mut not_billed = Vec::new();
+    // Keykeeper: days the operator recorded as paid by hand are already paid,
+    // not free.
+    let why = if invoice.free_why.as_deref() == Some(crate::db::models::FreeWhy::Paid.as_str()) {
+        "already paid"
+    } else {
+        "free"
+    };
     match invoice.free_days {
         0 => {}
-        1 => not_billed.push("its first day free".to_owned()),
-        days => not_billed.push(format!("its first {days} days free")),
+        1 => not_billed.push(format!("its first day {why}")),
+        days => not_billed.push(format!("its first {days} days {why}")),
     }
     match invoice.ended_days {
         0 => {}
@@ -491,6 +498,7 @@ async fn prepare_month(
         created_at: now,
         sent_at: None,
         own_free_seat_days: figures.own_free_seat_days,
+        free_why: plan.free_why.clone().filter(|_| figures.free_days > 0),
     };
     // Written before the provider is asked: from here on, every run sends
     // this row and nothing else for the month.
@@ -706,6 +714,7 @@ mod tests {
             sent_at: None,
             own_free_seat_days: 0,
             ended_days: 0,
+            free_why: None,
         }
     }
 
@@ -727,6 +736,15 @@ mod tests {
             description(&business),
             "Business, November 2026: 311 seat-days over the month's 30 days (its first day free), 0.07 seats at $2.00 a seat"
         );
+        // Keykeeper: days the operator recorded as paid by hand are already paid.
+        business.free_days = 12;
+        business.free_why = Some("paid".to_owned());
+        assert_eq!(
+            description(&business),
+            "Business, November 2026: 311 seat-days over the month's 30 days (its first 12 days already paid), 0.07 seats at $2.00 a seat"
+        );
+        business.free_days = 1;
+        assert!(description(&business).contains("(its first day already paid)"));
         // Days the plan had ended aren't billed, and the line says how many.
         let mut ended = invoice("2026-11", 4);
         ended.ended_days = 10;
