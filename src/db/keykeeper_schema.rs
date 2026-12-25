@@ -854,6 +854,10 @@ table! {
 allow_tables_to_appear_in_same_query!(plans, plan_notices);
 allow_tables_to_appear_in_same_query!(plans, plan_reminder_sends);
 allow_tables_to_appear_in_same_query!(msp_own_company, msp_clients);
+// An organization's own people, its MSP's people left out in the same
+// statement (keykeeper_rollout::read_roster).
+use super::schema::users_organizations;
+allow_tables_to_appear_in_same_query!(users_organizations, msp_memberships);
 
 table! {
     push_endpoints (user_uuid, device_uuid) {

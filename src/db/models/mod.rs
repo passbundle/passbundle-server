@@ -44,6 +44,7 @@ pub mod keykeeper_recovery_resets;
 pub mod keykeeper_recovery_sign_ins;
 pub mod keykeeper_recovery_steps;
 pub mod keykeeper_roles;
+pub mod keykeeper_rollout;
 mod keykeeper_scim;
 mod keykeeper_script_access;
 mod keykeeper_seals;

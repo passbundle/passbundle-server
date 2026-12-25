@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, Utc};
 use rocket::{Route, form::FromForm, serde::json::Json};
 use serde_json::Value;
 
@@ -194,8 +194,11 @@ async fn post_events_collect(data: Json<Vec<EventCollection>>, headers: Headers,
         err_code!("Too many events at once. Try again later.", rocket::http::Status::TooManyRequests.code)
     }
 
+    // Keykeeper: when the server received them, which no event's date may be
+    // after (received_date).
+    let received = Utc::now().naive_utc();
     for event in data.iter() {
-        let event_date = parse_date(&event.date).map_res("Invalid event date")?;
+        let event_date = received_date(parse_date(&event.date).map_res("Invalid event date")?, received);
         // Only the event types upstream accepts from clients, the rest are written server-side.
         match event.r#type {
             t if t == EventType::UserClientExportedVault as i32 => {
@@ -452,6 +455,15 @@ async fn log_event_impl(
     event.save(conn).await.unwrap_or(());
 }
 
+/// Keykeeper: the date an app's event is kept with: the date the app gave it,
+/// unless that's later than when the server received it, which it's kept with
+/// instead. Capped once, as it's recorded, so no app can put an event in the
+/// future, and every page that reads the log reads the same date (DESIGN.md,
+/// "Activity from the apps").
+fn received_date(sent: NaiveDateTime, received: NaiveDateTime) -> NaiveDateTime {
+    sent.min(received)
+}
+
 pub async fn event_cleanup_job(pool: DbPool) {
     debug!("Start events cleanup job");
     if CONFIG.events_days_retain().is_none_or(|d| d == 0) {
@@ -466,5 +478,23 @@ pub async fn event_cleanup_job(pool: DbPool) {
 
     if let Err(e) = Event::clean_events(&conn).await {
         error!("Failed to cleanup the events table: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use chrono::{NaiveDate, TimeDelta};
+
+    #[test]
+    fn an_event_dated_after_it_was_received_is_kept_with_when_it_was_received() {
+        let received = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap().and_hms_opt(12, 0, 0).unwrap();
+        let earlier = received - TimeDelta::try_days(20).unwrap();
+        assert_eq!(received_date(earlier, received), earlier);
+        assert_eq!(received_date(received, received), received);
+        for ahead in [TimeDelta::try_seconds(1).unwrap(), TimeDelta::try_days(30).unwrap()] {
+            assert_eq!(received_date(received + ahead, received), received);
+        }
     }
 }
