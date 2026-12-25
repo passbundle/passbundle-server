@@ -375,7 +375,7 @@ async fn this_wasnt_me(pool: DbPool) {
     assert_eq!(state(&by_policy, &conn).await, Some(RequestState::Waiting), "only the policy cancels its own");
     assert!(must_change(&ana.uuid, &conn).await);
     let mut profile = json!({});
-    crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &ana.uuid, &conn).await;
+    crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &ana.uuid, &conn).await.unwrap();
     assert_eq!(profile["keykeeperMustChangePassword"], true);
     assert_eq!(message(not_me(link(&token), ip(), pool.get().await.unwrap()).await), LINK_DOESNT_WORK, "once");
     assert_eq!(history(&ana, &conn).await.len(), 2, "her history stays");

@@ -832,6 +832,14 @@ fn new_device_check_text(
     get_text(template, data)
 }
 
+/// What an organization's account recovery did to two-step login.
+#[derive(Clone, Copy, Debug)]
+pub enum TwoStepAfter {
+    Kept,
+    Off,
+    ByEmail,
+}
+
 /// Keykeeper: the notices of getting back into an account and of deleting it
 /// by its emailed link, and a request's code by email (DESIGN.md, "Notices
 /// and Cancel", in the meta repo). Each says what happened, from which device
@@ -840,6 +848,15 @@ fn new_device_check_text(
 /// keykeeper_sign_in_history, and keykeeper_unlocked_reset).
 #[derive(Clone, Copy, Debug)]
 pub enum RecoveryNotice<'a> {
+    /// An organization's account recovery set a new master password
+    /// (keykeeper_given_password): who did it, for which organization, and
+    /// what to do now.
+    PasswordGiven {
+        by_name: &'a str,
+        by_email: &'a str,
+        org: &'a str,
+        two_step: TwoStepAfter,
+    },
     HelperCode {
         code: &'a str,
         device: &'a str,
@@ -1155,8 +1172,60 @@ fn cant_sign_in() -> String {
 const OTHER_DEVICES_CANCEL: &str = "Any of your signed-in devices can cancel it too.";
 const IF_NOT_YOU_CHANGE_PASSWORD: &str = "If this wasn't you, change your master password in the web vault now.";
 
+/// A name someone chose for themselves or their organization, where an email
+/// says it: None for one an email app could turn into a link, or that reads as
+/// an address, so it can't pass for ours. What it says instead is the caller's.
+fn plain_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    let dotted = name.split_whitespace().any(|word| word.trim_matches('.').contains('.'));
+    let odd =
+        name.is_empty() || dotted || name.contains(['/', '\\', '@', ':', '<', '>']) || name.contains(char::is_control);
+    (!odd).then_some(name)
+}
+
+/// The notice of an organization's account recovery that set a new master
+/// password.
+fn password_given_words(by_name: &str, by_email: &str, org: &str, two_step: TwoStepAfter) -> NoticeWords {
+    let who = plain_name(by_name).unwrap_or(by_email);
+    let introduced = if who == by_email {
+        who.to_owned()
+    } else {
+        format!("{who} ({by_email})")
+    };
+    let (org, sentence_start) = plain_name(org).map_or(("your organization", "Your organization"), |org| (org, org));
+    let mut words = NoticeWords::new(format!("{sentence_start} recovered your PassBundle account")).says(format!(
+        "{introduced} recovered your PassBundle account for {org} and set a new master password for it. You're signed out on every device."
+    ));
+    match two_step {
+        TwoStepAfter::Kept => {}
+        TwoStepAfter::Off => words = words.says("Two-step login was turned off for your account too."),
+        TwoStepAfter::ByEmail => {
+            words = words.says("Two-step login was reset too: your codes come to this address from now on.");
+        }
+    }
+    let mut words = words
+        .says(format!("{who} knows this master password, so it's only for getting back in:"))
+        .says(format!("1. Get the new master password from {who}, in person or on the phone."))
+        .says("2. Open the web vault in a browser and sign in with it.")
+        .says(format!(
+            "3. Choose your own master password when you're asked. Until you do, your vault stays closed on every device. After that, {who} no longer knows your master password."
+        ))
+        .then(format!("If you didn't expect this, ask {who} or another admin of {org} about it before you sign in."));
+    words.link = Some(NoticeLink {
+        label: "Open the web vault".to_owned(),
+        url: CONFIG.domain(),
+    });
+    words
+}
+
 fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
     match *notice {
+        RecoveryNotice::PasswordGiven {
+            by_name,
+            by_email,
+            org,
+            two_step,
+        } => password_given_words(by_name, by_email, org, two_step),
         RecoveryNotice::HelperAsked { message, device, ip, at } => {
             let words = NoticeWords::new("Someone asked for your help getting back into PassBundle").says(message);
             if device.is_some() {
@@ -2334,6 +2403,14 @@ mod tests {
             device,
         });
         notices.push(RecoveryNotice::DeleteLinkStrict);
+        for two_step in [TwoStepAfter::Kept, TwoStepAfter::Off, TwoStepAfter::ByEmail] {
+            notices.push(RecoveryNotice::PasswordGiven {
+                by_name: "Olivia Hart",
+                by_email: "olivia@acme.test",
+                org: "Acme Dental",
+                two_step,
+            });
+        }
         for kind in [RequestKind::StrictOff, RequestKind::PasskeyOnlyOff] {
             notices.push(RecoveryNotice::ByPolicy {
                 kind,
@@ -2403,12 +2480,53 @@ mod tests {
             "Acme Dental's policy turns off only a passkey or security key for your PassBundle account on ",
             "You can't cancel a policy, but you can leave Acme Dental before then.",
             "Your account is set to Strict, so it can't be deleted from an email link. Delete it in PassBundle's Settings, with your master password.",
+            // An organization's account recovery (keykeeper_given_password).
+            "Olivia Hart (olivia@acme.test) recovered your PassBundle account for Acme Dental and set a new master password for it. You're signed out on every device.",
+            "Two-step login was turned off for your account too.",
+            "Two-step login was reset too: your codes come to this address from now on.",
+            "Olivia Hart knows this master password, so it's only for getting back in:",
+            "1. Get the new master password from Olivia Hart, in person or on the phone.",
+            "2. Open the web vault in a browser and sign in with it.",
+            "3. Choose your own master password when you're asked. Until you do, your vault stays closed on every device.",
+            "Open the web vault: ",
+            "ask Olivia Hart or another admin of Acme Dental about it before you sign in.",
         ] {
             assert!(all.contains(said), "no notice says {said:?}");
         }
         let turned_off =
             &texts[notices.iter().position(|n| matches!(n, RecoveryNotice::CodeTurnedOff { .. })).unwrap()];
         assert!(turned_off.contains("or with a helper, or not at all."), "{turned_off}");
+    }
+
+    /// A name that would become a link, or pass for ours, isn't said: the
+    /// address of who did it is, and "your organization".
+    #[test]
+    fn a_given_passwords_email_carries_no_link_in_a_name() {
+        for (name, plain) in [
+            ("Olivia Hart", true),
+            (" Dr. Ana M. Ortiz ", true),
+            ("Smith & Sons, Inc.", true),
+            ("O'Neil Dental", true),
+            ("", false),
+            ("evil.example", false),
+            ("Acme sign in at evil.example/a now", false),
+            ("https://evil.example", false),
+            ("security@passbundle.com", false),
+            ("Acme\nSign in here", false),
+            ("<a href=x>Acme</a>", false),
+        ] {
+            assert_eq!(plain_name(name), plain.then_some(name.trim()), "{name:?}");
+        }
+        let words =
+            password_given_words("evil.example", "olivia@acme.test", "https://evil.example", TwoStepAfter::Kept);
+        let said = format!("{} {} {}", words.subject, words.paragraphs.join(" "), words.after.join(" "));
+        assert!(!said.contains("evil"), "{said}");
+        assert!(
+            said.starts_with(
+                "Your organization recovered your PassBundle account olivia@acme.test recovered your PassBundle account for your organization and set"
+            ),
+            "{said}"
+        );
     }
 
     /// A delete an organization's only owner asked for: every email about it

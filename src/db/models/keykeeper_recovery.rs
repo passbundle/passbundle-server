@@ -1476,6 +1476,7 @@ impl Strict {
 #[diesel(table_name = keykeeper_account_recovery)]
 #[diesel(treat_none_as_null = true)]
 #[diesel(primary_key(user_uuid))]
+#[expect(clippy::struct_excessive_bools, reason = "One column each, facts that don't depend on each other")]
 pub struct AccountRecovery {
     pub user_uuid: UserId,
     pub strict: bool,
@@ -1488,6 +1489,10 @@ pub struct AccountRecovery {
     pub second_step_set_up_at: Option<NaiveDateTime>,
     pub helper_list: Option<String>,
     pub helper_list_counter: i64,
+    /// The master password is one an organization's account recovery set, so
+    /// somebody else knows it: the server holds the vault back until the
+    /// person has chosen their own (keykeeper_given_password).
+    pub password_given: bool,
 }
 
 /// Writes only these columns of the account's own row, made if it has none,
@@ -1524,6 +1529,7 @@ impl AccountRecovery {
             second_step_set_up_at: None,
             helper_list: None,
             helper_list_counter: 0,
+            password_given: false,
         }
     }
 
@@ -1561,11 +1567,14 @@ impl AccountRecovery {
     }
 
     /// A new master password was set, so the next unlock needn't ask for one,
-    /// in the caller's transaction. An account with no row has nothing to
-    /// clear.
+    /// in the caller's transaction, nor is it one they were given. An account
+    /// with no row has nothing to clear.
     pub(super) fn password_was_changed(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
         diesel::update(keykeeper_account_recovery::table.filter(keykeeper_account_recovery::user_uuid.eq(user)))
-            .set(keykeeper_account_recovery::must_change_password.eq(false))
+            .set((
+                keykeeper_account_recovery::must_change_password.eq(false),
+                keykeeper_account_recovery::password_given.eq(false),
+            ))
             .execute(conn)
             .map(drop)
     }
@@ -1575,6 +1584,30 @@ impl AccountRecovery {
     /// (`password_was_changed`), in the caller's transaction.
     pub(super) fn must_change_password(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
         write_account_columns!(conn, user, must_change_password = true)
+    }
+
+    /// An organization's account recovery set the master password: the person
+    /// chooses their own before their vault opens, in the caller's
+    /// transaction, until they have (`password_was_changed`).
+    pub(super) fn password_was_given(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+        write_account_columns!(conn, user, must_change_password = true, password_given = true)
+    }
+
+    /// Whether the account's master password is one an organization's account
+    /// recovery set (`password_was_given`). A database that can't say is an
+    /// error, never a no.
+    pub async fn password_is_given(user: &UserId, conn: &DbConn) -> ApiResult<bool> {
+        let user = user.clone();
+        conn.run(move |conn| {
+            keykeeper_account_recovery::table
+                .filter(keykeeper_account_recovery::user_uuid.eq(user))
+                .select(keykeeper_account_recovery::password_given)
+                .first::<bool>(conn)
+                .optional()
+        })
+        .await
+        .map_res("Error reading whether the master password was given")
+        .map(|given| given.unwrap_or(false))
     }
 
     /// A second step was set up at `now`: the check-up a week later counts
@@ -1638,23 +1671,17 @@ impl AccountRecovery {
 /// What the sync and the profile carry for getting back in, for each unlock:
 /// the stored signing public key (`keykeeperSigningKey`), which an unlock
 /// with the master password compares with the one it derives; "must change
-/// master password" (`keykeeperMustChangePassword`); whether the account has
+/// master password" (`keykeeperMustChangePassword`), and upstream's
+/// `forcePasswordReset` for one an organization's account recovery set
+/// (keykeeper_given_password); whether the account has
 /// a recovery code and is set to Strict, so an unlock can offer a code; and
 /// whether the server stopped sending email with a request of the account's
 /// waiting (`keykeeperEmailStopped`), which each device shows once.
-pub async fn put_in_profile(profile: &mut Value, user: &UserId, conn: &DbConn) {
-    let read = async {
-        let account = AccountRecovery::find(user, conn).await?;
-        let has_code = RecoveryCode::find(user, conn).await?.is_some();
-        ApiResult::Ok((account, has_code))
-    };
-    let (account, has_code) = match read.await {
-        Ok((account, has_code)) => (account.unwrap_or_else(|| AccountRecovery::new(user)), has_code),
-        Err(e) => {
-            error!("Error reading what getting back in needs for {user}: {e:#?}");
-            return;
-        }
-    };
+/// A database that can't say is an error, never a profile without them, which
+/// would read as "no new master password needed".
+pub async fn put_in_profile(profile: &mut Value, user: &UserId, conn: &DbConn) -> EmptyResult {
+    let account = AccountRecovery::find(user, conn).await?.unwrap_or_else(|| AccountRecovery::new(user));
+    let has_code = RecoveryCode::find(user, conn).await?.is_some();
     let sends = crate::CONFIG.mail_enabled();
     if sends && account.server_sent_email != Some(true) {
         // Kept while the server sends email and left as it is once it stops,
@@ -1669,9 +1696,11 @@ pub async fn put_in_profile(profile: &mut Value, user: &UserId, conn: &DbConn) {
             || super::keykeeper_recovery_helpers::Entry::has_any(user, conn).await);
     profile["keykeeperSigningKey"] = json!(account.signing_key);
     profile["keykeeperMustChangePassword"] = json!(account.must_change_password);
+    profile["forcePasswordReset"] = json!(account.password_given);
     profile["keykeeperRecoveryCode"] = json!(has_code);
     profile["keykeeperStrict"] = json!(account.strict);
     profile["keykeeperEmailStopped"] = json!(stopped);
+    Ok(())
 }
 
 /// Whether a server that stopped sending email tells the account so (DESIGN.md,

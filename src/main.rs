@@ -628,6 +628,27 @@ async fn create_db_pool() -> db::DbPool {
     }
 }
 
+/// Every route the server has. Keykeeper: by itself, so a test can ask each of
+/// them too (keykeeper_given_password, `every_route`).
+fn with_routes(server: rocket::Rocket<rocket::Build>, basepath: &str) -> rocket::Rocket<rocket::Build> {
+    // If adding more paths here, consider also adding them to
+    // crate::utils::LOGGED_ROUTES to make sure they appear in the log
+    server
+        .mount([basepath, "/"].concat(), api::web_routes())
+        .mount([basepath, "/api"].concat(), api::core_routes())
+        .mount([basepath, "/admin"].concat(), api::admin_routes())
+        .mount([basepath, "/events"].concat(), api::core_events_routes())
+        .mount([basepath, "/identity"].concat(), api::identity_routes())
+        .mount([basepath, "/icons"].concat(), api::icons_routes())
+        .mount([basepath, "/notifications"].concat(), api::notifications_routes())
+        // Keykeeper: provisioning from Microsoft Entra ID (SCIM 2.0).
+        .mount([basepath, "/scim"].concat(), api::scim_routes())
+        .register([basepath, "/"].concat(), api::web_catchers())
+        .register([basepath, "/api"].concat(), api::core_catchers())
+        .register([basepath, "/admin"].concat(), api::admin_catchers())
+        .register([basepath, "/scim"].concat(), api::scim_catchers())
+}
+
 async fn launch_rocket(pool: db::DbPool, extra_debug: bool) -> Result<(), Error> {
     let basepath = &CONFIG.domain_path();
 
@@ -645,22 +666,7 @@ async fn launch_rocket(pool: db::DbPool, extra_debug: bool) -> Result<(), Error>
         .limit("data-form", 525.megabytes()) // This needs to match the maximum allowed file size for Send
         .limit("file", 525.megabytes()); // This needs to match the maximum allowed file size for attachments
 
-    // If adding more paths here, consider also adding them to
-    // crate::utils::LOGGED_ROUTES to make sure they appear in the log
-    let instance = rocket::custom(config)
-        .mount([basepath, "/"].concat(), api::web_routes())
-        .mount([basepath, "/api"].concat(), api::core_routes())
-        .mount([basepath, "/admin"].concat(), api::admin_routes())
-        .mount([basepath, "/events"].concat(), api::core_events_routes())
-        .mount([basepath, "/identity"].concat(), api::identity_routes())
-        .mount([basepath, "/icons"].concat(), api::icons_routes())
-        .mount([basepath, "/notifications"].concat(), api::notifications_routes())
-        // Keykeeper: provisioning from Microsoft Entra ID (SCIM 2.0).
-        .mount([basepath, "/scim"].concat(), api::scim_routes())
-        .register([basepath, "/"].concat(), api::web_catchers())
-        .register([basepath, "/api"].concat(), api::core_catchers())
-        .register([basepath, "/admin"].concat(), api::admin_catchers())
-        .register([basepath, "/scim"].concat(), api::scim_catchers())
+    let instance = with_routes(rocket::custom(config), basepath)
         .manage(pool)
         .manage(Arc::clone(&WS_USERS))
         .manage(Arc::clone(&WS_ANONYMOUS_SUBSCRIPTIONS))
