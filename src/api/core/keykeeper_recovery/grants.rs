@@ -412,7 +412,7 @@ async fn may_lose_second_step(user: &User, conn: &DbConn) -> EmptyResult {
 async fn no_rule_covers(user: &UserId, conn: &DbConn) -> EmptyResult {
     let required_by = keykeeper_two_step::required_by(user, conn).await?;
     if !required_by.is_empty() {
-        err!(keykeeper_two_step::cannot_be_skipped(&required_by))
+        err!(keykeeper_two_step::cannot_be_skipped_for(user, &required_by, conn).await?)
     }
     Ok(())
 }

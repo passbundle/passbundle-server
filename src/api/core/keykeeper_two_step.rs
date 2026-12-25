@@ -461,7 +461,8 @@ pub async fn required_by(user_id: &UserId, conn: &DbConn) -> ApiResult<Vec<Strin
 }
 
 /// What someone a two-step rule covers is told where a way back would skip
-/// their second step (R2).
+/// their second step (R2): only that, which is true for anyone. Where it's
+/// said before anything starts, `cannot_be_skipped_for` says what's left.
 pub fn cannot_be_skipped(names: &[String]) -> String {
     let verb = if names.len() == 1 {
         "requires"
@@ -469,7 +470,23 @@ pub fn cannot_be_skipped(names: &[String]) -> String {
         "require"
     };
     let names = names_phrase(names);
-    format!("{names} {verb} two-step login for your role, so it can't be skipped. Ask an admin of {names} for help.")
+    format!("{names} {verb} two-step login for your role, so it can't be skipped.")
+}
+
+/// `cannot_be_skipped`, said to this person before a way back starts ("I
+/// lost my second step"), with only what's true for them: their two-step
+/// recovery code, which works to the end where a rule requires two-step
+/// login (DESIGN.md, "The two-step recovery code where a company requires
+/// two-step login"), and who could really get them in (`who_can_help`).
+pub async fn cannot_be_skipped_for(user_id: &UserId, names: &[String], conn: &DbConn) -> ApiResult<String> {
+    let start = cannot_be_skipped(names);
+    let code = User::find_by_uuid(user_id, conn).await.is_some_and(|u| u.totp_recover.is_some());
+    Ok(match (code, who_can_help(user_id, conn).await?) {
+        (true, Some(who)) => format!("{start} Use your two-step recovery code, or ask {who}."),
+        (true, None) => format!("{start} Use your two-step recovery code."),
+        (false, Some(who)) => format!("{start} Ask {who}."),
+        (false, None) => start,
+    })
 }
 
 /// "Acme Dental requires two-step login for your role." and the like.
