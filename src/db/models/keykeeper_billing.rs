@@ -137,6 +137,20 @@ impl BillingEvent {
         .await
     }
 
+    /// Keykeeper: whether any webhook about `customer` is still owed a look.
+    pub async fn owed_for(provider: &str, customer: &str, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::select(diesel::dsl::exists(
+                billing_events::table
+                    .filter(billing_events::provider.eq(provider))
+                    .filter(billing_events::pending_customer.eq(customer)),
+            ))
+            .get_result(conn)
+            .map_res("Error reading whether a customer's webhooks are owed a look")
+        })
+        .await
+    }
+
     /// The provider was asked about `customer` at `asked_at` and answered: no
     /// look is owed for the webhooks about them that came by then. One that
     /// came later is still owed one, since the answer may be from before
