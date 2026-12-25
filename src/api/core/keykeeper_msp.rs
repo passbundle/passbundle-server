@@ -534,7 +534,7 @@ async fn get_msp(msp_id: MspId, headers: Headers, conn: DbConn) -> JsonResult {
             staff.push(json!({
                 "userId": user.uuid,
                 "email": user.email,
-                "name": user.name,
+                "name": user.given_name(),
                 "role": member_role.as_str(),
                 "access": access,
                 "removedByClient": removed_by,
@@ -1454,7 +1454,7 @@ async fn pending_confirmations(msp_id: MspId, headers: Headers, conn: DbConn) ->
                 "memberId": member.uuid,
                 "userId": user.uuid,
                 "email": user.email,
-                "name": user.name,
+                "name": user.given_name(),
                 "publicKey": public_key,
                 // Keykeeper: the hybrid key confirming them wraps the
                 // client's key to (keykeeper_hybrid), or none.
@@ -1584,7 +1584,7 @@ async fn get_organization_msp(org_id: OrganizationId, headers: Headers, conn: Db
                 "publicKey": user.public_key,
                 "keykeeperKemPublicKey": user.keykeeper_kem_public_key,
                 "email": user.email,
-                "name": user.name,
+                "name": user.given_name(),
                 "type": member.atype,
                 "status": member.status,
                 "role": role,
@@ -1684,8 +1684,10 @@ pub(super) async fn detach_msp(
     }
     let client_pays = client.client_pays;
     client.delete(conn).await?;
-    // Keykeeper: it has 30 days (PLAN_TRIAL_DAYS) from now to make its own
-    // arrangement, where plans are enforced (DESIGN.md, "The trial clock").
+    // Keykeeper: it has time from now to make its own arrangement, where
+    // plans are enforced: the trial's days (PLAN_TRIAL_DAYS) if it never had
+    // a trial, and PLAN_LEFT_MSP_DAYS if it had one (DESIGN.md, "The trial
+    // clock").
     // One that paid directly already had a plan of its own, which stays as
     // it is (DESIGN.md, "Who pays for a client").
     if !client_pays {

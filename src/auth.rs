@@ -431,6 +431,17 @@ pub struct InviteJwtClaims {
     pub invited_by_email: Option<String>,
 }
 
+impl InviteJwtClaims {
+    /// Keykeeper: whether the person who runs this server sent it from the
+    /// admin page. It names no organization's member, which this server signed,
+    /// so a link can't be edited into one. The same for links sent before the
+    /// operator's invitation had a page and an email of its own. See DESIGN.md,
+    /// "An invitation from the server's operator", in the meta repo.
+    pub fn is_the_operators(&self) -> bool {
+        *self.member_id == crate::api::FAKE_ADMIN_UUID
+    }
+}
+
 // Keykeeper: how long the invitation lasts is the organization's setting
 // (keykeeper_joining::invite_hours), not only the server's.
 pub fn generate_invite_claims(

@@ -25,14 +25,13 @@ use crate::{
         ACTIVE_DB_TYPE, DbConn, DbConnType, backup_sqlite, get_sql_server_version,
         models::{
             Attachment, Billed, Cipher, Collection, Device, Event, EventType, FreeWhy, Group, Invitation, Membership,
-            MembershipId, MembershipType, OrgPolicy, Organization, OrganizationId, Plan, PlanName, PlanOwner,
-            PlanState, PlanWrite, SetBy, SsoUser, Standing, User, UserId, plan_at,
+            MembershipType, OrgPolicy, Organization, OrganizationId, Plan, PlanName, PlanOwner, PlanState, PlanWrite,
+            SetBy, SsoUser, Standing, User, UserId, plan_at,
         },
     },
     error::{Error, MapResult},
     http_client::make_http_request,
     mail,
-    sso::FAKE_SSO_IDENTIFIER,
     util::{
         FeatureFlagFilter, NumberOrString, container_base_image, format_naive_datetime_local, get_active_web_release,
         get_display_size, is_running_in_container, parse_experimental_client_feature_flags,
@@ -325,15 +324,8 @@ async fn get_user_or_404(user_id: &UserId, conn: &DbConn) -> ApiResult<User> {
 async fn invite_user(data: Json<InviteData>, _token: AdminToken, conn: DbConn) -> JsonResult {
     async fn generate_invite(user: &User, conn: &DbConn) -> EmptyResult {
         if CONFIG.mail_enabled() {
-            let org_id: OrganizationId = if CONFIG.sso_enabled() {
-                FAKE_SSO_IDENTIFIER.into()
-            } else {
-                FAKE_ADMIN_UUID.into()
-            };
-            let member_id: MembershipId = FAKE_ADMIN_UUID.to_owned().into();
-            // Keykeeper: a server invitation, not an organization's: the server's lifetime.
-            let hours = i64::from(CONFIG.invitation_expiration_hours());
-            mail::send_invite(user, org_id, member_id, &CONFIG.invitation_org_name(), None, hours, false).await
+            // Keykeeper: a server invitation, not an organization's.
+            mail::send_operator_invite(user).await
         } else {
             let invitation = Invitation::new(&user.email);
             invitation.save(conn).await
@@ -477,7 +469,7 @@ impl PlanData {
             plan: PlanName::parse(&self.plan).ok_or("plan is premium, families, business, or msp")?,
             free_until: date(self.free_until, "freeUntil is a date and time, like 2027-01-31T00:00:00Z")?,
             free_why: match self.free_why.as_deref() {
-                Some(why) => Some(FreeWhy::parse(why).ok_or("freeWhy is trial or offer")?),
+                Some(why) => Some(FreeWhy::parse(why).ok_or("freeWhy is trial, offer, or paid")?),
                 None => None,
             },
             standing: Standing::parse(&self.standing).ok_or("standing is none, until, or open")?,
@@ -708,15 +700,8 @@ async fn resend_user_invite(user_id: UserId, _token: AdminToken, conn: DbConn) -
         }
 
         if CONFIG.mail_enabled() {
-            let org_id: OrganizationId = if CONFIG.sso_enabled() {
-                FAKE_SSO_IDENTIFIER.into()
-            } else {
-                FAKE_ADMIN_UUID.into()
-            };
-            let member_id: MembershipId = FAKE_ADMIN_UUID.to_owned().into();
-            // Keykeeper: a server invitation, not an organization's: the server's lifetime.
-            let hours = i64::from(CONFIG.invitation_expiration_hours());
-            mail::send_invite(&user, org_id, member_id, &CONFIG.invitation_org_name(), None, hours, false).await
+            // Keykeeper: a server invitation, not an organization's.
+            mail::send_operator_invite(&user).await
         } else {
             Ok(())
         }

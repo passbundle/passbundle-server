@@ -53,6 +53,7 @@ mod keykeeper_stale_memberships;
 mod keykeeper_stale_saves;
 mod keykeeper_two_step;
 mod keykeeper_user_settings;
+mod keykeeper_way_back;
 mod org_policy;
 mod organization;
 mod send;
@@ -152,8 +153,11 @@ pub use self::keykeeper_stale_memberships::{
 };
 // Keykeeper: the trial clock and the reminders (`src/api/core/keykeeper_plan_clock.rs`).
 pub use self::keykeeper_plan_clock::{
-    DueReminder, PlanNotice, Reminder, after_leaving_msp, run_clock, start_trial_at, start_trial_now,
+    BeforeSending, DueReminder, Reminder, ReminderSend, after_leaving_msp, run_clock, start_trial_at, start_trial_now,
 };
+// The reminders' words are tested with a recipient of their own.
+#[cfg(test)]
+pub use self::keykeeper_plan_clock::Recipient;
 // Keykeeper: invoices by the day (`src/keykeeper_billing/invoices.rs`).
 pub use self::keykeeper_plan_invoices::{OrgSeats, PlanInvoice, business_orgs_of_their_own, plans_billed_by_the_day};
 // Keykeeper: what the plan limits ask (`src/api/core/keykeeper_plan_limits.rs`).
@@ -172,6 +176,7 @@ pub use self::keykeeper_seals::{
 pub use self::keykeeper_site_fixes::{
     Fix, FixField, MspSiteFixReport, MspSiteRule, ProblemField, SiteFix, SiteProblem, init_reporter_key,
 };
+// Keykeeper: whether someone has a way back in (`src/api/core/keykeeper_way_back.rs`).
 pub use self::keykeeper_sso::{
     CONSUMER_TENANT, SSO_AUTH_MINUTES, SSO_LINK_TICKET_MINUTES, SsoAuthRow, SsoConfig, SsoDomain, SsoLink,
     SsoLinkSession, SsoLinkTicket, email_domain, normalize_domain, normalize_guid, normalize_identifier,
@@ -182,7 +187,10 @@ pub use self::keykeeper_two_step::{
     UnacceptedMembership, qualifying_two_step,
 };
 pub use self::keykeeper_user_settings::{UserSettings, valid_settings};
-pub use self::org_policy::{FillAssistPolicyData, OrgPolicy, OrgPolicyId, OrgPolicyType, StrictPolicyData, StrictRule};
+pub use self::keykeeper_way_back::WayBackReminder;
+pub use self::org_policy::{
+    FillAssistPolicyData, OrgPolicy, OrgPolicyId, OrgPolicyType, ResetPasswordDataModel, StrictPolicyData, StrictRule,
+};
 #[cfg(test)]
 pub use self::organization::ORGANIZATION_ID_TAKEN;
 pub use self::organization::{

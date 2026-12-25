@@ -345,6 +345,54 @@ fn invite_text(
     )
 }
 
+/// Keykeeper: an invitation from whoever runs this server, sent from the admin
+/// page: to make an account here, in no organization, so it has an email and a
+/// link of its own (DESIGN.md, "An invitation from the server's operator"). The
+/// link carries only the token: the page it opens asks this server what the
+/// invitation is (keykeeper_invitations).
+pub async fn send_operator_invite(user: &User) -> EmptyResult {
+    let expire_hours = i64::from(CONFIG.invitation_expiration_hours());
+    let org_id = if CONFIG.sso_enabled() {
+        crate::sso::FAKE_SSO_IDENTIFIER
+    } else {
+        crate::api::FAKE_ADMIN_UUID
+    };
+    let claims = generate_invite_claims(
+        user.uuid.clone(),
+        user.email.clone(),
+        org_id.to_owned().into(),
+        crate::api::FAKE_ADMIN_UUID.to_owned().into(),
+        None,
+        expire_hours,
+    )?;
+    let url = format!("{}/#/accept-invitation?token={}", CONFIG.domain(), encode_jwt(&claims));
+    let (subject, body_html, body_text) =
+        operator_invite_text(&url, &CONFIG.invitation_org_name(), &CONFIG.domain(), expire_hours)?;
+
+    send_email(&user.email, &subject, body_html, body_text).await
+}
+
+/// The operator's invitation's subject and its HTML and plain text: from
+/// `server_name`, at the address people reach the server by.
+fn operator_invite_text(
+    url: &str,
+    server_name: &str,
+    domain: &str,
+    expire_hours: i64,
+) -> Result<(String, String, String), Error> {
+    let host = url::Url::parse(domain).ok().and_then(|u| u.host_str().map(str::to_owned));
+    get_text(
+        "email/keykeeper_operator_invite",
+        json!({
+            "url": url,
+            "img_src": CONFIG._smtp_img_src(),
+            "server_name": server_name,
+            "server_host": host.unwrap_or_else(|| domain.to_owned()),
+            "expires_in": lifetime_words(expire_hours),
+        }),
+    )
+}
+
 /// Keykeeper: an invitation's lifetime in words: "2 hours", "1 day", "5 days".
 pub fn lifetime_words(hours: i64) -> String {
     if hours % 24 == 0 {
@@ -453,7 +501,10 @@ pub async fn send_event_stream_paused(
 /// Keykeeper: a plan's reminder (DESIGN.md, "What happens when payment
 /// stops"): a trial that's about to end, or a renewing plan whose grace is
 /// about to end or has. The words are the job's (`keykeeper_plan_clock.rs`).
-pub async fn send_plan_reminder(address: &str, subject: &str, paragraphs: &[String]) -> EmptyResult {
+/// `delivery` is the same each time the same reminder goes to the same
+/// person, and is its Message-ID's own part, so a mail app shows one sent
+/// twice as the one message.
+pub async fn send_plan_reminder(address: &str, subject: &str, paragraphs: &[String], delivery: &str) -> EmptyResult {
     let (subject, body_html, body_text) = get_text(
         "email/keykeeper_plan_reminder",
         json!({
@@ -463,7 +514,7 @@ pub async fn send_plan_reminder(address: &str, subject: &str, paragraphs: &[Stri
             "paragraphs": paragraphs,
         }),
     )?;
-    send_email(address, &subject, body_html, body_text).await
+    send_email_with_id(address, &subject, body_html, body_text, Some(delivery)).await
 }
 
 /// Keykeeper: an account was linked to an organization's single sign-on, so
@@ -1904,6 +1955,19 @@ async fn send_with_selected_transport(email: Message) -> EmptyResult {
 }
 
 async fn send_email(address: &str, subject: &str, body_html: String, body_text: String) -> EmptyResult {
+    send_email_with_id(address, subject, body_html, body_text, None).await
+}
+
+// Keykeeper: `send_email`, with `id` as the Message-ID's part before its `@`
+// where it's given (the same each time the same email is sent), and a new
+// one otherwise.
+async fn send_email_with_id(
+    address: &str,
+    subject: &str,
+    body_html: String,
+    body_text: String,
+    id: Option<&str>,
+) -> EmptyResult {
     let smtp_from = Address::from_str(&CONFIG.smtp_from())?;
 
     let body = if CONFIG.smtp_embed_images() {
@@ -1925,15 +1989,22 @@ async fn send_email(address: &str, subject: &str, body_html: String, body_text: 
         MultiPart::alternative_plain_html(body_text, body_html)
     };
 
-    let email = build_message(smtp_from, address, subject, body)?;
+    let email = build_message(smtp_from, address, subject, body, id)?;
 
     send_with_selected_transport(email).await
 }
 
 // Keykeeper: apart from sending, so the tests can read who a message goes to and what's in it.
-fn build_message(smtp_from: Address, address: &str, subject: &str, body: MultiPart) -> Result<Message, Error> {
+fn build_message(
+    smtp_from: Address,
+    address: &str,
+    subject: &str,
+    body: MultiPart,
+    id: Option<&str>,
+) -> Result<Message, Error> {
+    let id = id.map_or_else(crate::util::get_uuid, str::to_owned);
     Ok(Message::builder()
-        .message_id(Some(format!("<{}@{}>", crate::util::get_uuid(), smtp_from.domain())))
+        .message_id(Some(format!("<{id}@{}>", smtp_from.domain())))
         .to(Mailbox::new(None, Address::from_str(address)?))
         .from(Mailbox::new(Some(CONFIG.smtp_from_name()), smtp_from))
         .subject(subject)
@@ -1968,9 +2039,41 @@ mod tests {
         assert!(text.contains(&format!("Click here to join: {url}")), "{text}");
     }
 
+    /// An organization's name is written as it is in the plain text, which
+    /// isn't HTML.
+    #[test]
+    fn an_invitations_plain_text_has_the_organizations_name_as_it_is() {
+        let url = "https://vault.example.test/#/accept-organization/?token=t";
+        let (subject, html, text) = invite_text(url, "Harbor & Sons", 120, false).unwrap();
+        assert_eq!(subject, "Join Harbor & Sons");
+        assert!(text.contains("to join the *Harbor & Sons* organization."), "{text}");
+        assert!(html.contains("Harbor &amp; Sons"), "{html}");
+    }
+
+    /// The operator's invitation: who it's from, what PassBundle is, what to
+    /// do, and how long the link lasts, with no organization in it.
+    #[test]
+    fn the_operators_invitation_is_to_an_account_not_an_organization() {
+        let url = "https://vault.example.test/#/accept-invitation?token=t";
+        for name in ["PassBundle", "Rivera & Sons"] {
+            let (subject, html, text) = operator_invite_text(url, name, "https://vault.example.test", 120).unwrap();
+            assert_eq!(subject, format!("Your invitation to {name}"));
+            assert!(text.contains(&format!("The people who run {name}, at vault.example.test, invited you")), "{text}");
+            assert!(html.contains(&name.replace('&', "&amp;")), "{html}");
+            assert!(text.contains(&format!("Make your account: {url}")), "{text}");
+            for body in [&html, &text] {
+                assert!(body.contains("PassBundle is a password manager"), "{body}");
+                assert!(body.contains("The link works for 5 days"), "{body}");
+                assert!(!body.to_lowercase().contains("organization"), "{body}");
+                assert!(!body.contains("Join"), "{body}");
+            }
+            assert!(html.contains(&format!("href=\"{url}\"")), "{html}");
+        }
+    }
+
     fn message_to(address: &str, subject: &str, text: &str) -> Message {
         let body = MultiPart::alternative_plain_html(text.to_owned(), format!("<p>{text}</p>"));
-        build_message("no-reply@example.test".parse().unwrap(), address, subject, body).unwrap()
+        build_message("no-reply@example.test".parse().unwrap(), address, subject, body, None).unwrap()
     }
 
     /// The server takes an address with a quoted local part, to sign up with
@@ -1986,6 +2089,22 @@ mod tests {
             let to: Vec<String> = message.envelope().to().iter().map(ToString::to_string).collect();
             assert_eq!(to, [address]);
         }
+    }
+
+    /// Keykeeper: a message given its own id has it as its Message-ID, the
+    /// same each time it's built, so a plan's reminder sent twice to someone
+    /// is the one message to their mail app. Without one, each is new.
+    #[test]
+    fn a_message_given_an_id_has_it_as_its_message_id() {
+        let built = |id: Option<&str>| {
+            let body = MultiPart::alternative_plain_html("Hello".to_owned(), "<p>Hello</p>".to_owned());
+            let message = build_message("no-reply@example.test".parse().unwrap(), "dana@example.com", "Hi", body, id);
+            let formatted = String::from_utf8(message.unwrap().formatted()).unwrap();
+            formatted.lines().find_map(|line| line.strip_prefix("Message-ID: ").map(str::to_owned)).unwrap()
+        };
+        assert_eq!(built(Some("plan-reminder.abc")), "<plan-reminder.abc@example.test>");
+        assert_eq!(built(Some("plan-reminder.abc")), built(Some("plan-reminder.abc")));
+        assert_ne!(built(None), built(None));
     }
 
     /// A name or a password hint can have a bare carriage return in it, which
