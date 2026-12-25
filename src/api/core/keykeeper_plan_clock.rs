@@ -172,11 +172,14 @@ const BANK_UNCONFIRMED: &str = "The bank account put on file isn't confirmed yet
 /// The subject and the paragraphs of a reminder. Plain: whose plan, the date
 /// in words, what's missing, what stops, and what keeps working.
 fn words(due: &DueReminder, grace_days: i64) -> (String, Vec<String>) {
-    let (subject, mut paragraphs) = reminder_words(due, grace_days);
-    if let Some(first) = not_charged(due, grace_days)
+    let (mut subject, mut paragraphs) = reminder_words(due, grace_days);
+    if let Some((instead, first)) = not_charged(due, grace_days)
         && let Some(paragraph) = paragraphs.first_mut()
     {
         *paragraph = first;
+        if let Some(instead) = instead {
+            subject = instead;
+        }
     }
     if due.row.bank_unconfirmed {
         paragraphs.insert(1.min(paragraphs.len()), BANK_UNCONFIRMED.to_owned());
@@ -184,10 +187,11 @@ fn words(due: &DueReminder, grace_days: i64) -> (String, Vec<String>) {
     (subject, paragraphs)
 }
 
-/// Keykeeper: a payment-due reminder's first paragraph when the month wasn't
-/// charged at all, because the method on file had a payment disputed: what
-/// happened, not that a payment failed. None for any other reminder.
-fn not_charged(due: &DueReminder, grace_days: i64) -> Option<String> {
+/// Keykeeper: a payment-due reminder's first paragraph (and, where it says a
+/// payment failed, its subject) when the month wasn't charged at all, because
+/// the method on file had a payment disputed: what happened, not that a
+/// payment failed. None for any other reminder.
+fn not_charged(due: &DueReminder, grace_days: i64) -> Option<(Option<String>, String)> {
     let method = match due.row.payment_note.as_deref() {
         Some("not_charged_card") => "card",
         Some("not_charged_bank_account") => "bank account",
@@ -199,16 +203,29 @@ fn not_charged(due: &DueReminder, grace_days: i64) -> Option<String> {
         "We didn't charge the {method} on file for {name}'s PassBundle plan, because an earlier payment with it was disputed."
     );
     match due.reminder {
+        Reminder::PaymentFailed => Some((
+            Some(format!("{name}'s PassBundle invoice wasn't charged")),
+            format!(
+                "{why} Everything keeps working until {}, and the plan ends then unless the invoice is paid. To pay it, or to add another payment method, open the plan's page in the web vault and choose Manage payment.",
+                moment(ends)
+            ),
+        )),
         Reminder::GraceThreeDays => {
             let paid = due.row.until.map(|until| moment(&until)).unwrap_or_default();
-            Some(format!(
-                "{why} It was paid through {paid}, and it ends on {} unless it's paid by then. Choose Manage payment on its Plan page to pay this month or add another payment method.",
-                moment(ends)
+            Some((
+                None,
+                format!(
+                    "{why} It was paid through {paid}, and it ends on {} unless it's paid by then. Choose Manage payment on its Plan page to pay this month or add another payment method.",
+                    moment(ends)
+                ),
             ))
         }
-        Reminder::GraceEnded => Some(format!(
-            "{why} The plan ended on {}, {grace_days} days after that month was due. Choose Manage payment on its Plan page to pay it or add another payment method.",
-            moment(ends)
+        Reminder::GraceEnded => Some((
+            None,
+            format!(
+                "{why} The plan ended on {}, {grace_days} days after that month was due. Choose Manage payment on its Plan page to pay it or add another payment method.",
+                moment(ends)
+            ),
         )),
         _ => None,
     }
@@ -450,6 +467,15 @@ mod tests {
         };
         let (_, own) = words(&due(acme(), Some("Acme"), Reminder::GraceThreeDays, disputed), 14);
         assert!(own[0].starts_with("The payment for Acme's PassBundle plan hasn't come through."));
+        // The email at once: its subject too.
+        let card = Plan {
+            payment_note: Some("not_charged_card".to_owned()),
+            ..row(None, Some(noon()))
+        };
+        let (subject, paragraphs) = words(&due(acme(), Some("Acme"), Reminder::PaymentFailed, card), 14);
+        assert_eq!(subject, "Acme's PassBundle invoice wasn't charged");
+        assert!(paragraphs[0].starts_with("We didn't charge the card on file for Acme's PassBundle plan, because an earlier payment with it was disputed. Everything keeps working until"));
+        assert!(paragraphs.iter().all(|paragraph| !paragraph.contains("didn't go through")));
     }
 
     fn acme() -> PlanOwner {
