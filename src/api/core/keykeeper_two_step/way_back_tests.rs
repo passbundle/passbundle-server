@@ -788,3 +788,21 @@ async fn two_removals_at_once_leave_one(pool: DbPool) {
 }
 
 crate::on_each_database!(two_removals, 4, two_removals_at_once_leave_one);
+
+/// Resetting your own two-step login with "Recover account" while a rule
+/// covers you is refused, in words that point to the two-step recovery code;
+/// someone no rule covers isn't told anything.
+async fn the_own_reset_is_refused(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let (kim, _) = covered_with("kim@example.test", true, false, &conn).await;
+    assert_eq!(
+        super::own_reset_refused(&kim.uuid, &conn).await.unwrap().as_deref(),
+        Some(
+            "Acme kim@example.test requires two-step login for your role, so you can't reset your own. Sign out, then use your two-step recovery code when you sign in: it sets up a new method, and the old one works until that's done."
+        )
+    );
+    let ben = account("ben@example.test", None, &conn).await;
+    assert_eq!(super::own_reset_refused(&ben.uuid, &conn).await.unwrap(), None);
+}
+
+crate::on_each_database!(own_reset, 4, the_own_reset_is_refused);

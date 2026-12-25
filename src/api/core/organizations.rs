@@ -3974,6 +3974,17 @@ async fn recover_account(
     // (keykeeper_stale_saves).
     let read = Credentials::of(&user);
 
+    // Keykeeper: someone a two-step rule covers doesn't reset their own
+    // two-step login here, which would leave them without a method that
+    // counts; their two-step recovery code does it, keeping the old method
+    // until a new one is set up. The rest of their own recovery stays.
+    if req.reset_two_factor
+        && member.user_uuid == headers.user.uuid
+        && let Some(why) = super::keykeeper_two_step::own_reset_refused(&headers.user.uuid, &conn).await?
+    {
+        err!(why)
+    }
+
     check_reset_password_applicable_and_permissions(&org_id, &member_id, &headers, &conn).await?;
 
     // Keykeeper: only a recovery key the server would take now
