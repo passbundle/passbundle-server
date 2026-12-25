@@ -22,9 +22,9 @@ use super::super::{
 use crate::db::{
     DbConn, DbPool,
     models::{
-        Credentials, Device, DeviceId, EmergencyAccess, EmergencyAccessStatus, EmergencyAccessType, MembershipType,
-        OrgAdminTwoStep, Organization, OrganizationId, SetupCause, SetupMark, TwoFactor, TwoFactorType, TwoStepScope,
-        TwoStepSetupSession, User, keykeeper_recovery::AccountRecovery,
+        Credentials, Device, DeviceId, EmergencyAccess, EmergencyAccessStatus, EmergencyAccessType, KnownDeviceToken,
+        MembershipType, OrgAdminTwoStep, Organization, OrganizationId, SetupCause, SetupMark, TwoFactor, TwoFactorType,
+        TwoStepScope, TwoStepSetupSession, User, keykeeper_recovery::AccountRecovery,
     },
 };
 
@@ -824,15 +824,20 @@ crate::on_each_database!(own_reset, 4, the_own_reset_is_refused);
 
 // A legacy contact's takeover (DESIGN.md, "Legacy contacts").
 
+/// The account's KDF settings, as a request carries them.
+fn kdf_of(user: &User) -> Value {
+    json!({
+        "kdfType": user.client_kdf_type,
+        "iterations": user.client_kdf_iter,
+        "memory": user.client_kdf_memory,
+        "parallelism": user.client_kdf_parallelism,
+    })
+}
+
 /// A takeover's body: a new master password for `grantor`, with their own
 /// KDF settings.
 fn takeover_body(grantor: &User, hash: &str) -> rocket::serde::json::Json<EmergencyAccessPasswordData> {
-    let kdf = json!({
-        "kdfType": grantor.client_kdf_type,
-        "iterations": grantor.client_kdf_iter,
-        "memory": grantor.client_kdf_memory,
-        "parallelism": grantor.client_kdf_parallelism,
-    });
+    let kdf = kdf_of(grantor);
     let salt = grantor.master_password_salt();
     rocket::serde::json::Json(
         serde_json::from_value(json!({
@@ -862,6 +867,43 @@ async fn methods_of(user: &User, conn: &DbConn) -> Vec<i32> {
     TwoFactor::find_by_user(&user.uuid, conn).await.into_iter().map(|t| t.atype).collect()
 }
 
+/// How many device tokens the account has for `device`, working or not.
+async fn token_rows(user: &User, device: &DeviceId, conn: &DbConn) -> i64 {
+    use crate::db::keykeeper_schema::known_device_tokens;
+    use diesel::prelude::*;
+    let (user, device) = (user.uuid.clone(), device.clone());
+    conn.run(move |conn| {
+        known_device_tokens::table
+            .filter(known_device_tokens::user_uuid.eq(user))
+            .filter(known_device_tokens::device_uuid.eq(device))
+            .count()
+            .get_result(conn)
+            .unwrap()
+    })
+    .await
+}
+
+/// A sign-in with `password` from `device`, with the device token when
+/// there's one: the status and the body.
+async fn with_password(
+    server: &Client,
+    user: &User,
+    password: &str,
+    device: &str,
+    token: Option<&str>,
+) -> (u16, Value) {
+    let remembered = token.map(|t| format!("&twoFactorProvider=5&twoFactorToken={t}")).unwrap_or_default();
+    let form = format!(
+        "grant_type=password&username={}&password={}&scope=api%20offline_access&client_id=web&device_identifier={device}&device_name=firefox&device_type=10{remembered}",
+        user.email.replace('@', "%40"),
+        password.replace('=', "%3D"),
+    );
+    let answer =
+        server.post("/identity/connect/token").header(ContentType::Form).body(form).remote(address()).dispatch().await;
+    let status = answer.status().code;
+    (status, answer.into_json::<Value>().await.unwrap_or_default())
+}
+
 /// A takeover turns the grantor's two-step login off in the transaction
 /// that saves the new master password, so both are saved or neither: a save
 /// refused because the account changed since the takeover read it leaves the
@@ -880,10 +922,17 @@ async fn a_takeover_s_methods_go_with_its_password(pool: DbPool) {
     meanwhile.set_password(NEW_PASSWORD, Some("2.meanwhile-key".to_owned()), true, None, &conn).await.unwrap();
     meanwhile.save_from(&read, &conn).await.unwrap();
     taking.set_password("taken", Some("2.taken-key".to_owned()), true, None, &conn).await.unwrap();
-    let refused = taking.save_new_master_key_with(&read, Some(CANCELED_BY_PASSWORD_CHANGE), &conn, taken_over_in).await;
+    let laptop = signed_in(&jack, "jack-laptop", &conn).await.device;
+    let refused = taking
+        .save_new_master_key_with(&read, Some(CANCELED_BY_PASSWORD_CHANGE), &conn, |user, conn| {
+            taken_over_in(user, &laptop, conn)
+        })
+        .await;
     assert!(refused.is_err(), "a save from an older copy");
     assert_eq!(methods_of(&ivy, &conn).await, [TwoFactorType::Authenticator as i32], "refused: the methods stay");
     assert!(!User::find_by_uuid(&ivy.uuid, &conn).await.unwrap().check_valid_password("taken"));
+    assert_eq!(token_rows(&ivy, &laptop.uuid, &conn).await, 0, "refused: no device token");
+    assert!(Device::find_by_uuid_and_user(&laptop.uuid, &ivy.uuid, &conn).await.is_none(), "refused: no device");
 
     // A failure after the methods went, in the same transaction: nothing.
     let mut taking = User::find_by_uuid(&ivy.uuid, &conn).await.unwrap();
@@ -891,13 +940,15 @@ async fn a_takeover_s_methods_go_with_its_password(pool: DbPool) {
     taking.set_password("taken", Some("2.taken-key".to_owned()), true, None, &conn).await.unwrap();
     let failed = taking
         .save_new_master_key_with(&read, Some(CANCELED_BY_PASSWORD_CHANGE), &conn, |user, conn| {
-            taken_over_in(user, conn)?;
+            taken_over_in(user, &laptop, conn)?;
             Err::<(), _>(diesel::result::Error::RollbackTransaction)
         })
         .await;
     assert!(failed.is_err());
     assert_eq!(methods_of(&ivy, &conn).await, [TwoFactorType::Authenticator as i32], "failed: the methods stay");
     assert!(User::find_by_uuid(&ivy.uuid, &conn).await.unwrap().check_valid_password(NEW_PASSWORD));
+    assert_eq!(token_rows(&ivy, &laptop.uuid, &conn).await, 0, "failed: no device token");
+    assert!(Device::find_by_uuid_and_user(&laptop.uuid, &ivy.uuid, &conn).await.is_none(), "failed: no device");
 
     // Saved, through the takeover itself: the new password, and no method.
     let access = approved_contact(&ivy, &jack, &conn).await;
@@ -916,3 +967,122 @@ async fn a_takeover_s_methods_go_with_its_password(pool: DbPool) {
 }
 
 crate::on_each_database!(takeover_together, 4, a_takeover_s_methods_go_with_its_password);
+
+/// The takeover's answer carries a device token for the account, bound to
+/// the device the contact's session is on, never to one the request names,
+/// and given only with a finished takeover. Kim, the only owner of Lark
+/// Dental, which requires two-step login of its admins, has an authenticator
+/// app and has signed in on her phone; Leo is her legacy contact.
+/// - Refused takeovers give nothing: the wrong KDF settings, and a contact
+///   approved for View only.
+/// - The finished one answers with the token, and Kim's account lists Leo's
+///   laptop, as a device that hasn't finished a sign-in.
+/// - From Leo's laptop, with the token, Kim's sign-in gets past the
+///   new-device check, to the session that sets up two-step login. Without
+///   it, Kim's covered and nobody can approve, so she's refused.
+/// - From another device, or for another account, it's no token.
+/// - A second call, without a new approval, gives nothing new.
+/// - "Deauthorize sessions" ends it.
+async fn a_takeover_gives_the_contact_s_device_a_token(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let kim = account("kim@example.test", None, &conn).await;
+    let lark = Organization::new("Lark Dental".to_owned(), "billing@example.test", None, None);
+    lark.save(&conn).await.unwrap();
+    member_of(&kim, &lark, MembershipType::Owner, &conn).await;
+    OrgAdminTwoStep::set(&lark.uuid, TwoStepScope::Admins, &conn).await.unwrap();
+    authenticator(&kim, &conn).await;
+    signed_in(&kim, "kim-phone", &conn).await;
+    let leo = account("leo@example.test", None, &conn).await;
+    let laptop = DeviceId::from("leo-laptop".to_owned());
+    let take_over = async |access: &EmergencyAccess, body| {
+        password_emergency_access(
+            access.uuid.clone(),
+            body,
+            signed_in(&leo, "leo-laptop", &conn).await,
+            SignInMethod::master_password(),
+            pool.get().await.unwrap(),
+        )
+        .await
+    };
+    let kim_now = User::find_by_uuid(&kim.uuid, &conn).await.unwrap();
+
+    // Refused: the wrong KDF settings.
+    let access = approved_contact(&kim, &leo, &conn).await;
+    let salt = kim_now.master_password_salt();
+    let other_kdf = json!({"kdfType": 0, "iterations": 600_000});
+    let wrong = rocket::serde::json::Json(
+        serde_json::from_value(json!({
+            "authenticationData": {"salt": salt, "kdf": other_kdf, "masterPasswordAuthenticationHash": "taken"},
+            "unlockData": {"salt": salt, "kdf": other_kdf, "masterKeyWrappedUserKey": "2.new-key"},
+        }))
+        .unwrap(),
+    );
+    assert!(take_over(&access, wrong).await.is_err(), "the wrong KDF settings");
+    // Refused: approved for View only.
+    let mut view = approved_contact(&kim, &leo, &conn).await;
+    view.atype = EmergencyAccessType::View as i32;
+    view.save(&conn).await.unwrap();
+    assert!(take_over(&view, takeover_body(&kim_now, "taken")).await.is_err(), "View only");
+    assert_eq!(token_rows(&kim, &laptop, &conn).await, 0, "refused: no token");
+    assert!(Device::find_by_uuid_and_user(&laptop, &kim.uuid, &conn).await.is_none(), "refused: no device");
+    assert_eq!(methods_of(&kim, &conn).await, [TwoFactorType::Authenticator as i32]);
+
+    // Finished, with a device identifier in the body, which is nothing to it.
+    let mut named: Value = json!({
+        "authenticationData": {"salt": salt, "kdf": kdf_of(&kim_now), "masterPasswordAuthenticationHash": "taken"},
+        "unlockData": {"salt": salt, "kdf": kdf_of(&kim_now), "masterKeyWrappedUserKey": "2.new-key"},
+    });
+    named["deviceIdentifier"] = json!("other-browser");
+    let named = rocket::serde::json::Json(serde_json::from_value(named).unwrap());
+    let answer = take_over(&access, named).await.unwrap().into_inner();
+    let token = answer["TwoFactorToken"].as_str().expect("the takeover's device token").to_owned();
+    let listed = Device::find_by_uuid_and_user(&laptop, &kim.uuid, &conn).await.expect("Kim's account lists it");
+    assert!(listed.is_new(), "a device that hasn't finished a sign-in");
+    assert!(KnownDeviceToken::matches(&kim.uuid, &laptop, &token, &conn).await);
+    let other = DeviceId::from("other-browser".to_owned());
+    assert_eq!(token_rows(&kim, &other, &conn).await, 0, "nothing for the device the body named");
+
+    // From Leo's laptop, with it: past the check, to set up two-step login.
+    // Without "has to set up two-step login", which lets a new device in by
+    // email for a while, so only the token gets it past.
+    SetupMark::end(&kim.uuid, &conn).await.unwrap();
+    setup_session(&with_password(&server, &kim, "taken", "leo-laptop", Some(&token)).await, "Leo's laptop");
+    let (status, body) = with_password(&server, &kim, "taken", "leo-laptop", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["message"], NOBODY, "without the token: {body}");
+
+    // From another device, or for another account: no token.
+    let (status, body) = with_password(&server, &kim, "taken", "other-browser", Some(&token)).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["KeykeeperTwoStepSetup"].is_null(), "another device: {body}");
+    assert!(!KnownDeviceToken::matches(&kim.uuid, &other, &token, &conn).await);
+    assert!(!KnownDeviceToken::matches(&leo.uuid, &laptop, &token, &conn).await, "Leo's own account");
+    let mia = account("mia@example.test", None, &conn).await;
+    let wren = Organization::new("Wren Dental".to_owned(), "billing@example.test", None, None);
+    wren.save(&conn).await.unwrap();
+    member_of(&mia, &wren, MembershipType::Owner, &conn).await;
+    OrgAdminTwoStep::set(&wren.uuid, TwoStepScope::Admins, &conn).await.unwrap();
+    setup_session(&with_password(&server, &mia, PASSWORD, "mia-phone", None).await, "Mia's first sign-in");
+    SetupMark::end(&mia.uuid, &conn).await.unwrap();
+    let (status, body) = with_password(&server, &mia, PASSWORD, "leo-laptop", Some(&token)).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["KeykeeperTwoStepSetup"].is_null(), "another account: {body}");
+
+    // A second call, without a new approval: nothing new.
+    let again = take_over(&access, takeover_body(&kim_now, "taken-again")).await;
+    assert_eq!(again.unwrap_err().message(), "Emergency access not valid.");
+    assert!(KnownDeviceToken::matches(&kim.uuid, &laptop, &token, &conn).await, "the same token");
+
+    // "Deauthorize sessions": gone.
+    let mut kim = User::find_by_uuid(&kim.uuid, &conn).await.unwrap();
+    kim.end_sessions_now(&conn).await.unwrap();
+    Device::delete_all_by_user(&kim.uuid, &conn).await.unwrap();
+    assert!(!KnownDeviceToken::matches(&kim.uuid, &laptop, &token, &conn).await);
+    SetupMark::end(&kim.uuid, &conn).await.unwrap();
+    let (status, body) = with_password(&server, &kim, "taken", "leo-laptop", Some(&token)).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["KeykeeperTwoStepSetup"].is_null(), "after Deauthorize sessions: {body}");
+}
+
+crate::on_each_database!(takeover_token, 4, a_takeover_gives_the_contact_s_device_a_token);

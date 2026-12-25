@@ -16,9 +16,9 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            AuthRequest, Cipher, ContactColumn, ContactRead, Credentials, EMERGENCY_ACCESS_TIMEOUT_RANGE,
-            EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, EmergencyAccessType, Invitation, Membership,
-            MembershipType, MspStaff, OrgPolicy, SignedIn, TwoFactor, User, UserId,
+            AuthRequest, Cipher, ContactColumn, ContactRead, Credentials, Device, EMERGENCY_ACCESS_TIMEOUT_RANGE,
+            EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, EmergencyAccessType, Invitation,
+            KnownDeviceToken, Membership, MembershipType, MspStaff, OrgPolicy, SignedIn, TwoFactor, User, UserId,
         },
     },
     mail,
@@ -816,11 +816,20 @@ async fn takeover_emergency_access(
 
 /// Keykeeper: what a legacy contact's takeover writes with the grantor's new
 /// master password, in its transaction: two-step login off, as upstream
-/// turns it off, since it would otherwise hold the contact's sign-in. In the
-/// same transaction, so the methods go only with the new master password,
-/// and a refused save leaves both as they were.
-pub(super) fn taken_over_in(grantor: &User, conn: &mut crate::db::DbConnInner) -> diesel::QueryResult<()> {
-    TwoFactor::delete_all_by_user_in(&grantor.uuid, conn)
+/// turns it off, since it would otherwise hold the contact's sign-in; and a
+/// device token for the account, for `contact_device`, the device the
+/// contact's own session is on, which the takeover's answer carries, so the
+/// contact's sign-in to the account from there isn't a new device
+/// (KnownDeviceToken::issue_for_takeover_in). In the same transaction, so
+/// none of it is written without the new master password, and a refused save
+/// leaves everything as it was.
+pub(super) fn taken_over_in(
+    grantor: &User,
+    contact_device: &Device,
+    conn: &mut crate::db::DbConnInner,
+) -> diesel::QueryResult<String> {
+    TwoFactor::delete_all_by_user_in(&grantor.uuid, conn)?;
+    KnownDeviceToken::issue_for_takeover_in(&grantor.uuid, contact_device, Utc::now().naive_utc(), conn)
 }
 
 #[derive(Deserialize)]
@@ -842,7 +851,7 @@ pub(super) async fn password_emergency_access(
     headers: Headers,
     signed_in: SignInMethod,
     conn: DbConn,
-) -> EmptyResult {
+) -> JsonResult {
     check_emergency_access_enabled()?;
     proved_session(&signed_in)?;
 
@@ -892,12 +901,13 @@ pub(super) async fn password_emergency_access(
     // approval outlives the takeover, and another needs its wait again), and
     // what `taken_over_in` writes: all of it, or nothing (DESIGN.md, "Legacy
     // contacts").
-    let (canceled, ()) = grantor_user
+    let contact_device = headers.device;
+    let (canceled, device_token) = grantor_user
         .save_new_master_key_with(
             &read,
             Some(super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE),
             &conn,
-            taken_over_in,
+            |grantor, conn| taken_over_in(grantor, &contact_device, conn),
         )
         .await?;
     // Keykeeper: and no device's request to sign in, waiting or approved,
@@ -926,7 +936,9 @@ pub(super) async fn password_emergency_access(
             super::keykeeper_offboarding::after_leaving(&member, &conn).await?;
         }
     }
-    Ok(())
+    // Keykeeper: the contact's device keeps its token for the account, as
+    // from a set-up answer, in upstream's `TwoFactorToken` field.
+    Ok(Json(json!({ "TwoFactorToken": device_token, "object": "keykeeperTakeover" })))
 }
 
 // endregion
