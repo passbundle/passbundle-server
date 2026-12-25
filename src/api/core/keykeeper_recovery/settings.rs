@@ -83,12 +83,13 @@ pub enum StrictPolicy {
 /// The Strict policy that covers someone: of an organization that confirmed
 /// them, and not its owners, admins, or an MSP's people, as its other member
 /// policies. On wins over off, since it only takes ways back away. Whether it
-/// covers them that can't be read is an error, never that it does: Strict on
-/// takes their recovery code for good.
+/// covers them that can't be read is an error: never that it does, which with
+/// Strict on takes their recovery code for good, nor that it doesn't, which
+/// cancels what the policy started.
 pub async fn policy_of(user: &UserId, conn: &DbConn) -> ApiResult<StrictPolicy> {
     let mut covered_by = StrictPolicy::MembersChoose;
     for policy in OrgPolicy::find_confirmed_by_user_and_active_policy(user, OrgPolicyType::Strict, conn).await? {
-        let Some(member) = Membership::find_confirmed_by_user_and_org(user, &policy.org_uuid, conn).await else {
+        let Some(member) = Membership::try_find_confirmed_by_user_and_org(user, &policy.org_uuid, conn).await? else {
             continue;
         };
         if !covers(&member, conn).await? {

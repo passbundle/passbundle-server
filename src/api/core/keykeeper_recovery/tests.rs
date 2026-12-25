@@ -2925,6 +2925,19 @@ async fn a_policy_that_cant_be_read(pool: DbPool) {
     policy.save(&conn).await.unwrap();
     let delete = waiting(&ben, RequestKind::Delete, None, &conn).await;
     let end = delete.ends_at.unwrap();
+    // His own membership alone, whose every column is read after the policy
+    // was found: not that he has none there.
+    conn.run(|conn| {
+        diesel::sql_query("ALTER TABLE users_organizations RENAME COLUMN external_id TO away").execute(conn)
+    })
+    .await
+    .unwrap();
+    assert!(policy_of(&ben.uuid, &conn).await.is_err(), "an error, not no member");
+    conn.run(|conn| {
+        diesel::sql_query("ALTER TABLE users_organizations RENAME COLUMN away TO external_id").execute(conn)
+    })
+    .await
+    .unwrap();
     // Nor does whether he accepted his place there himself: the policy covers
     // only someone who did.
     conn.run(|conn| diesel::sql_query("ALTER TABLE unaccepted_memberships RENAME TO accepted_gone").execute(conn))

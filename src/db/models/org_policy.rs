@@ -488,7 +488,8 @@ impl OrgPolicy {
             }
 
             // Keykeeper: owners, admins, and MSP staff are exempt.
-            if let Some(user) = Membership::find_confirmed_by_user_and_org(user_uuid, &policy.org_uuid, conn).await
+            if let Some(user) =
+                Membership::try_find_confirmed_by_user_and_org(user_uuid, &policy.org_uuid, conn).await?
                 && !exempt_from_member_policies(&user, conn).await?
             {
                 return Ok(true);

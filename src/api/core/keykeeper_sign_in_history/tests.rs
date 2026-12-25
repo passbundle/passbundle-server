@@ -1990,6 +1990,17 @@ async fn an_unread_policy_lets_nobody_in(pool: DbPool) {
             wrong.push(format!("what a single organization forbids without {table}: {answer:?}"));
         }
     }
+    // The membership alone: finding the policy takes fewer of its columns.
+    let rename = async |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE users_organizations RENAME COLUMN {from} TO {to}");
+        conn.run(move |conn| diesel::sql_query(sql).execute(conn)).await.unwrap();
+    };
+    rename("external_id", "away").await;
+    let answer = forbids().await;
+    rename("away", "external_id").await;
+    if !answer.as_ref().is_err_and(|e| e.is_database()) {
+        wrong.push(format!("what a single organization forbids without the membership: {answer:?}"));
+    }
     assert_eq!(wrong, Vec::<String>::new());
     // Once they're back, both are told to turn two-step login on.
     for member in [&ben, &tom] {

@@ -411,7 +411,9 @@ async fn put_sso(org_id: OrganizationId, data: Json<SsoSettings>, headers: Heade
         err!("Another organization uses that SSO identifier. Choose another.")
     }
 
-    let old = SsoConfig::find(&org_id, &conn).await;
+    // Settings that can't be read aren't new ones, which would skip the checks
+    // below and lose the client secret.
+    let old = SsoConfig::try_find(&org_id, &conn).await.map_err(crate::api::identity::try_again)?;
     let mut config = old.clone().unwrap_or_else(|| SsoConfig::new(org_id.clone(), &headers.user.email));
     let was_enabled = old.as_ref().is_some_and(|c| c.enabled);
     let required = policy_on(&org_id, OrgPolicyType::RequireSso, &conn).await?;
@@ -1106,7 +1108,7 @@ pub async fn live_sso_orgs(user_id: &UserId, conn: &DbConn) -> ApiResult<Vec<Org
 pub async fn check_policy(org_id: &OrganizationId, policy: OrgPolicyType, enabled: bool, conn: &DbConn) -> EmptyResult {
     match policy {
         OrgPolicyType::RequireSso if enabled => {
-            if !SsoConfig::find(org_id, conn).await.is_some_and(|c| c.ready()) {
+            if !SsoConfig::try_find(org_id, conn).await?.is_some_and(|c| c.ready()) {
                 err!("Turn on single sign-on (Settings, Single sign-on) before requiring it.")
             }
             if !policy_on(org_id, OrgPolicyType::SingleOrg, conn).await? {
@@ -2172,6 +2174,12 @@ mod tests {
                 }
             }
             assert_eq!(key().await, ana.api_key, "{table}");
+        }
+        without("keykeeper_sso", false).await;
+        let on = check_policy(&acme.uuid, OrgPolicyType::RequireSso, true, &conn).await;
+        without("keykeeper_sso", true).await;
+        if !on.as_ref().is_err_and(|e| e.is_database()) {
+            wrong.push(format!("turning Require single sign-on on without keykeeper_sso: {on:?}"));
         }
         assert_eq!(wrong, Vec::<String>::new());
 

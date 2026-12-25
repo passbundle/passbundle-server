@@ -1092,6 +1092,25 @@ impl Membership {
         .await
     }
 
+    /// Keykeeper: the same, but a database error is an error, not "not a
+    /// member": for whether a policy covers someone.
+    pub async fn try_find_confirmed_by_user_and_org(
+        user_uuid: &UserId,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            users_organizations::table
+                .filter(users_organizations::user_uuid.eq(user_uuid))
+                .filter(users_organizations::org_uuid.eq(org_uuid))
+                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                .first::<Self>(conn)
+                .optional()
+                .map_res("Error loading a membership")
+        })
+        .await
+    }
+
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
             users_organizations::table
