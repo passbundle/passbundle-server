@@ -3,7 +3,7 @@ use num_traits::FromPrimitive;
 use rocket::{
     Route,
     form::{Form, FromForm},
-    http::{Accept, Cookie, CookieJar, MediaType, SameSite},
+    http::{Accept, Cookie, CookieJar, MediaType, SameSite, Status},
     response::Redirect,
     serde::json::Json,
 };
@@ -182,6 +182,20 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
     login_result
 }
 
+/// Keykeeper: what a refresh says while the database can't be asked, or can't
+/// write, whoever asks.
+const REFRESH_NOT_NOW: &str = "The server can't do this just now. Try again in a moment.";
+
+/// Keykeeper: a refresh the database is the reason for not answering. It says
+/// "try again later" (503), never `invalid_grant`, which every client takes
+/// for a session that's over: the web vault and the extension sign out, and
+/// our apps take the organizations' items off the device. The refresh token
+/// is as good as it was, since a refresh never replaces it (AuthTokens::new
+/// keeps the session's own).
+fn refresh_not_now(err: crate::error::Error) -> crate::error::Error {
+    err.with_msg(REFRESH_NOT_NOW).with_code(Status::ServiceUnavailable.code)
+}
+
 async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonResult {
     // When a refresh token is invalid or missing we need to respond with an HTTP BadRequest (400)
     // It also needs to return a json which holds at least a key `error` with the value `invalid_grant`
@@ -199,6 +213,7 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
     // ---
     // let members = Membership::find_confirmed_by_user(&user.uuid, conn).await;
     match auth::refresh_tokens(ip, &refresh_token, data.client_id, conn).await {
+        Err(err) if err.is_database() => Err(refresh_not_now(err)),
         Err(err) => {
             err_json!(
                 json!({"error": "invalid_grant"}),
@@ -210,7 +225,7 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
             // Keykeeper: only while the session is still the device's
             // (Device::session_used): a device signed out, or an account
             // whose sessions ended, while this was answered gets no tokens.
-            if !device.session_used(conn).await? {
+            if !device.session_used(conn).await.map_err(refresh_not_now)? {
                 err_json!(json!({"error": "invalid_grant"}), "The session ended while it was refreshed")
             }
 

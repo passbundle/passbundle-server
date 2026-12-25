@@ -451,9 +451,9 @@ const SET_UP_REFUSED: &str = "This server doesn't allow setting up an MSP. Ask t
 /// server lets them set one up, so the console can say so before anyone types
 /// a name (DESIGN.md, "MSP console", "Getting there").
 #[get("/keykeeper/msp")]
-async fn list_msps(headers: Headers, conn: DbConn) -> Json<Value> {
+async fn list_msps(headers: Headers, conn: DbConn) -> JsonResult {
     let msps: Vec<Value> = Msp::find_by_staff_user(&headers.user.uuid, &conn)
-        .await
+        .await?
         .into_iter()
         .filter_map(|(msp, staff)| {
             staff.role().map(|role| {
@@ -465,7 +465,7 @@ async fn list_msps(headers: Headers, conn: DbConn) -> Json<Value> {
             })
         })
         .collect();
-    Json(json!({ "data": msps, "setUpAllowed": CONFIG.msp_signups_allowed() }))
+    Ok(Json(json!({ "data": msps, "setUpAllowed": CONFIG.msp_signups_allowed() })))
 }
 
 #[derive(Deserialize)]

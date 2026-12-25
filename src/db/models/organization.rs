@@ -1057,6 +1057,25 @@ impl Membership {
         .await
     }
 
+    /// Keykeeper: the same, but a database error is an error, not "not a
+    /// member": for the organization guards, where that would sign the person
+    /// out.
+    pub async fn try_find_by_user_and_org(
+        user_uuid: &UserId,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            users_organizations::table
+                .filter(users_organizations::user_uuid.eq(user_uuid))
+                .filter(users_organizations::org_uuid.eq(org_uuid))
+                .first::<Self>(conn)
+                .optional()
+                .map_res("Error loading a membership")
+        })
+        .await
+    }
+
     pub async fn find_confirmed_by_user_and_org(
         user_uuid: &UserId,
         org_uuid: &OrganizationId,

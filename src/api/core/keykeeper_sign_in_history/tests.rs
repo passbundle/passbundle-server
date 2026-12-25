@@ -3,29 +3,42 @@
 //! their links go through the meta repo's end-to-end tests; here a link's
 //! token is made as its email would carry it.
 
+use std::sync::Arc;
+
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use diesel::prelude::*;
+use rocket::{
+    Data, Request,
+    http::{ContentType, Header},
+    local::asynchronous::Client,
+    request::{FromRequest, Outcome},
+};
 
 use super::{
     super::keykeeper_recovery::{
         clock,
-        tests::{account, authenticator, ip, message, refused, sent, signed_in as session, state, waiting},
+        tests::{account, authenticator, ip, member_of, message, refused, sent, signed_in as session, state, waiting},
     },
+    super::keykeeper_two_step::API_KEY_REFUSED,
     *,
 };
 use crate::{
-    api::ApiResult,
+    api::{ApiResult, WS_ANONYMOUS_SUBSCRIPTIONS, WS_USERS},
+    auth::{LoginJwtClaims, NOT_NOW, encode_jwt},
     db::{
         DbPool,
         keykeeper_schema::{keykeeper_not_me_tokens, keykeeper_sign_in_history, new_device_checks},
         models::{
-            AuthRequest, KnownDeviceToken, NewDeviceCheck, UserId,
+            AuthRequest, KnownDeviceToken, Membership, MembershipStatus, MembershipType, Msp, MspMembership, MspRole,
+            MspStaff, NewDeviceCheck, OrgAdminTwoStep, Organization, OrganizationId, SsoConfig, SsoLink, TwoStepScope,
+            UserId,
             keykeeper_recovery::{
                 AccountRecovery, CANCELED_BY_NOT_ME, RecoveryRequest, RecoverySession, RequestKind, RequestState,
                 StateChange, StateChanged,
             },
             keykeeper_recovery_sign_ins::{DeviceProof, DeviceSession},
             keykeeper_recovery_steps::DeviceOut,
+            keykeeper_roles::{self, CANT_DO_THAT_HERE, CustomPermissions},
             sso_hash,
         },
         schema::{auth_requests, devices},
@@ -1117,21 +1130,21 @@ crate::on_each_database!(earlier_links, 2, earlier_links_end);
 /// token of a device signed out since, or from before the account's sessions
 /// ended.
 async fn the_hub_takes_only_a_session_that_goes_on(pool: DbPool) {
-    use crate::auth::{LoginJwtClaims, session_goes_on};
+    use crate::auth::session_goes_on;
     crate::auth::signing_key_for_tests();
     let conn = pool.get().await.unwrap();
     let ana = account("ana@example.test", None, &conn).await;
     let laptop = session(&ana, "laptop", &conn).await.device;
     let phone = session(&ana, "phone", &conn).await.device;
     let token = |device: &Device| LoginJwtClaims::default(device, &ana, &AuthMethod::Password, None);
-    assert!(session_goes_on(&token(&laptop), &conn).await);
-    assert!(session_goes_on(&token(&phone), &conn).await);
+    assert!(session_goes_on(&token(&laptop), &conn).await.unwrap());
+    assert!(session_goes_on(&token(&phone), &conn).await.unwrap());
 
     sign_out(phone.uuid.clone(), session(&ana, "laptop", &conn).await, pool.get().await.unwrap()).await.unwrap();
-    assert!(!session_goes_on(&token(&phone), &conn).await, "signed out");
+    assert!(!session_goes_on(&token(&phone), &conn).await.unwrap(), "signed out");
     let mut ended = User::find_by_uuid(&ana.uuid, &conn).await.unwrap();
     ended.end_sessions_now(&conn).await.unwrap();
-    assert!(!session_goes_on(&token(&laptop), &conn).await, "every session ended");
+    assert!(!session_goes_on(&token(&laptop), &conn).await.unwrap(), "every session ended");
 }
 
 crate::on_each_database!(hub_sessions, 2, the_hub_takes_only_a_session_that_goes_on);
@@ -1233,7 +1246,7 @@ crate::on_each_database!(approvals_go, 2, new_device_approvals_go_with_their_dev
 /// live; one from a session that ended never comes back, whatever signs in on
 /// that device after, in the same second or not.
 async fn each_token_names_its_session(pool: DbPool) {
-    use crate::auth::{LoginJwtClaims, session_goes_on};
+    use crate::auth::session_goes_on;
     crate::auth::signing_key_for_tests();
     let conn = pool.get().await.unwrap();
     let ana = account("ana@example.test", None, &conn).await;
@@ -1251,7 +1264,7 @@ async fn each_token_names_its_session(pool: DbPool) {
     assert_eq!(api_key().await, first, "one API key session for the device");
     let mut by_key = token(&tablet, AuthMethod::UserApiKey);
     by_key.keykeeper_session = Some(first.clone());
-    assert!(session_goes_on(&signed_in, &conn).await && session_goes_on(&by_key, &conn).await);
+    assert!(session_goes_on(&signed_in, &conn).await.unwrap() && session_goes_on(&by_key, &conn).await.unwrap());
     let kept = Device::find_by_uuid_and_user(&tablet.uuid, &ana.uuid, &conn).await.unwrap();
     assert_eq!(kept.refresh_token, tablet.refresh_token, "the sign-in's session is as it was");
 
@@ -1266,24 +1279,24 @@ async fn each_token_names_its_session(pool: DbPool) {
     again.updated_at = again.created_at;
     let fresh_key = again.save_api_key_signed_in(&ana, None, &conn).await.unwrap();
     assert_ne!(fresh_key, first);
-    assert!(!session_goes_on(&signed_in, &conn).await, "a signed-out sign-in's token");
-    assert!(!session_goes_on(&by_key, &conn).await, "a signed-out API key session's token");
+    assert!(!session_goes_on(&signed_in, &conn).await.unwrap(), "a signed-out sign-in's token");
+    assert!(!session_goes_on(&by_key, &conn).await.unwrap(), "a signed-out API key session's token");
     by_key.keykeeper_session = Some(fresh_key);
-    assert!(session_goes_on(&by_key, &conn).await);
+    assert!(session_goes_on(&by_key, &conn).await.unwrap());
     let mut unnamed = token(&tablet, AuthMethod::Password);
     unnamed.keykeeper_session = None;
-    assert!(!session_goes_on(&unnamed, &conn).await, "a token that names no session");
+    assert!(!session_goes_on(&unnamed, &conn).await.unwrap(), "a token that names no session");
 
     // Ending every sign-in session another way (single sign-on unlinked): the
     // history shows none, and their tokens aren't taken either.
     let laptop = session(&ana, "sso-laptop", &conn).await.device;
     let by_sso = token(&laptop, AuthMethod::Sso);
-    assert!(session_goes_on(&by_sso, &conn).await);
+    assert!(session_goes_on(&by_sso, &conn).await.unwrap());
     Device::rotate_refresh_tokens_by_user(&ana.uuid, &conn).await.unwrap();
     let shown =
         sign_ins(session(&ana, "my-laptop", &conn).await, pool.get().await.unwrap()).await.unwrap().into_inner();
     assert!(!shown["signedIn"].as_array().unwrap().iter().any(|d| d["deviceIdentifier"] == "sso-laptop"));
-    assert!(!session_goes_on(&by_sso, &conn).await);
+    assert!(!session_goes_on(&by_sso, &conn).await.unwrap());
 }
 
 crate::on_each_database!(token_sessions, 2, each_token_names_its_session);
@@ -1363,7 +1376,7 @@ async fn signs_in_with_password(user: &User, id: &str, conn: &DbConn) -> crate::
 
 /// Whether a session's access token is still taken.
 async fn taken(tokens: &crate::auth::AuthTokens, conn: &DbConn) -> bool {
-    crate::auth::session_goes_on(&tokens.access_claims, conn).await
+    crate::auth::session_goes_on(&tokens.access_claims, conn).await.unwrap()
 }
 
 /// The tokens a refresh of this session answers with, if it's refreshed.
@@ -1482,9 +1495,472 @@ async fn ten_sign_in_sessions_a_device(pool: DbPool) {
         .await;
     assert_eq!(kinds.iter().filter(|k| *k == "refresh").count(), 10);
     assert_eq!(kinds.iter().filter(|k| *k == "api-key").count(), 1, "the API key's session stays");
-    let mut by_key_token = crate::auth::LoginJwtClaims::default(&read, &ana, &AuthMethod::UserApiKey, None);
+    let mut by_key_token = LoginJwtClaims::default(&read, &ana, &AuthMethod::UserApiKey, None);
     by_key_token.keykeeper_session = Some(by_key);
-    assert!(crate::auth::session_goes_on(&by_key_token, &conn).await);
+    assert!(crate::auth::session_goes_on(&by_key_token, &conn).await.unwrap());
 }
 
 crate::on_each_database!(ten_a_device, 2, ten_sign_in_sessions_a_device);
+
+/// The token endpoint as the apps reach it, on this test's database.
+async fn token_endpoint(pool: &DbPool) -> Client {
+    Client::tracked(rocket::build().manage(pool.clone()).mount("/identity", crate::api::identity_routes()))
+        .await
+        .unwrap()
+}
+
+/// What it answers to a refresh: the status and the body, whole.
+async fn refresh_answer(endpoint: &Client, token: &str) -> (u16, String) {
+    let form = format!("grant_type=refresh_token&client_id=web&refresh_token={token}");
+    let answer = endpoint.post("/identity/connect/token").header(ContentType::Form).body(form).dispatch().await;
+    (answer.status().code, answer.into_string().await.unwrap_or_default())
+}
+
+/// The one answer that ends a session, the same bytes whatever the reason.
+fn over() -> (u16, String) {
+    (400, r#"{"error":"invalid_grant"}"#.to_owned())
+}
+
+/// "Try again later": not the answer that ends a session, in any of the
+/// ways a client could read it.
+fn assert_not_now((status, body): &(u16, String), what: &str) {
+    assert_eq!(*status, 503, "{what}: {body}");
+    assert!(!body.contains("invalid_grant"), "{what}: {body}");
+    let said: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(said["message"], "The server can't do this just now. Try again in a moment.", "{what}");
+}
+
+/// Runs `ask` while `table` can't be read, as with a locked or lost database.
+async fn without_table<T>(table: &str, conn: &DbConn, ask: impl Future<Output = T>) -> T {
+    let rename = async |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        conn.run(move |conn| diesel::sql_query(sql).execute(conn)).await.unwrap();
+    };
+    rename(table, "away").await;
+    let answer = ask.await;
+    rename("away", table).await;
+    answer
+}
+
+/// While the database can't be asked or can't write, a refresh says "try
+/// again later", and the same refresh token works once it can: nobody is
+/// signed out by an outage. What it was doing when the database failed
+/// doesn't matter: finding the session, its device, its account, or what the
+/// person's organizations require, or noting the session's use.
+async fn an_outage_ends_no_session(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let endpoint = token_endpoint(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    acme.save(&conn).await.unwrap();
+    let mut member = Membership::new(ana.uuid.clone(), acme.uuid.clone(), None);
+    member.status = MembershipStatus::Confirmed as i32;
+    member.save(&conn).await.unwrap();
+    let mut sso = SsoConfig::new(acme.uuid.clone(), &ana.email);
+    sso.enabled = true;
+    sso.identifier = "acme".to_owned();
+    sso.tenant_id = "tenant".to_owned();
+    sso.client_id = "client".to_owned();
+    sso.client_secret = Some("sealed".to_owned());
+    sso.save(&conn).await.unwrap();
+    let link =
+        SsoLink::new(acme.uuid.clone(), "tenant".to_owned(), "ana".to_owned(), ana.uuid.clone(), ana.email.clone());
+    assert!(link.insert(&conn).await);
+
+    let password = signs_in_with_password(&ana, "browser", &conn).await;
+    let device = Device::find_by_uuid_and_user(&DeviceId::from("browser".to_owned()), &ana.uuid, &conn).await.unwrap();
+    let by_sso = crate::auth::AuthTokens::new(&device, &ana, AuthMethod::Sso, Some("web".to_owned()))
+        .with_sso_org(Some(acme.uuid.clone()));
+
+    let both = ["keykeeper_device_sessions", "devices", "users", "org_admin_two_step"];
+    let sso_only = ["keykeeper_sso_links", "keykeeper_sso"];
+    for (how, tokens, tables) in
+        [("password", &password, both.to_vec()), ("single sign-on", &by_sso, [&both[..], &sso_only[..]].concat())]
+    {
+        let token = tokens.refresh_token();
+        for table in tables {
+            let what = format!("{how}, {table}");
+            let answer = without_table(table, &conn, refresh_answer(&endpoint, &token)).await;
+            assert_not_now(&answer, &what);
+            assert_eq!(refresh_answer(&endpoint, &token).await.0, 200, "{what}: once it's back");
+        }
+        // Upstream's lookups that stop the request instead: a server error,
+        // which ends no session either.
+        for table in ["users_organizations", "twofactor"] {
+            let (status, body) = without_table(table, &conn, refresh_answer(&endpoint, &token)).await;
+            assert_eq!(status, 500, "{how}, {table}: {body}");
+            assert!(!body.contains("invalid_grant"), "{how}, {table}: {body}");
+            assert_eq!(refresh_answer(&endpoint, &token).await.0, 200, "{how}, {table}: once it's back");
+        }
+        // The session is found, and noting its use fails: nothing is half done.
+        conn.make_writes_fail("UPDATE ON devices").await;
+        let answer = refresh_answer(&endpoint, &token).await;
+        conn.writes_work_again("UPDATE ON devices").await;
+        assert_not_now(&answer, how);
+        let (status, body) = refresh_answer(&endpoint, &token).await;
+        assert_eq!(status, 200, "{how}: {body}");
+        // The refresh token it already had goes on, as does the one it gets.
+        let answered: Value = serde_json::from_str(&body).unwrap();
+        for next in [token.as_str(), answered["refresh_token"].as_str().unwrap()] {
+            assert_eq!(refresh_answer(&endpoint, next).await.0, 200, "{how}");
+        }
+        assert!(taken(tokens, &conn).await, "{how}: the access token too");
+    }
+}
+
+crate::on_each_database!(outage, 2, an_outage_ends_no_session);
+
+/// A session that's really over is over, in the one answer it always was,
+/// whatever the reason, so it tells a stranger nothing: a token that isn't
+/// one, one the server never kept, a device signed out, sessions ended, and
+/// an account turned off or gone. While the database is away, the server
+/// can't tell a session it has from one it doesn't, and says so to both.
+async fn a_session_thats_over_is_over(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let endpoint = token_endpoint(&pool).await;
+    let conn = pool.get().await.unwrap();
+    assert_eq!(refresh_answer(&endpoint, "not-a-token").await, over());
+
+    let ana = account("ana@example.test", None, &conn).await;
+    let live = signs_in_with_password(&ana, "laptop", &conn).await;
+    let stranger = Device::new(DeviceId::from("stranger".to_owned()), ana.uuid.clone(), "firefox".to_owned(), 10);
+    let unknown = crate::auth::AuthTokens::new(&stranger, &ana, AuthMethod::Password, Some("web".to_owned()));
+    assert_eq!(refresh_answer(&endpoint, &unknown.refresh_token()).await, over(), "never kept");
+    let (known, not) = without_table("keykeeper_device_sessions", &conn, async {
+        let known = refresh_answer(&endpoint, &live.refresh_token()).await;
+        (known, refresh_answer(&endpoint, &unknown.refresh_token()).await)
+    })
+    .await;
+    assert_not_now(&known, "during an outage");
+    assert_eq!(known, not, "the same to a stranger");
+    assert_eq!(refresh_answer(&endpoint, "not-a-token").await, over());
+
+    let id = DeviceId::from("laptop".to_owned());
+    RecoveryRequest::sign_device_out(&ana.uuid, &id, None, Utc::now().naive_utc(), &conn).await.unwrap();
+    assert_eq!(refresh_answer(&endpoint, &live.refresh_token()).await, over(), "a device signed out");
+
+    let tokens = signs_in_with_password(&ana, "phone", &conn).await;
+    User::find_by_uuid(&ana.uuid, &conn).await.unwrap().end_sessions_now(&conn).await.unwrap();
+    assert_eq!(refresh_answer(&endpoint, &tokens.refresh_token()).await, over(), "sessions ended");
+
+    // Turned off as the admin page does it, and deleted.
+    let mut bo = account("bo@example.test", None, &conn).await;
+    let tokens = signs_in_with_password(&bo, "laptop", &conn).await;
+    assert_eq!(refresh_answer(&endpoint, &tokens.refresh_token()).await.0, 200);
+    bo.enabled = false;
+    bo.save(&conn).await.unwrap();
+    Device::delete_all_by_user(&bo.uuid, &conn).await.unwrap();
+    assert_eq!(refresh_answer(&endpoint, &tokens.refresh_token()).await, over(), "an account turned off");
+    bo.delete(&conn).await.unwrap();
+    assert_eq!(refresh_answer(&endpoint, &tokens.refresh_token()).await, over(), "an account deleted");
+}
+
+crate::on_each_database!(really_over, 2, a_session_thats_over_is_over);
+
+/// What a guard says to a request: "let in", or its status and its words.
+fn says<'r, T: for<'x> FromRequest<'x, Error = &'static str>>(
+    request: &'r Request<'_>,
+    _data: Data<'r>,
+) -> rocket::route::BoxFuture<'r> {
+    Box::pin(async move {
+        let said = match T::from_request(request).await {
+            Outcome::Success(_) => LET_IN.to_owned(),
+            Outcome::Error((status, words)) => format!("{} {words}", status.code),
+            Outcome::Forward(status) => format!("forward {}", status.code),
+        };
+        rocket::route::Outcome::from(request, said)
+    })
+}
+
+const LET_IN: &str = "let in";
+
+/// Every guard a signed-in request passes, on paths of its own or, where a
+/// custom role's permissions go by the path, on one they cover, then the real
+/// endpoints of an account and of the notifications hub.
+async fn guarded(pool: Option<&DbPool>) -> Client {
+    use crate::auth::{AdminHeaders, ManagerHeaders, ManagerHeadersLoose, OrgHeaders, OrgMemberHeaders, OwnerHeaders};
+    let get = |path: &str, handler: for<'r> fn(&'r Request<'_>, Data<'r>) -> rocket::route::BoxFuture<'r>| {
+        Route::new(rocket::http::Method::Get, path, handler)
+    };
+    let guards = vec![
+        get("/anyone", says::<Headers>),
+        get("/keykeeper/organizations/anyone", says::<Headers>),
+        get("/organizations/<org_id>/guard", says::<OrgHeaders>),
+        get("/organizations/<org_id>/member", says::<OrgMemberHeaders>),
+        get("/organizations/<org_id>/owner", says::<OwnerHeaders>),
+        get("/organizations/<org_id>/users", says::<AdminHeaders>),
+        get("/organizations/<org_id>/admin", says::<AdminHeaders>),
+        get("/organizations/<org_id>/collections/details", says::<ManagerHeadersLoose>),
+        get("/organizations/<org_id>/collections/<col_id>/details", says::<ManagerHeaders>),
+    ];
+    let mut server = rocket::build()
+        .mount("/api", guards)
+        .mount("/notifications", crate::api::notifications_routes())
+        .manage(Arc::clone(&WS_USERS))
+        .manage(Arc::clone(&WS_ANONYMOUS_SUBSCRIPTIONS));
+    if let Some(pool) = pool {
+        // One of the endpoints won't start without a database at all.
+        server = server.manage(pool.clone()).mount("/real", crate::api::core_routes());
+    }
+    Client::tracked(server).await.unwrap()
+}
+
+/// What `path` answers to this access token: its status, and what it says.
+async fn asked(server: &Client, path: &str, token: &str) -> (u16, String) {
+    let mut request = server.get(path.to_owned()).header(Header::new("Authorization", format!("Bearer {token}")));
+    if path.starts_with("/notifications") {
+        for (name, value) in [
+            ("Connection", "Upgrade"),
+            ("Upgrade", "websocket"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ] {
+            request.add_header(Header::new(name, value));
+        }
+    }
+    let answer = request.dispatch().await;
+    let status = answer.status().code;
+    // A connection taken by the hub has no body to read to its end.
+    if status == 101 {
+        return (status, String::new());
+    }
+    (status, answer.into_string().await.unwrap_or_default())
+}
+
+/// The people the guards are asked about, and an organization.
+struct Asking {
+    org: OrganizationId,
+    /// The owner's access token, and one of theirs from an API key.
+    owner: String,
+    owner_key: String,
+    /// A member whose custom role manages users and shared folders.
+    custom: String,
+    /// API keys' tokens of others the admins' rule covers: that custom role,
+    /// an MSP's technician in a client with a regular member's role, and
+    /// someone on an MSP's staff in no organization.
+    covered_keys: [String; 3],
+    /// A regular member.
+    member: String,
+    /// Someone signed in, in no organization.
+    stranger: String,
+    /// The owner's, from a device signed out, and from a session that isn't
+    /// the device's.
+    signed_out: String,
+    ended: String,
+}
+
+impl Asking {
+    async fn set_up(conn: &DbConn) -> Self {
+        crate::auth::signing_key_for_tests();
+        let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+        acme.save(conn).await.unwrap();
+        let ana = account("ana@example.test", None, conn).await;
+        member_of(&ana, &acme, MembershipType::Owner, conn).await;
+        let cam = account("cam@example.test", None, conn).await;
+        let custom = member_of(&cam, &acme, MembershipType::User, conn).await;
+        let role = CustomPermissions {
+            manage_users: true,
+            manage_collections: true,
+            ..CustomPermissions::default()
+        };
+        keykeeper_roles::set(&custom.uuid, Some(&role), conn).await.unwrap();
+        let ben = account("ben@example.test", None, conn).await;
+        member_of(&ben, &acme, MembershipType::User, conn).await;
+        let sam = account("sam@example.test", None, conn).await;
+
+        let owner = signs_in_with_password(&ana, "laptop", conn).await;
+        let by_key = async |user: &User| {
+            signs_in_with_password(user, "script", conn).await;
+            let id = DeviceId::from("script".to_owned());
+            let mut script = Device::find_by_uuid_and_user(&id, &user.uuid, conn).await.unwrap();
+            let mut claims = LoginJwtClaims::default(&script, user, &AuthMethod::UserApiKey, None);
+            claims.keykeeper_session = Some(script.save_api_key_signed_in(user, None, conn).await.unwrap());
+            encode_jwt(&claims)
+        };
+        let northwind = Msp::new("Northwind IT".to_owned());
+        northwind.insert(conn).await.unwrap();
+        let tia = account("tia@example.test", None, conn).await;
+        let place = member_of(&tia, &acme, MembershipType::User, conn).await;
+        MspMembership::new(place.uuid, northwind.uuid.clone()).insert(conn).await.unwrap();
+        let max = account("max@example.test", None, conn).await;
+        MspStaff::new(northwind.uuid.clone(), max.uuid.clone(), MspRole::Technician).insert(conn).await.unwrap();
+        let id = DeviceId::from("laptop".to_owned());
+        let laptop = Device::find_by_uuid_and_user(&id, &ana.uuid, conn).await.unwrap();
+        let mut ended = LoginJwtClaims::default(&laptop, &ana, &AuthMethod::Password, None);
+        ended.keykeeper_session = Some("another".to_owned());
+        let phone = signs_in_with_password(&ana, "phone", conn).await;
+        let id = DeviceId::from("phone".to_owned());
+        RecoveryRequest::sign_device_out(&ana.uuid, &id, None, Utc::now().naive_utc(), conn).await.unwrap();
+        Self {
+            org: acme.uuid,
+            owner: owner.access_token(),
+            owner_key: by_key(&ana).await,
+            covered_keys: [by_key(&cam).await, by_key(&tia).await, by_key(&max).await],
+            custom: signs_in_with_password(&cam, "laptop", conn).await.access_token(),
+            member: signs_in_with_password(&ben, "laptop", conn).await.access_token(),
+            stranger: signs_in_with_password(&sam, "laptop", conn).await.access_token(),
+            signed_out: phone.access_token(),
+            ended: encode_jwt(&ended),
+        }
+    }
+
+    /// The guards' own paths: a session's, and an organization's.
+    fn paths(&self) -> (Vec<String>, Vec<String>) {
+        let org = &self.org;
+        let folder = "11111111-1111-4111-8111-111111111111";
+        (
+            vec!["/api/anyone".to_owned(), "/api/keykeeper/organizations/anyone".to_owned()],
+            ["guard", "member", "owner", "users", "admin", "collections/details"]
+                .into_iter()
+                .map(|path| format!("/api/organizations/{org}/{path}"))
+                .chain([format!("/api/organizations/{org}/collections/{folder}/details")])
+                .collect(),
+        )
+    }
+}
+
+/// When the database can't say who's asking or what they may do, each guard
+/// answers "try again later" and not 401, which signs the web vault and the
+/// extension out. Once it can, the same token gets what it got before.
+async fn a_guard_that_cant_ask_signs_nobody_out(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let asking = Asking::set_up(&conn).await;
+    let server = guarded(Some(&pool)).await;
+    let not_now = format!("503 {NOT_NOW}");
+    let (anyone, in_org) = asking.paths();
+    let of_a_session = ["devices", "users", "keykeeper_device_sessions"];
+
+    let check = async |path: &str, token: &str, table: &str, before: &str| {
+        let what = format!("{path}, {table}");
+        assert_eq!(asked(&server, path, token).await.1, before, "{what}: before");
+        assert_eq!(without_table(table, &conn, asked(&server, path, token)).await.1, not_now, "{what}");
+        assert_eq!(asked(&server, path, token).await.1, before, "{what}: once it's back");
+    };
+    for path in anyone.iter().chain(in_org.iter().take(6)) {
+        for table in of_a_session {
+            check(path, &asking.owner, table, LET_IN).await;
+        }
+    }
+    for path in in_org.iter().take(6) {
+        check(path, &asking.owner, "users_organizations", LET_IN).await;
+    }
+    // A custom role: what it covers, and what it doesn't, where the answer
+    // is a 404 so that it signs nobody out.
+    let [_, _, owner, users, admin, folders, folder] = &in_org[..] else {
+        panic!("seven guards")
+    };
+    for path in [users, folders, folder] {
+        check(path, &asking.custom, "membership_permissions", LET_IN).await;
+    }
+    for path in [owner, admin] {
+        check(path, &asking.custom, "membership_permissions", &format!("404 {CANT_DO_THAT_HERE}")).await;
+    }
+    // An API key's token, where admins act.
+    for path in [&anyone[1], owner, users, folders] {
+        check(path, &asking.owner_key, "org_admin_two_step", LET_IN).await;
+    }
+    OrgAdminTwoStep::set(&asking.org, TwoStepScope::Admins, &conn).await.unwrap();
+    for path in [&anyone[1], owner, users, folders, folder] {
+        check(path, &asking.owner_key, "org_admin_two_step", &format!("401 {API_KEY_REFUSED}")).await;
+    }
+
+    // No connection at all.
+    let away = guarded(None).await;
+    for path in anyone.iter().chain(&in_org) {
+        assert_eq!(asked(&away, path, &asking.owner).await.1, not_now, "{path}: no connection");
+    }
+
+    // The endpoints themselves answer with that status, and so does the
+    // notifications hub.
+    let hub = format!("/notifications/hub?access_token={}", asking.owner);
+    for path in ["/real/accounts/revision-date", &hub] {
+        assert_eq!(asked(&server, path, &asking.owner).await.0, 200, "{path}");
+        for table in of_a_session {
+            let (status, body) = without_table(table, &conn, asked(&server, path, &asking.owner)).await;
+            assert_eq!(status, 503, "{path}, {table}: {body}");
+        }
+        assert_eq!(asked(&server, path, &asking.owner).await.0, 200, "{path}: once it's back");
+    }
+    assert_eq!(asked(&away, &hub, &asking.owner).await.0 / 100, 5, "no connection");
+}
+
+// The test's own connection, the request's, and one each for its API key and
+// its role.
+crate::on_each_database!(guards_outage, 4, a_guard_that_cant_ask_signs_nobody_out);
+
+/// And a guard that can't ask lets nobody in: whichever lookup fails, whoever
+/// was refused still is, and so is whoever that lookup would have let in. When
+/// nothing fails, someone whose session or membership is really gone gets the
+/// 401 and the words they always did.
+async fn a_guard_that_cant_ask_lets_nobody_in(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let asking = Asking::set_up(&conn).await;
+    OrgAdminTwoStep::set(&asking.org, TwoStepScope::Admins, &conn).await.unwrap();
+    let server = guarded(Some(&pool)).await;
+    let (anyone, in_org) = asking.paths();
+    let every: Vec<&String> = anyone.iter().chain(&in_org).collect();
+    let [_, _, owner, users, admin, folders, folder] = &in_org[..] else {
+        panic!("seven guards")
+    };
+    let by_key = format!("401 {API_KEY_REFUSED}");
+    let by_role = format!("404 {CANT_DO_THAT_HERE}");
+    let mut refused = vec![
+        (&asking.signed_out, every.clone(), "401 Invalid device id"),
+        (&asking.ended, every, "401 This device's session has ended"),
+        (&asking.stranger, in_org.iter().collect(), "401 The current user isn't member of the organization"),
+        (&asking.owner_key, vec![&anyone[1], owner, users, admin, folders, folder], &by_key),
+        (&asking.custom, vec![owner, admin], &by_role),
+        (&asking.member, vec![owner], "401 You need to be Owner to call this endpoint"),
+        (&asking.member, vec![users, admin], "401 You need to be Admin or Owner to call this endpoint"),
+        (&asking.member, vec![folders, folder], "404 You need to be a Manager, Admin or Owner to call this endpoint"),
+    ];
+    refused.extend(asking.covered_keys.iter().map(|token| (token, vec![&anyone[1]], by_key.as_str())));
+    let lookups = [
+        "devices",
+        "users",
+        "keykeeper_device_sessions",
+        "users_organizations",
+        "membership_permissions",
+        "org_admin_two_step",
+        "msp_memberships",
+        "msp_staff",
+        "msps",
+        "msp_staff_two_step",
+    ];
+    for (token, paths, words) in refused {
+        for path in paths {
+            assert_eq!(asked(&server, path, token).await.1, words, "{path}");
+            for table in lookups {
+                let (_, said) = without_table(table, &conn, asked(&server, path, token)).await;
+                assert_ne!(said, LET_IN, "{path}, {table}");
+            }
+        }
+    }
+    let let_in = [
+        (&asking.owner, in_org.iter().take(6).collect::<Vec<_>>(), &lookups[..4]),
+        (&asking.owner, anyone.iter().collect(), &lookups[..3]),
+        (&asking.custom, vec![users, folders, folder], &lookups[..5]),
+    ];
+    for (token, paths, needed) in let_in {
+        for path in paths {
+            assert_eq!(asked(&server, path, token).await.1, LET_IN, "{path}");
+            for table in needed {
+                let (_, said) = without_table(table, &conn, asked(&server, path, token)).await;
+                assert_ne!(said, LET_IN, "{path}, {table}");
+            }
+        }
+    }
+
+    let hub = |token: &str| format!("/notifications/hub?access_token={token}");
+    for path in ["/real/accounts/revision-date".to_owned(), hub(&asking.signed_out)] {
+        assert_eq!(asked(&server, &path, &asking.signed_out).await.0, 401, "{path}");
+        for table in &lookups[..3] {
+            let (status, _) = without_table(table, &conn, asked(&server, &path, &asking.signed_out)).await;
+            assert!([401, 503].contains(&status), "{path}, {table}: {status}");
+        }
+    }
+    assert_eq!(asked(&server, &hub(&asking.ended), &asking.ended).await.0, 401);
+}
+
+crate::on_each_database!(guards_refuse, 4, a_guard_that_cant_ask_lets_nobody_in);

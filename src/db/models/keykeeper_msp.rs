@@ -298,15 +298,31 @@ impl Msp {
         conn.run(move |conn| msps::table.filter(msps::uuid.eq(uuid)).first::<Self>(conn).ok()).await
     }
 
-    /// The MSPs someone is staff of, with their role in each.
-    pub async fn find_by_staff_user(user_uuid: &UserId, conn: &DbConn) -> Vec<(Self, MspStaff)> {
-        let mut result = Vec::new();
-        for staff in MspStaff::find_by_user(user_uuid, conn).await {
-            if let Some(msp) = Self::find_by_uuid(&staff.msp_uuid, conn).await {
-                result.push((msp, staff));
+    /// The MSPs someone is staff of, with their role in each. A database error
+    /// is an error, not "none": two-step login for an MSP's staff goes by it.
+    pub async fn find_by_staff_user(
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> Result<Vec<(Self, MspStaff)>, crate::error::Error> {
+        conn.run(move |conn| {
+            let staffed = msp_staff::table
+                .filter(msp_staff::user_uuid.eq(user_uuid))
+                .load::<MspStaff>(conn)
+                .map_res("Error loading someone's MSPs")?;
+            let mut result = Vec::new();
+            for staff in staffed {
+                let msp = msps::table
+                    .filter(msps::uuid.eq(&staff.msp_uuid))
+                    .first::<Self>(conn)
+                    .optional()
+                    .map_res("Error loading an MSP")?;
+                if let Some(msp) = msp {
+                    result.push((msp, staff));
+                }
             }
-        }
-        result
+            Ok(result)
+        })
+        .await
     }
 }
 

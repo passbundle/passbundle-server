@@ -513,6 +513,15 @@ impl User {
         conn.run(move |conn| users::table.filter(users::uuid.eq(uuid)).first::<Self>(conn).ok()).await
     }
 
+    /// Keykeeper: the same, but a database error is an error, not "no such
+    /// account": for a refresh, where that would end the session.
+    pub async fn try_find_by_uuid(uuid: &UserId, conn: &DbConn) -> crate::api::ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            users::table.filter(users::uuid.eq(uuid)).first::<Self>(conn).optional().map_res("Error loading an account")
+        })
+        .await
+    }
+
     pub async fn find_by_device_for_email2fa(device_uuid: &DeviceId, conn: &DbConn) -> Option<Self> {
         if let Some(user_uuid) = conn
             .run(move |conn| {

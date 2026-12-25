@@ -151,6 +151,19 @@ impl SsoConfig {
             .await
     }
 
+    /// The same, but a database error is an error, not "no settings": for a
+    /// refresh, where that would end the session.
+    pub async fn try_find(org_uuid: &OrganizationId, conn: &DbConn) -> ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            keykeeper_sso::table
+                .filter(keykeeper_sso::org_uuid.eq(org_uuid))
+                .first::<Self>(conn)
+                .optional()
+                .map_res("Error loading single sign-on")
+        })
+        .await
+    }
+
     pub async fn find_by_identifier(identifier: &str, conn: &DbConn) -> Option<Self> {
         let identifier = normalize_identifier(identifier)?;
         conn.run(move |conn| {
@@ -360,13 +373,14 @@ impl SsoLink {
         .await
     }
 
-    /// Every organization this account is linked in.
-    pub async fn find_all_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+    /// Every organization's link to this account. A database error is an
+    /// error, not "none".
+    pub async fn find_all_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {
         conn.run(move |conn| {
             keykeeper_sso_links::table
                 .filter(keykeeper_sso_links::user_uuid.eq(user_uuid))
                 .load::<Self>(conn)
-                .unwrap_or_default()
+                .map_res("Error loading single sign-on links")
         })
         .await
     }
