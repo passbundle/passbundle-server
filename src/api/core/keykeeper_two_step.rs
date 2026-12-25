@@ -572,7 +572,9 @@ pub enum LastMethod {
 /// when the last method that counts would go (keykeeper_recovery_steps,
 /// `KeysRemoved::LastMethodStays`): to add another first, of a kind they can
 /// add; and for an authenticator app, that a new phone scans the code the
-/// window shows. Nobody with only a security key reads about a phone
+/// window shows, or, with the old phone lost, that the two-step recovery code
+/// sets up a new one so the old one stops working. Nobody with only a security
+/// key reads about a phone
 /// (DESIGN.md, "Your last method stays while a rule covers you").
 pub async fn last_method_stays(user_id: &UserId, kept: LastMethod, conn: &DbConn) -> ApiResult<String> {
     let names = requirer_names(&requirements(user_id, conn).await?);
@@ -582,7 +584,9 @@ pub async fn last_method_stays(user_id: &UserId, kept: LastMethod, conn: &DbConn
         "require"
     };
     let then = match kept {
-        LastMethod::Authenticator => "Add a passkey or a security key first. New phone? Scan the code above with it.",
+        LastMethod::Authenticator => {
+            "Add a passkey or a security key first. New phone? Scan the code above with it. Lost the old one? Sign out, then use your two-step recovery code when you sign in, so the old one stops working."
+        }
         LastMethod::Duo => "Add a passkey, a security key, or an authenticator app first.",
         LastMethod::Key => "Add another passkey or security key, or an authenticator app, first.",
     };

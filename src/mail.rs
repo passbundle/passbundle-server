@@ -883,8 +883,14 @@ fn two_step_reset_words(by_name: &str, by_email: &str, org: &str, next: TwoStepN
         format!("{who} ({by_email})")
     };
     let (org, sentence_start) = plain_name(org).map_or(("your organization", "Your organization"), |org| (org, org));
+    // One period after a name that ends with its own ("Harbor Print Co.").
+    let end = if org.ends_with('.') {
+        ""
+    } else {
+        "."
+    };
     let words = NoticeWords::new(format!("{sentence_start} reset your two-step login")).says(format!(
-        "{introduced} reset the two-step login of your PassBundle account for {org}. You're signed out on every device."
+        "{introduced} reset the two-step login of your PassBundle account for {org}{end} You're signed out on every device."
     ));
     let words = match next {
         TwoStepNext::SetUpWithin7Days => words.says(
@@ -2616,6 +2622,7 @@ mod tests {
         let covered = said(TwoStepNext::SetUpWithin7Days);
         assert!(covered.starts_with("Harbor Print Co. reset your two-step login | Maria Lopez (maria@harborprint.test) reset the two-step login of your PassBundle account for Harbor Print Co. You're signed out on every device."), "{covered}");
         assert!(covered.contains("then set up two-step login again. You have 7 days."), "{covered}");
+        assert!(!said(TwoStepNext::PasswordAlone).contains(".."), "one period after the name");
         for next in [TwoStepNext::CodesByEmail, TwoStepNext::PasswordAlone] {
             assert!(!said(next).contains("7 days"), "{}", said(next));
         }

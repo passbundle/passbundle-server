@@ -775,7 +775,9 @@ async fn the_last_method_stays(pool: DbPool) {
     let start = "Acme only-app@example.test requires two-step login, so this can't be turned off yet.";
     assert_eq!(
         said(super::LastMethod::Authenticator).await,
-        format!("{start} Add a passkey or a security key first. New phone? Scan the code above with it.")
+        format!(
+            "{start} Add a passkey or a security key first. New phone? Scan the code above with it. Lost the old one? Sign out, then use your two-step recovery code when you sign in, so the old one stops working."
+        )
     );
     assert_eq!(
         said(super::LastMethod::Duo).await,
