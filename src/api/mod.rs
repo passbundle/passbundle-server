@@ -11,6 +11,8 @@ use rocket::serde::json::Json;
 use serde_json::Value;
 
 pub use crate::api::{
+    // Keykeeper: the operator's invitation, wherever it's told apart.
+    admin::FAKE_ADMIN_UUID,
     admin::catchers as admin_catchers,
     admin::routes as admin_routes,
     core::catchers as core_catchers,

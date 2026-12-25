@@ -107,6 +107,12 @@ async fn family_of(enforced: bool, org: &OrganizationId, conn: &DbConn) -> ApiRe
     }
 }
 
+/// Whether the organization is a family (`family_of`), for what else treats a
+/// family's people as personal accounts.
+pub(super) async fn is_family(org: &OrganizationId, conn: &DbConn) -> ApiResult<bool> {
+    Ok(family_of(CONFIG.plans_enforced(), org, conn).await?.is_some())
+}
+
 /// Whether this person is a confirmed owner or admin of the organization.
 async fn owner_or_admin(org: &OrganizationId, user: &UserId, conn: &DbConn) -> Option<Membership> {
     Membership::find_confirmed_by_user_and_org(user, org, conn)

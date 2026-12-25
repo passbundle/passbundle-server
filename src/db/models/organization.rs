@@ -713,7 +713,7 @@ impl Membership {
         Ok(json!({
             "id": self.uuid,
             "userId": self.user_uuid,
-            "name": if self.get_unrevoked_status() >= MembershipStatus::Accepted as i32 { Some(user.name) } else { None },
+            "name": if self.get_unrevoked_status() >= MembershipStatus::Accepted as i32 { user.given_name() } else { None },
             "email": user.email,
             "externalId": self.external_id,
             "avatarColor": user.avatar_color,
@@ -797,7 +797,7 @@ impl Membership {
             "userId": self.user_uuid,
             "type": membership_type,
             "status": status,
-            "name": user.name,
+            "name": user.given_name(),
             "email": user.email,
             "object": "organizationUserUserMiniDetails",
         })
