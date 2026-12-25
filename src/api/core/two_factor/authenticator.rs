@@ -283,7 +283,13 @@ async fn disable_authenticator(data: Json<DisableAuthenticatorData>, headers: He
                 &conn,
             )
             .await?;
-            super::removal_said(removed, &user.uuid, &conn).await?;
+            super::removal_said(
+                removed,
+                crate::api::core::keykeeper_two_step::LastMethod::Authenticator,
+                &user.uuid,
+                &conn,
+            )
+            .await?;
             log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
         } else {
             err!(format!("TOTP key for user {} does not match recorded value, cannot deactivate", &user.email));

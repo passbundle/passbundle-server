@@ -769,11 +769,23 @@ async fn the_last_method_stays(pool: DbPool) {
         assert_eq!(keys(&who, read).await.unwrap(), KeysRemoved::LastKeyStays, "{email}");
     }
 
-    // The words, with a way to move to a new phone.
+    // The words, for what stays: a new phone scans the authenticator app's
+    // code; nobody with only a security key reads about a phone.
+    let said = async |kept| super::last_method_stays(&only_app.uuid, kept, &conn).await.unwrap();
+    let start = "Acme only-app@example.test requires two-step login, so this can't be turned off yet.";
     assert_eq!(
-        super::last_method_stays(&only_app.uuid, &conn).await.unwrap(),
-        "Acme only-app@example.test requires two-step login, so this can't be turned off yet. Add a passkey, a security key, or an authenticator app first. New phone? Sign out, then use your two-step recovery code when you sign in: it sets up the new phone, and the old one works until that's done."
+        said(super::LastMethod::Authenticator).await,
+        format!("{start} Add a passkey or a security key first. New phone? Scan the code above with it.")
     );
+    assert_eq!(
+        said(super::LastMethod::Duo).await,
+        format!("{start} Add a passkey, a security key, or an authenticator app first.")
+    );
+    assert_eq!(
+        said(super::LastMethod::Key).await,
+        format!("{start} Add another passkey or security key, or an authenticator app, first.")
+    );
+    assert!(!said(super::LastMethod::Key).await.contains("phone"));
 }
 
 crate::on_each_database!(last_method_stays, 4, the_last_method_stays);

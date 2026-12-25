@@ -557,22 +557,36 @@ pub async fn check_sign_in(
     setup_answer(user, &names, &token, device_token)
 }
 
-/// What someone a rule covers is told when the last method that counts would
-/// go (keykeeper_recovery_steps, `KeysRemoved::LastMethodStays`): to add
-/// another first, and, for a new phone, the two-step recovery code, which
-/// sets up the new one while the old one keeps working (DESIGN.md, "The
-/// two-step recovery code where a company requires two-step login").
-pub async fn last_method_stays(user_id: &UserId, conn: &DbConn) -> ApiResult<String> {
+/// The last method that counts, which stays (`last_method_stays`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastMethod {
+    /// An authenticator app, whose window shows the code to scan with
+    /// another phone.
+    Authenticator,
+    Duo,
+    /// The last passkey or security key.
+    Key,
+}
+
+/// What someone a rule covers is told, in the window where they pressed it,
+/// when the last method that counts would go (keykeeper_recovery_steps,
+/// `KeysRemoved::LastMethodStays`): to add another first, of a kind they can
+/// add; and for an authenticator app, that a new phone scans the code the
+/// window shows. Nobody with only a security key reads about a phone
+/// (DESIGN.md, "Your last method stays while a rule covers you").
+pub async fn last_method_stays(user_id: &UserId, kept: LastMethod, conn: &DbConn) -> ApiResult<String> {
     let names = requirer_names(&requirements(user_id, conn).await?);
     let verb = if names.len() == 1 {
         "requires"
     } else {
         "require"
     };
-    Ok(format!(
-        "{} {verb} two-step login, so this can't be turned off yet. Add a passkey, a security key, or an authenticator app first. New phone? Sign out, then use your two-step recovery code when you sign in: it sets up the new phone, and the old one works until that's done.",
-        names_phrase(&names)
-    ))
+    let then = match kept {
+        LastMethod::Authenticator => "Add a passkey or a security key first. New phone? Scan the code above with it.",
+        LastMethod::Duo => "Add a passkey, a security key, or an authenticator app first.",
+        LastMethod::Key => "Add another passkey or security key, or an authenticator app, first.",
+    };
+    Ok(format!("{} {verb} two-step login, so this can't be turned off yet. {then}", names_phrase(&names)))
 }
 
 /// Who can get someone a rule covers in, when the new-device check refuses

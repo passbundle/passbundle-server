@@ -184,7 +184,7 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: SetupHeaders, conn: Db
     // while a two-step rule covers them (under the account's lock).
     let saved =
         AccountRecovery::remove_counted_method(&user.uuid, TwoFactorType::Duo, None, Some(twofactor), &conn).await?;
-    super::removal_said(saved, &user.uuid, &conn).await?;
+    super::removal_said(saved, crate::api::core::keykeeper_two_step::LastMethod::Duo, &user.uuid, &conn).await?;
 
     let made = generate_recover_code(&mut user, &conn).await;
 
@@ -232,7 +232,7 @@ async fn disable_duo(data: Json<VerificationTokenData>, headers: Headers, conn: 
         let removed =
             AccountRecovery::remove_counted_method(&user.uuid, TwoFactorType::Duo, Some(twofactor.data), None, &conn)
                 .await?;
-        super::removal_said(removed, &user.uuid, &conn).await?;
+        super::removal_said(removed, crate::api::core::keykeeper_two_step::LastMethod::Duo, &user.uuid, &conn).await?;
         log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
     }
 

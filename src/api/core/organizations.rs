@@ -3948,7 +3948,7 @@ async fn put_recover_account(
     data: Json<OrganizationUserRecoverAccountRequest>,
     conn: DbConn,
     nt: Notify<'_>,
-) -> EmptyResult {
+) -> JsonResult {
     recover_account(org_id, member_id, headers, signed_in, data.into_inner(), conn, nt).await
 }
 
@@ -3960,7 +3960,7 @@ async fn recover_account(
     req: OrganizationUserRecoverAccountRequest,
     conn: DbConn,
     nt: Notify<'_>,
-) -> EmptyResult {
+) -> JsonResult {
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
     }
@@ -4043,6 +4043,18 @@ async fn recover_account(
         None
     };
 
+    // Keykeeper: how they get back in after only a two-step reset, for their
+    // email and the admin's answer: where a rule requires two-step login of
+    // them, a code by email and setting it up again within 7 days
+    // ("Has to set up two-step login").
+    let next = if !super::keykeeper_two_step::requirements(&user.uuid, &conn).await?.is_empty() {
+        mail::TwoStepNext::SetUpWithin7Days
+    } else if fallback_2fa_email {
+        mail::TwoStepNext::CodesByEmail
+    } else {
+        mail::TwoStepNext::PasswordAlone
+    };
+
     // Sending email first ensure working email configuration and the resulting user notification.
     // Also this might add some protection against security flaws and misuse
     // Keykeeper: who did it, and what to do now (keykeeper_given_password).
@@ -4053,6 +4065,7 @@ async fn recover_account(
         req.reset_master_password,
         req.reset_two_factor,
         fallback_2fa_email,
+        next,
     )
     .await
     {
@@ -4117,7 +4130,13 @@ async fn recover_account(
     }
 
     enforced?;
-    settled
+    settled?;
+    // Keykeeper: with only two-step login reset, what the person does next,
+    // for the admin to tell them (DESIGN.md, "Recover account, and what comes
+    // next"). Older clients read nothing from it.
+    let reset_only_two_step = req.reset_two_factor && !req.reset_master_password;
+    let next = reset_only_two_step.then(|| mail::two_step_reset_next(user.display_name(), next));
+    Ok(Json(json!({ "next": next, "object": "keykeeperRecovered" })))
 }
 
 #[get("/organizations/<org_id>/users/<member_id>/reset-password-details")]

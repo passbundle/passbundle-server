@@ -181,17 +181,21 @@ pub async fn tell(
     new_password: bool,
     two_step_reset: bool,
     codes_by_email: bool,
+    next: mail::TwoStepNext,
 ) -> EmptyResult {
     if !new_password {
-        return mail::send_admin_account_recovery(
-            &member.email,
-            member.display_name(),
+        if !two_step_reset {
+            return Ok(());
+        }
+        // Keykeeper: who did it, and what to do now (DESIGN.md, "Recover
+        // account, and what comes next").
+        let notice = RecoveryNotice::TwoStepReset {
+            by_name: &by.name,
+            by_email: &by.email,
             org,
-            false,
-            two_step_reset,
-            codes_by_email,
-        )
-        .await;
+            next,
+        };
+        return mail::send_recovery_notice(&member.email, &notice).await;
     }
     let two_step = match (two_step_reset, codes_by_email) {
         (false, _) => TwoStepAfter::Kept,

@@ -199,13 +199,14 @@ async fn before_removing(user: &UserId, conn: &DbConn) -> ApiResult<super::keyke
 /// (`AccountRecovery::remove_counted_method`), as the request answers it.
 async fn removal_said(
     removed: crate::db::models::keykeeper_recovery_steps::KeysRemoved,
+    kept: super::keykeeper_two_step::LastMethod,
     user: &UserId,
     conn: &DbConn,
 ) -> EmptyResult {
     use crate::db::models::keykeeper_recovery_steps::KeysRemoved;
     match removed {
         KeysRemoved::Done => Ok(()),
-        KeysRemoved::LastMethodStays => err!(super::keykeeper_two_step::last_method_stays(user, conn).await?),
+        KeysRemoved::LastMethodStays => err!(super::keykeeper_two_step::last_method_stays(user, kept, conn).await?),
         KeysRemoved::LastKeyStays | KeysRemoved::Changed => {
             err!("Your two-step login changed meanwhile. Reload and try again.")
         }

@@ -840,6 +840,72 @@ pub enum TwoStepAfter {
     ByEmail,
 }
 
+/// Keykeeper: how someone whose organization reset only their two-step login
+/// gets back in (DESIGN.md, "Recover account, and what comes next").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwoStepNext {
+    /// A rule requires it of them: a code by email, then setting it up again,
+    /// within the 7 days that lets them in by email.
+    SetUpWithin7Days,
+    /// No rule requires it: their master password, and their codes by email
+    /// from now on.
+    CodesByEmail,
+    /// No rule requires it: their master password; a device they haven't
+    /// used asks for a code by email.
+    PasswordAlone,
+}
+
+/// Keykeeper: what the person does next after an organization reset only
+/// their two-step login, as the admin who did it is told, about `name`.
+pub fn two_step_reset_next(name: &str, next: TwoStepNext) -> String {
+    match next {
+        TwoStepNext::SetUpWithin7Days => {
+            format!(
+                "{name} signs in with a code sent to their email, then sets up two-step login again. They have 7 days."
+            )
+        }
+        TwoStepNext::CodesByEmail => {
+            format!("{name} signs in with their master password and a code sent to their email.")
+        }
+        TwoStepNext::PasswordAlone => format!(
+            "{name} signs in with their master password. A device they haven't used asks for a code sent to their email."
+        ),
+    }
+}
+
+/// The notice of an organization's account recovery that reset only
+/// two-step login.
+fn two_step_reset_words(by_name: &str, by_email: &str, org: &str, next: TwoStepNext) -> NoticeWords {
+    let who = plain_name(by_name).unwrap_or(by_email);
+    let introduced = if who == by_email {
+        who.to_owned()
+    } else {
+        format!("{who} ({by_email})")
+    };
+    let (org, sentence_start) = plain_name(org).map_or(("your organization", "Your organization"), |org| (org, org));
+    let words = NoticeWords::new(format!("{sentence_start} reset your two-step login")).says(format!(
+        "{introduced} reset the two-step login of your PassBundle account for {org}. You're signed out on every device."
+    ));
+    let words = match next {
+        TwoStepNext::SetUpWithin7Days => words.says(
+            "Sign in to the web vault with your master password and a code sent to this address, then set up two-step login again. You have 7 days.",
+        ),
+        TwoStepNext::CodesByEmail => {
+            words.says("Sign in with your master password and a code sent to this address. Your codes come here from now on.")
+        }
+        TwoStepNext::PasswordAlone => words.says(
+            "Sign in with your master password. A device you haven't used asks for a code sent to this address. You can set up two-step login again in Settings.",
+        ),
+    };
+    let mut words = words
+        .then(format!("If you didn't expect this, ask {who} or another admin of {org} about it before you sign in."));
+    words.link = Some(NoticeLink {
+        label: "Open the web vault".to_owned(),
+        url: CONFIG.domain(),
+    });
+    words
+}
+
 /// Keykeeper: the notices of getting back into an account and of deleting it
 /// by its emailed link, and a request's code by email (DESIGN.md, "Notices
 /// and Cancel", in the meta repo). Each says what happened, from which device
@@ -856,6 +922,14 @@ pub enum RecoveryNotice<'a> {
         by_email: &'a str,
         org: &'a str,
         two_step: TwoStepAfter,
+    },
+    /// An organization's account recovery reset only two-step login: who did
+    /// it, for which organization, and what to do now (`two_step_reset_next`).
+    TwoStepReset {
+        by_name: &'a str,
+        by_email: &'a str,
+        org: &'a str,
+        next: TwoStepNext,
     },
     HelperCode {
         code: &'a str,
@@ -1226,6 +1300,12 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             org,
             two_step,
         } => password_given_words(by_name, by_email, org, two_step),
+        RecoveryNotice::TwoStepReset {
+            by_name,
+            by_email,
+            org,
+            next,
+        } => two_step_reset_words(by_name, by_email, org, next),
         RecoveryNotice::HelperAsked { message, device, ip, at } => {
             let words = NoticeWords::new("Someone asked for your help getting back into PassBundle").says(message);
             if device.is_some() {
@@ -1954,29 +2034,6 @@ pub async fn send_test(address: &str) -> EmptyResult {
     send_email(address, &subject, body_html, body_text).await
 }
 
-pub async fn send_admin_account_recovery(
-    address: &str,
-    user_name: &str,
-    org_name: &str,
-    reset_password: bool,
-    reset_2fa: bool,
-    fallback_2fa_email: bool,
-) -> EmptyResult {
-    let (subject, body_html, body_text) = get_text(
-        "email/admin_account_recovery",
-        json!({
-            "url": CONFIG.domain(),
-            "img_src": CONFIG._smtp_img_src(),
-            "user_name": user_name,
-            "org_name": org_name,
-            "reset_password": reset_password,
-            "reset_2fa": reset_2fa,
-            "fallback_2fa_email": fallback_2fa_email,
-        }),
-    )?;
-    send_email(address, &subject, body_html, body_text).await
-}
-
 pub async fn send_protected_action_token(address: &str, token: &str) -> EmptyResult {
     let (subject, body_html, body_text) = get_text(
         "email/protected_action",
@@ -2544,6 +2601,36 @@ mod tests {
             ),
             "{said}"
         );
+    }
+
+    /// After an organization reset only someone's two-step login: who did it,
+    /// and what they do next, with the 7 days only where a rule requires it of
+    /// them; and the admin's words for it. A name that looks like a link is
+    /// left out, as in every notice.
+    #[test]
+    fn a_two_step_reset_says_who_and_what_comes_next() {
+        let said = |next| {
+            let words = two_step_reset_words("Maria Lopez", "maria@harborprint.test", "Harbor Print Co.", next);
+            format!("{} | {} {}", words.subject, words.paragraphs.join(" "), words.after.join(" "))
+        };
+        let covered = said(TwoStepNext::SetUpWithin7Days);
+        assert!(covered.starts_with("Harbor Print Co. reset your two-step login | Maria Lopez (maria@harborprint.test) reset the two-step login of your PassBundle account for Harbor Print Co. You're signed out on every device."), "{covered}");
+        assert!(covered.contains("then set up two-step login again. You have 7 days."), "{covered}");
+        for next in [TwoStepNext::CodesByEmail, TwoStepNext::PasswordAlone] {
+            assert!(!said(next).contains("7 days"), "{}", said(next));
+        }
+        assert_eq!(
+            two_step_reset_next("Theo", TwoStepNext::SetUpWithin7Days),
+            "Theo signs in with a code sent to their email, then sets up two-step login again. They have 7 days."
+        );
+        let words = two_step_reset_words(
+            "evil.example",
+            "olivia@acme.test",
+            "https://evil.example",
+            TwoStepNext::PasswordAlone,
+        );
+        let said = format!("{} {} {}", words.subject, words.paragraphs.join(" "), words.after.join(" "));
+        assert!(!said.contains("evil"), "{said}");
     }
 
     /// A delete an organization's only owner asked for: every email about it
