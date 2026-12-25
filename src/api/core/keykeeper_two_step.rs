@@ -382,7 +382,7 @@ pub async fn has_qualifying(user_id: &UserId, conn: &DbConn) -> bool {
 /// passkey, with at least one key left; or Duo with this server's own Duo
 /// account. Duo with someone's own Duo application doesn't, since they set its
 /// policy, which can let a sign-in through without a second step.
-fn counts(tf: &TwoFactor) -> bool {
+pub(crate) fn counts(tf: &TwoFactor) -> bool {
     if !tf.enabled || !qualifying_two_step(tf.atype) {
         return false;
     }
@@ -554,6 +554,24 @@ pub async fn check_sign_in(
         SetupMark::set(&user.uuid, SetupCause::SetUpAnswer, conn).await?;
     }
     setup_answer(user, &names, &token, device_token)
+}
+
+/// What someone a rule covers is told when the last method that counts would
+/// go (keykeeper_recovery_steps, `KeysRemoved::LastMethodStays`): to add
+/// another first, and, for a new phone, the two-step recovery code, which
+/// sets up the new one while the old one keeps working (DESIGN.md, "The
+/// two-step recovery code where a company requires two-step login").
+pub async fn last_method_stays(user_id: &UserId, conn: &DbConn) -> ApiResult<String> {
+    let names = requirer_names(&requirements(user_id, conn).await?);
+    let verb = if names.len() == 1 {
+        "requires"
+    } else {
+        "require"
+    };
+    Ok(format!(
+        "{} {verb} two-step login for your role, so your last method can't be turned off. Add another one first. New phone? Sign out, then use your two-step recovery code when you sign in: it sets up the new phone, and the old one works until that's done.",
+        names_phrase(&names)
+    ))
 }
 
 /// Who can get someone a rule covers in, when the new-device check refuses

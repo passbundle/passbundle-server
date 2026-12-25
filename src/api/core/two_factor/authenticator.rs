@@ -12,7 +12,9 @@ use crate::{
     crypto,
     db::{
         DbConn,
-        models::{EventType, TwoFactor, TwoFactorType, TwoStepSetupSession, UserId},
+        models::{
+            EventType, TwoFactor, TwoFactorType, TwoStepSetupSession, UserId, keykeeper_recovery::AccountRecovery,
+        },
     },
     util::NumberOrString,
 };
@@ -271,7 +273,17 @@ async fn disable_authenticator(data: Json<DisableAuthenticatorData>, headers: He
 
     if let Some(twofactor) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Authenticator, &conn).await {
         if twofactor.data == data.key {
-            twofactor.delete(&conn).await?;
+            // Keykeeper: under the account's lock, and never someone's last
+            // method that counts while a two-step rule covers them.
+            let removed = AccountRecovery::remove_counted_method(
+                &user.uuid,
+                TwoFactorType::Authenticator,
+                Some(twofactor.data),
+                None,
+                &conn,
+            )
+            .await?;
+            super::removal_said(removed, &user.uuid, &conn).await?;
             log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
         } else {
             err!(format!("TOTP key for user {} does not match recorded value, cannot deactivate", &user.email));

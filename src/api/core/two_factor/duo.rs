@@ -12,7 +12,9 @@ use crate::{
     crypto,
     db::{
         DbConn,
-        models::{EventType, TwoFactor, TwoFactorType, TwoStepSetupSession, User, UserId},
+        models::{
+            EventType, TwoFactor, TwoFactorType, TwoStepSetupSession, User, UserId, keykeeper_recovery::AccountRecovery,
+        },
     },
     error::MapResult,
     http_client::make_http_request,
@@ -177,7 +179,11 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: SetupHeaders, conn: Db
 
     let type_ = TwoFactorType::Duo;
     let twofactor = TwoFactor::new(user.uuid.clone(), type_, data_str);
-    twofactor.save(&conn).await?;
+    // Keykeeper: one's own Duo application doesn't count, so it doesn't take
+    // the place of the server's Duo as someone's last method that counts
+    // while a two-step rule covers them (under the account's lock).
+    let saved = AccountRecovery::remove_counted_method(&user.uuid, type_, None, Some(twofactor), &conn).await?;
+    super::removal_said(saved, &user.uuid, &conn).await?;
 
     let made = generate_recover_code(&mut user, &conn).await;
 
@@ -220,7 +226,12 @@ async fn disable_duo(data: Json<VerificationTokenData>, headers: Headers, conn: 
 
         two_factor::validate_duo(&data.user_verification_token, &user.uuid, duo.as_ref(), true)?;
 
-        twofactor.delete(&conn).await?;
+        // Keykeeper: under the account's lock, and never someone's last
+        // method that counts while a two-step rule covers them.
+        let removed =
+            AccountRecovery::remove_counted_method(&user.uuid, TwoFactorType::Duo, Some(twofactor.data), None, &conn)
+                .await?;
+        super::removal_said(removed, &user.uuid, &conn).await?;
         log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
     }
 

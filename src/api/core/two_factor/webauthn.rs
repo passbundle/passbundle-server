@@ -426,6 +426,9 @@ pub(in crate::api::core) async fn inner_delete_webauthns(
         KeysRemoved::Done => {}
         KeysRemoved::LastKeyStays => err!(crate::api::core::keykeeper_recovery::LAST_KEY_STAYS),
         KeysRemoved::Changed => err!("Your passkeys or security keys changed meanwhile. Reload and try again."),
+        KeysRemoved::LastMethodStays => {
+            err!(crate::api::core::keykeeper_two_step::last_method_stays(&user.uuid, conn).await?)
+        }
     }
     if keys.is_empty() {
         log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, conn).await;

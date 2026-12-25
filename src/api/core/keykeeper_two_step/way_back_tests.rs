@@ -678,3 +678,113 @@ async fn can_t_be_skipped_says_only_what_s_true(pool: DbPool) {
 }
 
 crate::on_each_database!(cant_be_skipped, 4, can_t_be_skipped_says_only_what_s_true);
+
+/// Someone two-step login for admins covers, with the methods given: an
+/// authenticator app (`app`), and a security key (`key`).
+async fn covered_with(email: &str, app: bool, key: bool, conn: &DbConn) -> (User, Option<String>) {
+    let who = account(email, None, conn).await;
+    let acme = Organization::new(format!("Acme {email}"), "billing@example.test", None, None);
+    acme.save(conn).await.unwrap();
+    member_of(&who, &acme, MembershipType::Owner, conn).await;
+    OrgAdminTwoStep::set(&acme.uuid, TwoStepScope::Admins, conn).await.unwrap();
+    if app {
+        authenticator(&who, conn).await;
+    }
+    let kept = key.then(|| {
+        let key = crate::api::core::two_factor::webauthn::TestKey::new();
+        key.kept()
+    });
+    if let Some(kept) = &kept {
+        TwoFactor::new(who.uuid.clone(), TwoFactorType::Webauthn, kept.clone()).save(conn).await.unwrap();
+    }
+    (User::find_by_uuid(&who.uuid, conn).await.unwrap(), kept)
+}
+
+/// Removing the last method that counts, while a two-step rule covers you, is
+/// refused, for each kind of method, and it stays; one of two goes. Someone
+/// no rule covers removes their last as before, and Strict's tick for only a
+/// passkey or security key keeps its own rule and words.
+async fn the_last_method_stays(pool: DbPool) {
+    use crate::db::models::keykeeper_recovery_steps::KeysRemoved;
+    let conn = pool.get().await.unwrap();
+    let app = |user: &User| {
+        AccountRecovery::remove_counted_method(&user.uuid, TwoFactorType::Authenticator, None, None, &conn)
+    };
+    let keys = |user: &User, read: String| AccountRecovery::remove_webauthn_keys(&user.uuid, read, None, &conn);
+    let methods = async |user: &User| TwoFactor::find_by_user(&user.uuid, &conn).await.len();
+
+    // The last one, of each kind.
+    let (only_app, _) = covered_with("only-app@example.test", true, false, &conn).await;
+    assert_eq!(app(&only_app).await.unwrap(), KeysRemoved::LastMethodStays);
+    assert_eq!(methods(&only_app).await, 1);
+    let (only_key, kept) = covered_with("only-key@example.test", false, true, &conn).await;
+    assert_eq!(keys(&only_key, kept.unwrap()).await.unwrap(), KeysRemoved::LastMethodStays);
+    assert_eq!(methods(&only_key).await, 1);
+
+    // One of two goes; then the other is the last.
+    let (both, kept) = covered_with("both@example.test", true, true, &conn).await;
+    assert_eq!(app(&both).await.unwrap(), KeysRemoved::Done);
+    assert_eq!(keys(&both, kept.unwrap()).await.unwrap(), KeysRemoved::LastMethodStays);
+    assert_eq!(methods(&both).await, 1);
+    let (both, kept) = covered_with("both-again@example.test", true, true, &conn).await;
+    assert_eq!(keys(&both, kept.unwrap()).await.unwrap(), KeysRemoved::Done);
+    assert_eq!(app(&both).await.unwrap(), KeysRemoved::LastMethodStays);
+
+    // Someone no rule covers, as before.
+    let ben = account("ben@example.test", None, &conn).await;
+    authenticator(&ben, &conn).await;
+    assert_eq!(app(&ben).await.unwrap(), KeysRemoved::Done);
+    assert_eq!(methods(&ben).await, 0);
+
+    // Strict's tick keeps the last key with its own words, covered or not.
+    for (email, covered) in [("strict@example.test", false), ("strict-covered@example.test", true)] {
+        let (who, kept) = if covered {
+            covered_with(email, false, true, &conn).await
+        } else {
+            let who = account(email, None, &conn).await;
+            let key = crate::api::core::two_factor::webauthn::TestKey::new();
+            TwoFactor::new(who.uuid.clone(), TwoFactorType::Webauthn, key.kept()).save(&conn).await.unwrap();
+            (who, Some(key.kept()))
+        };
+        let mut row = AccountRecovery::new(&who.uuid);
+        row.strict_passkey_only = true;
+        row.save(&conn).await.unwrap();
+        let read = TwoFactor::find_by_user_and_type(&who.uuid, TwoFactorType::Webauthn, &conn).await.unwrap().data;
+        let _ = kept;
+        assert_eq!(keys(&who, read).await.unwrap(), KeysRemoved::LastKeyStays, "{email}");
+    }
+
+    // The words, with a way to move to a new phone.
+    assert_eq!(
+        super::last_method_stays(&only_app.uuid, &conn).await.unwrap(),
+        "Acme only-app@example.test requires two-step login for your role, so your last method can't be turned off. Add another one first. New phone? Sign out, then use your two-step recovery code when you sign in: it sets up the new phone, and the old one works until that's done."
+    );
+}
+
+crate::on_each_database!(last_method_stays, 4, the_last_method_stays);
+
+/// Two removals at the same moment, of someone's two methods that count while
+/// a rule covers them: one goes, and the other is refused as the last.
+async fn two_removals_at_once_leave_one(pool: DbPool) {
+    use crate::db::models::keykeeper_recovery_steps::KeysRemoved;
+    let conn = pool.get().await.unwrap();
+    let (both, kept) = covered_with("both@example.test", true, true, &conn).await;
+    let kept = kept.unwrap();
+    let (held, other) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+    let (there, go) = held.pause_at(|sql| sql.starts_with("DELETE FROM twofactor "), false).await;
+    let user = both.uuid.clone();
+    let first = tokio::spawn(async move {
+        AccountRecovery::remove_counted_method(&user, TwoFactorType::Authenticator, None, None, &held).await.unwrap()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(60), there).await.unwrap().unwrap();
+    let user = both.uuid.clone();
+    let second =
+        tokio::spawn(async move { AccountRecovery::remove_webauthn_keys(&user, kept, None, &other).await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    go.send(()).unwrap();
+    let outcomes = [first.await.unwrap(), second.await.unwrap()];
+    assert!(outcomes.contains(&KeysRemoved::Done) && outcomes.contains(&KeysRemoved::LastMethodStays), "{outcomes:?}");
+    assert_eq!(TwoFactor::find_by_user(&both.uuid, &conn).await.len(), 1, "one method stays");
+}
+
+crate::on_each_database!(two_removals, 4, two_removals_at_once_leave_one);
