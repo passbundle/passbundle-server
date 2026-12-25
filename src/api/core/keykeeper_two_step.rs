@@ -569,7 +569,7 @@ pub async fn last_method_stays(user_id: &UserId, conn: &DbConn) -> ApiResult<Str
         "require"
     };
     Ok(format!(
-        "{} {verb} two-step login for your role, so your last method can't be turned off. Add another one first. New phone? Sign out, then use your two-step recovery code when you sign in: it sets up the new phone, and the old one works until that's done.",
+        "{} {verb} two-step login for your role, so this can't be turned off yet. Add a passkey, a security key, or an authenticator app first. New phone? Sign out, then use your two-step recovery code when you sign in: it sets up the new phone, and the old one works until that's done.",
         names_phrase(&names)
     ))
 }

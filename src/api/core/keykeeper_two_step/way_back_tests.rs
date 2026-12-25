@@ -730,6 +730,13 @@ async fn the_last_method_stays(pool: DbPool) {
     assert_eq!(keys(&both, kept.unwrap()).await.unwrap(), KeysRemoved::Done);
     assert_eq!(app(&both).await.unwrap(), KeysRemoved::LastMethodStays);
 
+    // Email codes on as well don't count: the authenticator app is still the
+    // last method that counts.
+    let (with_email, _) = covered_with("with-email@example.test", true, false, &conn).await;
+    TwoFactor::new(with_email.uuid.clone(), TwoFactorType::Email, "{}".to_owned()).save(&conn).await.unwrap();
+    assert_eq!(app(&with_email).await.unwrap(), KeysRemoved::LastMethodStays);
+    assert_eq!(methods(&with_email).await, 2);
+
     // Someone no rule covers, as before.
     let ben = account("ben@example.test", None, &conn).await;
     authenticator(&ben, &conn).await;
@@ -757,7 +764,7 @@ async fn the_last_method_stays(pool: DbPool) {
     // The words, with a way to move to a new phone.
     assert_eq!(
         super::last_method_stays(&only_app.uuid, &conn).await.unwrap(),
-        "Acme only-app@example.test requires two-step login for your role, so your last method can't be turned off. Add another one first. New phone? Sign out, then use your two-step recovery code when you sign in: it sets up the new phone, and the old one works until that's done."
+        "Acme only-app@example.test requires two-step login for your role, so this can't be turned off yet. Add a passkey, a security key, or an authenticator app first. New phone? Sign out, then use your two-step recovery code when you sign in: it sets up the new phone, and the old one works until that's done."
     );
 }
 
