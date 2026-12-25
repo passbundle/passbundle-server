@@ -124,6 +124,11 @@ pub struct RegisterData {
 
     master_password_hint: Option<String>,
 
+    /// Keykeeper: the name typed where an invitation's sign-up ends, if any.
+    /// The sign-up form's own is in its token, which wins.
+    #[serde(default)]
+    keykeeper_name: Option<String>,
+
     /// Keykeeper: a family's invite link, with which the account is made only
     /// with its place in that family, and on a server that isn't taking new
     /// accounts too (keykeeper_family_link::sign_up).
@@ -331,7 +336,7 @@ async fn is_email_2fa_required(member_id: Option<MembershipId>, conn: &DbConn) -
 pub use super::keykeeper_family_link::{SignUpLink, sign_up_family};
 
 /// Keykeeper: what signing up with an invitation its sender canceled answers.
-const INVITATION_CANCELED: &str = "This invitation was canceled. Ask whoever sent it for a new one.";
+pub(super) const INVITATION_CANCELED: &str = "This invitation was canceled. Ask whoever sent it for a new one.";
 
 /// Keykeeper: an organization's invitation, at sign-up, only while it's still
 /// there: the invited membership the token names, in its organization, for
@@ -339,8 +344,8 @@ const INVITATION_CANCELED: &str = "This invitation was canceled. Ask whoever sen
 /// The operator's invitation from the admin page has no membership: the
 /// account it keeps the address for is its row, with no password yet, and
 /// deleting that cancels it.
-async fn live_invitation(claims: &crate::auth::InviteJwtClaims, conn: &DbConn) -> EmptyResult {
-    if *claims.member_id == crate::api::admin::FAKE_ADMIN_UUID {
+pub(super) async fn live_invitation(claims: &crate::auth::InviteJwtClaims, conn: &DbConn) -> EmptyResult {
+    if claims.is_the_operators() {
         match User::find_by_uuid(&claims.sub, conn).await {
             Some(user) if user.email == claims.email && user.password_hash.is_empty() => return Ok(()),
             _ => err!(INVITATION_CANCELED),
@@ -450,6 +455,11 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             err!("Registration is missing required parameters")
         }
     };
+
+    // Keykeeper: someone with an invitation never saw the form that asks for a
+    // name, so the end of their sign-up does.
+    let name =
+        name.or_else(|| data.keykeeper_name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned));
 
     // Check if the length of the username exceeds 50 characters (Same is Upstream Bitwarden)
     // This also prevents issues with very long usernames causing to large JWT's. See #2419
@@ -2852,8 +2862,21 @@ mod tests {
         )
         .unwrap();
         let token = json!({ "organizationUserId": fake, "token": crate::auth::encode_jwt(&claims) });
+        let mut token = token;
+        // Its sign-up asks for a name; one over the limit is refused with
+        // nothing made, and the invitation still there.
+        token["keykeeperName"] = json!("n".repeat(51));
+        let refused = register(invited_sign_up("operator-invited@example.test", &token), pool.get().await.unwrap());
+        assert_eq!(refusal(refused.await), "The field Name must be a string with a maximum length of 50.");
+        assert!(!signed_up("operator-invited@example.test", &conn).await);
+        token["keykeeperName"] = json!("  Olive Park ");
         register(invited_sign_up("operator-invited@example.test", &token), pool.get().await.unwrap()).await.unwrap();
         assert!(signed_up("operator-invited@example.test", &conn).await);
+        let olive = User::find_by_mail("operator-invited@example.test", &conn).await.unwrap();
+        assert_eq!(olive.given_name(), Some("Olive Park"));
+        // Someone who gave none has none, though the account keeps the email there.
+        let nameless = User::find_by_mail("invited-org@example.test", &conn).await.unwrap();
+        assert_eq!((nameless.name.as_str(), nameless.given_name()), ("invited-org@example.test", None));
 
         let grantor = account("grantor-canceled@example.test", "hash", &conn).await;
         for (email, canceled) in [("canceled-contact@example.test", true), ("invited-contact@example.test", false)] {

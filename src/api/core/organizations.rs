@@ -1733,7 +1733,9 @@ async fn accept_invite(
     Invitation::take(&claims.email, &conn).await;
 
     // skip invitation logic when we were invited via the /admin panel
-    if **member_id != FAKE_ADMIN_UUID {
+    // Keykeeper: and send nothing: the account is all that invitation makes,
+    // and no organization is there to confirm anyone.
+    if !claims.is_the_operators() {
         let Some(mut membership) = Membership::find_by_uuid_and_org(member_id, &claims.org_id, &conn).await else {
             err!("Error accepting the invitation")
         };
@@ -1753,10 +1755,6 @@ async fn accept_invite(
         // Keykeeper: and not into a family with more people than its plan covers.
         super::keykeeper_plan_limits::refuse_if_family_full(&membership.org_uuid, 0, &conn).await?;
         accept_org_invite(&headers.user, membership, reset_password_key, true, &conn).await?;
-    } else if CONFIG.mail_enabled() {
-        // User was invited from /admin, so they are automatically confirmed
-        let org_name = CONFIG.invitation_org_name();
-        mail::send_invite_confirmed(&claims.email, &org_name).await?;
     }
 
     Ok(())

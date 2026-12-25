@@ -533,7 +533,7 @@ async fn get_msp(msp_id: MspId, headers: Headers, conn: DbConn) -> JsonResult {
             staff.push(json!({
                 "userId": user.uuid,
                 "email": user.email,
-                "name": user.name,
+                "name": user.given_name(),
                 "role": member_role.as_str(),
                 "access": access,
                 "removedByClient": removed_by,
@@ -1453,7 +1453,7 @@ async fn pending_confirmations(msp_id: MspId, headers: Headers, conn: DbConn) ->
                 "memberId": member.uuid,
                 "userId": user.uuid,
                 "email": user.email,
-                "name": user.name,
+                "name": user.given_name(),
                 "publicKey": public_key,
                 // Keykeeper: the hybrid key confirming them wraps the
                 // client's key to (keykeeper_hybrid), or none.
@@ -1583,7 +1583,7 @@ async fn get_organization_msp(org_id: OrganizationId, headers: Headers, conn: Db
                 "publicKey": user.public_key,
                 "keykeeperKemPublicKey": user.keykeeper_kem_public_key,
                 "email": user.email,
-                "name": user.name,
+                "name": user.given_name(),
                 "type": member.atype,
                 "status": member.status,
                 "role": role,
