@@ -9,6 +9,7 @@ use std::net::IpAddr;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rocket::serde::json::Json;
+use serde_json::Value;
 
 use super::notices;
 use crate::{
@@ -71,26 +72,43 @@ pub async fn send_delete_link(email: &str, conn: &DbConn) -> EmptyResult {
     Ok(())
 }
 
-/// An organization the person is the only owner of, which can't lose them:
-/// upstream never leaves one without an owner.
-async fn only_owner_of(user: &UserId, conn: &DbConn) -> Option<String> {
+/// The organizations the person is the only owner of, by name, which can't
+/// lose them: upstream never leaves one without an owner.
+pub(super) async fn only_owner_of(user: &UserId, conn: &DbConn) -> Vec<String> {
+    let mut names = Vec::new();
     for member in Membership::find_confirmed_by_user(user, conn).await {
         if member.atype == MembershipType::Owner as i32
             && Membership::count_confirmed_by_org_and_type(&member.org_uuid, MembershipType::Owner, conn).await <= 1
         {
-            return Some(Organization::find_by_uuid(&member.org_uuid, conn).await.map(|o| o.name).unwrap_or_default());
+            names.push(Organization::find_by_uuid(&member.org_uuid, conn).await.map(|o| o.name).unwrap_or_default());
         }
     }
-    None
+    names.sort_unstable();
+    names
+}
+
+/// Adds `onlyOwnerOf` to what's said of a delete that waits: the names of the
+/// organizations that keep its person's account, when any does. Without it,
+/// an answer that says when the wait ends would promise a deletion that isn't
+/// coming.
+pub(super) async fn put_only_owner_of(body: &mut Value, request: &RecoveryRequest, conn: &DbConn) {
+    if request.kind() != Some(RequestKind::Delete) {
+        return;
+    }
+    let names = only_owner_of(&request.user_uuid, conn).await;
+    if !names.is_empty() {
+        body["onlyOwnerOf"] = json!(names);
+    }
 }
 
 /// The emailed link `claims` came from was followed, from `ip`: its request
 /// starts, and the account is deleted when its 7 days end, unless it's
-/// canceled. Following it again while one waits changes nothing. The link
-/// stops working when the account's email or security stamp changes, and at a
-/// Cancel, so nobody starts the same delete again with it. The answer says
-/// when the request ends, so the page can: the one that waits already, when
-/// one does.
+/// canceled, or its person is an organization's only owner. Following it
+/// again while one waits changes nothing. The link stops working when the
+/// account's email or security stamp changes, and at a Cancel, so nobody
+/// starts the same delete again with it. The answer says when the request
+/// ends, so the page can: the one that waits already, when one does; and
+/// which organizations keep the account.
 pub async fn delete_link_followed(user: &User, claims: DeleteJwtClaims, ip: &IpAddr, conn: &DbConn) -> JsonResult {
     let made_at = DateTime::from_timestamp_millis(claims.keykeeper_made_at);
     let (true, Some(made_at)) = (claims.sub == user.uuid.to_string(), made_at) else {
@@ -114,7 +132,7 @@ pub async fn delete_link_followed(user: &User, claims: DeleteJwtClaims, ip: &IpA
                 at: &now,
                 ends: &ends,
                 cancel_token: &token,
-                only_owner_of: only_owner.as_deref(),
+                only_owner_of: &only_owner,
             };
             notices::tell(user, &notice, conn).await;
             request
@@ -134,10 +152,12 @@ pub async fn delete_link_followed(user: &User, claims: DeleteJwtClaims, ip: &IpA
         Started::Strict => err!(NO_LINK_UNDER_STRICT),
         Started::Gone => err!(LINK_ENDED),
     };
-    Ok(Json(json!({
+    let mut body = json!({
         "endsAt": request.ends_at.as_ref().map(format_date),
         "object": "keykeeperDeleteRequest",
-    })))
+    });
+    put_only_owner_of(&mut body, &request, conn).await;
+    Ok(Json(body))
 }
 
 /// A delete's 7 days have passed: the account goes, through the same locked
@@ -149,10 +169,11 @@ pub async fn finish_delete(request: &RecoveryRequest, now: NaiveDateTime, conn: 
     let Some(user) = User::find_by_uuid(&request.user_uuid, conn).await else {
         return Ok(());
     };
-    if let Some(family) = only_owner_of(&user.uuid, conn).await {
+    let only_owner = only_owner_of(&user.uuid, conn).await;
+    if !only_owner.is_empty() {
         if RecoveryRequest::end_delete(&request.uuid, ENDED_ONLY_OWNER, now, conn).await? {
             let notice = RecoveryNotice::NotDeleted {
-                family: &family,
+                only_owner_of: &only_owner,
             };
             notices::tell(&user, &notice, conn).await;
         }

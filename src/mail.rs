@@ -835,6 +835,9 @@ pub enum RecoveryNotice<'a> {
         ends: &'a NaiveDateTime,
         cancel_token: &'a str,
         ends_two_step: bool,
+        /// Of a delete: the organizations its person is the only owner of,
+        /// by name, which keep the account.
+        only_owner_of: &'a [String],
     },
     /// Its device came back after the wait and was given what it recovers.
     Released {
@@ -879,18 +882,18 @@ pub enum RecoveryNotice<'a> {
         sign_out_token: Option<&'a str>,
     },
     /// Someone followed the emailed delete link: the account is deleted when
-    /// the wait ends, unless the person is a family's only owner.
+    /// the wait ends, unless the person is an organization's only owner.
     DeleteStarted {
         ip: &'a str,
         at: &'a NaiveDateTime,
         ends: &'a NaiveDateTime,
         cancel_token: &'a str,
-        only_owner_of: Option<&'a str>,
+        only_owner_of: &'a [String],
     },
     /// The wait ended, and the account wasn't deleted: its person is the
-    /// only owner of a family.
+    /// only owner of these organizations.
     NotDeleted {
-        family: &'a str,
+        only_owner_of: &'a [String],
     },
     /// A recovery code was made, or a new one replaced it.
     CodeMade {
@@ -1068,6 +1071,36 @@ fn two_step_off(words: NoticeWords, ends_two_step: bool) -> NoticeWords {
         words
     }
 }
+
+/// Names, as a sentence lists them.
+fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [one, other] => format!("{one} and {other}"),
+        [most @ .., last] => format!("{}, and {last}", most.join(", ")),
+    }
+}
+
+/// What an organization's only owner does so their account can be deleted.
+fn hand_over(only_owner_of: &[String]) -> String {
+    match only_owner_of {
+        [one] => format!("make someone else an owner or delete {one}"),
+        _ => "make someone else an owner of each or delete them".to_owned(),
+    }
+}
+
+/// Who can help an only owner who can't sign in to do either: the link is on
+/// the sign-in page, so that's likely.
+fn cant_sign_in() -> String {
+    let domain = CONFIG.domain();
+    let host = url::Url::parse(&domain).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or(domain);
+    format!(
+        "If you can't sign in to do that, ask the people who run {}, at {host}.",
+        CONFIG.invitation_org_name()
+    )
+}
+
 const OTHER_DEVICES_CANCEL: &str = "Any of your signed-in devices can cancel it too.";
 const IF_NOT_YOU_CHANGE_PASSWORD: &str = "If this wasn't you, change your master password in the web vault now.";
 
@@ -1198,6 +1231,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             ends,
             cancel_token,
             ends_two_step,
+            only_owner_of,
         } => {
             let end = recovery_date(ends);
             let (subject, what, label) = match kind {
@@ -1228,6 +1262,16 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                         "A new master password, set without the old one, takes effect on {end}, unless you cancel it."
                     ),
                     CANCEL_IT,
+                ),
+                RequestKind::Delete if !only_owner_of.is_empty() => (
+                    "Your PassBundle account won't be deleted tomorrow",
+                    format!(
+                        "Someone asked by email link to delete your PassBundle account. You're the only owner of {}, so it won't be deleted on {end} unless you first {}. {}",
+                        listed(only_owner_of),
+                        hand_over(only_owner_of),
+                        cant_sign_in()
+                    ),
+                    "Keep my account",
                 ),
                 RequestKind::Delete => (
                     "Your PassBundle account will be deleted tomorrow",
@@ -1462,24 +1506,32 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             only_owner_of,
         } => {
             let end = recovery_date(ends);
-            let words = NoticeWords::new("Someone asked to delete your PassBundle account")
-                .says(format!("Someone asked to delete your PassBundle account. It will be deleted on {end}."))
-                .seen_from(None, ip, at)
-                .link("Keep my account", "recovery-cancel", cancel_token)
-                .then("If that wasn't you, cancel it with the link above, or from any of your signed-in devices.");
-            if let Some(family) = only_owner_of {
-                words.then(format!(
-                    "You're the only owner of {family}, so your account won't be deleted then unless you first make someone else an owner, or delete the family."
-                ))
+            let words = NoticeWords::new("Someone asked to delete your PassBundle account");
+            let words = if only_owner_of.is_empty() {
+                words.says(format!("Someone asked to delete your PassBundle account. It will be deleted on {end}."))
             } else {
                 words
-            }
+                    .says(format!(
+                        "Someone asked to delete your PassBundle account. You're the only owner of {}, so it won't be deleted on {end} unless you first {}.",
+                        listed(only_owner_of),
+                        hand_over(only_owner_of)
+                    ))
+                    .says(cant_sign_in())
+            };
+            words
+                .seen_from(None, ip, at)
+                .link("Keep my account", "recovery-cancel", cancel_token)
+                .then("If that wasn't you, cancel it with the link above, or from any of your signed-in devices.")
         }
         RecoveryNotice::NotDeleted {
-            family,
-        } => NoticeWords::new("Your PassBundle account wasn't deleted").says(format!(
-            "Your account wasn't deleted, because you're the only owner of {family}. Make someone else an owner, or delete the family, then ask again."
-        )),
+            only_owner_of,
+        } => NoticeWords::new("Your PassBundle account wasn't deleted")
+            .says(format!(
+                "Your account wasn't deleted, because you're the only owner of {}. To delete it, first {}, then ask again.",
+                listed(only_owner_of),
+                hand_over(only_owner_of)
+            ))
+            .says(cant_sign_in()),
         RecoveryNotice::CodeMade {
             device,
         } => NoticeWords::new("You have a new recovery code")
@@ -2038,6 +2090,7 @@ mod tests {
                 ends: &ends,
                 cancel_token: "cancel-token",
                 ends_two_step: kind == RequestKind::Code,
+                only_owner_of: &[],
             });
             notices.push(RecoveryNotice::Finishing {
                 kind,
@@ -2086,10 +2139,7 @@ mod tests {
             at: &at,
             ends: &ends,
             cancel_token: "cancel-token",
-            only_owner_of: Some("Smith Family"),
-        });
-        notices.push(RecoveryNotice::NotDeleted {
-            family: "Smith Family",
+            only_owner_of: &[],
         });
         notices.push(RecoveryNotice::CodeMade {
             device,
@@ -2191,7 +2241,6 @@ mod tests {
             "Your recovery code wait was lowered from 3 days to none. It takes effect on ",
             "Someone asked to delete your PassBundle account. It will be deleted on ",
             "Keep my account: ",
-            "Your account wasn't deleted, because you're the only owner of Smith Family. Make someone else an owner, or delete the family, then ask again.",
             "It was canceled after that device received your vault's key. Change your encryption key to lock it out.",
             "That wasn't me: sign that device out: ",
             "This wasn't me: cancel it: ",
@@ -2227,6 +2276,86 @@ mod tests {
         let turned_off =
             &texts[notices.iter().position(|n| matches!(n, RecoveryNotice::CodeTurnedOff { .. })).unwrap()];
         assert!(turned_off.contains("or with a helper, or not at all."), "{turned_off}");
+    }
+
+    /// A delete an organization's only owner asked for: every email about it
+    /// says the account stays, which organizations keep it, what to do, and
+    /// who to ask, and none says it will be deleted.
+    #[test]
+    fn an_only_owners_delete_never_promises_it() {
+        let at = chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap().and_hms_opt(10, 41, 0).unwrap();
+        let ends = at + chrono::TimeDelta::days(7);
+        let nowhere = |_: &str| MailLocation {
+            location: None,
+            database: false,
+            source: None,
+            source_url: None,
+        };
+        let words = |notice: &RecoveryNotice<'_>| {
+            let (subject, _, text) = recovery_notice_text(notice, &nowhere).unwrap();
+            (subject, text)
+        };
+        let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        for (orgs, whose, first) in [
+            (names(&["Harbor Print Co"]), "Harbor Print Co", "make someone else an owner or delete Harbor Print Co"),
+            (
+                names(&["Harbor Print Co", "Lopez Family"]),
+                "Harbor Print Co and Lopez Family",
+                "make someone else an owner of each or delete them",
+            ),
+            (names(&["A", "B", "C"]), "A, B, and C", "make someone else an owner of each or delete them"),
+        ] {
+            let started = RecoveryNotice::DeleteStarted {
+                ip: "203.0.113.7",
+                at: &at,
+                ends: &ends,
+                cancel_token: "cancel-token",
+                only_owner_of: &orgs,
+            };
+            let reminder = RecoveryNotice::Reminder {
+                kind: RequestKind::Delete,
+                device: None,
+                ends: &ends,
+                cancel_token: "cancel-token",
+                ends_two_step: false,
+                only_owner_of: &orgs,
+            };
+            for (notice, subject) in [
+                (started, "Someone asked to delete your PassBundle account"),
+                (reminder, "Your PassBundle account won't be deleted tomorrow"),
+            ] {
+                let (said, text) = words(&notice);
+                assert_eq!(said, subject);
+                let stays = format!("You're the only owner of {whose}, so it won't be deleted on ");
+                assert!(text.contains(&stays) && text.contains(&format!(" unless you first {first}.")), "{text}");
+                assert!(!text.contains("will be deleted"), "{text}");
+                assert!(text.contains("Keep my account: "), "{text}");
+            }
+            let (_, text) = words(&RecoveryNotice::NotDeleted {
+                only_owner_of: &orgs,
+            });
+            assert!(
+                text.contains(&format!(
+                    "Your account wasn't deleted, because you're the only owner of {whose}. To delete it, first {first}, then ask again."
+                )),
+                "{text}"
+            );
+            for notice in [
+                &RecoveryNotice::NotDeleted {
+                    only_owner_of: &orgs,
+                },
+                &RecoveryNotice::DeleteStarted {
+                    ip: "203.0.113.7",
+                    at: &at,
+                    ends: &ends,
+                    cancel_token: "cancel-token",
+                    only_owner_of: &orgs,
+                },
+            ] {
+                let (_, text) = words(notice);
+                assert!(text.contains("If you can't sign in to do that, ask the people who run PassBundle, at "), "{text}");
+            }
+        }
     }
 
     /// Where a new device's sign-in comes from, in its emails: the place
