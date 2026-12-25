@@ -197,7 +197,7 @@ fn dollars(cents: i64) -> String {
 }
 
 /// `November 2026`.
-fn month_in_words(month: &str) -> String {
+pub(super) fn month_in_words(month: &str) -> String {
     parse_month(month).map_or_else(|| month.to_owned(), |first| first.format("%B %Y").to_string())
 }
 

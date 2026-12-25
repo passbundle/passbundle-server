@@ -28,11 +28,16 @@
 // BILLING_INVOICE_SCHEDULE isn't blank), for an MSP's pool and a Business
 // organization with no MSP:
 //
-// - A card on file: a customer the first time, then a Checkout Session in
-//   setup mode (`POST /v1/checkout/sessions`, `mode=setup`), which comes back
-//   to the Plan page. On the next look, a customer with no default card for
-//   invoices gets the card that setup saved, while it's still the customer's
-//   (`POST /v1/customers/<id>`, `invoice_settings[default_payment_method]`).
+// - A bank account or a card on file: a customer the first time, then a
+//   Checkout Session in setup mode (`POST /v1/checkout/sessions`,
+//   `mode=setup`), which comes back to the Plan page. Which methods it offers
+//   and in what order is Stripe's (the account's payment method settings);
+//   a US bank account is linked at once or, with its numbers typed in,
+//   confirmed with two small deposits a day or two later, which Stripe emails
+//   the person about. On the next look, a customer with no default payment
+//   method for invoices gets the one that setup saved, while it's still the
+//   customer's (`POST /v1/customers/<id>`,
+//   `invoice_settings[default_payment_method]`).
 // - The month's invoice: an invoice item with the amount, the description,
 //   and the month as its period (`POST /v1/invoiceitems`), then an invoice
 //   that takes it and collects from the card on file by itself (`POST
@@ -45,15 +50,26 @@
 //   free seats has a second item, at zero, made and looked for the same way
 //   with a key of its own, and the invoice is made once both are there.
 // - Standing for a pool, by DESIGN.md's table (`read_pool`): once a setup
-//   has completed (`GET /v1/checkout/sessions`), a default card and no unpaid
-//   invoice is good with no end, and an unpaid invoice of the server's is
-//   good through its first failed attempt, when it was finalized, since
-//   Stripe tries to collect as it finalizes one.
+//   has completed (`GET /v1/checkout/sessions`), a default payment method and
+//   no unpaid invoice is good with no end, and an unpaid invoice of the
+//   server's is good through its first failed attempt, when it was finalized,
+//   since Stripe tries to collect as it finalizes one. A bank debit takes up
+//   to 4 business days: while its charge is `pending` (`GET /v1/charges`,
+//   matched to the invoice by its payments, `expand[]=data.payments`) the
+//   invoice hasn't failed. A paid invoice whose charge was disputed (a bank
+//   debit returned after it went through, or a chargeback) is unpaid from the
+//   dispute (`GET /v1/disputes`) while the dispute stands; once it's lost, the
+//   server makes the invoice again for the amount returned (`<key>-returned`),
+//   and it's paid when that one is.
 //
 // No body, key, or header goes into a log or an error: a failure says which
 // call it was and the status, and nothing more.
 
-use std::{collections::HashMap, sync::LazyLock, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::LazyLock,
+    time::Duration,
+};
 
 use chrono::{DateTime, NaiveDateTime};
 use reqwest::{Client, Method, header};
@@ -63,7 +79,7 @@ use url::Url;
 
 use super::{
     Event, InvoiceLine, PayPage, Provider, Secret, Unreachable,
-    invoices::{CURRENCY, month_period},
+    invoices::{CURRENCY, month_in_words, month_period},
     loopback_url, plain_id, signature,
 };
 use crate::{
@@ -270,9 +286,9 @@ impl Stripe {
         Some(call)
     }
 
-    /// `POST /v1/checkout/sessions` in setup mode: Stripe's page to put a card
-    /// on file for `customer`, for a plan billed by the day after each month,
-    /// which charges nothing and comes back to `back`. Setup mode needs the
+    /// `POST /v1/checkout/sessions` in setup mode: Stripe's page to put a bank
+    /// account or a card on file for `customer`, for a plan billed by the day
+    /// after each month, which charges nothing and comes back to `back`. Setup mode needs the
     /// currency the card will be charged in. None while billing by the day is
     /// off, and for a plan that isn't billed that way.
     fn setup(&self, whose: &PlanOwner, plan: PlanName, customer: &str, back: &str) -> Option<Call> {
@@ -280,7 +296,8 @@ impl Stripe {
             return None;
         }
         let whose = whose_ref(whose);
-        let mut call = Call::new(Method::POST, &["v1", "checkout", "sessions"], "making a Checkout Session for a card");
+        let mut call =
+            Call::new(Method::POST, &["v1", "checkout", "sessions"], "making a Checkout Session for a payment method");
         call.form = vec![
             ("mode", "setup".to_owned()),
             ("currency", CURRENCY.to_owned()),
@@ -290,6 +307,15 @@ impl Stripe {
             ("metadata[plan]", plan.as_str().to_owned()),
             ("setup_intent_data[metadata][whose]", whose),
             ("setup_intent_data[metadata][plan]", plan.as_str().to_owned()),
+            // Keykeeper: a US bank account, linked at once through Stripe's
+            // Financial Connections or typed in and confirmed with small
+            // deposits (Stripe's "Save details for future payments with ACH
+            // Direct Debit", Checkout). Nothing else is read from the bank.
+            (
+                "payment_method_options[us_bank_account][financial_connections][permissions][]",
+                "payment_method".to_owned(),
+            ),
+            ("payment_method_options[us_bank_account][verification_method]", "automatic".to_owned()),
             ("success_url", back.to_owned()),
             ("cancel_url", back.to_owned()),
         ];
@@ -327,10 +353,37 @@ impl Stripe {
         call
     }
 
-    /// `GET /v1/invoices`: one page of the customer's invoices, newest first.
+    /// `GET /v1/invoices`: one page of the customer's invoices, newest first,
+    /// each with its payments (which payment intent pays it).
     fn invoices(customer: &str, after: Option<&str>) -> Call {
         let mut call = Call::new(Method::GET, &["v1", "invoices"], "reading a customer's invoices");
+        call.query = vec![
+            ("customer", customer.to_owned()),
+            ("limit", PAGE_SIZE.to_owned()),
+            ("expand[]", "data.payments".to_owned()),
+        ];
+        if let Some(after) = after {
+            call.query.push(("starting_after", after.to_owned()));
+        }
+        call
+    }
+
+    /// `GET /v1/charges`: one page of the customer's charges, newest first:
+    /// whether a payment is still being processed (a bank debit's is
+    /// `pending`), and whether one was disputed.
+    fn charges(customer: &str, after: Option<&str>) -> Call {
+        let mut call = Call::new(Method::GET, &["v1", "charges"], "reading a customer's charges");
         call.query = vec![("customer", customer.to_owned()), ("limit", PAGE_SIZE.to_owned())];
+        if let Some(after) = after {
+            call.query.push(("starting_after", after.to_owned()));
+        }
+        call
+    }
+
+    /// `GET /v1/disputes`: one page of a charge's disputes.
+    fn disputes(charge: &str, after: Option<&str>) -> Call {
+        let mut call = Call::new(Method::GET, &["v1", "disputes"], "reading a charge's disputes");
+        call.query = vec![("charge", charge.to_owned()), ("limit", PAGE_SIZE.to_owned())];
         if let Some(after) = after {
             call.query.push(("starting_after", after.to_owned()));
         }
@@ -375,19 +428,44 @@ impl Stripe {
     }
 
     /// `POST /v1/invoices`: the month's invoice for `customer`, taking the
-    /// invoice item made for it, charged to the card on file, and advanced by
-    /// Stripe itself: finalized, collected, and retried on Stripe's schedule.
-    fn new_invoice(customer: &str, month: &str, key: &str) -> Call {
+    /// invoice item made for it, charged to the payment method on file, and
+    /// advanced by Stripe itself: finalized, collected, and retried on
+    /// Stripe's schedule. Keykeeper: unless `charged` is false (the method on
+    /// file had a payment disputed, or it's an invoice made again after one):
+    /// then Stripe never tries a payment by itself (`auto_advance=false`), and
+    /// the server finalizes it (`finalize`) for the person to pay from the
+    /// portal with a method they choose.
+    fn new_invoice(customer: &str, month: &str, key: &str, charged: bool) -> Call {
         let mut call = Call::new(Method::POST, &["v1", "invoices"], "making an invoice");
         call.form = vec![
             ("customer", customer.to_owned()),
             ("collection_method", "charge_automatically".to_owned()),
-            ("auto_advance", "true".to_owned()),
+            ("auto_advance", charged.to_string()),
             ("pending_invoice_items_behavior", "include".to_owned()),
             ("metadata[invoice]", key.to_owned()),
             ("metadata[month]", month.to_owned()),
         ];
         call.idempotency = Some(format!("{key}-invoice"));
+        call
+    }
+
+    /// `POST /v1/invoices/<id>/finalize`: an invoice made with
+    /// `auto_advance=false` finalized, so it can be paid, and still never
+    /// collected by Stripe by itself.
+    fn finalize(invoice: &str, key: &str) -> Call {
+        let mut call = Call::new(Method::POST, &["v1", "invoices", invoice, "finalize"], "finalizing an invoice");
+        call.form = vec![("auto_advance", "false".to_owned())];
+        call.idempotency = Some(format!("{key}-finalize"));
+        call
+    }
+
+    /// `POST /v1/invoices/<id>`: Stripe stops collecting an invoice by itself
+    /// (no more tries or retries), for one whose method on file had a payment
+    /// disputed.
+    fn stop_collecting(invoice: &str) -> Call {
+        let mut call =
+            Call::new(Method::POST, &["v1", "invoices", invoice], "stopping an invoice's automatic collection");
+        call.form = vec![("auto_advance", "false".to_owned())];
         call
     }
 
@@ -528,6 +606,7 @@ impl Stripe {
             Setup::CardGone => None,
             Setup::Card(card) => Some(card),
         };
+        let awaiting = awaiting_deposits(&sessions);
         let found: CustomerRead = self.send(&Self::customer(customer)).await?;
         if found.id != customer {
             warn!("Stripe answered another customer, so a pool's standing wasn't read.");
@@ -554,7 +633,144 @@ impl Stripe {
             warn!("Stripe answered invoices of another customer, so a pool's standing wasn't read.");
             return Err(Unreachable);
         }
-        read_pool(plan, card.is_some(), &invoices).map(Some)
+        let charges = self.charges_read(customer).await?;
+        let payments = read_payments(&invoices, &charges.charges, &charges.disputes)?;
+        let barred_default = card.as_ref().is_some_and(|card| payments.barred.contains_key(card));
+        self.act_on_disputes(customer, &invoices, &payments, barred_default).await?;
+        let answer = read_pool(plan, card.is_some(), &invoices, &payments)?;
+        Ok(Some(answer.with_bank_unconfirmed(card.is_none() && awaiting).with_payment_note(payment_note(
+            &invoices,
+            &payments,
+            card.as_deref(),
+        ))))
+    }
+
+    /// Keykeeper: the customer's charges, and the disputes of each one that
+    /// was disputed.
+    async fn charges_read(&self, customer: &str) -> Result<ChargesRead, Unreachable> {
+        let charges: Vec<ChargeRead> = self.all(|after| Self::charges(customer, after)).await?;
+        if charges.iter().any(|charge| id_of(&charge.customer).as_deref() != Some(customer)) {
+            warn!("Stripe answered charges of another customer, so a pool's standing wasn't read.");
+            return Err(Unreachable);
+        }
+        let mut disputes = HashMap::new();
+        for charge in charges.iter().filter(|charge| charge.disputed) {
+            let found: Vec<DisputeRead> = self.all(|after| Self::disputes(&charge.id, after)).await?;
+            if found.iter().any(|dispute| id_of(&dispute.charge).as_deref() != Some(charge.id.as_str())) {
+                warn!("Stripe answered disputes of another charge, so a pool's standing wasn't read.");
+                return Err(Unreachable);
+            }
+            disputes.insert(charge.id.clone(), found);
+        }
+        Ok(ChargesRead {
+            charges,
+            disputes,
+        })
+    }
+
+    /// Keykeeper: what the server does about disputes, each time it looks.
+    /// A lost one gets its invoice made again, once (`<key>-returned`), never
+    /// charged by Stripe by itself, and the operator is told; one undecided is
+    /// a warning at each look. While the default payment method is one that
+    /// had a payment disputed, Stripe stops collecting every open invoice of
+    /// the server's by itself, so it's never charged again without the person
+    /// choosing it. An invoice made uncharged but not yet finalized (a stop
+    /// between the two calls) is finalized.
+    async fn act_on_disputes(
+        &self,
+        customer: &str,
+        invoices: &[InvoiceRead],
+        payments: &Payments,
+        barred_default: bool,
+    ) -> Result<(), Unreachable> {
+        for (invoice, dispute) in &payments.again {
+            let month = invoice.month().unwrap_or_default().to_owned();
+            let Some(key) = invoice.key() else {
+                continue;
+            };
+            if dispute.amount <= 0 || month_period(&month).is_none() {
+                warn!("Stripe's dispute {} can't be billed again, so it's the operator's.", dispute.id);
+                continue;
+            }
+            let line = InvoiceLine {
+                description: format!("PassBundle, {}: the earlier payment was returned", month_in_words(&month)),
+                amount_cents: dispute.amount,
+            };
+            let made = self.make_invoice(customer, &month, &[line], &format!("{key}-returned"), false).await?;
+            error!(
+                "The payment of invoice {} by Stripe's customer {customer} was returned (dispute {}). The server made invoice {made} for it again, which Stripe won't charge by itself; it waits for them to pay it from Manage payment. Don't bill it again by hand.",
+                invoice.id, dispute.id
+            );
+        }
+        for dispute in &payments.undecided {
+            warn!(
+                "Stripe's customer {customer} disputed a payment (dispute {}), still undecided. Answer it in Stripe's dashboard; the plan stays in effect until it's decided.",
+                dispute
+            );
+        }
+        for invoice in invoices.iter().filter(|invoice| invoice.key().is_some()) {
+            let open = matches!(invoice.status.as_deref(), Some("open" | "uncollectible"));
+            if barred_default && open && invoice.auto_advance != Some(false) {
+                let stopped: Made = self.send(&Self::stop_collecting(&invoice.id)).await?;
+                if stopped.id != invoice.id {
+                    return Err(Unreachable);
+                }
+                warn!(
+                    "Stripe's customer {customer} has as its default a payment method that had a payment disputed, so Stripe no longer collects invoice {} by itself.",
+                    invoice.id
+                );
+            }
+            if invoice.status.as_deref() == Some("draft") && invoice.auto_advance == Some(false) {
+                let key = invoice.key().unwrap_or_default().to_owned();
+                let finalized: Made = self.send(&Self::finalize(&invoice.id, &key)).await?;
+                if finalized.id != invoice.id {
+                    return Err(Unreachable);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The invoice made with `key`, made once: its items, then the invoice,
+    /// each looked for first. One not `charged` is finalized at once, and
+    /// Stripe never collects it by itself.
+    async fn make_invoice(
+        &self,
+        customer: &str,
+        month: &str,
+        lines: &[InvoiceLine],
+        key: &str,
+        charged: bool,
+    ) -> Result<String, Unreachable> {
+        let invoices: Vec<InvoiceRead> = self.all(|after| Self::invoices(customer, after)).await?;
+        if let Some(made) = invoices.iter().find(|invoice| invoice.key() == Some(key)) {
+            if made.status.as_deref() == Some("draft") && made.auto_advance == Some(false) {
+                let finalized: Made = self.send(&Self::finalize(&made.id, key)).await?;
+                if finalized.id != made.id {
+                    return Err(Unreachable);
+                }
+            }
+            return Ok(made.id.clone());
+        }
+        let items: Vec<ItemRead> = self.all(|after| Self::pending_items(customer, after)).await?;
+        for (number, line) in (1..).zip(lines) {
+            if items.iter().any(|item| item.is_line(key, number)) {
+                continue;
+            }
+            let call = Self::invoice_item(customer, month, number, line, key).ok_or(Unreachable)?;
+            let item: Made = self.send(&call).await?;
+            if !plain_id(&item.id) {
+                return Err(Unreachable);
+            }
+        }
+        let made: Made = self.send(&Self::new_invoice(customer, month, key, charged)).await?;
+        if !charged {
+            let finalized: Made = self.send(&Self::finalize(&made.id, key)).await?;
+            if finalized.id != made.id {
+                return Err(Unreachable);
+            }
+        }
+        Ok(made.id)
     }
 }
 
@@ -631,6 +847,21 @@ fn setup_card(sessions: &[SessionRead], customer: &str) -> Setup {
     setups.into_iter().find_map(saved).map_or(Setup::CardGone, Setup::Card)
 }
 
+/// Keykeeper: whether one of the customer's setups saved a bank account that
+/// is still waiting for its two small deposits to be confirmed (its
+/// SetupIntent `requires_action`, to verify with microdeposits). Stripe gives
+/// the person 10 days, then the intent asks for a payment method again.
+fn awaiting_deposits(sessions: &[SessionRead]) -> bool {
+    sessions.iter().filter(|session| session.mode == "setup").any(|session| {
+        let Some(intent) = session.setup_intent.as_object() else {
+            return false;
+        };
+        intent.get("status").and_then(Value::as_str) == Some("requires_action")
+            && intent.get("next_action").and_then(|next| next.get("type")).and_then(Value::as_str)
+                == Some("verify_with_microdeposits")
+    })
+}
+
 /// The parts of a customer the adapter reads.
 #[derive(Deserialize)]
 struct CustomerRead {
@@ -665,6 +896,227 @@ struct InvoiceRead {
     status_transitions: Option<Transitions>,
     #[serde(default)]
     metadata: HashMap<String, Value>,
+    /// Keykeeper: its payments, as `expand[]=data.payments` gives them.
+    #[serde(default)]
+    payments: Option<List<InvoicePaymentRead>>,
+    /// Keykeeper: whether Stripe collects it by itself; false for one made
+    /// for the person to pay.
+    #[serde(default)]
+    auto_advance: Option<bool>,
+}
+
+/// One payment of an invoice: the payment intent that pays it.
+#[derive(Deserialize)]
+struct InvoicePaymentRead {
+    #[serde(default)]
+    payment: Option<PaymentRef>,
+}
+
+#[derive(Deserialize)]
+struct PaymentRef {
+    #[serde(default)]
+    payment_intent: Value,
+}
+
+/// The parts of a charge the adapter reads.
+#[derive(Deserialize)]
+struct ChargeRead {
+    id: String,
+    #[serde(default)]
+    customer: Value,
+    #[serde(default)]
+    payment_intent: Value,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    disputed: bool,
+    #[serde(default)]
+    payment_method: Value,
+    #[serde(default)]
+    payment_method_details: Option<MethodDetails>,
+}
+
+/// The kind of payment method a charge was made with.
+#[derive(Deserialize)]
+struct MethodDetails {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+}
+
+impl Listed for ChargeRead {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// The parts of a dispute the adapter reads.
+#[derive(Deserialize)]
+struct DisputeRead {
+    id: String,
+    #[serde(default)]
+    charge: Value,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    created: i64,
+    #[serde(default)]
+    amount: i64,
+}
+
+impl Listed for DisputeRead {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+/// Keykeeper: a customer's charges, and the disputes of each disputed one.
+struct ChargesRead {
+    charges: Vec<ChargeRead>,
+    disputes: HashMap<String, Vec<DisputeRead>>,
+}
+
+/// Keykeeper: what the customer's charges say about the server's invoices
+/// (`read_payments`).
+#[derive(Default)]
+struct Payments<'a> {
+    /// Open invoices whose payment is still being processed.
+    in_flight: HashSet<String>,
+    /// Paid invoices whose payment a lost dispute took back, with when,
+    /// while the invoice made again for it isn't there yet.
+    returned: HashMap<String, i64>,
+    /// Disputes not decided yet: nothing is owed for them meanwhile.
+    undecided: Vec<String>,
+    /// Payment methods that had a payment disputed (anything but an
+    /// inquiry, whichever side it went to), with their kind (`card`,
+    /// `us_bank_account`): never charged again by Stripe by itself.
+    barred: HashMap<String, String>,
+    /// Lost disputes whose invoice isn't made again yet.
+    again: Vec<(&'a InvoiceRead, &'a DisputeRead)>,
+}
+
+/// Keykeeper: the payment methods that had a payment disputed, and their
+/// kind. An inquiry (`warning_*`) isn't a dispute; any other status is, won
+/// or lost. A status this code doesn't know is no answer.
+fn barred_methods(
+    charges: &[ChargeRead],
+    disputes: &HashMap<String, Vec<DisputeRead>>,
+) -> Result<HashMap<String, String>, Unreachable> {
+    let mut barred = HashMap::new();
+    for charge in charges {
+        let Some(method) = id_of(&charge.payment_method) else {
+            continue;
+        };
+        for dispute in disputes.get(&charge.id).into_iter().flatten() {
+            if dispute_kind(dispute)? != DisputeKind::Inquiry {
+                let kind = charge.payment_method_details.as_ref().and_then(|details| details.kind.clone());
+                barred.insert(method.clone(), kind.unwrap_or_else(|| "card".to_owned()));
+            }
+        }
+    }
+    Ok(barred)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DisputeKind {
+    /// An inquiry (`warning_*`): no money moved, nothing decided.
+    Inquiry,
+    /// Open, under review, or appealed: the money is out, not decided yet.
+    Undecided,
+    /// Decided for the customer: the payment is taken back for good.
+    Lost,
+    /// Decided for us, or prevented: nothing owed.
+    Settled,
+}
+
+fn dispute_kind(dispute: &DisputeRead) -> Result<DisputeKind, Unreachable> {
+    match dispute.status.as_deref() {
+        Some("warning_needs_response" | "warning_under_review" | "warning_closed") => Ok(DisputeKind::Inquiry),
+        Some("needs_response" | "under_review" | "appeal_needs_response" | "appeal_under_review") => {
+            Ok(DisputeKind::Undecided)
+        }
+        Some("lost") => Ok(DisputeKind::Lost),
+        Some("won" | "prevented") => Ok(DisputeKind::Settled),
+        _ => {
+            warn!(
+                "Stripe's dispute {} has a status the server doesn't know, so a pool's standing wasn't read.",
+                dispute.id
+            );
+            Err(Unreachable)
+        }
+    }
+}
+
+/// Keykeeper: what the customer's charges say about the server's invoices.
+/// An open invoice with a charge still `pending` (a bank debit for up to 4
+/// business days) is being paid. A paid one whose payment a lost dispute took
+/// back is unpaid from the dispute until the invoice made again for it
+/// (`<key>-returned`) is there, which then counts by itself; an undecided
+/// dispute counts for nothing yet. Charges are matched to invoices by the
+/// payment intents in the invoices' payments.
+fn read_payments<'a>(
+    invoices: &'a [InvoiceRead],
+    charges: &[ChargeRead],
+    disputes: &'a HashMap<String, Vec<DisputeRead>>,
+) -> Result<Payments<'a>, Unreachable> {
+    let mut paying: HashMap<String, &InvoiceRead> = HashMap::new();
+    for invoice in invoices.iter().filter(|invoice| invoice.key().is_some()) {
+        for intent in invoice.payment_intents() {
+            paying.insert(intent, invoice);
+        }
+    }
+    let mut payments = Payments {
+        barred: barred_methods(charges, disputes)?,
+        ..Payments::default()
+    };
+    for charge in charges {
+        let Some(invoice) = id_of(&charge.payment_intent).and_then(|intent| paying.get(&intent).copied()) else {
+            continue;
+        };
+        let status = invoice.status.as_deref();
+        if matches!(status, Some("open" | "uncollectible")) && charge.status.as_deref() == Some("pending") {
+            payments.in_flight.insert(invoice.id.clone());
+        }
+        if status != Some("paid") {
+            continue;
+        }
+        for dispute in disputes.get(&charge.id).into_iter().flatten() {
+            match dispute_kind(dispute)? {
+                DisputeKind::Undecided => payments.undecided.push(dispute.id.clone()),
+                DisputeKind::Lost => {
+                    let again = invoice.key().map(|key| format!("{key}-returned"));
+                    if invoices.iter().any(|made| made.key().is_some() && made.key() == again.as_deref()) {
+                        continue;
+                    }
+                    let first = payments.returned.entry(invoice.id.clone()).or_insert(dispute.created);
+                    *first = (*first).min(dispute.created);
+                    payments.again.push((invoice, dispute));
+                }
+                DisputeKind::Inquiry | DisputeKind::Settled => {}
+            }
+        }
+    }
+    Ok(payments)
+}
+
+/// Keykeeper: what the Plan page and the emails say about how the plan is
+/// being paid, as of this look: a month made for the person to pay because
+/// the method on file had a payment disputed (`not_charged_card`,
+/// `not_charged_bank_account`), or a payment disputed and not decided yet
+/// (`disputed`). None otherwise.
+fn payment_note(invoices: &[InvoiceRead], payments: &Payments, default: Option<&str>) -> Option<String> {
+    let waiting = invoices.iter().any(|invoice| {
+        invoice.key().is_some()
+            && matches!(invoice.status.as_deref(), Some("open" | "uncollectible"))
+            && invoice.auto_advance == Some(false)
+            && !payments.in_flight.contains(&invoice.id)
+    });
+    let kind = default.and_then(|method| payments.barred.get(method));
+    match (waiting || !payments.again.is_empty(), kind) {
+        (true, Some(kind)) if kind == "us_bank_account" => Some("not_charged_bank_account".to_owned()),
+        (true, Some(_)) => Some("not_charged_card".to_owned()),
+        _ if !payments.undecided.is_empty() => Some("disputed".to_owned()),
+        _ => None,
+    }
 }
 
 impl Listed for InvoiceRead {
@@ -677,6 +1129,19 @@ impl InvoiceRead {
     /// Whether it's the server's invoice made with `key`, or with any key.
     fn key(&self) -> Option<&str> {
         self.metadata.get(INVOICE_KEY).and_then(Value::as_str)
+    }
+
+    /// The month it's for, `YYYY-MM`, as the server wrote it.
+    fn month(&self) -> Option<&str> {
+        self.metadata.get("month").and_then(Value::as_str)
+    }
+
+    /// The payment intents that pay it.
+    fn payment_intents(&self) -> impl Iterator<Item = String> + '_ {
+        self.payments
+            .iter()
+            .flat_map(|list| &list.data)
+            .filter_map(|payment| payment.payment.as_ref().and_then(|payment| id_of(&payment.payment_intent)))
     }
 }
 
@@ -716,13 +1181,28 @@ impl ItemRead {
 /// automatically; otherwise a default card is good with no end, and no card
 /// is nothing. An invoice of the server's in a status this code doesn't know
 /// is no answer, so the last one stands. Invoices the server didn't make
-/// (a subscription's) aren't read here.
-fn read_pool(plan: PlanName, card: bool, invoices: &[InvoiceRead]) -> Result<ProviderAnswer, Unreachable> {
+/// (a subscription's) aren't read here. Keykeeper: an open one whose payment
+/// is still being processed (`payments.in_flight`, a bank debit) hasn't
+/// failed, and a paid one whose payment a dispute took back is unpaid from
+/// the dispute (`payments.returned`). The server keeps the moment it first
+/// saw a failure (`write_answer`), which is what the grace counts from.
+fn read_pool(
+    plan: PlanName,
+    card: bool,
+    invoices: &[InvoiceRead],
+    payments: &Payments,
+) -> Result<ProviderAnswer, Unreachable> {
     let mut first_failed: Option<i64> = None;
     for invoice in invoices.iter().filter(|invoice| invoice.key().is_some()) {
+        if let Some(&at) = payments.returned.get(&invoice.id) {
+            first_failed = Some(first_failed.map_or(at, |first| first.min(at)));
+        }
         let unpaid = match invoice.status.as_deref() {
-            Some("open" | "uncollectible") => true,
-            Some("draft" | "paid" | "void") => false,
+            Some("open" | "uncollectible") => !payments.in_flight.contains(&invoice.id),
+            // Keykeeper: one Stripe won't collect by itself and not finalized
+            // yet (the server finalizes it at its next look) is unpaid too.
+            Some("draft") => invoice.auto_advance == Some(false),
+            Some("paid" | "void") => false,
             _ => {
                 warn!(
                     "Stripe's invoice {} has a status the server doesn't know, so a pool's standing wasn't read.",
@@ -731,7 +1211,10 @@ fn read_pool(plan: PlanName, card: bool, invoices: &[InvoiceRead]) -> Result<Pro
                 return Err(Unreachable);
             }
         };
-        if unpaid && (invoice.attempted || invoice.attempt_count > 0) {
+        // An invoice Stripe won't collect by itself (made for the person to
+        // pay) is unpaid whether or not a payment was tried.
+        let uncharged = invoice.auto_advance == Some(false);
+        if unpaid && (uncharged || invoice.attempted || invoice.attempt_count > 0) {
             let at = invoice.status_transitions.as_ref().and_then(|t| t.finalized_at).unwrap_or(invoice.created);
             first_failed = Some(first_failed.map_or(at, |first| first.min(at)));
         }
@@ -1041,23 +1524,22 @@ impl Provider for Stripe {
             warn!("A month's invoice through Stripe has at least one line, and was asked for none.");
             return Err(Unreachable);
         }
-        let invoices: Vec<InvoiceRead> = self.all(|after| Self::invoices(customer, after)).await?;
-        if let Some(made) = invoices.iter().find(|invoice| invoice.key() == Some(key)) {
-            return Ok(made.id.clone());
+        // Keykeeper: never charged by itself to a method that had a payment
+        // disputed: made for the person to pay from the portal instead.
+        let found: CustomerRead = self.send(&Self::customer(customer)).await?;
+        if found.id != customer {
+            return Err(Unreachable);
         }
-        let items: Vec<ItemRead> = self.all(|after| Self::pending_items(customer, after)).await?;
-        for (number, line) in (1..).zip(lines) {
-            if items.iter().any(|item| item.is_line(key, number)) {
-                continue;
-            }
-            let call = Self::invoice_item(customer, month, number, line, key).ok_or(Unreachable)?;
-            let item: Made = self.send(&call).await?;
-            if !plain_id(&item.id) {
-                return Err(Unreachable);
-            }
+        let default = found.invoice_settings.and_then(|settings| id_of(&settings.default_payment_method));
+        let charges = self.charges_read(customer).await?;
+        let barred = barred_methods(&charges.charges, &charges.disputes)?;
+        let charged = default.is_none_or(|method| !barred.contains_key(&method));
+        if !charged {
+            warn!(
+                "Stripe's customer {customer} has as its default a payment method that had a payment disputed, so its invoice {key} is made for them to pay, not charged."
+            );
         }
-        let made: Made = self.send(&Self::new_invoice(customer, month, key)).await?;
-        Ok(made.id)
+        self.make_invoice(customer, month, lines, key, charged).await
     }
 
     fn event(&self, signature: Option<&str>, body: &[u8], now: i64) -> Result<Event, &'static str> {
@@ -1270,6 +1752,11 @@ mod tests {
                 ("metadata[plan]", "msp".to_owned()),
                 ("setup_intent_data[metadata][whose]", whose),
                 ("setup_intent_data[metadata][plan]", "msp".to_owned()),
+                (
+                    "payment_method_options[us_bank_account][financial_connections][permissions][]",
+                    "payment_method".to_owned()
+                ),
+                ("payment_method_options[us_bank_account][verification_method]", "automatic".to_owned()),
                 ("success_url", back.to_owned()),
                 ("cancel_url", back.to_owned()),
             ]
@@ -1298,7 +1785,23 @@ mod tests {
         assert_eq!(default.form, vec![("invoice_settings[default_payment_method]", "pm_3".to_owned())]);
         let invoices = Stripe::invoices("cus_9", None);
         assert_eq!((invoices.method.clone(), invoices.path.join("/")), (Method::GET, "v1/invoices".to_owned()));
-        assert_eq!(invoices.query, vec![("customer", "cus_9".to_owned()), ("limit", "100".to_owned())]);
+        assert_eq!(
+            invoices.query,
+            vec![
+                ("customer", "cus_9".to_owned()),
+                ("limit", "100".to_owned()),
+                ("expand[]", "data.payments".to_owned())
+            ]
+        );
+        let charges = Stripe::charges("cus_9", Some("ch_7"));
+        assert_eq!((charges.method.clone(), charges.path.join("/")), (Method::GET, "v1/charges".to_owned()));
+        assert_eq!(
+            charges.query,
+            vec![("customer", "cus_9".to_owned()), ("limit", "100".to_owned()), ("starting_after", "ch_7".to_owned())]
+        );
+        let disputes = Stripe::disputes("ch_7", None);
+        assert_eq!((disputes.method.clone(), disputes.path.join("/")), (Method::GET, "v1/disputes".to_owned()));
+        assert_eq!(disputes.query, vec![("charge", "ch_7".to_owned()), ("limit", "100".to_owned())]);
         let pending = Stripe::pending_items("cus_9", None);
         assert_eq!((pending.method.clone(), pending.path.join("/")), (Method::GET, "v1/invoiceitems".to_owned()));
         assert_eq!(
@@ -1351,7 +1854,7 @@ mod tests {
         assert!(two.is_line(key, 2) && !two.is_line(key, 1));
         assert!(!two.is_line("passbundle-invoice-msp-other-2026-11", 2));
         assert!(!read(json!({})).is_line(key, 1));
-        let invoice = Stripe::new_invoice("cus_9", "2026-11", key);
+        let invoice = Stripe::new_invoice("cus_9", "2026-11", key, true);
         assert_eq!((invoice.method.clone(), invoice.path.join("/")), (Method::POST, "v1/invoices".to_owned()));
         assert_eq!(
             invoice.form,
@@ -1367,13 +1870,27 @@ mod tests {
         assert_eq!(invoice.idempotency.as_deref(), Some(&*format!("{key}-invoice")));
         // Stripe takes an idempotency key of up to 255 characters.
         assert!(format!("{key}-invoice").len() <= 255);
+        // Keykeeper: one for the person to pay: Stripe never collects it by
+        // itself, and it's finalized with that kept.
+        let uncharged = Stripe::new_invoice("cus_9", "2026-11", key, false);
+        assert!(uncharged.form.contains(&("auto_advance", "false".to_owned())));
+        let finalize = Stripe::finalize("in_7", key);
+        assert_eq!(
+            (finalize.method.clone(), finalize.path.join("/")),
+            (Method::POST, "v1/invoices/in_7/finalize".to_owned())
+        );
+        assert_eq!(finalize.form, vec![("auto_advance", "false".to_owned())]);
+        assert_eq!(finalize.idempotency.as_deref(), Some(&*format!("{key}-finalize")));
+        let stop = Stripe::stop_collecting("in_7");
+        assert_eq!((stop.method.clone(), stop.path.join("/")), (Method::POST, "v1/invoices/in_7".to_owned()));
+        assert_eq!(stop.form, vec![("auto_advance", "false".to_owned())]);
     }
 
     #[test]
     fn an_invoice_is_sent_with_its_idempotency_key() {
         crate::install_rustls_crypto_provider();
         let s = by_the_day();
-        let call = Stripe::new_invoice("cus_9", "2026-11", "passbundle-invoice-msp-m-2026-11");
+        let call = Stripe::new_invoice("cus_9", "2026-11", "passbundle-invoice-msp-m-2026-11", true);
         let built = s.request(&call).unwrap().build().unwrap();
         assert_eq!(built.headers()["Idempotency-Key"], "passbundle-invoice-msp-m-2026-11-invoice");
         assert_eq!(built.headers()["Stripe-Version"], VERSION);
@@ -1402,8 +1919,12 @@ mod tests {
     }
 
     fn pool(card: bool, invoices: Vec<Value>) -> Result<ProviderAnswer, Unreachable> {
+        pool_paying(card, invoices, &Payments::default())
+    }
+
+    fn pool_paying(card: bool, invoices: Vec<Value>, payments: &Payments) -> Result<ProviderAnswer, Unreachable> {
         let invoices: Vec<InvoiceRead> = serde_json::from_value(Value::Array(invoices)).unwrap();
-        read_pool(PlanName::Msp, card, &invoices)
+        read_pool(PlanName::Msp, card, &invoices, payments)
     }
 
     fn open() -> Option<ProviderAnswer> {
@@ -1466,9 +1987,231 @@ mod tests {
         // A Business organization reads the same, as Business.
         let invoices: Vec<InvoiceRead> = vec![];
         assert_eq!(
-            read_pool(PlanName::Business, true, &invoices).ok(),
+            read_pool(PlanName::Business, true, &invoices, &Payments::default()).ok(),
             ProviderAnswer::new(PlanName::Business, Standing::Open, None, true, Billed::ByTheDay, None)
         );
+    }
+
+    /// Keykeeper: a bank debit still being processed hasn't failed, and a
+    /// paid invoice whose payment a dispute took back is unpaid from the
+    /// dispute, the earliest counting.
+    #[test]
+    fn a_payment_being_processed_or_taken_back() {
+        let finalized = NOW - 3 * DAY;
+        let tried = stripe_invoice("in_1", "open", true, Some(finalized), true);
+        let processing = Payments {
+            in_flight: HashSet::from(["in_1".to_owned()]),
+            ..Payments::default()
+        };
+        assert_eq!(pool_paying(true, vec![tried.clone()], &processing).ok(), open());
+        // Another invoice's payment being processed doesn't count for this one.
+        let other = Payments {
+            in_flight: HashSet::from(["in_2".to_owned()]),
+            ..Payments::default()
+        };
+        assert_eq!(pool_paying(true, vec![tried], &other).ok(), until(finalized));
+        // Paid, then taken back: unpaid from the dispute.
+        let paid = stripe_invoice("in_1", "paid", true, Some(finalized - 30 * DAY), true);
+        let returned = Payments {
+            returned: HashMap::from([("in_1".to_owned(), NOW - DAY)]),
+            ..Payments::default()
+        };
+        assert_eq!(pool_paying(true, vec![paid.clone()], &returned).ok(), until(NOW - DAY));
+        // With nothing on file, the same.
+        assert_eq!(pool_paying(false, vec![paid.clone()], &returned).ok(), until(NOW - DAY));
+        // A later failed invoice doesn't move the earlier date, and an earlier one does.
+        let later = stripe_invoice("in_2", "open", true, Some(NOW - 2 * 3600), true);
+        assert_eq!(pool_paying(true, vec![later, paid.clone()], &returned).ok(), until(NOW - DAY));
+        let earlier = stripe_invoice("in_0", "open", true, Some(NOW - 5 * DAY), true);
+        assert_eq!(pool_paying(true, vec![earlier, paid], &returned).ok(), until(NOW - 5 * DAY));
+    }
+
+    fn charge(id: &str, intent: &str, status: &str, disputed: bool, method: &str, kind: &str) -> ChargeRead {
+        serde_json::from_value(json!({
+            "id": id,
+            "object": "charge",
+            "customer": "cus_9",
+            "payment_intent": intent,
+            "status": status,
+            "disputed": disputed,
+            "payment_method": method,
+            "payment_method_details": { "type": kind },
+        }))
+        .unwrap()
+    }
+
+    fn dispute(id: &str, charge: &str, status: &str, created: i64) -> DisputeRead {
+        serde_json::from_value(
+            json!({ "id": id, "object": "dispute", "charge": charge, "status": status, "created": created, "amount": 446 }),
+        )
+        .unwrap()
+    }
+
+    /// Keykeeper: what the charges say about the server's invoices: a debit
+    /// being processed, a payment taken back and not yet made again, a
+    /// dispute undecided (nothing owed yet), and the methods never charged
+    /// again by Stripe by itself.
+    #[test]
+    fn what_the_charges_say_about_the_invoices() {
+        let invoices = vec![
+            invoice_paid_by("in_open", "open", "key-oct", &["pi_open"]),
+            invoice_paid_by("in_paid", "paid", "key-sep", &["pi_paid"]),
+            invoice_paid_by("in_other", "paid", "key-aug", &["pi_other"]),
+        ];
+        let charges = vec![
+            charge("ch_1", "pi_open", "pending", false, "pm_bank", "us_bank_account"),
+            charge("ch_2", "pi_paid", "succeeded", true, "pm_bank", "us_bank_account"),
+            charge("ch_3", "pi_other", "succeeded", true, "pm_card", "card"),
+            charge("ch_4", "pi_unknown", "succeeded", true, "pm_old", "card"),
+        ];
+        let disputes = HashMap::from([
+            ("ch_2".to_owned(), vec![dispute("du_lost", "ch_2", "lost", NOW - DAY)]),
+            ("ch_3".to_owned(), vec![dispute("du_open", "ch_3", "needs_response", NOW - 2 * DAY)]),
+            ("ch_4".to_owned(), vec![dispute("du_ask", "ch_4", "warning_needs_response", NOW)]),
+        ]);
+        let read = read_payments(&invoices, &charges, &disputes).unwrap();
+        assert_eq!(read.in_flight, HashSet::from(["in_open".to_owned()]));
+        assert_eq!(read.returned, HashMap::from([("in_paid".to_owned(), NOW - DAY)]));
+        assert_eq!(
+            read.again.iter().map(|(invoice, dispute)| (invoice.id.as_str(), dispute.id.as_str())).collect::<Vec<_>>(),
+            vec![("in_paid", "du_lost")]
+        );
+        assert_eq!(read.undecided, vec!["du_open".to_owned()]);
+        // Disputed, lost or not: never charged again by itself. An inquiry isn't a dispute.
+        assert_eq!(
+            read.barred,
+            HashMap::from([
+                ("pm_bank".to_owned(), "us_bank_account".to_owned()),
+                ("pm_card".to_owned(), "card".to_owned())
+            ])
+        );
+
+        // Made again: the one returned no longer counts, nothing is made twice.
+        let mut again = invoices;
+        again.push(invoice_paid_by("in_again", "open", "key-sep-returned", &[]));
+        let read = read_payments(&again, &charges, &disputes).unwrap();
+        assert!(read.returned.is_empty() && read.again.is_empty());
+        // Won, or prevented: nothing owed, and the method still barred.
+        for settled in ["won", "prevented"] {
+            let disputes = HashMap::from([("ch_2".to_owned(), vec![dispute("du_1", "ch_2", settled, NOW)])]);
+            let read = read_payments(&again[..2], &charges[..2], &disputes).unwrap();
+            assert!(read.returned.is_empty() && read.undecided.is_empty(), "{settled}");
+            assert!(read.barred.contains_key("pm_bank"), "{settled}");
+        }
+        // A status this code doesn't know is no answer.
+        let odd = HashMap::from([("ch_2".to_owned(), vec![dispute("du_1", "ch_2", "charge_refunded", NOW)])]);
+        assert!(read_payments(&again, &charges, &odd).is_err());
+    }
+
+    #[test]
+    fn what_the_plan_page_says_about_paying() {
+        let barred = |kind: &str| Payments {
+            barred: HashMap::from([("pm_1".to_owned(), kind.to_owned())]),
+            ..Payments::default()
+        };
+        let waiting: InvoiceRead = serde_json::from_value(json!({
+            "id": "in_1", "status": "open", "auto_advance": false, "metadata": { "invoice": "key-1" },
+        }))
+        .unwrap();
+        let invoices = vec![waiting];
+        // A month made for them to pay, with the method on file disputed: which kind.
+        assert_eq!(payment_note(&invoices, &barred("card"), Some("pm_1")).as_deref(), Some("not_charged_card"));
+        assert_eq!(
+            payment_note(&invoices, &barred("us_bank_account"), Some("pm_1")).as_deref(),
+            Some("not_charged_bank_account")
+        );
+        // Another method made the default: nothing to say.
+        assert_eq!(payment_note(&invoices, &barred("card"), Some("pm_2")), None);
+        // A dispute undecided, nothing to pay: says so.
+        let undecided = Payments {
+            undecided: vec!["du_1".to_owned()],
+            ..Payments::default()
+        };
+        assert_eq!(payment_note(&[], &undecided, Some("pm_1")).as_deref(), Some("disputed"));
+        assert_eq!(payment_note(&[], &Payments::default(), Some("pm_1")), None);
+    }
+
+    /// Keykeeper: an invoice Stripe won't collect by itself is unpaid from
+    /// when it was made, tried or not, unless it's being paid.
+    #[test]
+    fn an_invoice_made_for_the_person_to_pay_is_unpaid_until_they_do() {
+        let made = NOW - DAY;
+        let mut uncharged = stripe_invoice("in_1", "open", false, Some(made), true);
+        uncharged["auto_advance"] = json!(false);
+        assert_eq!(pool(true, vec![uncharged.clone()]).ok(), until(made));
+        let paying = Payments {
+            in_flight: HashSet::from(["in_1".to_owned()]),
+            ..Payments::default()
+        };
+        assert_eq!(pool_paying(true, vec![uncharged.clone()], &paying).ok(), open());
+        let mut draft = uncharged.clone();
+        draft["status"] = json!("draft");
+        draft["status_transitions"]["finalized_at"] = Value::Null;
+        assert_eq!(pool(true, vec![draft]).ok(), until(NOW - 10 * DAY));
+        let mut paid = uncharged;
+        paid["status"] = json!("paid");
+        assert_eq!(pool(true, vec![paid]).ok(), open());
+    }
+
+    fn invoice_paid_by(id: &str, status: &str, key: &str, intents: &[&str]) -> InvoiceRead {
+        serde_json::from_value(json!({
+            "id": id,
+            "object": "invoice",
+            "customer": "cus_9",
+            "status": status,
+            "attempted": true,
+            "created": NOW - 10 * DAY,
+            "metadata": { "invoice": key, "month": "2026-11" },
+            "payments": {
+                "object": "list",
+                "has_more": false,
+                "data": intents
+                    .iter()
+                    .map(|intent| json!({ "object": "invoice_payment", "payment": { "type": "payment_intent", "payment_intent": intent } }))
+                    .collect::<Vec<_>>(),
+            },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_invoices_payment_intents_are_read_from_its_payments() {
+        let invoice = invoice_paid_by("in_1", "open", "key-1", &["pi_1", "pi_2"]);
+        assert_eq!(invoice.payment_intents().collect::<Vec<_>>(), vec!["pi_1".to_owned(), "pi_2".to_owned()]);
+        assert_eq!(invoice.month(), Some("2026-11"));
+        // An invoice read without its payments has none, and one Stripe expanded the same.
+        let bare: InvoiceRead = serde_json::from_value(stripe_invoice("in_1", "open", true, None, true)).unwrap();
+        assert_eq!(bare.payment_intents().count(), 0);
+        let expanded: InvoiceRead = serde_json::from_value(json!({
+            "id": "in_1",
+            "payments": { "data": [{ "payment": { "payment_intent": { "id": "pi_3", "object": "payment_intent" } } }] },
+        }))
+        .unwrap();
+        assert_eq!(expanded.payment_intents().collect::<Vec<_>>(), vec!["pi_3".to_owned()]);
+    }
+
+    #[test]
+    fn a_bank_account_waiting_for_its_small_deposits() {
+        let sessions = |intent: Value| -> Vec<SessionRead> {
+            serde_json::from_value(json!([session("cs_1", NOW, "setup", intent)])).unwrap()
+        };
+        let waiting = json!({
+            "id": "seti_1",
+            "object": "setup_intent",
+            "status": "requires_action",
+            "next_action": { "type": "verify_with_microdeposits", "verify_with_microdeposits": { "arrival_date": NOW + DAY } },
+            "payment_method": { "id": "pm_1", "object": "payment_method", "customer": null },
+        });
+        assert!(awaiting_deposits(&sessions(waiting.clone())));
+        // Its setup saved nothing yet.
+        assert_eq!(setup_card(&sessions(waiting), "cus_9"), Setup::CardGone);
+        // Confirmed, or another action (a card's own check), or given up on: not waiting.
+        assert!(!awaiting_deposits(&sessions(intent("succeeded", "pm_1", json!("cus_9")))));
+        assert!(!awaiting_deposits(&sessions(
+            json!({ "status": "requires_action", "next_action": { "type": "use_stripe_sdk" } })
+        )));
+        assert!(!awaiting_deposits(&sessions(intent("requires_payment_method", "pm_1", Value::Null))));
+        assert!(!awaiting_deposits(&sessions(json!("seti_1"))));
     }
 
     fn session(id: &str, created: i64, mode: &str, intent: Value) -> Value {

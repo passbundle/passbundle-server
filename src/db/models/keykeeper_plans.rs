@@ -262,6 +262,16 @@ pub struct Plan {
     /// When the provider was last asked.
     pub checked_at: Option<NaiveDateTime>,
     pub updated_at: NaiveDateTime,
+    /// Keykeeper: the bank account put on file for a plan billed by the day
+    /// is still waiting for its two small deposits to be confirmed, as of the
+    /// provider's last answer.
+    pub bank_unconfirmed: bool,
+    /// Keykeeper: what the Plan page and the emails say about how a plan
+    /// billed by the day is being paid, as of the provider's last answer:
+    /// `not_charged_card` or `not_charged_bank_account` (a month made for
+    /// them to pay, since that method had a payment disputed), or `disputed`
+    /// (a payment disputed and not decided yet).
+    pub payment_note: Option<String>,
 }
 
 impl Plan {
@@ -957,6 +967,10 @@ impl PlanNow {
             "freeWhy": row.and_then(Plan::free_why).map(FreeWhy::as_str),
             "until": row.and_then(|row| row.until).map(|date| format_date(&date)),
             "renews": row.map(|row| row.renews),
+            // Keykeeper: to whoever manages the plan, null for everyone else.
+            "bankUnconfirmed": row.map(|row| row.bank_unconfirmed),
+            "paymentNote": row.and_then(|row| row.payment_note.as_deref()),
+            "billingContact": row.map(|_| CONFIG.billing_contact()).filter(|contact| !contact.is_empty()),
             "endsAt": row.and_then(|row| row.ends_at(terms.grace_days)).map(|date| format_date(&date)),
             "storageGb": self.storage_gb(terms),
             "people": self.gives.and_then(|gives| gives.people),
@@ -1175,6 +1189,8 @@ impl Plan {
             "providerSubscription": self.provider_subscription,
             "checkedAt": self.checked_at.map(|date| format_date(&date)),
             "updatedAt": format_date(&self.updated_at),
+            "bankUnconfirmed": self.bank_unconfirmed,
+            "paymentNote": self.payment_note,
         })
     }
 
@@ -1346,6 +1362,8 @@ mod tests {
             provider_subscription: None,
             checked_at: None,
             updated_at: noon(),
+            bank_unconfirmed: false,
+            payment_note: None,
         }
     }
 
@@ -2855,6 +2873,9 @@ mod tests {
                 "freeWhy": null,
                 "until": null,
                 "renews": null,
+                "bankUnconfirmed": null,
+                "paymentNote": null,
+                "billingContact": null,
                 "endsAt": null,
                 "storageGb": 0,
                 "people": null,
@@ -2894,6 +2915,9 @@ mod tests {
                 "freeWhy": "trial",
                 "until": format_date(&until),
                 "renews": true,
+                "bankUnconfirmed": false,
+                "paymentNote": null,
+                "billingContact": null,
                 "endsAt": format_date(&(until + TimeDelta::days(14))),
                 "storageGb": 12,
                 "people": null,
@@ -2918,6 +2942,9 @@ mod tests {
                 "freeWhy": null,
                 "until": null,
                 "renews": null,
+                "bankUnconfirmed": null,
+                "paymentNote": null,
+                "billingContact": null,
                 "endsAt": null,
                 "storageGb": 12,
                 "people": null,

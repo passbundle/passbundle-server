@@ -1627,6 +1627,8 @@ mod tests {
                 provider_subscription: None,
                 checked_at: None,
                 updated_at: noon,
+                bank_unconfirmed: false,
+                payment_note: None,
             };
         let grace = 7;
         assert!(in_effect_at(None, noon, grace));

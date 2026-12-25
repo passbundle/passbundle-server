@@ -149,9 +149,57 @@ fn clients(count: usize) -> String {
     }
 }
 
+/// Keykeeper: what's missing when a bank account was put on file and its
+/// small deposits haven't been confirmed, so nothing can be charged.
+const BANK_UNCONFIRMED: &str = "The bank account put on file isn't confirmed yet, so it can't be charged. Look for two small deposits in it, which take 1 to 2 business days to arrive, and an email with a link to confirm them.";
+
 /// The subject and the paragraphs of a reminder. Plain: whose plan, the date
-/// in words, what stops, and what keeps working.
+/// in words, what's missing, what stops, and what keeps working.
 fn words(due: &DueReminder, grace_days: i64) -> (String, Vec<String>) {
+    let (subject, mut paragraphs) = reminder_words(due, grace_days);
+    if let Some(first) = not_charged(due, grace_days)
+        && let Some(paragraph) = paragraphs.first_mut()
+    {
+        *paragraph = first;
+    }
+    if due.row.bank_unconfirmed {
+        paragraphs.insert(1.min(paragraphs.len()), BANK_UNCONFIRMED.to_owned());
+    }
+    (subject, paragraphs)
+}
+
+/// Keykeeper: a payment-due reminder's first paragraph when the month wasn't
+/// charged at all, because the method on file had a payment disputed: what
+/// happened, not that a payment failed. None for any other reminder.
+fn not_charged(due: &DueReminder, grace_days: i64) -> Option<String> {
+    let method = match due.row.payment_note.as_deref() {
+        Some("not_charged_card") => "card",
+        Some("not_charged_bank_account") => "bank account",
+        _ => return None,
+    };
+    let name = due.name.as_deref().unwrap_or("Your organization");
+    let ends = &due.about;
+    let why = format!(
+        "We didn't charge the {method} on file for {name}'s PassBundle plan, because an earlier payment with it was disputed."
+    );
+    match due.reminder {
+        Reminder::GraceThreeDays => {
+            let paid = due.row.until.map(|until| moment(&until)).unwrap_or_default();
+            Some(format!(
+                "{why} It was paid through {paid}, and it ends on {} unless it's paid by then. Choose Manage payment on its Plan page to pay this month or add another payment method.",
+                moment(ends)
+            ))
+        }
+        Reminder::GraceEnded => Some(format!(
+            "{why} The plan ended on {}, {grace_days} days after that month was due. Choose Manage payment on its Plan page to pay it or add another payment method.",
+            moment(ends)
+        )),
+        _ => None,
+    }
+}
+
+/// See `words`: each reminder's own words.
+fn reminder_words(due: &DueReminder, grace_days: i64) -> (String, Vec<String>) {
     let name = due.name.as_deref().unwrap_or("Your organization");
     let person = matches!(due.whose, PlanOwner::User(_));
     let offer = due.row.free_why() == Some(FreeWhy::Offer);
@@ -283,6 +331,8 @@ mod tests {
             provider_subscription: None,
             checked_at: None,
             updated_at: noon(),
+            bank_unconfirmed: false,
+            payment_note: None,
         }
     }
 
@@ -300,6 +350,68 @@ mod tests {
             clients: 3,
             to: vec!["owner@example.test".to_owned()],
         }
+    }
+
+    /// A bank account put on file and not confirmed yet: each reminder says
+    /// what's missing, right after its first line.
+    #[test]
+    fn a_reminder_says_when_the_bank_account_isnt_confirmed_yet() {
+        let waiting = Plan {
+            bank_unconfirmed: true,
+            ..row(Some("trial"), None)
+        };
+        let (_, paragraphs) = words(&due(acme(), Some("Acme"), Reminder::TrialSevenDays, waiting), 14);
+        assert_eq!(paragraphs.len(), 4);
+        assert_eq!(
+            paragraphs[1],
+            "The bank account put on file isn't confirmed yet, so it can't be charged. Look for two small deposits in it, which take 1 to 2 business days to arrive, and an email with a link to confirm them."
+        );
+        let ended = Plan {
+            bank_unconfirmed: true,
+            ..row(None, Some(noon()))
+        };
+        let (_, paragraphs) = words(&due(acme(), Some("Acme"), Reminder::GraceEnded, ended), 14);
+        assert_eq!(paragraphs[1], BANK_UNCONFIRMED);
+        // Confirmed (or none put on file): not a word about it.
+        let (_, paragraphs) = words(&due(acme(), Some("Acme"), Reminder::TrialSevenDays, row(Some("trial"), None)), 14);
+        assert!(paragraphs.iter().all(|paragraph| !paragraph.contains("confirmed")));
+    }
+
+    /// A month not charged because the method on file had a payment
+    /// disputed: the reminders say that, not that a payment failed.
+    #[test]
+    fn a_month_not_charged_says_why_and_where_to_pay() {
+        let card = Plan {
+            payment_note: Some("not_charged_card".to_owned()),
+            ..row(None, Some(noon()))
+        };
+        let (_, paragraphs) = words(&due(acme(), Some("Acme"), Reminder::GraceThreeDays, card.clone()), 14);
+        assert!(
+            paragraphs[0].starts_with(
+                "We didn't charge the card on file for Acme's PassBundle plan, because an earlier payment with it was disputed. It was paid through"
+            ),
+            "{}",
+            paragraphs[0]
+        );
+        assert!(
+            paragraphs[0]
+                .ends_with("Choose Manage payment on its Plan page to pay this month or add another payment method.")
+        );
+        assert!(paragraphs.iter().all(|paragraph| !paragraph.contains("hasn't come through")));
+        let bank = Plan {
+            payment_note: Some("not_charged_bank_account".to_owned()),
+            ..card
+        };
+        let (_, paragraphs) = words(&due(acme(), Some("Acme"), Reminder::GraceEnded, bank), 14);
+        assert!(paragraphs[0].starts_with("We didn't charge the bank account on file for Acme's PassBundle plan"));
+        assert!(paragraphs.iter().all(|paragraph| !paragraph.contains("didn't come through")));
+        // A dispute not decided, or none: the reminder's own words.
+        let disputed = Plan {
+            payment_note: Some("disputed".to_owned()),
+            ..row(None, Some(noon()))
+        };
+        let (_, own) = words(&due(acme(), Some("Acme"), Reminder::GraceThreeDays, disputed), 14);
+        assert!(own[0].starts_with("The payment for Acme's PassBundle plan hasn't come through."));
     }
 
     fn acme() -> PlanOwner {

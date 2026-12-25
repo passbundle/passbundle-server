@@ -84,6 +84,8 @@ fn trial_row(whose: &PlanOwner, at: NaiveDateTime, days: i64) -> Option<Plan> {
         provider_subscription: None,
         checked_at: None,
         updated_at: at,
+        bank_unconfirmed: false,
+        payment_note: None,
     })
 }
 
