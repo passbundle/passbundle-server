@@ -111,10 +111,13 @@ fn code_for(key: &str) -> String {
     totp_lite::totp_custom::<totp_lite::Sha1>(30, 6, &BASE32.decode(key.to_uppercase().as_bytes()).unwrap(), now)
 }
 
-/// Sets up a new authenticator app in `session`: what saving it answered.
+/// Sets up a new authenticator app in `session`: what saving it answered,
+/// or what refused the session before that.
 async fn new_authenticator(server: &Client, session: &str) -> (u16, Value) {
     let (status, got) = setup(server, session, "get-authenticator", json!({ "masterPasswordHash": PASSWORD })).await;
-    assert_eq!(status, 200, "{got}");
+    if status != 200 {
+        return (status, got);
+    }
     let key = got["authenticator"]["key"].as_str().unwrap().to_owned();
     let body = json!({
         "key": key,
