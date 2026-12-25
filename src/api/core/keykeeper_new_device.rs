@@ -92,9 +92,11 @@ pub async fn check_sign_in(s: SignIn<'_>, conn: &DbConn) -> ApiResult<Option<Str
     let user = &s.user.uuid;
     let device = s.device;
 
-    // A device that has finished a sign-in and shows its token is known.
-    if !device.is_new()
-        && let Some(token) = s.remembered
+    // A device that shows its token is known: one that has finished a
+    // sign-in, or one whose sign-in passed this check and was answered with a
+    // session to set up two-step login or to link single sign-on, which
+    // carried the token.
+    if let Some(token) = s.remembered
         && KnownDeviceToken::matches(user, &device.uuid, token, conn).await
     {
         return Ok(None);

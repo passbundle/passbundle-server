@@ -507,7 +507,7 @@ async fn keykeeper_sso_login(
     // records it for its refreshes; any other that isn't met gets a setup
     // session instead of a login.
     let sso_org = login.counts_for_two_step().then(|| login.org_id().clone());
-    keykeeper_two_step::check_sign_in(&user, sso_org.as_ref(), device.atype, past.by_recovery_code, conn).await?;
+    keykeeper_two_step::check_sign_in(&user, sso_org.as_ref(), device.atype, past.by_recovery_code, None, conn).await?;
 
     keykeeper_sso::finish_login(&login, &user, device.atype, &ip.ip, conn).await?;
     let second_step = counted_second_step(&user, &data, conn).await;
@@ -763,16 +763,19 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     if let Some(keykeeper_sso::PasswordRequirement::LinkFirst(org_id, identifier)) = requirement {
         let session = keykeeper_sso::start_linking(&user.uuid, &org_id, conn).await?;
         let message = "Your organization requires single sign-on. Link your Microsoft account to continue.";
-        err_json!(
-            json!({
-                "error": "invalid_grant",
-                "error_description": message,
-                "SsoOrganizationIdentifier": identifier,
-                "KeykeeperSsoLinkSession": session,
-                "ErrorModel": { "Message": message, "Object": "error" },
-            }),
-            format!("IP: {}. Username: {log_username}. Single sign-on required; linking first.", ip.ip)
-        )
+        // Keykeeper: the device's token too, when this sign-in passed the
+        // new-device check, so the next one from this device isn't new.
+        let mut body = json!({
+            "error": "invalid_grant",
+            "error_description": message,
+            "SsoOrganizationIdentifier": identifier,
+            "KeykeeperSsoLinkSession": session,
+            "ErrorModel": { "Message": message, "Object": "error" },
+        });
+        if let Some(token) = &device_token {
+            body["TwoFactorToken"] = json!(token);
+        }
+        err_json!(body, format!("IP: {}. Username: {log_username}. Single sign-on required; linking first.", ip.ip))
     }
 
     // Keykeeper: two-step login for admins. Someone whose role requires it
@@ -783,7 +786,8 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     // The two-step recovery code gets someone a rule covers a setup session
     // whatever methods they have (twofactor_auth). See keykeeper_two_step.
     if data.auth_request.is_none() {
-        keykeeper_two_step::check_sign_in(&user, None, device.atype, by_recovery_code, conn).await?;
+        keykeeper_two_step::check_sign_in(&user, None, device.atype, by_recovery_code, device_token.as_deref(), conn)
+            .await?;
     }
 
     // Like upstream, an auth request can be used for one login only. Marked after 2FA so a 2FA prompt doesn't use it up.
@@ -896,7 +900,7 @@ pub async fn recovered_sign_in(
             format!("IP: {}. Username: {}. Recovered; single sign-on required.", ip.ip, user.email)
         )
     }
-    keykeeper_two_step::check_sign_in(user, None, device.atype, false, conn).await?;
+    keykeeper_two_step::check_sign_in(user, None, device.atype, false, None, conn).await?;
     let device_token = KnownDeviceToken::issue(&user.uuid, &device.uuid, Utc::now().naive_utc(), conn).await;
     let auth_tokens = auth::AuthTokens::new(device, user, AuthMethod::Password, client_id);
     let answer = signed_in_answer(user, device, &auth_tokens, Some(device_token), None, conn, ip).await?;

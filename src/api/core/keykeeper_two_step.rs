@@ -497,6 +497,7 @@ pub async fn check_sign_in(
     sso_org: Option<&OrganizationId>,
     device_type: i32,
     by_recovery_code: bool,
+    device_token: Option<&str>,
     conn: &DbConn,
 ) -> EmptyResult {
     // The two-step recovery code got someone a rule covers past two-step
@@ -507,7 +508,7 @@ pub async fn check_sign_in(
         let (token, row) = TwoStepSetupSession::generate_recovery(&user.uuid, device_type, conn).await?;
         row.insert(conn).await?;
         recovery_setup_started(user, conn).await;
-        return setup_answer(user, &names, &token);
+        return setup_answer(user, &names, &token, None);
     }
     if user.password_hash.is_empty() {
         return Ok(());
@@ -520,26 +521,30 @@ pub async fn check_sign_in(
     let names = requirer_names(&unmet);
     let (token, row) = TwoStepSetupSession::generate(user.uuid.clone(), device_type);
     row.insert(conn).await?;
-    setup_answer(user, &names, &token)
+    setup_answer(user, &names, &token, device_token)
 }
 
-/// The answer that gives a sign-in a setup session instead of a login.
-fn setup_answer(user: &User, names: &[String], token: &str) -> EmptyResult {
+/// The answer that gives a sign-in a setup session instead of a login, with
+/// the device's token when the sign-in passed the new-device check
+/// (`device_token`), which the apps keep as from a finished sign-in, so the
+/// next sign-in from this device isn't a new one.
+fn setup_answer(user: &User, names: &[String], token: &str, device_token: Option<&str>) -> EmptyResult {
     let required = required_sentence(names);
     let message = format!(
         "{required} Set it up in the web vault at {} (an authenticator app, a security key or passkey, or Duo), then sign in again.",
         CONFIG.domain()
     );
-    err_json!(
-        json!({
-            "error": "invalid_grant",
-            "error_description": message,
-            "KeykeeperTwoStepSetup": token,
-            "KeykeeperTwoStepRequiredBy": names,
-            "ErrorModel": { "Message": message, "Object": "error" },
-        }),
-        format!("Two-step login required for {}; started a setup session.", user.email)
-    )
+    let mut body = json!({
+        "error": "invalid_grant",
+        "error_description": message,
+        "KeykeeperTwoStepSetup": token,
+        "KeykeeperTwoStepRequiredBy": names,
+        "ErrorModel": { "Message": message, "Object": "error" },
+    });
+    if let Some(device_token) = device_token {
+        body["TwoFactorToken"] = json!(device_token);
+    }
+    err_json!(body, format!("Two-step login required for {}; started a setup session.", user.email))
 }
 
 /// The rule for a sign-in with a device's approval

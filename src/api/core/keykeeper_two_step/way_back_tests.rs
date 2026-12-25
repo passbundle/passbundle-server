@@ -304,3 +304,46 @@ async fn no_older_route_takes_the_code() {
         .await;
     assert_eq!(answer.status().code, 404);
 }
+
+/// A sign-in with the master password from `device`, with two-step login's
+/// remembered token when there's one: the status and the body.
+async fn with_device_token(server: &Client, user: &User, device: &str, token: Option<&str>) -> (u16, Value) {
+    let remembered = token.map(|t| format!("&twoFactorProvider=5&twoFactorToken={t}")).unwrap_or_default();
+    let form = format!(
+        "grant_type=password&username={}&password={}&scope=api%20offline_access&client_id=web&device_identifier={device}&device_name=firefox&device_type=10{remembered}",
+        user.email.replace('@', "%40"),
+        PASSWORD.replace('=', "%3D"),
+    );
+    let answer =
+        server.post("/identity/connect/token").header(ContentType::Form).body(form).remote(address()).dispatch().await;
+    let status = answer.status().code;
+    (status, answer.into_json::<Value>().await.unwrap_or_default())
+}
+
+/// A new owner's first sign-in passes the new-device check (it's the
+/// account's first) and is answered with a setup session, which carries the
+/// device's token. Given up halfway, the next sign-in from that browser, with
+/// the token, isn't a new device; one without it is.
+async fn a_set_up_answer_carries_the_device_token(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let carla = account("carla@example.test", None, &conn).await;
+    let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    acme.save(&conn).await.unwrap();
+    member_of(&carla, &acme, MembershipType::Owner, &conn).await;
+    OrgAdminTwoStep::set(&acme.uuid, TwoStepScope::Admins, &conn).await.unwrap();
+
+    let first = with_device_token(&server, &carla, "browser", None).await;
+    setup_session(&first, "the first sign-in");
+    let token = first.1["TwoFactorToken"].as_str().expect("the device's token").to_owned();
+
+    let again = with_device_token(&server, &carla, "browser", Some(&token)).await;
+    setup_session(&again, "the same browser with its token");
+    assert!(again.1["TwoFactorToken"].is_null(), "nothing new to keep: {}", again.1);
+
+    let (status, body) = with_device_token(&server, &carla, "other-browser", Some(&token)).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["KeykeeperTwoStepSetup"].is_null(), "another device's token is no token: {body}");
+}
+
+crate::on_each_database!(device_token, 4, a_set_up_answer_carries_the_device_token);
