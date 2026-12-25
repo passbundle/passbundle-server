@@ -3352,9 +3352,9 @@ async fn a_tick_and_a_two_step_recovery_code_at_once(pool: DbPool) {
         let laptop = signed_in(&ana, "laptop", &conn).await;
 
         let (held, other) = (pool.get().await.unwrap(), pool.get().await.unwrap());
-        let take = |conn: DbConn, user: UserId, code: String| async move {
+        async fn take(conn: DbConn, user: UserId, code: String) -> bool {
             AccountRecovery::take_two_step_recovery_code(&user, code, &conn).await.unwrap()
-        };
+        }
         let (taken, ticked) = if code_held {
             let (there, go) = held.pause_at(|sql| sql.starts_with("DELETE FROM twofactor "), false).await;
             let taking = tokio::spawn(take(held, ana.uuid.clone(), code.clone()));

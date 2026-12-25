@@ -1707,7 +1707,7 @@ impl AccountRecovery {
         RecoveryRequest::account_locked(user, conn, move |conn| {
             let kept: Option<String> =
                 users::table.filter(users::uuid.eq(&owner)).select(users::totp_recover).first(conn)?;
-            let right = kept.is_some_and(|kept| ct_eq(super::User::two_step_recovery_hash(&canonical), kept));
+            let right = kept.is_some_and(|kept| ct_eq(User::two_step_recovery_hash(&canonical), kept));
             if !right || Strict::read(&owner, conn)?.passkey_only {
                 return Ok(false);
             }

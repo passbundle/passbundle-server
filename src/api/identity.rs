@@ -1304,7 +1304,10 @@ async fn twofactor_auth(
             // takes too (keykeeper_recovery_steps).
             let taken = match recovery_code {
                 Some(code) if user.check_valid_recovery_code(&code) => {
-                    crate::db::models::AccountRecovery::take_two_step_recovery_code(&user.uuid, code, conn).await?
+                    crate::db::models::keykeeper_recovery::AccountRecovery::take_two_step_recovery_code(
+                        &user.uuid, code, conn,
+                    )
+                    .await?
                 }
                 _ => false,
             };
