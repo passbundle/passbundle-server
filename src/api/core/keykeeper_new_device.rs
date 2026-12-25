@@ -162,7 +162,7 @@ pub async fn check_sign_in(s: SignIn<'_>, conn: &DbConn) -> ApiResult<Option<Str
                 // Naming only who can really get them in (DESIGN.md, "When
                 // the new-device check refuses").
                 err!(
-                    keykeeper_two_step::refused_sentence(user, conn).await?,
+                    keykeeper_two_step::refused_sentence(user, &device.uuid, conn).await?,
                     format!(
                         "New-device check: no device can approve for {}, and email codes don't count",
                         s.user.email

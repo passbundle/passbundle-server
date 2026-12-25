@@ -11,7 +11,7 @@ use rocket::{
 };
 use serde_json::{Value, json};
 
-use super::super::keykeeper_recovery::tests::{PASSWORD, account, authenticator, member_of, signed_in};
+use super::super::keykeeper_recovery::tests::{PASSWORD, account, authenticator, member_of, signed_in, totp};
 use crate::db::{
     DbConn, DbPool,
     models::{
@@ -24,7 +24,7 @@ const CODE: &str = "abcdefghijklmnopqrstuvwxyz234567";
 
 /// What the new-device check says first when it refuses someone a rule
 /// covers.
-const NOBODY: &str = "Your organization requires two-step login for your role, so this new device needs approval from a device where you're signed in, and none is. Sign in on a device you've used before";
+const NOBODY: &str = "Your organization requires two-step login for your role, so this device needs approval from another device where you're signed in, and none is.";
 
 /// The token endpoint and the two-step setup endpoints, on this test's
 /// database.
@@ -430,8 +430,9 @@ async fn the_mark_lets_a_new_device_in(pool: DbPool) {
     let (status, body) = with_device_token(&server, &carla, "third-browser", None).await;
     assert_eq!(status, 400, "{body}");
     assert!(body["KeykeeperTwoStepSetup"].is_null(), "without the mark: {body}");
-    // Acme Dental's only owner: nobody can get her in, so nobody is named.
-    assert_eq!(body["message"], format!("{NOBODY}."), "{body}");
+    // Acme Dental's only owner: nobody can get her in, so nobody is named,
+    // and the browser she first signed in on still gets past the check.
+    assert_eq!(body["message"], format!("{NOBODY} Sign in on a device you've used before."), "{body}");
     assert!(!SetupMark::stands(&carla.uuid, &conn).await.unwrap(), "a refused sign-in never sets it");
 
     // Dana is an admin of Contoso, which turns the rule on: she has no method.
@@ -468,7 +469,11 @@ async fn the_refusal_names_who_can_help(pool: DbPool) {
     SetupMark::end(&erin.uuid, &conn).await.unwrap();
     let (status, body) = with_device_token(&server, &erin, "other-browser", None).await;
     assert_eq!(status, 400, "{body}");
-    assert_eq!(body["message"], format!("{NOBODY}, or ask an owner of Acme Dental for help."), "{body}");
+    assert_eq!(
+        body["message"],
+        format!("{NOBODY} Sign in on a device you've used before, or ask an owner of Acme Dental for help."),
+        "{body}"
+    );
 
     erins.atype = MembershipType::User as i32;
     erins.save(&conn).await.unwrap();
@@ -596,3 +601,41 @@ async fn the_mark_decides_nothing_for_anyone_else(pool: DbPool) {
 }
 
 crate::on_each_database!(mark_unread, 4, the_mark_decides_nothing_for_anyone_else);
+
+/// The refusal never tells someone to sign in on a device they've used
+/// before when no such device would get past the check. Ivy, Acme Dental's
+/// only owner, signed in on her laptop with her authenticator app, so it never
+/// got a device token. Once she has no method left and nothing marks her, the
+/// laptop is refused like any new device, and the refusal says only what's
+/// true.
+async fn the_refusal_says_only_what_s_true(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let ivy = account("ivy@example.test", None, &conn).await;
+    let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    acme.save(&conn).await.unwrap();
+    member_of(&ivy, &acme, MembershipType::Owner, &conn).await;
+    OrgAdminTwoStep::set(&acme.uuid, TwoStepScope::Admins, &conn).await.unwrap();
+    authenticator(&ivy, &conn).await;
+    let form = format!(
+        "grant_type=password&username=ivy%40example.test&password={}&scope=api%20offline_access&client_id=web&device_identifier=laptop&device_name=firefox&device_type=10&twoFactorProvider=0&twoFactorToken={}",
+        PASSWORD.replace('=', "%3D"),
+        totp(),
+    );
+    let answer =
+        server.post("/identity/connect/token").header(ContentType::Form).body(form).remote(address()).dispatch().await;
+    assert_eq!(answer.status().code, 200);
+    assert!(answer.into_json::<Value>().await.unwrap()["TwoFactorToken"].is_null(), "no device token");
+
+    // Her two-step login goes, her sessions end, and nothing marks her.
+    let mut ivy = User::find_by_uuid(&ivy.uuid, &conn).await.unwrap();
+    TwoFactor::delete_all_by_user(&ivy.uuid, &conn).await.unwrap();
+    ivy.end_sessions_now(&conn).await.unwrap();
+    SetupMark::end(&ivy.uuid, &conn).await.unwrap();
+
+    let (status, body) = with_device_token(&server, &ivy, "laptop", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["message"], NOBODY, "her laptop: {body}");
+}
+
+crate::on_each_database!(only_what_s_true, 4, the_refusal_says_only_what_s_true);

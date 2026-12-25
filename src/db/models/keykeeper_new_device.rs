@@ -10,7 +10,7 @@ use chrono::NaiveDateTime;
 use diesel::prelude::*;
 
 use crate::{
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     db::{
         DbConn, DbConnInner,
         keykeeper_schema::{known_device_tokens, new_device_checks, sessions_ended},
@@ -196,6 +196,24 @@ impl KnownDeviceToken {
             })
             .await;
         kept.is_some_and(|hash| crate::crypto::ct_eq(hash, sso_hash(token)))
+    }
+
+    /// Whether a device of the account other than `device` has a token that
+    /// still works: one that would pass the new-device check now. A device
+    /// "Deauthorize sessions" removed has none (`Device::delete_all_by_user`).
+    pub async fn any_other_working(user_uuid: &UserId, device_uuid: &DeviceId, conn: &DbConn) -> ApiResult<bool> {
+        let (user_uuid, device_uuid) = (user_uuid.clone(), device_uuid.clone());
+        conn.run(move |conn| {
+            known_device_tokens::table
+                .filter(known_device_tokens::user_uuid.eq(user_uuid))
+                .filter(known_device_tokens::device_uuid.ne(device_uuid))
+                .filter(known_device_tokens::token_hash.ne(""))
+                .count()
+                .get_result::<i64>(conn)
+                .map(|n| n > 0)
+                .map_res("Error reading the account's known devices")
+        })
+        .await
     }
 
     /// Whether any device of the account was ever given a token: it got in

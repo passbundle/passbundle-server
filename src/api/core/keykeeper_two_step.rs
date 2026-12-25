@@ -66,11 +66,11 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         models::{
-            Device, EventType, Membership, MembershipId, MembershipStatus, MembershipType, Msp, MspClient, MspId,
-            MspMembership, MspRole, MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy, OrgPolicyType, Organization,
-            OrganizationId, RecoverySetup, RevokedUntilAccepted, SetupCause, SetupMark, TwoFactor, TwoFactorType,
-            TwoStepNudgeDismissal, TwoStepScope, TwoStepSetupSession, UnacceptedMembership, User, UserId,
-            keykeeper_roles, qualifying_two_step,
+            Device, DeviceId, EventType, KnownDeviceToken, Membership, MembershipId, MembershipStatus, MembershipType,
+            Msp, MspClient, MspId, MspMembership, MspRole, MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy,
+            OrgPolicyType, Organization, OrganizationId, RecoverySetup, RevokedUntilAccepted, SetupCause, SetupMark,
+            TwoFactor, TwoFactorType, TwoStepNudgeDismissal, TwoStepScope, TwoStepSetupSession, UnacceptedMembership,
+            User, UserId, keykeeper_roles, qualifying_two_step,
         },
     },
     error::MapResult,
@@ -601,12 +601,19 @@ pub async fn who_can_help(user_id: &UserId, conn: &DbConn) -> ApiResult<Option<S
     Ok(help)
 }
 
-/// What the new-device check says when it refuses someone a rule covers.
-pub async fn refused_sentence(user_id: &UserId, conn: &DbConn) -> ApiResult<String> {
-    let start = "Your organization requires two-step login for your role, so this new device needs approval from a device where you're signed in, and none is. Sign in on a device you've used before";
-    Ok(match who_can_help(user_id, conn).await? {
-        Some(who) => format!("{start}, or ask {who}."),
-        None => format!("{start}."),
+/// What the new-device check says when it refuses someone a rule covers on
+/// `device`, saying only what's true for them: to sign in on a device
+/// they've used before only while another device of theirs still has a token
+/// that gets it past the check (a device they used with two-step login has
+/// none), and whom to ask only when someone can really help (`who_can_help`).
+pub async fn refused_sentence(user_id: &UserId, device: &DeviceId, conn: &DbConn) -> ApiResult<String> {
+    let start = "Your organization requires two-step login for your role, so this device needs approval from another device where you're signed in, and none is.";
+    let elsewhere = KnownDeviceToken::any_other_working(user_id, device, conn).await?;
+    Ok(match (elsewhere, who_can_help(user_id, conn).await?) {
+        (true, Some(who)) => format!("{start} Sign in on a device you've used before, or ask {who}."),
+        (true, None) => format!("{start} Sign in on a device you've used before."),
+        (false, Some(who)) => format!("{start} Ask {who}."),
+        (false, None) => start.to_owned(),
     })
 }
 
