@@ -470,7 +470,7 @@ pub fn cannot_be_skipped(names: &[String]) -> String {
         "require"
     };
     let names = names_phrase(names);
-    format!("{names} {verb} two-step login for your role, so it can't be skipped.")
+    format!("{names} {verb} two-step login, so it can't be skipped.")
 }
 
 /// `cannot_be_skipped`, said to this person before a way back starts, with
@@ -497,14 +497,15 @@ pub async fn cannot_be_skipped_for(
     })
 }
 
-/// "Acme Dental requires two-step login for your role." and the like.
+/// "Acme Dental requires two-step login." and the like. Not "for your role":
+/// the rule can be everyone's.
 fn required_sentence(names: &[String]) -> String {
     let verb = if names.len() == 1 {
         "requires"
     } else {
         "require"
     };
-    format!("{} {verb} two-step login for your role.", names_phrase(names))
+    format!("{} {verb} two-step login.", names_phrase(names))
 }
 
 /// Whether the rule lets this sign-in through, once the password (or single
@@ -569,7 +570,7 @@ pub async fn last_method_stays(user_id: &UserId, conn: &DbConn) -> ApiResult<Str
         "require"
     };
     Ok(format!(
-        "{} {verb} two-step login for your role, so this can't be turned off yet. Add a passkey, a security key, or an authenticator app first. New phone? Sign out, then use your two-step recovery code when you sign in: it sets up the new phone, and the old one works until that's done.",
+        "{} {verb} two-step login, so this can't be turned off yet. Add a passkey, a security key, or an authenticator app first. New phone? Sign out, then use your two-step recovery code when you sign in: it sets up the new phone, and the old one works until that's done.",
         names_phrase(&names)
     ))
 }
@@ -588,7 +589,7 @@ pub async fn own_reset_refused(user_id: &UserId, conn: &DbConn) -> ApiResult<Opt
         "require"
     };
     Ok(Some(format!(
-        "{} {verb} two-step login for your role, so you can't reset your own. Sign out, then use your two-step recovery code when you sign in: it sets up a new method, and the old one works until that's done.",
+        "{} {verb} two-step login, so you can't reset your own. Sign out, then use your two-step recovery code when you sign in: it sets up a new method, and the old one works until that's done.",
         names_phrase(&names)
     )))
 }
@@ -669,7 +670,7 @@ pub async fn who_can_help(user_id: &UserId, conn: &DbConn) -> ApiResult<Option<S
 /// that gets it past the check (a device they used with two-step login has
 /// none), and whom to ask only when someone can really help (`who_can_help`).
 pub async fn refused_sentence(user_id: &UserId, device: &DeviceId, conn: &DbConn) -> ApiResult<String> {
-    let start = "Your organization requires two-step login for your role, so this device needs approval from another device where you're signed in, and none is.";
+    let start = "Your organization requires two-step login, so this device needs approval from another device where you're signed in, and none is.";
     let elsewhere = KnownDeviceToken::any_other_working(user_id, device, conn).await?;
     Ok(match (elsewhere, who_can_help(user_id, conn).await?) {
         (true, Some(who)) => format!("{start} Sign in on a device you've used before, or ask {who}."),
@@ -1044,7 +1045,7 @@ pub async fn finish_setup(
         return Ok(());
     }
     if !has_qualifying(&user.uuid, conn).await {
-        err!("That doesn't count for two-step login for your role. Choose another method.")
+        err!("That doesn't count for the two-step login your organization requires. Choose another method.")
     }
     TwoStepSetupSession::end_for_user(&user.uuid, conn).await?;
     // None with Strict's tick for only a passkey or security key.
@@ -1096,7 +1097,7 @@ pub async fn finish_recovery_setup(
         return Ok(false);
     };
     if !counts(&method) {
-        err!("That doesn't count for two-step login for your role. Choose another method.")
+        err!("That doesn't count for the two-step login your organization requires. Choose another method.")
     }
     let made = new_recovery_code();
     if matches!(session.finish_recovery(method, made.hash, conn).await?, RecoverySetup::Changed) {
@@ -2016,17 +2017,14 @@ mod tests {
 
     #[test]
     fn the_sentence_names_who_requires_it() {
-        assert_eq!(
-            required_sentence(&["Acme Dental".to_owned()]),
-            "Acme Dental requires two-step login for your role."
-        );
+        assert_eq!(required_sentence(&["Acme Dental".to_owned()]), "Acme Dental requires two-step login.");
         assert_eq!(
             required_sentence(&["Acme Dental".to_owned(), "Contoso IT".to_owned()]),
-            "Acme Dental and Contoso IT require two-step login for your role."
+            "Acme Dental and Contoso IT require two-step login."
         );
         assert_eq!(
             required_sentence(&["A".to_owned(), "B".to_owned(), "C".to_owned()]),
-            "A, B, and C require two-step login for your role."
+            "A, B, and C require two-step login."
         );
     }
 
@@ -2036,12 +2034,12 @@ mod tests {
         assert_eq!(
             approval_refused(&["Acme Dental".to_owned()]),
             format!(
-                "Acme Dental requires two-step login for your role. Until you set it up, an approval can't sign that device in. Set up an authenticator app, a security key or passkey, or Duo in the web vault at {domain} (Settings, Security, Two-step login), then approve again."
+                "Acme Dental requires two-step login. Until you set it up, an approval can't sign that device in. Set up an authenticator app, a security key or passkey, or Duo in the web vault at {domain} (Settings, Security, Two-step login), then approve again."
             )
         );
         assert!(
             approval_refused(&["Acme Dental".to_owned(), "Contoso IT".to_owned()])
-                .starts_with("Acme Dental and Contoso IT require two-step login for your role. Until you set it up,")
+                .starts_with("Acme Dental and Contoso IT require two-step login. Until you set it up,")
         );
     }
 

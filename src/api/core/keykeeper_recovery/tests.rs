@@ -2267,7 +2267,7 @@ async fn a_rule_that_comes_later(pool: DbPool) {
     OrgAdminTwoStep::set(&org.uuid, TwoStepScope::Admins, &conn).await.unwrap();
     // Nobody else runs Acme Dental, and she has no two-step recovery code:
     // only that it can't be skipped.
-    let cant = "Acme Dental requires two-step login for your role, so it can't be skipped.";
+    let cant = "Acme Dental requires two-step login, so it can't be skipped.";
     let device = DeviceId::from("new".to_owned());
 
     // The code, with "I lost my second step too".
@@ -3523,7 +3523,7 @@ fn rule_turned(pool: &DbPool, org: &Organization, on: bool) -> Elsewhere {
 }
 
 fn cant(org: &str) -> String {
-    format!("{org} requires two-step login for your role, so it can't be skipped.")
+    format!("{org} requires two-step login, so it can't be skipped.")
 }
 
 /// Every row but the clock's and the two-step rules', which the tests below

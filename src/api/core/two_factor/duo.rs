@@ -131,12 +131,12 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: SetupHeaders, conn: Db
     if headers.session.is_some() {
         if check_duo_fields_custom(&data) {
             err!(
-                "Two-step login for your role counts Duo only with this server's own Duo account. Leave the Duo fields empty to use it."
+                "The two-step login your organization requires counts Duo only with this server's own Duo account. Leave the Duo fields empty to use it."
             )
         }
         if !super::has_global_duo_credentials() {
             err!(
-                "This server has no Duo account of its own, so Duo doesn't count for your role. Choose another method."
+                "This server has no Duo account of its own, so Duo doesn't count for the two-step login your organization requires. Choose another method."
             )
         }
     }

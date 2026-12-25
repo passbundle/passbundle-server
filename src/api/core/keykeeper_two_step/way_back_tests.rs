@@ -32,7 +32,7 @@ const CODE: &str = "abcdefghijklmnopqrstuvwxyz234567";
 
 /// What the new-device check says first when it refuses someone a rule
 /// covers.
-const NOBODY: &str = "Your organization requires two-step login for your role, so this device needs approval from another device where you're signed in, and none is.";
+const NOBODY: &str = "Your organization requires two-step login, so this device needs approval from another device where you're signed in, and none is.";
 
 /// The token endpoint and the two-step setup endpoints, on this test's
 /// database.
@@ -665,7 +665,7 @@ async fn can_t_be_skipped_says_only_what_s_true(pool: DbPool) {
     let said = async |password_proven: bool| {
         super::cannot_be_skipped_for(&kim.uuid, &names, password_proven, &conn).await.unwrap()
     };
-    let start = "Acme Dental requires two-step login for your role, so it can't be skipped.";
+    let start = "Acme Dental requires two-step login, so it can't be skipped.";
 
     assert_eq!(said(true).await, start);
     assert_eq!(said(false).await, start);
@@ -772,7 +772,7 @@ async fn the_last_method_stays(pool: DbPool) {
     // The words, with a way to move to a new phone.
     assert_eq!(
         super::last_method_stays(&only_app.uuid, &conn).await.unwrap(),
-        "Acme only-app@example.test requires two-step login for your role, so this can't be turned off yet. Add a passkey, a security key, or an authenticator app first. New phone? Sign out, then use your two-step recovery code when you sign in: it sets up the new phone, and the old one works until that's done."
+        "Acme only-app@example.test requires two-step login, so this can't be turned off yet. Add a passkey, a security key, or an authenticator app first. New phone? Sign out, then use your two-step recovery code when you sign in: it sets up the new phone, and the old one works until that's done."
     );
 }
 
@@ -813,7 +813,7 @@ async fn the_own_reset_is_refused(pool: DbPool) {
     assert_eq!(
         super::own_reset_refused(&kim.uuid, &conn).await.unwrap().as_deref(),
         Some(
-            "Acme kim@example.test requires two-step login for your role, so you can't reset your own. Sign out, then use your two-step recovery code when you sign in: it sets up a new method, and the old one works until that's done."
+            "Acme kim@example.test requires two-step login, so you can't reset your own. Sign out, then use your two-step recovery code when you sign in: it sets up a new method, and the old one works until that's done."
         )
     );
     let ben = account("ben@example.test", None, &conn).await;
