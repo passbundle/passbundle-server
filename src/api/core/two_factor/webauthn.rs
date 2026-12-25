@@ -19,7 +19,7 @@ use crate::{
     api::{
         EmptyResult, JsonResult, PasswordOrOtpData,
         core::{
-            keykeeper_two_step::{self, SetupHeaders, finish_setup},
+            keykeeper_two_step::{SetupHeaders, finish_setup},
             log_user_event,
             two_factor::{VerificationTokenData, generate_recover_code, show_recovery_code},
         },
@@ -370,9 +370,8 @@ async fn inner_delete_webauthns(
     }
 
     two_factor::validate_webauthn(token, &user.uuid, &keys_id, true)?;
-    // Keykeeper: their last method that counts for two-step login for admins
-    // may go, which ends their sessions.
-    let watch = keykeeper_two_step::Watch::user(&user.uuid, conn).await?;
+    // Keykeeper: as for every method that goes.
+    let watch = super::before_removing(&user.uuid, conn).await?;
 
     let mut removed: HashSet<Vec<u8>> = HashSet::new();
     let mut migrated = false;

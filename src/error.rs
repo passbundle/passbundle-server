@@ -173,6 +173,16 @@ impl Error {
         &self.message
     }
 
+    /// Keykeeper: whether the database is the reason: it couldn't be asked,
+    /// or couldn't write. Something that isn't there is its answer, not this.
+    pub const fn is_database(&self) -> bool {
+        match &self.kind {
+            ErrorKind::Db(e) => !matches!(e, DieselErr::NotFound),
+            ErrorKind::R2d2(_) | ErrorKind::R2d2Pool(_) | ErrorKind::DieselCon(_) => true,
+            _ => false,
+        }
+    }
+
     /// Keykeeper: the status a refusal answers with, for unit tests that a
     /// refusal is "not found" or a plain 400, never 403.
     #[cfg(test)]

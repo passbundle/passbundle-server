@@ -519,8 +519,8 @@ impl Device {
     /// `device_token`, found by its SHA-256 (one indexed read): with that
     /// token as its own, so the tokens a refresh answers with go on with
     /// that session, never another sign-in's on the device. None once that
-    /// session ended.
-    pub async fn find_by_session_token(token: &str, conn: &DbConn) -> Option<Self> {
+    /// session ended; a database error is an error, never that.
+    pub async fn find_by_session_token(token: &str, conn: &DbConn) -> ApiResult<Option<Self>> {
         let hash = sso_hash(token);
         let found = conn
             .run(move |conn| {
@@ -540,12 +540,11 @@ impl Device {
                     .optional()
             })
             .await
-            .ok()
-            .flatten();
-        found.map(|mut device| {
+            .map_res("Error loading a session")?;
+        Ok(found.map(|mut device| {
             token.clone_into(&mut device.refresh_token);
             device
-        })
+        }))
     }
 
     /// The session a sign-in gets, saved in one transaction with what the
@@ -924,9 +923,10 @@ impl DeviceSession {
 
     /// Whether an access token of `device`'s, naming the session `named`, is
     /// still taken: that session is the device's, and live. One indexed read.
-    pub async fn admits(device: &Device, named: Option<&str>, now: NaiveDateTime, conn: &DbConn) -> bool {
+    /// A database error is an error, not a no.
+    pub async fn admits(device: &Device, named: Option<&str>, now: NaiveDateTime, conn: &DbConn) -> ApiResult<bool> {
         let Some(named) = named else {
-            return false;
+            return Ok(false);
         };
         let (user, id, hash) = (device.user_uuid.clone(), device.uuid.clone(), named.to_owned());
         let row: Option<SessionRow> = conn
@@ -945,8 +945,8 @@ impl DeviceSession {
                     .optional()
             })
             .await
-            .unwrap_or(None);
-        row.is_some_and(|row| Self::is_live(device, &row, now))
+            .map_res("Error loading a session")?;
+        Ok(row.is_some_and(|row| Self::is_live(device, &row, now)))
     }
 }
 

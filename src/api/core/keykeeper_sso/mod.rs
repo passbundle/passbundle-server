@@ -268,16 +268,26 @@ async fn end_sessions(users: &[UserId], conn: &DbConn) -> EmptyResult {
     Ok(())
 }
 
-async fn policy_on(org_id: &OrganizationId, policy: OrgPolicyType, conn: &DbConn) -> bool {
+/// Whether an organization's policy is on. A database error is an error,
+/// neither a yes nor a no.
+async fn policy_on(org_id: &OrganizationId, policy: OrgPolicyType, conn: &DbConn) -> ApiResult<bool> {
     // Keykeeper: only a policy that holds: never a family's (OrgPolicy::in_force).
-    OrgPolicy::find_in_force(org_id, policy, conn).await.is_some_and(|p| p.enabled)
+    Ok(OrgPolicy::try_find_in_force(org_id, policy, conn).await?.is_some_and(|p| p.enabled))
 }
 
 // ---------------------------------------------------------------------------
 // The settings page.
 
-async fn view(org_id: &OrganizationId, conn: &DbConn) -> Value {
-    let config = SsoConfig::find(org_id, conn).await;
+/// The page. Each change reads it before it saves anything as well as after,
+/// so one the page can't be shown after is refused ("try again later"), and
+/// never saved and answered with an error, whose second try would say the
+/// domain is already there or the link is gone.
+async fn view(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Value> {
+    read_view(org_id, conn).await.map_err(crate::api::identity::try_again)
+}
+
+async fn read_view(org_id: &OrganizationId, conn: &DbConn) -> ApiResult<Value> {
+    let config = SsoConfig::try_find(org_id, conn).await?;
     let mut domains = Vec::new();
     for d in SsoDomain::find_by_org(org_id, conn).await {
         let elsewhere = d.verified_at.is_none()
@@ -299,7 +309,7 @@ async fn view(org_id: &OrganizationId, conn: &DbConn) -> Value {
     for m in Membership::find_by_org(org_id, conn).await {
         if m.status < MembershipStatus::Accepted as i32
             || found_links.iter().any(|l| l.user_uuid == m.user_uuid)
-            || exempt_from_requirement(&m.user_uuid, &m, conn).await
+            || exempt_from_requirement(&m.user_uuid, &m, conn).await?
         {
             continue;
         }
@@ -319,7 +329,7 @@ async fn view(org_id: &OrganizationId, conn: &DbConn) -> Value {
             "lastUsedAt": l.last_used_at.as_ref().map(format_date),
         }));
     }
-    json!({
+    Ok(json!({
         "enabled": config.as_ref().is_some_and(|c| c.enabled),
         "identifier": config.as_ref().map(|c| c.identifier.clone()),
         "tenantId": config.as_ref().map(|c| c.tenant_id.clone()),
@@ -332,18 +342,18 @@ async fn view(org_id: &OrganizationId, conn: &DbConn) -> Value {
         "updatedAt": config.as_ref().map(|c| format_date(&c.updated_at)),
         "callbackUrl": callback_uri(),
         "signInUrl": config.as_ref().map(|c| format!("{}/#/sso?identifier={}", CONFIG.domain(), c.identifier)),
-        "requireSso": policy_on(org_id, OrgPolicyType::RequireSso, conn).await,
-        "singleOrg": policy_on(org_id, OrgPolicyType::SingleOrg, conn).await,
+        "requireSso": policy_on(org_id, OrgPolicyType::RequireSso, conn).await?,
+        "singleOrg": policy_on(org_id, OrgPolicyType::SingleOrg, conn).await?,
         "domains": domains,
         "links": links,
         "unlinked": unlinked,
-    })
+    }))
 }
 
 #[get("/keykeeper/organizations/<org_id>/sso")]
 async fn get_sso(org_id: OrganizationId, headers: Headers, conn: DbConn) -> JsonResult {
     require_admin(&org_id, &headers, &conn).await?;
-    Ok(Json(view(&org_id, &conn).await))
+    Ok(Json(view(&org_id, &conn).await?))
 }
 
 #[derive(Deserialize)]
@@ -367,6 +377,7 @@ struct SsoSettings {
 #[put("/keykeeper/organizations/<org_id>/sso", data = "<data>")]
 async fn put_sso(org_id: OrganizationId, data: Json<SsoSettings>, headers: Headers, conn: DbConn) -> JsonResult {
     require_admin(&org_id, &headers, &conn).await?;
+    view(&org_id, &conn).await?;
     let data = data.into_inner();
     // Keykeeper: single sign-on is a company feature, which a family doesn't
     // have. Turning it off goes on.
@@ -400,10 +411,12 @@ async fn put_sso(org_id: OrganizationId, data: Json<SsoSettings>, headers: Heade
         err!("Another organization uses that SSO identifier. Choose another.")
     }
 
-    let old = SsoConfig::find(&org_id, &conn).await;
+    // Settings that can't be read aren't new ones, which would skip the checks
+    // below and lose the client secret.
+    let old = SsoConfig::try_find(&org_id, &conn).await.map_err(crate::api::identity::try_again)?;
     let mut config = old.clone().unwrap_or_else(|| SsoConfig::new(org_id.clone(), &headers.user.email));
     let was_enabled = old.as_ref().is_some_and(|c| c.enabled);
-    let required = policy_on(&org_id, OrgPolicyType::RequireSso, &conn).await;
+    let required = policy_on(&org_id, OrgPolicyType::RequireSso, &conn).await?;
     if was_enabled && !data.enabled && required {
         err!("Turn off the Require single sign-on policy first, so members can still sign in.")
     }
@@ -500,7 +513,7 @@ async fn put_sso(org_id: OrganizationId, data: Json<SsoSettings>, headers: Heade
         .await;
         record_for_msp(&org_id, "sso_settings_changed", Some(detail), &headers, &conn).await?;
     }
-    Ok(Json(view(&org_id, &conn).await))
+    Ok(Json(view(&org_id, &conn).await?))
 }
 
 #[derive(Deserialize)]
@@ -512,6 +525,7 @@ struct DomainData {
 #[post("/keykeeper/organizations/<org_id>/sso/domains", data = "<data>")]
 async fn add_domain(org_id: OrganizationId, data: Json<DomainData>, headers: Headers, conn: DbConn) -> JsonResult {
     require_admin(&org_id, &headers, &conn).await?;
+    view(&org_id, &conn).await?;
     // Keykeeper: not for a family (company features). Removing one goes on.
     crate::api::core::keykeeper_plan_limits::refuse_company_feature(&org_id, &conn).await?;
     let raw = data.into_inner().domain;
@@ -543,7 +557,7 @@ async fn add_domain(org_id: OrganizationId, data: Json<DomainData>, headers: Hea
     )
     .await;
     record_for_msp(&org_id, "sso_domain_added", Some(domain), &headers, &conn).await?;
-    Ok(Json(view(&org_id, &conn).await))
+    Ok(Json(view(&org_id, &conn).await?))
 }
 
 /// Looks for the domain's TXT record now. Found: the domain is verified,
@@ -551,13 +565,14 @@ async fn add_domain(org_id: OrganizationId, data: Json<DomainData>, headers: Hea
 #[post("/keykeeper/organizations/<org_id>/sso/domains/<domain_id>/verify")]
 async fn verify_domain(org_id: OrganizationId, domain_id: &str, headers: Headers, conn: DbConn) -> JsonResult {
     require_admin(&org_id, &headers, &conn).await?;
+    view(&org_id, &conn).await?;
     // Keykeeper: not for a family (company features).
     crate::api::core::keykeeper_plan_limits::refuse_company_feature(&org_id, &conn).await?;
     let Some(d) = SsoDomain::find(domain_id, &org_id, &conn).await else {
         err_code!("Domain not found", Status::NotFound.code)
     };
     if d.verified_at.is_some() {
-        return Ok(Json(view(&org_id, &conn).await));
+        return Ok(Json(view(&org_id, &conn).await?));
     }
     if SsoDomain::find_verified(&d.domain, &conn).await.is_some() {
         err!(format!("Another organization verified {} first. A domain belongs to one organization.", d.domain))
@@ -601,7 +616,7 @@ async fn verify_domain(org_id: OrganizationId, domain_id: &str, headers: Headers
         )
         .await;
     }
-    let mut answer = view(&org_id, &conn).await;
+    let mut answer = view(&org_id, &conn).await?;
     answer["check"] = json!({ "domain": d.domain, "found": found });
     Ok(Json(answer))
 }
@@ -609,6 +624,7 @@ async fn verify_domain(org_id: OrganizationId, domain_id: &str, headers: Headers
 #[delete("/keykeeper/organizations/<org_id>/sso/domains/<domain_id>")]
 async fn remove_domain(org_id: OrganizationId, domain_id: &str, headers: Headers, conn: DbConn) -> JsonResult {
     require_admin(&org_id, &headers, &conn).await?;
+    view(&org_id, &conn).await?;
     let Some(d) = SsoDomain::find(domain_id, &org_id, &conn).await else {
         err_code!("Domain not found", Status::NotFound.code)
     };
@@ -625,7 +641,7 @@ async fn remove_domain(org_id: OrganizationId, domain_id: &str, headers: Headers
     )
     .await;
     record_for_msp(&org_id, "sso_domain_removed", Some(d.domain), &headers, &conn).await?;
-    Ok(Json(view(&org_id, &conn).await))
+    Ok(Json(view(&org_id, &conn).await?))
 }
 
 /// Unlinks an account: the next time its person signs in with the
@@ -634,6 +650,7 @@ async fn remove_domain(org_id: OrganizationId, domain_id: &str, headers: Headers
 #[delete("/keykeeper/organizations/<org_id>/sso/links/<user_id>")]
 async fn unlink(org_id: OrganizationId, user_id: UserId, headers: Headers, conn: DbConn) -> JsonResult {
     require_admin(&org_id, &headers, &conn).await?;
+    view(&org_id, &conn).await?;
     let Some(link) = SsoLink::find_by_user(&org_id, &user_id, &conn).await else {
         err_code!("Link not found", Status::NotFound.code)
     };
@@ -660,7 +677,7 @@ async fn unlink(org_id: OrganizationId, user_id: UserId, headers: Headers, conn:
             .record(&client.msp_uuid, &conn)
             .await?;
     }
-    Ok(Json(view(&org_id, &conn).await))
+    Ok(Json(view(&org_id, &conn).await?))
 }
 
 /// With "Require single sign-on" on, replaces the API keys of the members it
@@ -671,14 +688,19 @@ async fn unlink(org_id: OrganizationId, user_id: UserId, headers: Headers, conn:
 #[post("/keykeeper/organizations/<org_id>/sso/rotate-api-keys")]
 async fn rotate_api_keys(org_id: OrganizationId, headers: Headers, conn: DbConn) -> JsonResult {
     require_admin(&org_id, &headers, &conn).await?;
-    if !policy_on(&org_id, OrgPolicyType::RequireSso, &conn).await {
+    view(&org_id, &conn).await?;
+    if !policy_on(&org_id, OrgPolicyType::RequireSso, &conn).await? {
         err!("Turn on the Require single sign-on policy first.")
     }
-    let mut replaced = 0;
+    // Whom it covers is settled before any key is replaced.
+    let mut covered = Vec::new();
     for m in Membership::find_by_org(&org_id, &conn).await {
-        if m.status < MembershipStatus::Accepted as i32 || exempt_from_requirement(&m.user_uuid, &m, &conn).await {
-            continue;
+        if m.status >= MembershipStatus::Accepted as i32 && !exempt_from_requirement(&m.user_uuid, &m, &conn).await? {
+            covered.push(m);
         }
+    }
+    let mut replaced = 0;
+    for m in covered {
         if let Some(mut user) = User::find_by_uuid(&m.user_uuid, &conn).await
             && user.api_key.is_some()
         {
@@ -700,7 +722,7 @@ async fn rotate_api_keys(org_id: OrganizationId, headers: Headers, conn: DbConn)
     )
     .await;
     record_for_msp(&org_id, "sso_api_keys_replaced", Some(replaced.to_string()), &headers, &conn).await?;
-    let mut answer = view(&org_id, &conn).await;
+    let mut answer = view(&org_id, &conn).await?;
     answer["apiKeysReplaced"] = json!(replaced);
     Ok(Json(answer))
 }
@@ -979,48 +1001,51 @@ async fn msp_person(user_id: &UserId, memberships: &[Membership], conn: &DbConn)
 /// Whether "Require single sign-on" leaves this membership alone: an owner,
 /// a membership that came through an MSP, or staff of the MSP that manages
 /// this organization. Decided per organization, so joining some other MSP's
-/// staff (or making one) never gets anyone out of it.
-async fn exempt_from_requirement(user_id: &UserId, member: &Membership, conn: &DbConn) -> bool {
+/// staff (or making one) never gets anyone out of it. A database error is an
+/// error, not "covered", which would end the session of someone who isn't.
+async fn exempt_from_requirement(user_id: &UserId, member: &Membership, conn: &DbConn) -> ApiResult<bool> {
     if member.atype == MembershipType::Owner as i32 {
-        return true;
+        return Ok(true);
     }
-    if MspMembership::find_by_membership(&member.uuid, conn).await.is_some() {
-        return true;
+    if MspMembership::try_is_msp_membership(&member.uuid, conn).await? {
+        return Ok(true);
     }
-    match MspClient::find_by_org(&member.org_uuid, conn).await {
-        Some(client) => MspStaff::find(&client.msp_uuid, user_id, conn).await.is_some(),
-        None => false,
+    match MspClient::try_find_by_org(&member.org_uuid, conn).await? {
+        Some(client) => MspStaff::try_is_staff(&client.msp_uuid, user_id, conn).await,
+        None => Ok(false),
     }
 }
 
 /// The organizations that require this person to sign in with their single
 /// sign-on, with each one's SSO identifier: "Require single sign-on" is on,
 /// its single sign-on is on, and they've joined it (accepted or confirmed)
-/// and aren't exempt there.
-pub async fn required_orgs(user_id: &UserId, conn: &DbConn) -> Vec<(OrganizationId, String)> {
+/// and aren't exempt there. A database error is an error, here and in what
+/// rests on it below: at a refresh, "required" would end a session it
+/// shouldn't, and "not required" would let one go on that should end.
+pub async fn required_orgs(user_id: &UserId, conn: &DbConn) -> ApiResult<Vec<(OrganizationId, String)>> {
     let mut required = Vec::new();
     for m in Membership::find_by_user(user_id, conn).await {
         if m.status < MembershipStatus::Accepted as i32 {
             continue;
         }
-        if !policy_on(&m.org_uuid, OrgPolicyType::RequireSso, conn).await {
+        if !policy_on(&m.org_uuid, OrgPolicyType::RequireSso, conn).await? {
             continue;
         }
-        if exempt_from_requirement(user_id, &m, conn).await {
+        if exempt_from_requirement(user_id, &m, conn).await? {
             continue;
         }
-        if let Some(config) = SsoConfig::find(&m.org_uuid, conn).await.filter(SsoConfig::ready) {
+        if let Some(config) = SsoConfig::try_find(&m.org_uuid, conn).await?.filter(SsoConfig::ready) {
             required.push((m.org_uuid, config.identifier));
         }
     }
-    required
+    Ok(required)
 }
 
 /// The SSO identifier of an organization that requires this person to sign
 /// in with its single sign-on, if one does (`required_orgs`). The password
 /// login answers with it, and the apps take the person to that sign-in.
-pub async fn required_identifier(user_id: &UserId, conn: &DbConn) -> Option<String> {
-    required_orgs(user_id, conn).await.into_iter().next().map(|(_, identifier)| identifier)
+pub async fn required_identifier(user_id: &UserId, conn: &DbConn) -> ApiResult<Option<String>> {
+    Ok(required_orgs(user_id, conn).await?.into_iter().next().map(|(_, identifier)| identifier))
 }
 
 /// What a password sign-in comes to for someone an organization requires to
@@ -1038,14 +1063,14 @@ pub enum PasswordRequirement {
 
 /// Whether, and how, an organization's requirement applies to a password
 /// sign-in that checked out (`required_orgs`).
-pub async fn password_requirement(user_id: &UserId, conn: &DbConn) -> Option<PasswordRequirement> {
-    let required = required_orgs(user_id, conn).await;
+pub async fn password_requirement(user_id: &UserId, conn: &DbConn) -> ApiResult<Option<PasswordRequirement>> {
+    let required = required_orgs(user_id, conn).await?;
     for (org, identifier) in &required {
-        if SsoLink::find_by_user(org, user_id, conn).await.is_none() {
-            return Some(PasswordRequirement::LinkFirst(org.clone(), identifier.clone()));
+        if SsoLink::try_find_by_user(org, user_id, conn).await?.is_none() {
+            return Ok(Some(PasswordRequirement::LinkFirst(org.clone(), identifier.clone())));
         }
     }
-    required.into_iter().next().map(|(_, identifier)| PasswordRequirement::UseSso(identifier))
+    Ok(required.into_iter().next().map(|(_, identifier)| PasswordRequirement::UseSso(identifier)))
 }
 
 /// A linking session for someone whose password and two-step login just
@@ -1058,23 +1083,24 @@ pub async fn start_linking(user_id: &UserId, org_id: &OrganizationId, conn: &DbC
 
 /// Whether a session single sign-on started may go on: the account is still
 /// linked in an organization whose single sign-on is on. Checked at every
-/// refresh.
-pub async fn sso_session_live(user_id: &UserId, conn: &DbConn) -> bool {
-    !live_sso_orgs(user_id, conn).await.is_empty()
+/// refresh. A database error is an error, not a no, which would end it.
+pub async fn sso_session_live(user_id: &UserId, conn: &DbConn) -> ApiResult<bool> {
+    Ok(!live_sso_orgs(user_id, conn).await?.is_empty())
 }
 
 /// The organizations whose single sign-on still signs this account in: it's
 /// linked there, and single sign-on is on with the same tenant. A session
 /// single sign-on started came from one of them (two-step login for admins
 /// counts it for these, keykeeper_two_step::may_refresh).
-pub async fn live_sso_orgs(user_id: &UserId, conn: &DbConn) -> Vec<OrganizationId> {
+pub async fn live_sso_orgs(user_id: &UserId, conn: &DbConn) -> ApiResult<Vec<OrganizationId>> {
     let mut orgs = Vec::new();
-    for link in SsoLink::find_all_by_user(user_id, conn).await {
-        if SsoConfig::find(&link.org_uuid, conn).await.is_some_and(|c| c.ready() && c.tenant_id == link.tenant_id) {
+    for link in SsoLink::find_all_by_user(user_id, conn).await? {
+        let config = SsoConfig::try_find(&link.org_uuid, conn).await?;
+        if config.is_some_and(|c| c.ready() && c.tenant_id == link.tenant_id) {
             orgs.push(link.org_uuid);
         }
     }
-    orgs
+    Ok(orgs)
 }
 
 /// The checks for "Require single sign-on" and what it depends on, run
@@ -1082,14 +1108,14 @@ pub async fn live_sso_orgs(user_id: &UserId, conn: &DbConn) -> Vec<OrganizationI
 pub async fn check_policy(org_id: &OrganizationId, policy: OrgPolicyType, enabled: bool, conn: &DbConn) -> EmptyResult {
     match policy {
         OrgPolicyType::RequireSso if enabled => {
-            if !SsoConfig::find(org_id, conn).await.is_some_and(|c| c.ready()) {
+            if !SsoConfig::try_find(org_id, conn).await?.is_some_and(|c| c.ready()) {
                 err!("Turn on single sign-on (Settings, Single sign-on) before requiring it.")
             }
-            if !policy_on(org_id, OrgPolicyType::SingleOrg, conn).await {
+            if !policy_on(org_id, OrgPolicyType::SingleOrg, conn).await? {
                 err!("Turn on the Single organization policy before requiring single sign-on.")
             }
         }
-        OrgPolicyType::SingleOrg if !enabled && policy_on(org_id, OrgPolicyType::RequireSso, conn).await => {
+        OrgPolicyType::SingleOrg if !enabled && policy_on(org_id, OrgPolicyType::RequireSso, conn).await? => {
             err!("Turn off Require single sign-on before turning off Single organization.")
         }
         _ => {}
@@ -1892,7 +1918,7 @@ pub async fn redeem_code(
     let member = Membership::find_by_user_and_org(&user.uuid, &org.uuid, conn).await.map(|m| m.uuid);
     // Another organization that requires its own single sign-on of this
     // person isn't satisfied by this one's.
-    let required = required_orgs(&user.uuid, conn).await;
+    let required = required_orgs(&user.uuid, conn).await?;
     if !required.is_empty() && !required.iter().any(|(id, _)| id == &org.uuid) {
         let (other, _) = &required[0];
         let other = Organization::find_by_uuid(other, conn).await.map(|o| o.name).unwrap_or_default();
@@ -2043,6 +2069,222 @@ mod tests {
     }
 
     crate::on_each_database!(one_code_redeemed_twice, 2, two_requests_with_one_code_make_one_session);
+
+    /// Whether an organization requires its single sign-on, and of whom, while
+    /// the database can't say: another organization's single sign-on signs
+    /// nobody in past it, and its code still works once the database can; the
+    /// settings page says neither; nobody's API key is replaced; and neither
+    /// policy the other rests on is turned on or off.
+    async fn an_unread_requirement_is_neither_yes_nor_no(pool: DbPool) {
+        use crate::api::core::keykeeper_recovery::tests::{account, member_of, signed_in};
+        let conn = pool.get().await.unwrap();
+        let without = async |table: &str, back: bool| {
+            let (from, to) = if back {
+                ("away", table)
+            } else {
+                (table, "away")
+            };
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            conn.run(move |conn| diesel::RunQueryDsl::execute(diesel::sql_query(sql), conn)).await.unwrap();
+        };
+        let organization = async |name: &str, identifier: &str| {
+            let org = Organization::new(name.to_owned(), "billing@example.test", None, None);
+            org.save(&conn).await.unwrap();
+            let mut sso = SsoConfig::new(org.uuid.clone(), "owner@example.test");
+            sso.enabled = true;
+            sso.identifier = identifier.to_owned();
+            sso.tenant_id = "tenant".to_owned();
+            sso.client_id = "client".to_owned();
+            sso.client_secret = Some("sealed".to_owned());
+            sso.save(&conn).await.unwrap();
+            org
+        };
+        let contoso = organization("Contoso", "contoso").await;
+        let acme = organization("Acme Dental", "acme").await;
+        for policy in [OrgPolicyType::SingleOrg, OrgPolicyType::RequireSso] {
+            OrgPolicy::new(acme.uuid.clone(), policy, true, "null".to_owned()).save(&conn).await.unwrap();
+        }
+        let owner = account("owner@example.test", None, &conn).await;
+        member_of(&owner, &acme, MembershipType::Owner, &conn).await;
+        let mut ana = account("ana@example.test", None, &conn).await;
+        ana.save_new_api_key(false, &conn).await.unwrap();
+        for org in [&contoso, &acme] {
+            member_of(&ana, org, MembershipType::User, &conn).await;
+        }
+        let link =
+            SsoLink::new(contoso.uuid.clone(), "tenant".into(), "ana".into(), ana.uuid.clone(), ana.email.clone());
+        assert!(link.insert(&conn).await);
+        let verifier = "a-verifier-the-app-made-up-for-this-sign-in";
+        let identity = json!({
+            "tenantId": "tenant", "objectId": "ana", "email": null, "emailEdov": null, "guest": false, "name": null,
+            "withoutMfa": false,
+        });
+        let row = SsoAuthRow {
+            state_hash: sso_hash("state"),
+            org_uuid: contoso.uuid.clone(),
+            client_id: "web".to_owned(),
+            redirect_uri: "https://vault.example.test/sso-connector.html".to_owned(),
+            client_state: "client-state".to_owned(),
+            client_challenge: pkce_challenge(verifier),
+            nonce: "nonce".to_owned(),
+            code_verifier: "verifier".to_owned(),
+            binding_hash: sso_hash("binding"),
+            code_hash: Some(sso_hash("code")),
+            link_user_uuid: None,
+            link_session: None,
+            identity: Some(identity.to_string()),
+            error: None,
+            created_at: Utc::now().naive_utc(),
+            returned_at: Some(Utc::now().naive_utc()),
+        };
+        row.insert(&conn).await.unwrap();
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let sign_in = async || {
+            let redirect = Some("https://vault.example.test/sso-connector.html");
+            redeem_code("code", verifier, Some("web"), redirect, &ip, &conn).await.map(|_| ())
+        };
+        let replace_keys = async || {
+            let headers = signed_in(&owner, "laptop", &conn).await;
+            rotate_api_keys(acme.uuid.clone(), headers, pool.get().await.unwrap()).await.map(|_| ())
+        };
+        let settings = async || {
+            let headers = signed_in(&owner, "laptop", &conn).await;
+            get_sso(acme.uuid.clone(), headers, pool.get().await.unwrap()).await.map(Json::into_inner)
+        };
+        let key = async || User::find_by_uuid(&ana.uuid, &conn).await.unwrap().api_key;
+
+        let mut wrong = Vec::new();
+        for table in ["org_policies", "msp_memberships", "msp_clients"] {
+            without(table, false).await;
+            let mut answers = vec![
+                ("Contoso's single sign-on", sign_in().await),
+                ("replacing API keys", replace_keys().await),
+                ("the settings page", settings().await.map(|_| ())),
+            ];
+            if table == "org_policies" {
+                let off = check_policy(&acme.uuid, OrgPolicyType::SingleOrg, false, &conn).await;
+                answers.push(("turning Single organization off", off));
+                let on = check_policy(&acme.uuid, OrgPolicyType::RequireSso, true, &conn).await;
+                answers.push(("turning Require single sign-on on", on));
+            }
+            without(table, true).await;
+            for (what, answer) in answers {
+                if !answer.as_ref().is_err_and(|e| e.is_database()) {
+                    wrong.push(format!("{what} without {table}: {answer:?}"));
+                }
+            }
+            assert_eq!(key().await, ana.api_key, "{table}");
+        }
+        without("keykeeper_sso", false).await;
+        let on = check_policy(&acme.uuid, OrgPolicyType::RequireSso, true, &conn).await;
+        without("keykeeper_sso", true).await;
+        if !on.as_ref().is_err_and(|e| e.is_database()) {
+            wrong.push(format!("turning Require single sign-on on without keykeeper_sso: {on:?}"));
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+
+        // Once it can say: the code is still good, and gets its own answer.
+        let refused = sign_in().await.unwrap_err();
+        assert_eq!(
+            refused.message(),
+            "Acme Dental requires you to sign in with its own single sign-on. Use that instead."
+        );
+        let shown = settings().await.unwrap();
+        assert_eq!((&shown["requireSso"], &shown["singleOrg"]), (&json!(true), &json!(true)));
+        assert_eq!(shown["unlinked"].as_array().unwrap().len(), 1, "ana, and not the owner");
+        replace_keys().await.unwrap();
+        assert_ne!(key().await, ana.api_key);
+    }
+
+    crate::on_each_database!(outage_of_a_requirement, 3, an_unread_requirement_is_neither_yes_nor_no);
+
+    /// A change on the settings page is refused before anything is saved
+    /// while the page can't be read, never saved and answered with an error:
+    /// a second try would hear that the domain is already there, or that it
+    /// or the link isn't found. The same change goes through once it can be.
+    async fn a_change_the_page_cant_show_isnt_made(pool: DbPool) {
+        use crate::api::core::keykeeper_recovery::tests::{account, member_of, signed_in};
+        let conn = pool.get().await.unwrap();
+        let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+        acme.save(&conn).await.unwrap();
+        let mut sso = SsoConfig::new(acme.uuid.clone(), "owner@example.test");
+        sso.enabled = true;
+        sso.identifier = "acme".to_owned();
+        sso.tenant_id = "tenant".to_owned();
+        sso.client_id = "client".to_owned();
+        sso.client_secret = Some("sealed".to_owned());
+        sso.save(&conn).await.unwrap();
+        for policy in [OrgPolicyType::SingleOrg, OrgPolicyType::RequireSso] {
+            OrgPolicy::new(acme.uuid.clone(), policy, true, "null".to_owned()).save(&conn).await.unwrap();
+        }
+        let owner = account("owner@example.test", None, &conn).await;
+        member_of(&owner, &acme, MembershipType::Owner, &conn).await;
+        let ana = account("ana@example.test", None, &conn).await;
+        member_of(&ana, &acme, MembershipType::User, &conn).await;
+        let ben = account("ben@example.test", None, &conn).await;
+        member_of(&ben, &acme, MembershipType::User, &conn).await;
+        let link = SsoLink::new(acme.uuid.clone(), "tenant".into(), "ana".into(), ana.uuid.clone(), ana.email.clone());
+        assert!(link.insert(&conn).await);
+        let old = SsoDomain::new(acme.uuid.clone(), "old.example.test".to_owned(), &owner.email);
+        let old_id = old.uuid.clone();
+        old.insert(&conn).await.unwrap();
+
+        let headers = async || signed_in(&owner, "laptop", &conn).await;
+        let domains = async || {
+            let mut domains: Vec<String> =
+                SsoDomain::find_by_org(&acme.uuid, &conn).await.into_iter().map(|d| d.domain).collect();
+            domains.sort();
+            domains
+        };
+        let answers = async |without: Option<&'static str>| {
+            // Whoever asks is known before the table goes.
+            let (adding, removing, unlinking) = (headers().await, headers().await, headers().await);
+            let away = async |from: &str, to: &str| {
+                let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+                conn.run(move |conn| diesel::RunQueryDsl::execute(diesel::sql_query(sql), conn)).await.unwrap();
+            };
+            if let Some(table) = without {
+                away(table, "away").await;
+            }
+            let new = Json(DomainData {
+                domain: "new.example.test".to_owned(),
+            });
+            let answers = [
+                ("adding a domain", add_domain(acme.uuid.clone(), new, adding, pool.get().await.unwrap()).await),
+                (
+                    "removing a domain",
+                    remove_domain(acme.uuid.clone(), &old_id, removing, pool.get().await.unwrap()).await,
+                ),
+                ("unlinking", unlink(acme.uuid.clone(), ana.uuid.clone(), unlinking, pool.get().await.unwrap()).await),
+            ];
+            if let Some(table) = without {
+                away("away", table).await;
+            }
+            answers.map(|(what, answer)| (what, answer.map(Json::into_inner)))
+        };
+
+        headers().await;
+        let before = conn.every_row().await;
+        let mut wrong = Vec::new();
+        for table in ["org_policies", "msp_memberships", "keykeeper_sso"] {
+            for (what, answer) in answers(Some(table)).await {
+                if !answer.as_ref().is_err_and(|e| e.status_code() == 503) {
+                    wrong.push(format!("{what} without {table}: {:?}", answer.map(|_| "saved")));
+                }
+            }
+            let after = conn.every_row().await;
+            wrong.extend(before.iter().filter(|(t, rows)| after[*t] != **rows).map(|(t, _)| format!("{t}, {table}")));
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+
+        for (what, answer) in answers(None).await {
+            assert!(answer.is_ok(), "{what}: {answer:?}");
+        }
+        assert_eq!(domains().await, ["new.example.test"]);
+        assert!(SsoLink::find_by_user(&acme.uuid, &ana.uuid, &conn).await.is_none());
+    }
+
+    crate::on_each_database!(outage_of_the_page, 2, a_change_the_page_cant_show_isnt_made);
 
     #[rocket::async_test]
     async fn ending_sessions_ends_the_access_tokens_too() {

@@ -1822,7 +1822,10 @@ pub async fn prelogin(data: Json<PreloginData>, ip: ClientIp, conn: DbConn) -> J
     // Normalized once, so the lookup and the settings for an unknown email use the same value
     let email = data.email.trim().to_lowercase();
 
-    let (kdf_type, kdf_iter, kdf_mem, kdf_para) = match User::find_by_mail(&email, &conn).await {
+    // Keykeeper: an account that can't be looked up isn't an unknown email,
+    // whose settings would turn the right password into a wrong one.
+    let user = User::try_find_by_mail(&email, &conn).await.map_err(crate::api::identity::try_again)?;
+    let (kdf_type, kdf_iter, kdf_mem, kdf_para) = match user {
         Some(user) => (user.client_kdf_type, user.client_kdf_iter, user.client_kdf_memory, user.client_kdf_parallelism),
         None => unknown_email_kdf(&email),
     };

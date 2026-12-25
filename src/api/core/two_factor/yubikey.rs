@@ -208,8 +208,8 @@ async fn activate_yubikey_put(data: Json<EnableYubikeyData>, headers: Headers, c
 #[delete("/two-factor/yubikey", data = "<data>")]
 async fn delete_yubikeys(data: Json<VerificationTokenData>, headers: Headers, conn: DbConn) -> EmptyResult {
     let user = headers.user;
-    // Keykeeper: as for every method that goes (keykeeper_two_step::Watch).
-    let watch = crate::api::core::keykeeper_two_step::Watch::user(&user.uuid, &conn).await?;
+    // Keykeeper: as for every method that goes.
+    let watch = super::before_removing(&user.uuid, &conn).await?;
 
     if let Some(r) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::YubiKey, &conn).await {
         let yubikey_metadata: YubikeyMetadata = serde_json::from_str(&r.data)?;
