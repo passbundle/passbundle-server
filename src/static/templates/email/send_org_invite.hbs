@@ -1,6 +1,6 @@
 Join {{{org_name}}}
 <!---------------->
-You have been invited to join the *{{org_name}}* organization.
+You have been invited to join the *{{{org_name}}}* organization.
 {{#if member_health}}
 
 Admins at {{{org_name}}} will see how many of your own passwords are weak, reused, or exposed. Never which ones.
@@ -8,6 +8,10 @@ Admins at {{{org_name}}} will see how many of your own passwords are weak, reuse
 
 
 Click here to join: {{{url}}}
+{{#if has_account}}
+
+You already have an account here, so sign in to join.
+{{/if}}
 
 This invitation works for {{expires_in}}.
 

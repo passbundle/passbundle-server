@@ -299,9 +299,7 @@ async fn go_on_with_email(
     conn: &DbConn,
 ) -> JsonResult {
     // The job cancels it at its next run.
-    if !sends_email() {
-        err!(EMAIL_STOPPED)
-    }
+    super::email_still_sent(request)?;
     let now = Utc::now().naive_utc();
     let Some(code) = fields.email_code.map(str::trim).filter(|code| !code.is_empty()) else {
         ratelimit::check_limit_recovery_email(&user.uuid, &ip.ip)?;
@@ -340,9 +338,10 @@ pub async fn code_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn) 
 }
 
 /// The account whose recovery code this proof is, or the one answer for
-/// everything else, after the same reads and the same comparison.
+/// everything else, after the same reads and the same comparison. An account
+/// that can't be looked up is an error, whoever's it is, not a wrong code.
 async fn account_of_code(username: &str, proof: &str, conn: &DbConn) -> ApiResult<User> {
-    let user = User::find_by_mail(username, conn).await;
+    let user = User::try_find_by_mail(username, conn).await?;
     let nobody = UserId::from(get_uuid());
     let id = user.as_ref().map_or(&nobody, |user| &user.uuid);
     let strict = Strict::of(id, conn).await?;
@@ -381,9 +380,10 @@ async fn begin_with_code(fields: &GrantFields<'_>, asking: &AskingDevice, ip: &C
         Some(RequestSecondStep::NotCounted)
     } else if fields.lost_second_step() {
         // "I lost my second step too" rests on the email code, and never
-        // skips a second step an organization requires (L-k, R2).
+        // skips a second step an organization requires (L-k, R2). The
+        // request keeps that it was chosen (`LostToo`).
         may_lose_second_step(&user, conn).await?;
-        Some(RequestSecondStep::NotCounted)
+        Some(RequestSecondStep::LostToo)
     } else {
         None
     };
@@ -521,7 +521,7 @@ async fn go_on_with_code(
     conn: &DbConn,
 ) -> JsonResult {
     let request = own_request(id, token, RequestKind::Code, asking, conn).await?;
-    let Some(user) = User::find_by_uuid(&request.user_uuid, conn).await.filter(|user| user.enabled) else {
+    let Some(user) = User::try_find_by_uuid(&request.user_uuid, conn).await?.filter(|user| user.enabled) else {
         err!(ENDED)
     };
     match request.state() {
@@ -551,9 +551,14 @@ async fn release(user: &User, request: &RecoveryRequest, proof: &str, ip: &Clien
         err!(ENDED)
     };
     let request = &request;
+    // "I lost my second step too" rests on email (R5), as the job that
+    // cancels it at its next run decides.
+    super::email_still_sent(request)?;
     if request.ends_at.is_some_and(|end| end <= now) {
         may_still_skip(request, conn).await?;
     }
+    #[cfg(test)]
+    super::tests::while_releasing().await;
     let cancel_token = sso_random();
     let released = RecoveryRequest::release_code(&request.uuid, proof, sso_hash(&cancel_token), now, conn).await?;
     match released {
@@ -673,9 +678,7 @@ async fn finish_second_step(
     refuse_unless_done(RecoveryRequest::may_finish(&request.uuid, now, conn).await?)?;
     // It rests on email (R5), and on no rule covering them, one that came
     // since the request started included (R2).
-    if !sends_email() {
-        err!(EMAIL_STOPPED)
-    }
+    super::email_still_sent(request)?;
     no_rule_covers(&user.uuid, conn).await?;
     let from = ip.ip.to_string();
     notices::finishing(user, request, &from, now, conn).await;
@@ -684,7 +687,7 @@ async fn finish_second_step(
 
     crate::api::core::forget_reload_keys(&user.uuid);
     log_user_event(EventType::UserRecovered2fa, &user.uuid, device.atype, &ip.ip, conn).await;
-    let Some(saved) = User::find_by_uuid(&user.uuid, conn).await else {
+    let Some(saved) = User::try_find_by_uuid(&user.uuid, conn).await? else {
         err!(ENDED)
     };
     *user = saved;
@@ -846,7 +849,7 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
         keykeeper_hybrid::public_key(public).map_err(crate::Error::new_msg)?;
         helpers::check_32(commitment.into())?;
         ratelimit::check_limit_recovery_account(username, &ip.ip)?;
-        let user = User::find_by_mail(username, conn).await;
+        let user = User::try_find_by_mail(username, conn).await?;
         let nobody = UserId::from(sso_hash(&username.to_lowercase()));
         let user_id = user.as_ref().map_or(nobody, |u| u.uuid.clone());
         ratelimit::check_limit_recovery_email(&user_id, &ip.ip)?;
@@ -876,7 +879,7 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
         ratelimit::check_limit_recovery_call(RecoveryCall::Step, id)?;
         let Some(code) = entered else {
             ratelimit::check_limit_recovery_email(&step.user, &ip.ip)?;
-            let user = User::find_by_uuid(&step.user, conn).await;
+            let user = User::try_find_by_uuid(&step.user, conn).await?;
             let code = helper_email_code(user.as_ref());
             let email = Email::new(&code, now);
             let until = email.until;
@@ -888,7 +891,7 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
     } else {
         own_request(id, token, RequestKind::Helper, &asking, conn).await?
     };
-    let Some(user) = User::find_by_uuid(&request.user_uuid, conn).await.filter(|u| u.enabled) else {
+    let Some(user) = User::try_find_by_uuid(&request.user_uuid, conn).await?.filter(|u| u.enabled) else {
         err!(ENDED)
     };
     if Strict::of(&user.uuid, conn).await?.on {
@@ -910,8 +913,10 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
                 no_rule_covers(&user.uuid, conn).await?;
                 if steps.none() {
                     RequestSecondStep::NoTwoStep
-                } else {
+                } else if steps.counting.is_empty() {
                     RequestSecondStep::NotCounted
+                } else {
+                    RequestSecondStep::LostToo
                 }
             } else {
                 pass_second_step(&user, &request, fields, ip, conn).await?

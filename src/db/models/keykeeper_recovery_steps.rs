@@ -341,6 +341,52 @@ fn turn_two_step_off(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
         .map(drop)
 }
 
+/// The time a step that holds its locks goes by: read once they're held, so
+/// one that waited for them, or for a notice before them, is judged by when
+/// it's saved (a recovery session's 15 minutes, a released request's 7
+/// days), never earlier than the caller's time.
+fn under_the_lock(at: NaiveDateTime) -> NaiveDateTime {
+    at.max(chrono::Utc::now().naive_utc())
+}
+
+/// Refuses, rolling back the step, a request that skips a second step a
+/// two-step rule now requires of its person (R2), read under the step's
+/// locks with what decides it (keykeeper_recovery, `rule_refuses_in`).
+fn refuse_for_the_rule(request: &RecoveryRequest, conn: &mut DbConnInner) -> QueryResult<()> {
+    match crate::api::core::keykeeper_recovery::rule_refuses_in(request, conn)? {
+        Some(why) => Err(refuse(why)),
+        None => Ok(()),
+    }
+}
+
+/// What ticking "Only a passkey or security key" says without one.
+pub const ADD_A_KEY_FIRST: &str = "Add a passkey or security key first, in Settings, Two-step login.";
+
+/// Whether the account has a passkey or security key registered, read in the
+/// caller's transaction: its method on, with at least one key.
+fn has_webauthn_key(user: &UserId, conn: &mut DbConnInner) -> QueryResult<bool> {
+    let kept: Vec<String> = twofactor::table
+        .filter(twofactor::user_uuid.eq(user))
+        .filter(twofactor::atype.eq(crate::db::models::TwoFactorType::Webauthn as i32))
+        .filter(twofactor::enabled.eq(true))
+        .select(twofactor::data)
+        .load(conn)?;
+    Ok(kept.iter().any(|data| serde_json::from_str::<Vec<serde_json::Value>>(data).is_ok_and(|keys| !keys.is_empty())))
+}
+
+/// What removing passkeys or security keys came to (`remove_webauthn_keys`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeysRemoved {
+    /// Saved: the keys left, or with none the method's row gone.
+    Done,
+    /// The last one stays: Strict's tick for only a passkey or security key
+    /// is on, and turning it off takes its 7 days.
+    LastKeyStays,
+    /// They changed since the request read them (another key added or
+    /// removed): nothing was saved.
+    Changed,
+}
+
 /// Ends every other way into the account that was there before it was
 /// recovered, in the caller's transaction, which ends its sessions too: the
 /// sign-ins other devices asked for, approved ones among them; the personal
@@ -813,6 +859,7 @@ impl RecoveryRequest {
     ) -> ApiResult<Option<CodeReleased>> {
         let proof = proof.to_owned();
         Self::locked(id, conn, move |mut row, conn| {
+            let now = under_the_lock(now);
             if Strict::read(&row.user_uuid, conn)?.on {
                 return Ok(CodeReleased::Strict);
             }
@@ -825,6 +872,7 @@ impl RecoveryRequest {
             let (session, token) = RecoverySession::new(&row.uuid, now);
             match row.state() {
                 Some(RequestState::Released) => {
+                    refuse_for_the_rule(&row, conn)?;
                     RecoverySession::remove_all(&row.uuid, conn)?;
                     session.write(conn)?;
                     Ok(CodeReleased::Fresh {
@@ -836,6 +884,7 @@ impl RecoveryRequest {
                     row.released_token_hash = Some(released_token_hash);
                     Ok(match row.change_locked(StateChange::Release, now, conn)? {
                         StateChanged::Changed(request) => {
+                            refuse_for_the_rule(&request, conn)?;
                             session.write(conn)?;
                             CodeReleased::Opened {
                                 request,
@@ -865,7 +914,31 @@ impl RecoveryRequest {
     pub fn ends_two_step(&self) -> bool {
         match self.kind() {
             Some(RequestKind::SecondStep) => true,
-            Some(RequestKind::Code | RequestKind::Helper) => self.second_step() == Some(RequestSecondStep::NotCounted),
+            Some(RequestKind::Code | RequestKind::Helper) => {
+                self.second_step().is_some_and(RequestSecondStep::none_counted)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the request rests on email (R5), so it doesn't go on while the
+    /// server sends none: a lost second step, a helper's request, a delete by
+    /// the emailed link (its reminder can't go), a recovery code's request
+    /// waiting for its code by email, and one whose person chose "I lost my
+    /// second step too". A recovery code's request whose account had no
+    /// method that counts goes on without email, as one started then would.
+    /// One check, for the routes and for the job that cancels them
+    /// (keykeeper_recovery's `clock`), from what the request keeps, not the
+    /// methods the account has now.
+    pub fn needs_email(&self) -> bool {
+        match self.kind() {
+            Some(RequestKind::SecondStep | RequestKind::Delete | RequestKind::Helper) => true,
+            Some(RequestKind::Code) => match self.state() {
+                Some(RequestState::Email) => true,
+                // Its second step isn't settled while it's still asked for.
+                Some(RequestState::SecondStep) => false,
+                _ => self.second_step() == Some(RequestSecondStep::LostToo),
+            },
             _ => false,
         }
     }
@@ -896,6 +969,7 @@ impl RecoveryRequest {
                 sign_in,
                 not_me,
             } = finish;
+            let now = under_the_lock(now);
             let Some(row) = Self::read(&request, conn)?.filter(|row| row.user_uuid == user.uuid) else {
                 return Ok(Finished::Gone);
             };
@@ -905,6 +979,8 @@ impl RecoveryRequest {
             if !session.is_live(now, conn)? || session.request_uuid != row.uuid {
                 return Ok(Finished::SessionEnded);
             }
+            // Two-step login's rule, as it is now, before anything changes.
+            refuse_for_the_rule(&row, conn)?;
             let ends_two_step = row.ends_two_step();
             let approved = row.approved_by.clone();
             let kind = row.kind();
@@ -1003,6 +1079,7 @@ impl RecoveryRequest {
     pub async fn finish_second_step(user: &UserId, id: &str, now: NaiveDateTime, conn: &DbConn) -> ApiResult<Finished> {
         let (id, owner) = (id.to_owned(), user.clone());
         Self::account_locked(user, conn, move |conn| {
+            let now = under_the_lock(now);
             let Some(row) = Self::read(&id, conn)?
                 .filter(|row| row.user_uuid == owner && row.kind() == Some(RequestKind::SecondStep))
             else {
@@ -1011,6 +1088,8 @@ impl RecoveryRequest {
             if row.unclaimed_too_long(now) {
                 return Ok(Finished::Refused(row));
             }
+            // Two-step login's rule, as it is now, before anything changes.
+            refuse_for_the_rule(&row, conn)?;
             for change in [StateChange::Release, StateChange::Finish] {
                 let Some(row) = Self::read(&id, conn)? else {
                     return Ok(Finished::Gone);
@@ -1553,6 +1632,10 @@ impl AccountRecovery {
 
     /// `turn_strict_on`, from a session (`signed_in`), which has to still be
     /// the account's; or with none, an organization's policy or a sign-up.
+    /// From a session, the tick takes a passkey or security key that's still
+    /// registered, checked under the account's lock, which a removal of the
+    /// last one holds too (`remove_webauthn_keys`): of the two at once, one
+    /// wins whole, and the tick is never on with no key.
     pub async fn turn_strict_on_as(
         user: &UserId,
         signed_in: Option<&SignedIn>,
@@ -1562,7 +1645,11 @@ impl AccountRecovery {
         conn: &DbConn,
     ) -> ApiResult<StrictTurnedOn> {
         let (owner, by) = (user.clone(), by.to_owned());
+        let key_needed = signed_in.is_some() && passkey_only;
         let turned = RecoveryRequest::account_locked_as(user, signed_in, true, conn, move |conn| {
+            if key_needed && !Strict::read(&owner, conn)?.passkey_only && !has_webauthn_key(&owner, conn)? {
+                return Err(refuse(ADD_A_KEY_FIRST));
+            }
             Self::turn_strict_on_locked(&owner, passkey_only, &by, now, conn)
         })
         .await?;
@@ -1570,6 +1657,67 @@ impl AccountRecovery {
             crate::api::core::keykeeper_recovery_helpers::notify_strict_turned_on(user, &turned.helpers, conn).await;
         }
         Ok(turned)
+    }
+
+    /// Removes passkeys or security keys: the account's WebAuthn method as
+    /// the request read it (`read`) becomes `kept` (None when none is left,
+    /// which removes the method), under the account's lock, as Strict's tick
+    /// takes it (`turn_strict_on_as`). The last one stays while the tick is
+    /// on, read under that lock, so a tick saved at the same moment is
+    /// waited for and seen, and a tick that comes after sees no key. Nothing
+    /// is saved if the keys aren't as read.
+    pub async fn remove_webauthn_keys(
+        user: &UserId,
+        read: String,
+        kept: Option<String>,
+        conn: &DbConn,
+    ) -> ApiResult<KeysRemoved> {
+        let owner = user.clone();
+        RecoveryRequest::account_locked(user, conn, move |conn| {
+            let webauthn = crate::db::models::TwoFactorType::Webauthn as i32;
+            let row = || twofactor::table.filter(twofactor::user_uuid.eq(&owner)).filter(twofactor::atype.eq(webauthn));
+            let stored: Option<String> = row().select(twofactor::data).first(conn).optional()?;
+            if stored.as_deref() != Some(read.as_str()) {
+                return Ok(KeysRemoved::Changed);
+            }
+            match kept {
+                None if Strict::read(&owner, conn)?.passkey_only => Ok(KeysRemoved::LastKeyStays),
+                None => {
+                    diesel::delete(row()).execute(conn)?;
+                    Ok(KeysRemoved::Done)
+                }
+                Some(kept) => {
+                    diesel::update(row()).set(twofactor::data.eq(kept)).execute(conn)?;
+                    Ok(KeysRemoved::Done)
+                }
+            }
+        })
+        .await
+    }
+
+    /// The two-step recovery code taken at sign-in (`canonical`, its typed
+    /// form made canonical): checked again under the account's lock against
+    /// the code stored then, and refused while Strict's tick for only a
+    /// passkey or security key is on (ticking it deletes the code). Taken, it
+    /// turns two-step login off in the same transaction: every method, the
+    /// code, and the remembered devices. So a tick saved at the same moment and
+    /// this never both go through, and the tick is never on with no key.
+    pub async fn take_two_step_recovery_code(user: &UserId, canonical: String, conn: &DbConn) -> ApiResult<bool> {
+        let owner = user.clone();
+        RecoveryRequest::account_locked(user, conn, move |conn| {
+            let kept: Option<String> =
+                users::table.filter(users::uuid.eq(&owner)).select(users::totp_recover).first(conn)?;
+            let right = kept.is_some_and(|kept| ct_eq(User::two_step_recovery_hash(&canonical), kept));
+            if !right || Strict::read(&owner, conn)?.passkey_only {
+                return Ok(false);
+            }
+            turn_two_step_off(&owner, conn)?;
+            diesel::update(devices::table.filter(devices::user_uuid.eq(&owner)))
+                .set(devices::twofactor_remember.eq(None::<String>))
+                .execute(conn)?;
+            Ok(true)
+        })
+        .await
     }
 
     /// `turn_strict_on`'s writes, in the caller's transaction, which holds the

@@ -10,20 +10,21 @@ use crate::{
     api::{
         ApiResult, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType,
         core::{CipherSyncData, CipherSyncType, accept_org_invite, log_event, two_factor},
+        identity::try_again,
     },
     auth::{
         AdminHeaders, ClientIp, Headers, ManagerHeaders, ManagerHeadersLoose, OrgMemberHeaders, OwnerHeaders,
         decode_invite,
     },
     db::{
-        DbConn,
+        DbConn, DbConnInner,
         models::{
             Cipher, CipherId, Collection, CollectionCipher, CollectionGroup, CollectionId, CollectionUser, Credentials,
-            EventType, FillAssistPolicyData, GrantsRemoved, Group, GroupId, GroupUser, Invitation, MemberColumn,
-            MemberEdit, MemberRead, Membership, MembershipId, MembershipStatus, MembershipType, OrgPolicy,
-            OrgPolicyType, Organization, OrganizationApiKey, OrganizationId, RecoveryAllowed, RevokedUntilAccepted,
-            RoleChange, SignedIn, TwoFactor, TwoFactorType, TwoStepReset, User, UserId, exempt_from_member_policies,
-            invite_hours,
+            EventType, FillAssistPolicyData, GrantsRemoved, Group, GroupId, GroupUser, Invitation, KeepOwner,
+            MemberColumn, MemberEdit, MemberRead, Membership, MembershipId, MembershipStatus, MembershipType,
+            NoOwnerLeft, OrgPolicy, OrgPolicyType, Organization, OrganizationApiKey, OrganizationId, RecoveryAllowed,
+            RevokedUntilAccepted, RoleChange, SignedIn, TwoFactor, TwoFactorType, TwoStepReset, User, UserId,
+            exempt_from_member_policies, invite_hours,
             keykeeper_folder_permissions::{self as folder_permissions, Access, Extras, Grid},
             keykeeper_roles::{self, FolderAccess, GroupState, Reach},
         },
@@ -34,6 +35,12 @@ use crate::{
 };
 
 use super::accounts::{AuthenticationData, UnlockData};
+
+/// Upstream's answers to a change that would leave an organization without a
+/// confirmed owner.
+const LAST_OWNER_LEAVING: &str = "The last owner can't leave";
+const LAST_OWNER_REMOVED: &str = "Can't delete the last owner";
+const NO_CONFIRMED_OWNER: &str = "Organization must have at least one confirmed owner";
 
 pub fn routes() -> Vec<Route> {
     routes![
@@ -270,7 +277,7 @@ async fn create_organization(headers: Headers, data: Json<OrgData>, conn: DbConn
     if !CONFIG.is_org_creation_allowed(&headers.user.email) {
         err!("User not allowed to create organizations")
     }
-    if OrgPolicy::is_applicable_to_user(&headers.user.uuid, OrgPolicyType::SingleOrg, None, &conn).await {
+    if OrgPolicy::is_applicable_to_user(&headers.user.uuid, OrgPolicyType::SingleOrg, None, &conn).await? {
         err!(
             "You may not create an organization. You belong to an organization which has a policy that prohibits you from being a member of any other organization."
         )
@@ -349,7 +356,7 @@ async fn leave_organization(
     if membership.atype == MembershipType::Owner
         && Membership::count_confirmed_by_org_and_type(&org_id, MembershipType::Owner, &conn).await <= 1
     {
-        err!("The last owner can't leave")
+        err!(LAST_OWNER_LEAVING)
     }
     // Keykeeper: an MSP's client keeps one owner of its own (DESIGN.md, "Every
     // client names one of its own people as an owner").
@@ -368,8 +375,16 @@ async fn leave_organization(
         &conn,
     )
     .await;
-    if !membership.remove(Some(super::keykeeper_offboarding::LEAVING), &conn).await? {
-        return Ok(());
+    // Keykeeper: and counted again in the removal, under the organization's
+    // lock, so two owners leaving at once never both go
+    // (keykeeper_stale_memberships, `KeepOwner`).
+    let keep = super::keykeeper_offboarding::owner_kept(&membership, &conn).await;
+    match membership.remove_keeping(Some(super::keykeeper_offboarding::LEAVING), Some(keep), &conn).await? {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(NoOwnerLeft) => {
+            return super::keykeeper_offboarding::no_owner_left(&membership, keep, LAST_OWNER_LEAVING, &conn).await;
+        }
     }
     membership.after_removed(&conn).await?;
     left.log(&conn).await;
@@ -1733,7 +1748,9 @@ async fn accept_invite(
     Invitation::take(&claims.email, &conn).await;
 
     // skip invitation logic when we were invited via the /admin panel
-    if **member_id != FAKE_ADMIN_UUID {
+    // Keykeeper: and send nothing: the account is all that invitation makes,
+    // and no organization is there to confirm anyone.
+    if !claims.is_the_operators() {
         let Some(mut membership) = Membership::find_by_uuid_and_org(member_id, &claims.org_id, &conn).await else {
             err!("Error accepting the invitation")
         };
@@ -1753,10 +1770,6 @@ async fn accept_invite(
         // Keykeeper: and not into a family with more people than its plan covers.
         super::keykeeper_plan_limits::refuse_if_family_full(&membership.org_uuid, 0, &conn).await?;
         accept_org_invite(&headers.user, membership, reset_password_key, true, &conn).await?;
-    } else if CONFIG.mail_enabled() {
-        // User was invited from /admin, so they are automatically confirmed
-        let org_name = CONFIG.invitation_org_name();
-        mail::send_invite_confirmed(&claims.email, &org_name).await?;
     }
 
     Ok(())
@@ -2164,7 +2177,7 @@ pub(super) async fn edit_member(
     {
         // Removing owner permission, check that there is at least one other confirmed owner
         if Membership::count_confirmed_by_org_and_type(&org_id, MembershipType::Owner, &conn).await <= 1 {
-            err!("Can't delete the last owner")
+            err!(LAST_OWNER_REMOVED)
         }
     }
 
@@ -2229,7 +2242,14 @@ pub(super) async fn edit_member(
 
     // Keykeeper: keep the custom role in step with the edit.
     edit.role = RoleChange::Set(custom_role);
-    member_to_edit.save_edit(&read, &[MemberColumn::Type, MemberColumn::AllItems], &edit, &conn).await?;
+    // Keykeeper: an owner's role taken away keeps the organization an owner,
+    // counted again in the save, under its lock (keykeeper_stale_memberships,
+    // `KeepOwner`).
+    let keep = super::keykeeper_offboarding::owner_kept(&member_to_edit, &conn).await;
+    let columns = [MemberColumn::Type, MemberColumn::AllItems];
+    if member_to_edit.save_edit_keeping(&read, &columns, &edit, keep, &conn).await?.is_err() {
+        return super::keykeeper_offboarding::no_owner_left(&member_to_edit, keep, LAST_OWNER_REMOVED, &conn).await;
+    }
 
     log_event(
         EventType::OrganizationUserUpdated,
@@ -2325,7 +2345,7 @@ pub(super) async fn delete_member_impl(
     {
         // Removing owner, check that there is at least one other confirmed owner
         if Membership::count_confirmed_by_org_and_type(org_id, MembershipType::Owner, conn).await <= 1 {
-            err!("Can't delete the last owner")
+            err!(LAST_OWNER_REMOVED)
         }
     }
     // Keykeeper: an MSP's people don't remove the client's own owners, and a
@@ -2348,8 +2368,12 @@ pub(super) async fn delete_member_impl(
         conn,
     )
     .await;
-    if !member_to_delete.remove(removal.record(), conn).await? {
-        return Ok(());
+    // Keykeeper: and counted again in the removal, under the organization's
+    // lock (keykeeper_stale_memberships, `KeepOwner`).
+    match member_to_delete.remove_keeping(removal.record(), Some(KeepOwner::Another), conn).await? {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(NoOwnerLeft) => err!(LAST_OWNER_REMOVED),
     }
     member_to_delete.after_removed(conn).await?;
     removal.after(conn).await?;
@@ -2803,8 +2827,22 @@ async fn put_policy(
 }
 
 /// Keykeeper: put_policy's body, unchanged except for its parameters. Also
-/// used to apply an MSP's default policies to its clients.
+/// used to apply an MSP's default policies to its clients. Stopped by the
+/// database, it says "try again later" (503). Who a policy covers is read
+/// before anyone is changed, so one that can't be read changes nobody.
 pub(super) async fn set_policy(
+    org_id: &OrganizationId,
+    pol_type_enum: OrgPolicyType,
+    data: PolicyData,
+    act_user_id: &UserId,
+    device_type: i32,
+    ip: &std::net::IpAddr,
+    conn: &DbConn,
+) -> ApiResult<OrgPolicy> {
+    save_policy(org_id, pol_type_enum, data, act_user_id, device_type, ip, conn).await.map_err(try_again)
+}
+
+async fn save_policy(
     org_id: &OrganizationId,
     pol_type_enum: OrgPolicyType,
     data: PolicyData,
@@ -2877,9 +2915,11 @@ pub(super) async fn set_policy(
         super::keykeeper_vault_lock::check(&data)?;
     }
 
-    // Keykeeper: only Strict set to on or off (keykeeper_recovery).
+    // Keykeeper: only Strict set to on or off, and only while it can be told
+    // who it covers (keykeeper_recovery).
     if pol_type_enum == OrgPolicyType::Strict {
         super::keykeeper_recovery::check_strict_policy(&data)?;
+        super::keykeeper_recovery::check_strict_reach(org_id, conn).await?;
     }
 
     if pol_type_enum == OrgPolicyType::FillAssist {
@@ -2920,40 +2960,46 @@ pub(super) async fn set_policy(
 
     // When enabling the SingleOrg policy, remove this org's members that are members of other orgs
     if pol_type_enum == OrgPolicyType::SingleOrg && data.enabled {
-        for mut member in Membership::find_by_org(org_id, conn).await {
+        // Keykeeper: who it applies to is settled before anyone is revoked,
+        // so one that can't be read refuses the change with nobody revoked.
+        let mut elsewhere = Vec::new();
+        for member in Membership::find_by_org(org_id, conn).await {
             // Policy only applies to non-Owner/non-Admin members who have accepted joining the org
             // Exclude invited and revoked users when checking for this policy.
             // Those users will not be allowed to accept or be activated because of the policy checks done there.
             // Keykeeper: and not to MSP staff.
-            if !exempt_from_member_policies(&member, conn).await
+            if !exempt_from_member_policies(&member, conn).await?
                 && member.status != MembershipStatus::Invited as i32
                 && Membership::count_accepted_and_confirmed_by_user(&member.user_uuid, &member.org_uuid, conn).await > 0
             {
-                // Keykeeper: only the status, compared with what this read
-                // (keykeeper_stale_memberships); emailed and logged once it's
-                // saved.
-                let read = MemberRead::of(&member, conn).await?;
-                member.revoke();
-                member.save_from(&read, &[MemberColumn::Status], conn).await?;
-
-                if CONFIG.mail_enabled() {
-                    let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
-                    let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
-
-                    mail::send_single_org_removed_from_org(&user.email, &org.name).await?;
-                }
-
-                log_event(
-                    EventType::OrganizationUserRevokedSingleOrganizationNonCompliance,
-                    &member.uuid,
-                    org_id,
-                    act_user_id,
-                    device_type,
-                    ip,
-                    conn,
-                )
-                .await;
+                elsewhere.push(member);
             }
+        }
+        for mut member in elsewhere {
+            // Keykeeper: only the status, compared with what this read
+            // (keykeeper_stale_memberships); emailed and logged once it's
+            // saved.
+            let read = MemberRead::of(&member, conn).await?;
+            member.revoke();
+            member.save_from(&read, &[MemberColumn::Status], conn).await?;
+
+            if CONFIG.mail_enabled() {
+                let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
+                let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
+
+                mail::send_single_org_removed_from_org(&user.email, &org.name).await?;
+            }
+
+            log_event(
+                EventType::OrganizationUserRevokedSingleOrganizationNonCompliance,
+                &member.uuid,
+                org_id,
+                act_user_id,
+                device_type,
+                ip,
+                conn,
+            )
+            .await;
         }
     }
 
@@ -3145,7 +3191,7 @@ pub(super) async fn revoke_member_impl(
                 && member.atype == MembershipType::Owner
                 && Membership::count_confirmed_by_org_and_type(org_id, MembershipType::Owner, conn).await <= 1
             {
-                err!("Organization must have at least one confirmed owner")
+                err!(NO_CONFIRMED_OWNER)
             }
             // Keykeeper: an MSP's people don't revoke the client's own owners,
             // and a revoke of the MSP's people holds (keykeeper_offboarding.rs).
@@ -3163,7 +3209,13 @@ pub(super) async fn revoke_member_impl(
             };
             let id = member.uuid.clone();
             let read = read.as_ref().expect("read with the membership");
-            member.save_from_with(read, columns, None, conn, |c| RevokedUntilAccepted::end_in(&id, c)).await?;
+            // Keykeeper: an owner's revoke counts the owners again in the
+            // save, under the organization's lock (keykeeper_stale_memberships,
+            // `KeepOwner`).
+            let end_hold = |c: &mut DbConnInner| RevokedUntilAccepted::end_in(&id, c);
+            if member.save_from_with_keeping(read, columns, KeepOwner::Another, conn, end_hold).await?.is_err() {
+                err!(NO_CONFIRMED_OWNER)
+            }
             // Keykeeper: once it's saved, so a refused revoke records nothing.
             super::keykeeper_offboarding::before_revoke(
                 &member,

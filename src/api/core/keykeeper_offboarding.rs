@@ -43,9 +43,9 @@ use crate::{
     db::{
         DbConn,
         models::{
-            EVENT_EXTRAS, Event, EventDestination, EventType, JoinSeal, Membership, MembershipStatus, MembershipType,
-            MspClient, MspId, MspMembership, MspRole, Organization, OrganizationId, RemovalRecord, RemovedMember,
-            ScimToken, ScriptToken, SealKind, SsoConfig, User, UserId, member_as_target,
+            EVENT_EXTRAS, Event, EventDestination, EventType, JoinSeal, KeepOwner, Membership, MembershipStatus,
+            MembershipType, MspClient, MspId, MspMembership, MspRole, Organization, OrganizationId, RemovalRecord,
+            RemovedMember, ScimToken, ScriptToken, SealKind, SsoConfig, User, UserId, member_as_target,
         },
     },
     util::format_date,
@@ -116,12 +116,39 @@ async fn keep_an_own_owner_where(enforced: bool, member: &Membership, conn: &DbC
             return Ok(());
         }
     }
-    let name = Organization::find_by_uuid(&member.org_uuid, conn)
-        .await
-        .map_or_else(|| "this organization".to_owned(), |org| org.name);
-    err!(format!(
+    err!(no_own_owner_left(&member.org_uuid, conn).await)
+}
+
+async fn no_own_owner_left(org_id: &OrganizationId, conn: &DbConn) -> String {
+    let name =
+        Organization::find_by_uuid(org_id, conn).await.map_or_else(|| "this organization".to_owned(), |org| org.name);
+    format!(
         "Make someone else at {name} an owner first: an organization an IT provider manages keeps at least one owner of its own."
-    ))
+    )
+}
+
+/// Which owner the organization keeps when this member leaves or changes
+/// their own role: one of its own where `keep_an_own_owner` applies,
+/// otherwise another, as upstream keeps. The change counts them again under
+/// the organization's lock (keykeeper_stale_memberships, `KeepOwner`).
+pub(super) async fn owner_kept(member: &Membership, conn: &DbConn) -> KeepOwner {
+    if CONFIG.plans_enforced()
+        && is_own_owner(member, conn).await
+        && MspClient::find_by_org(&member.org_uuid, conn).await.is_some()
+    {
+        KeepOwner::AnotherOwn
+    } else {
+        KeepOwner::Another
+    }
+}
+
+/// The answer to a change refused because it would leave the organization
+/// without the owner `keep` names: `keep_an_own_owner`'s, or `last`.
+pub(super) async fn no_owner_left(member: &Membership, keep: KeepOwner, last: &str, conn: &DbConn) -> EmptyResult {
+    match keep {
+        KeepOwner::AnotherOwn => err!(no_own_owner_left(&member.org_uuid, conn).await),
+        KeepOwner::Another => err!(last),
+    }
 }
 
 /// Whether the organization has an owner of its own (`is_own_owner`).
@@ -945,7 +972,7 @@ mod tests {
         assert!(admin.status < MembershipStatus::Invited as i32);
         assert_eq!(admin.get_unrevoked_status(), MembershipStatus::Confirmed as i32);
         assert!(RevokedUntilAccepted::is(&admin.uuid, &conn).await);
-        assert!(UnacceptedMembership::is(&admin.uuid, &conn).await);
+        assert!(UnacceptedMembership::is(&admin.uuid, &conn).await.unwrap());
         // A regular member's role isn't one the rule covers.
         let member = Membership::find_by_uuid(&member.uuid, &conn).await.unwrap();
         assert_eq!(member.status, MembershipStatus::Confirmed as i32);
@@ -953,7 +980,7 @@ mod tests {
         // Whoever turned it on accepted their own role by doing so.
         let actor = Membership::find_by_uuid(&actor.uuid, &conn).await.unwrap();
         assert_eq!(actor.status, MembershipStatus::Confirmed as i32);
-        assert!(!UnacceptedMembership::is(&actor.uuid, &conn).await);
+        assert!(!UnacceptedMembership::is(&actor.uuid, &conn).await.unwrap());
 
         // An owner's restore waits for them, and says so; once they accept,
         // nothing holds it.

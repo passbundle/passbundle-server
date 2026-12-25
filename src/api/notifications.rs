@@ -37,6 +37,13 @@ pub static WS_ANONYMOUS_SUBSCRIPTIONS: LazyLock<Arc<AnonymousWebSocketSubscripti
     })
 });
 
+/// Keykeeper: the accounts whose open apps are about to be told to look
+/// (`tell_soon`).
+static ABOUT_TO_BE_TOLD: LazyLock<dashmap::DashSet<UserId>> = LazyLock::new(dashmap::DashSet::new);
+
+/// Keykeeper: how long `tell_soon` waits for more to say.
+const TELL_SOON: Duration = Duration::from_secs(1);
+
 /// The anonymous hub needs no authentication, so bound how much a single client can hold open.
 /// One connection is needed per pending login request, several at once are only expected behind NAT.
 const MAX_ANONYMOUS_CONNECTIONS_PER_IP: u32 = 25;
@@ -150,9 +157,11 @@ async fn websockets_hub<'r>(
     };
     // Keykeeper: only a session that still is one, as every other route
     // takes it (auth.rs, `Headers`): its device not signed out since, and the
-    // account's sessions not ended.
-    if !crate::auth::session_goes_on(&claims, &conn).await {
-        err_code!("Invalid token", 401)
+    // account's sessions not ended. 503 when the database can't say.
+    match crate::auth::session_goes_on(&claims, &conn).await {
+        Ok(true) => {}
+        Ok(false) => err_code!("Invalid token", 401),
+        Err(e) => return Err(e.with_msg(crate::auth::NOT_NOW).with_code(503)),
     }
 
     let (mut rx, guard) = {
@@ -396,6 +405,43 @@ impl WebSocketUsers {
         if let Some(mut entry) = self.map.get_mut(user_id.as_ref()) {
             entry.retain(|(_, device, _)| !devices.contains(device));
         }
+    }
+
+    /// Keykeeper: tells an account's open apps to ask what's waiting for them,
+    /// a second from now, once however many things come up in that second. It
+    /// only says to look: they sync only if something of theirs changed. Not
+    /// to phones (push), and nothing to an account with no app open.
+    pub fn tell_soon(&self, user_id: &UserId) {
+        if !CONFIG.enable_websocket()
+            || self.map.get(user_id.as_ref()).is_none_or(|open| open.is_empty())
+            || !ABOUT_TO_BE_TOLD.insert(user_id.clone())
+        {
+            return;
+        }
+        let (users, user_id) = (self.clone(), user_id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(TELL_SOON).await;
+            // First, so whatever comes up from here on is told again.
+            ABOUT_TO_BE_TOLD.remove(&user_id);
+            let data = create_update(
+                vec![
+                    ("UserId".into(), user_id.to_string().into()),
+                    ("Date".into(), serialize_date(Utc::now().naive_utc())),
+                ],
+                UpdateType::SyncSettings,
+                None,
+            );
+            users.send_update(&user_id, &data).await;
+        });
+    }
+
+    /// Opens a connection for `user_id`, with what reaches it.
+    #[cfg(test)]
+    pub fn open_for_test(&self, user_id: &UserId) -> tokio::sync::mpsc::Receiver<Message> {
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Message>(64);
+        let device = DeviceId::from(crate::util::get_uuid());
+        self.map.entry(user_id.to_string()).or_default().push((uuid::Uuid::new_v4(), device, sender));
+        receiver
     }
 
     async fn send_update(&self, user_id: &UserId, data: &[u8]) {

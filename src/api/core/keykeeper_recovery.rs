@@ -34,7 +34,7 @@ use num_traits::FromPrimitive;
 use rocket::Route;
 use serde_json::Value;
 
-pub(in crate::api::core) use self::settings::check_strict_policy;
+pub(in crate::api::core) use self::settings::{check_strict_policy, check_strict_reach};
 pub use self::{
     clock::recovery_job,
     deleting::{LINK_ENDED, delete_link_followed, deleting, send_delete_link},
@@ -46,16 +46,17 @@ use crate::{
     CONFIG,
     api::{
         ApiResult, EmptyResult, WS_USERS,
-        core::{keykeeper_new_device::describe_device, two_factor::is_twofactor_provider_usable},
+        core::{keykeeper_new_device::describe_device, keykeeper_two_step, two_factor::is_twofactor_provider_usable},
     },
     auth::Headers,
     db::{
         DbConn, DbConnInner,
         models::{
-            Credentials, Device, DeviceId, SignedIn, TwoFactor, TwoFactorType, User, UserId,
+            Credentials, Device, DeviceId, MembershipId, SignUpInvitation, SignedIn, TwoFactor, TwoFactorType, User,
+            UserId,
             keykeeper_recovery::{
-                AccountRecovery, CANCELED_BY_KEY_CHANGE, RecoveryCode, RecoveryRequest, RequestKind, RequestState,
-                Strict,
+                AccountRecovery, CANCELED_BY_KEY_CHANGE, RecoveryCode, RecoveryRequest, RequestKind, RequestSecondStep,
+                RequestState, Strict,
             },
             keykeeper_recovery_steps::{DeviceOut, ENDED_DAYS, Ended, KeyChangeRecovery, Started},
             sso_hash, sso_random,
@@ -107,6 +108,16 @@ pub(super) fn sends_email() -> bool {
     CONFIG.mail_enabled()
 }
 
+/// A request that rests on email doesn't go on while the server sends none,
+/// even before the job cancels it: the same check the job makes
+/// (`RecoveryRequest::needs_email`), so the two never disagree.
+pub(super) fn email_still_sent(request: &RecoveryRequest) -> EmptyResult {
+    if !sends_email() && request.needs_email() {
+        err!(EMAIL_STOPPED)
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Second steps.
 
@@ -141,27 +152,84 @@ impl SecondSteps {
 }
 
 pub async fn second_steps(user: &UserId, conn: &DbConn) -> SecondSteps {
-    let methods: Vec<TwoFactor> =
-        TwoFactor::find_by_user(user, conn).await.into_iter().filter(|method| method.enabled).collect();
-    let on = !methods.is_empty();
-    let has_keys = |data: &str| serde_json::from_str::<Vec<Value>>(data).is_ok_and(|keys| !keys.is_empty());
-    let usable: Vec<(i32, String)> = methods
-        .into_iter()
-        .filter(|method| match TwoFactorType::from_i32(method.atype) {
-            Some(TwoFactorType::Webauthn) => {
-                is_twofactor_provider_usable(&TwoFactorType::Webauthn, None) && has_keys(&method.data)
-            }
-            Some(provider) => is_twofactor_provider_usable(&provider, Some(&method.data)),
-            None => false,
-        })
-        .map(|method| (method.atype, method.data))
-        .collect();
-    let counts = [TwoFactorType::Authenticator as i32, TwoFactorType::Webauthn as i32];
-    SecondSteps {
-        counting: usable.iter().filter(|(provider, _)| counts.contains(provider)).cloned().collect(),
-        usable,
-        on,
+    SecondSteps::of(TwoFactor::find_by_user(user, conn).await)
+}
+
+/// `second_steps`, read in the caller's transaction (a finish's check of
+/// two-step login's rule under its locks, `rule_refuses_in`).
+fn second_steps_in(user: &UserId, conn: &mut DbConnInner) -> diesel::QueryResult<SecondSteps> {
+    use crate::db::schema::twofactor;
+    use diesel::prelude::*;
+    let methods = twofactor::table
+        .filter(twofactor::user_uuid.eq(user))
+        .filter(twofactor::atype.lt(1000))
+        .load::<TwoFactor>(conn)?;
+    Ok(SecondSteps::of(methods))
+}
+
+impl SecondSteps {
+    /// From the account's methods, as they're kept.
+    fn of(methods: Vec<TwoFactor>) -> Self {
+        let methods: Vec<TwoFactor> = methods.into_iter().filter(|method| method.enabled).collect();
+        let on = !methods.is_empty();
+        let has_keys = |data: &str| serde_json::from_str::<Vec<Value>>(data).is_ok_and(|keys| !keys.is_empty());
+        let usable: Vec<(i32, String)> = methods
+            .into_iter()
+            .filter(|method| match TwoFactorType::from_i32(method.atype) {
+                Some(TwoFactorType::Webauthn) => {
+                    is_twofactor_provider_usable(&TwoFactorType::Webauthn, None) && has_keys(&method.data)
+                }
+                Some(provider) => is_twofactor_provider_usable(&provider, Some(&method.data)),
+                None => false,
+            })
+            .map(|method| (method.atype, method.data))
+            .collect();
+        let counts = [TwoFactorType::Authenticator as i32, TwoFactorType::Webauthn as i32];
+        Self {
+            counting: usable.iter().filter(|(provider, _)| counts.contains(provider)).cloned().collect(),
+            usable,
+            on,
+        }
     }
+}
+
+/// Whether a request's path skips a second step that a two-step rule may
+/// require (R2): a lost second step; a helper's request that didn't pass a
+/// security key or passkey or an authenticator app; and a recovery code's
+/// that ends with two-step login off while the account has a method that
+/// counts here. Someone with none that counts, such as an admin whose only
+/// method is Duo, skips nothing: they set one up at their next sign-in.
+fn skips_a_second_step(request: &RecoveryRequest, steps: &SecondSteps) -> bool {
+    match request.kind() {
+        Some(RequestKind::SecondStep) => true,
+        Some(RequestKind::Helper) => {
+            !matches!(request.second_step(), Some(RequestSecondStep::SecurityKey | RequestSecondStep::Authenticator))
+        }
+        Some(RequestKind::Code) => request.ends_two_step() && !steps.counting.is_empty(),
+        _ => false,
+    }
+}
+
+/// Two-step login's rule (R2), checked again as a recovery that skips a
+/// second step is saved: in the caller's transaction, which holds the
+/// request's lock (and, finishing, the account's), with the person's
+/// organizations, MSPs, and memberships locked `FOR SHARE` first
+/// (keykeeper_two_step, `lock_rules_in`), so a change of the rule, which
+/// holds its organization or MSP `FOR NO KEY UPDATE`, or of their role at
+/// that moment is waited for and seen, or waits for this. What a refusal
+/// says, or None. The checks before it, which go before any notice, stay:
+/// this is the one that decides.
+pub(crate) fn rule_refuses_in(
+    request: &RecoveryRequest,
+    conn: &mut DbConnInner,
+) -> diesel::QueryResult<Option<String>> {
+    let steps = second_steps_in(&request.user_uuid, conn)?;
+    if !skips_a_second_step(request, &steps) {
+        return Ok(None);
+    }
+    keykeeper_two_step::lock_rules_in(&request.user_uuid, conn)?;
+    let names = keykeeper_two_step::required_by_in(&request.user_uuid, conn)?;
+    Ok((!names.is_empty()).then(|| keykeeper_two_step::cannot_be_skipped(&names)))
 }
 
 /// Whether two-step login takes only a passkey or security key (D54's tick),
@@ -283,9 +351,20 @@ impl SignUp {
 /// behind. A new account is added (`User::create_with`); one an invitation
 /// made, as `read` was, is set up (`User::save_with`), never brought back if
 /// it was deleted meanwhile.
-pub async fn sign_up(user: &mut User, read: Option<&Credentials>, recovery: SignUp, conn: &DbConn) -> EmptyResult {
+/// With an organization's invitation, which one it was is saved with it too
+/// (`SignUpInvitation`).
+pub async fn sign_up(
+    user: &mut User,
+    read: Option<&Credentials>,
+    recovery: SignUp,
+    invitation: Option<MembershipId>,
+    conn: &DbConn,
+) -> EmptyResult {
     let writes = SignUpWrites::of(user, recovery)?;
-    let also = move |user: &User, conn: &mut DbConnInner| writes.write(user, conn);
+    let also = move |user: &User, conn: &mut DbConnInner| {
+        writes.write(user, conn)?;
+        invitation.map_or(Ok(()), |id| SignUpInvitation::record(&id, conn))
+    };
     match read {
         Some(read) => user.save_with(read, true, conn, also).await,
         None => user.create_with(conn, also).await,

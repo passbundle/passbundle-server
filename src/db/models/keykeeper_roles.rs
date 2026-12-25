@@ -367,10 +367,17 @@ pub async fn find(member_id: &MembershipId, conn: &DbConn) -> Option<CustomPermi
     serde_json::from_str(&row.permissions).ok()
 }
 
+/// `find`, where a database error is an error, not "no custom role": for the
+/// guards, which would sign a custom member out on one.
+pub async fn try_find(member_id: &MembershipId, conn: &DbConn) -> ApiResult<Option<CustomPermissions>> {
+    conn.run(move |conn| read(member_id, conn)).await.map_res("Error loading a custom role")
+}
+
 /// `find`, in a transaction the caller holds, which holds the membership's
-/// row (account recovery's recheck, keykeeper_stale_saves): a role that
-/// doesn't parse is none.
-pub(super) fn read(
+/// row (account recovery's recheck, keykeeper_stale_saves; two-step login's
+/// rule, read again as a recovery finishes): a role that doesn't parse is
+/// none.
+pub(crate) fn read(
     member_id: &MembershipId,
     conn: &mut crate::db::DbConnInner,
 ) -> QueryResult<Option<CustomPermissions>> {
@@ -408,18 +415,20 @@ pub(super) fn write(
 
 /// For the admin guard: the custom role that admits this member to this
 /// request, if their permissions cover its route. Owners and admins don't use
-/// this; they're admitted as before.
-pub async fn admitted(request: &Request<'_>, member: &Membership) -> Option<CustomPermissions> {
-    let route = request.route()?;
+/// this; they're admitted as before. A database error is an error, not "none".
+pub async fn admitted(request: &Request<'_>, member: &Membership) -> ApiResult<Option<CustomPermissions>> {
+    let Some(route) = request.route() else {
+        return Ok(None);
+    };
     let needed = route_permissions(route.method, route.uri.unmounted_origin.path().as_str());
     if needed.is_empty() || member.atype != MembershipType::User as i32 {
-        return None;
+        return Ok(None);
     }
     let Outcome::Success(conn) = request.guard::<DbConn>().await else {
-        return None;
+        err!("Error getting DB")
     };
-    let role = find(&member.uuid, &conn).await?;
-    needed.iter().any(|p| role.has(*p)).then_some(role)
+    let role = try_find(&member.uuid, &conn).await?;
+    Ok(role.filter(|role| needed.iter().any(|p| role.has(*p))))
 }
 
 /// Marks a request a custom member's role doesn't cover, so the API's 404
@@ -438,22 +447,33 @@ fn not_here<S>(request: &Request<'_>, message: &'static str) -> request::Outcome
     Outcome::Error((Status::NotFound, CANT_DO_THAT_HERE))
 }
 
+/// Whether a member has a custom role. A database error is an error.
+async fn is_custom(request: &Request<'_>, member: &Membership) -> ApiResult<bool> {
+    if member.atype != MembershipType::User as i32 {
+        return Ok(false);
+    }
+    let Outcome::Success(conn) = request.guard::<DbConn>().await else {
+        err!("Error getting DB")
+    };
+    Ok(try_find(&member.uuid, &conn).await?.is_some())
+}
+
 /// For the org guards, when they turn a member away: 404, "You can't do that
 /// here.", for a custom member, whose session is fine but whose role doesn't
 /// cover this endpoint, and upstream's 401 for everyone else. Not 403: the web
 /// vault signs out on 403 as well as 401, so a page their role doesn't cover
 /// would sign them out (DESIGN.md, "Roles and permissions", B30). 404 is what
-/// the MSP's endpoints and the manager guards answer too.
+/// the MSP's endpoints and the manager guards answer too. When the database
+/// can't say which they are, 503, which signs nobody out.
 pub async fn refuse<S>(
     request: &Request<'_>,
     member: &Membership,
     message: &'static str,
 ) -> request::Outcome<S, &'static str> {
-    let custom = member.atype == MembershipType::User as i32
-        && match request.guard::<DbConn>().await {
-            Outcome::Success(conn) => find(&member.uuid, &conn).await.is_some(),
-            _ => false,
-        };
+    let custom = match is_custom(request, member).await {
+        Ok(custom) => custom,
+        Err(e) => return crate::auth::not_now(&e),
+    };
     if custom {
         return not_here(request, message);
     }
@@ -471,11 +491,10 @@ pub async fn refuse_on_manager_route<S>(
     message: &'static str,
 ) -> request::Outcome<S, &'static str> {
     if member.status == MembershipStatus::Confirmed as i32 {
-        let custom = member.atype == MembershipType::User as i32
-            && match request.guard::<DbConn>().await {
-                Outcome::Success(conn) => find(&member.uuid, &conn).await.is_some(),
-                _ => false,
-            };
+        let custom = match is_custom(request, member).await {
+            Ok(custom) => custom,
+            Err(e) => return crate::auth::not_now(&e),
+        };
         if custom {
             return not_here(request, message);
         }

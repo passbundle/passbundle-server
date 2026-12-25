@@ -140,6 +140,24 @@ impl AuthRequest {
         .await
     }
 
+    /// Keykeeper: the same, but a database error is an error, not "no such
+    /// request", which is a failed sign-in.
+    pub async fn try_find_by_uuid_and_user(
+        uuid: &AuthRequestId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            auth_requests::table
+                .filter(auth_requests::uuid.eq(uuid))
+                .filter(auth_requests::user_uuid.eq(user_uuid))
+                .first::<Self>(conn)
+                .optional()
+                .map_res("Error loading a sign-in request")
+        })
+        .await
+    }
+
     pub async fn find_by_user_and_requested_device(
         user_uuid: &UserId,
         device_uuid: &DeviceId,

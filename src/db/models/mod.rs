@@ -53,6 +53,7 @@ mod keykeeper_stale_memberships;
 mod keykeeper_stale_saves;
 mod keykeeper_two_step;
 mod keykeeper_user_settings;
+mod keykeeper_way_back;
 mod org_policy;
 mod organization;
 mod send;
@@ -100,8 +101,8 @@ pub use self::keykeeper_install_tokens::{
     StoredToken, init_install_token_key, open_install_token, token_hash, upgrade_install_tokens,
 };
 pub use self::keykeeper_joining::{
-    INVITE_HOURS, Joining, JoiningSource, MspJoining, OrgJoining, confirms_automatically, effective_joining,
-    invite_hours, msp_default,
+    INVITE_HOURS, Joining, JoiningSource, MspJoining, OrgJoining, SignUpInvitation, confirms_automatically,
+    effective_joining, invite_hours, msp_default,
 };
 pub use self::keykeeper_member_health::{MemberHealth, OrgMemberHealth, OwnCounts, msp_memberships_among};
 pub use self::keykeeper_msp::{
@@ -148,7 +149,8 @@ pub use self::keykeeper_stale_saves::{
 #[cfg(test)]
 pub use self::keykeeper_stale_memberships::{CONTACT_CHANGED, MEMBERSHIP_CHANGED};
 pub use self::keykeeper_stale_memberships::{
-    ContactColumn, ContactRead, GrantsRemoved, MemberColumn, MemberEdit, MemberRead, RemovalRecord, RoleChange,
+    ContactColumn, ContactRead, GrantsRemoved, KeepOwner, MemberColumn, MemberEdit, MemberRead, NoOwnerLeft,
+    RemovalRecord, RoleChange,
 };
 // Keykeeper: the trial clock and the reminders (`src/api/core/keykeeper_plan_clock.rs`).
 pub use self::keykeeper_plan_clock::{
@@ -175,6 +177,7 @@ pub use self::keykeeper_seals::{
 pub use self::keykeeper_site_fixes::{
     Fix, FixField, MspSiteFixReport, MspSiteRule, ProblemField, SiteFix, SiteProblem, init_reporter_key,
 };
+// Keykeeper: whether someone has a way back in (`src/api/core/keykeeper_way_back.rs`).
 pub use self::keykeeper_sso::{
     CONSUMER_TENANT, SSO_AUTH_MINUTES, SSO_LINK_TICKET_MINUTES, SsoAuthRow, SsoConfig, SsoDomain, SsoLink,
     SsoLinkSession, SsoLinkTicket, email_domain, normalize_domain, normalize_guid, normalize_identifier,
@@ -185,7 +188,10 @@ pub use self::keykeeper_two_step::{
     UnacceptedMembership, qualifying_two_step,
 };
 pub use self::keykeeper_user_settings::{UserSettings, valid_settings};
-pub use self::org_policy::{FillAssistPolicyData, OrgPolicy, OrgPolicyId, OrgPolicyType, StrictPolicyData, StrictRule};
+pub use self::keykeeper_way_back::WayBackReminder;
+pub use self::org_policy::{
+    FillAssistPolicyData, OrgPolicy, OrgPolicyId, OrgPolicyType, ResetPasswordDataModel, StrictPolicyData, StrictRule,
+};
 #[cfg(test)]
 pub use self::organization::ORGANIZATION_ID_TAKEN;
 pub use self::organization::{
@@ -197,6 +203,8 @@ pub use self::sso_auth::{OIDCAuthenticatedUser, OIDCCodeResponseError, SsoAuth};
 pub use self::two_factor::{TwoFactor, TwoFactorType};
 pub use self::two_factor_duo_context::TwoFactorDuoContext;
 pub use self::two_factor_incomplete::TwoFactorIncomplete;
+#[cfg(test)]
+pub use self::user::LAST_OWNER_NOT_DELETED;
 pub use self::user::{Invitation, KeyId, SsoUser, User, UserId, UserKdfType, UserStampException};
 
 /// Keykeeper: what our own features put in an account's profile, which the

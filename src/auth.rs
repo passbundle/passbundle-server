@@ -431,6 +431,17 @@ pub struct InviteJwtClaims {
     pub invited_by_email: Option<String>,
 }
 
+impl InviteJwtClaims {
+    /// Keykeeper: whether the person who runs this server sent it from the
+    /// admin page. It names no organization's member, which this server signed,
+    /// so a link can't be edited into one. The same for links sent before the
+    /// operator's invitation had a page and an email of its own. See DESIGN.md,
+    /// "An invitation from the server's operator", in the meta repo.
+    pub fn is_the_operators(&self) -> bool {
+        *self.member_id == crate::api::FAKE_ADMIN_UUID
+    }
+}
+
 // Keykeeper: how long the invitation lasts is the organization's setting
 // (keykeeper_joining::invite_hours), not only the server's.
 pub fn generate_invite_claims(
@@ -778,21 +789,44 @@ pub struct Headers {
     pub ip: ClientIp,
 }
 
+/// Keykeeper: what the guards say when the database can't be asked.
+pub const NOT_NOW: &str = "The server can't do this just now";
+
+/// Keykeeper: what a guard answers when the database is the reason it can't
+/// say who's asking or what they may do. The request is refused all the same,
+/// but as "try again later" (503): the web vault and the extension sign the
+/// person out on a 401, so an outage would sign everyone out.
+pub fn not_now<S>(why: &impl std::fmt::Display) -> Outcome<S, &'static str> {
+    error!(target: "auth", "Refused for now, the database couldn't say: {why}");
+    Outcome::Error((rocket::http::Status::ServiceUnavailable, NOT_NOW))
+}
+
+/// Keykeeper: the database's own connection, or `not_now`.
+macro_rules! conn_or_not_now {
+    ($request:expr) => {
+        match DbConn::from_request($request).await {
+            Outcome::Success(conn) => conn,
+            _ => return not_now(&"no connection"),
+        }
+    };
+}
+
 /// Keykeeper: whether an access token's session goes on, as `Headers` checks
 /// it for a route with no stamp exception: its device is still the account's
 /// and wasn't signed out since the token was made, and the account's sessions
 /// haven't ended since (its security stamp). For the notifications hub, which
-/// takes the token outside `Headers`.
-pub async fn session_goes_on(claims: &LoginJwtClaims, conn: &DbConn) -> bool {
-    let Some(device) = Device::find_by_uuid_and_user(&claims.device, &claims.sub, conn).await else {
-        return false;
+/// takes the token outside `Headers`. A database error is an error, not a no.
+pub async fn session_goes_on(claims: &LoginJwtClaims, conn: &DbConn) -> ApiResult<bool> {
+    let Some(device) = Device::try_find_by_uuid_and_user(&claims.device, &claims.sub, conn).await? else {
+        return Ok(false);
     };
     if claims.nbf < device.created_at.and_utc().timestamp() {
-        return false;
+        return Ok(false);
     }
     let now = Utc::now().naive_utc();
-    User::find_by_uuid(&claims.sub, conn).await.is_some_and(|user| user.security_stamp == claims.sstamp)
-        && DeviceSession::admits(&device, claims.keykeeper_session.as_deref(), now, conn).await
+    let user = User::try_find_by_uuid(&claims.sub, conn).await?;
+    Ok(user.is_some_and(|user| user.security_stamp == claims.sstamp)
+        && DeviceSession::admits(&device, claims.keykeeper_session.as_deref(), now, conn).await?)
 }
 
 #[rocket::async_trait]
@@ -826,12 +860,12 @@ impl<'r> FromRequest<'r> for Headers {
         let device_id = claims.device;
         let user_id = claims.sub;
 
-        let Outcome::Success(conn) = DbConn::from_request(request).await else {
-            err_handler!("Error getting DB")
-        };
+        let conn = conn_or_not_now!(request);
 
-        let Some(device) = Device::find_by_uuid_and_user(&device_id, &user_id, &conn).await else {
-            err_handler!("Invalid device id")
+        let device = match Device::try_find_by_uuid_and_user(&device_id, &user_id, &conn).await {
+            Ok(Some(device)) => device,
+            Ok(None) => err_handler!("Invalid device id"),
+            Err(e) => return not_now(&e),
         };
         // Keykeeper: a device signed out from another one goes, and comes back
         // as a new one when it signs in again (keykeeper_recovery::
@@ -841,8 +875,10 @@ impl<'r> FromRequest<'r> for Headers {
             err_handler!("This device was signed out since")
         }
 
-        let Some(user) = User::find_by_uuid(&user_id, &conn).await else {
-            err_handler!("Device has no user associated")
+        let user = match User::try_find_by_uuid(&user_id, &conn).await {
+            Ok(Some(user)) => user,
+            Ok(None) => err_handler!("Device has no user associated"),
+            Err(e) => return not_now(&e),
         };
 
         // Keykeeper: and only while the device session it names is the
@@ -850,10 +886,13 @@ impl<'r> FromRequest<'r> for Headers {
         // that ended never works again. A stamp exception's few routes, right
         // after the account's own change ended every session, go on as
         // upstream's do (below).
-        if user.security_stamp == claims.sstamp
-            && !DeviceSession::admits(&device, claims.keykeeper_session.as_deref(), Utc::now().naive_utc(), &conn).await
-        {
-            err_handler!("This device's session has ended")
+        if user.security_stamp == claims.sstamp {
+            let now = Utc::now().naive_utc();
+            match DeviceSession::admits(&device, claims.keykeeper_session.as_deref(), now, &conn).await {
+                Ok(true) => {}
+                Ok(false) => err_handler!("This device's session has ended"),
+                Err(e) => return not_now(&e),
+            }
         }
 
         if user.security_stamp != claims.sstamp {
@@ -891,10 +930,12 @@ impl<'r> FromRequest<'r> for Headers {
 
         // Keykeeper: an API key's token doesn't do admin work for someone
         // two-step login for admins covers (keykeeper_two_step::api_key_refused).
-        if crate::api::core::keykeeper_two_step::admin_route(request)
-            && crate::api::core::keykeeper_two_step::api_key_refused(request, &user.uuid).await
-        {
-            err_handler!(crate::api::core::keykeeper_two_step::API_KEY_REFUSED)
+        if crate::api::core::keykeeper_two_step::admin_route(request) {
+            match crate::api::core::keykeeper_two_step::api_key_refused(request, &user.uuid).await {
+                Ok(false) => {}
+                Ok(true) => err_handler!(crate::api::core::keykeeper_two_step::API_KEY_REFUSED),
+                Err(e) => return not_now(&e),
+            }
         }
 
         Outcome::Success(Headers {
@@ -975,13 +1016,13 @@ impl<'r> FromRequest<'r> for OrgHeaders {
 
         match url_org_id {
             Some(org_id) if uuid::Uuid::parse_str(&org_id).is_ok() => {
-                let Outcome::Success(conn) = DbConn::from_request(request).await else {
-                    err_handler!("Error getting DB")
-                };
+                let conn = conn_or_not_now!(request);
 
                 let user = headers.user;
-                let Some(membership) = Membership::find_by_user_and_org(&user.uuid, &org_id, &conn).await else {
-                    err_handler!("The current user isn't member of the organization");
+                let membership = match Membership::try_find_by_user_and_org(&user.uuid, &org_id, &conn).await {
+                    Ok(Some(membership)) => membership,
+                    Ok(None) => err_handler!("The current user isn't member of the organization"),
+                    Err(e) => return not_now(&e),
                 };
 
                 Outcome::Success(Self {
@@ -1014,6 +1055,18 @@ impl<'r> FromRequest<'r> for OrgHeaders {
     }
 }
 
+/// Keykeeper: the custom role that admits a confirmed member to this request,
+/// if one does (keykeeper_roles::admitted). A database error is an error.
+async fn custom_role(
+    request: &Request<'_>,
+    headers: &OrgHeaders,
+) -> ApiResult<Option<crate::db::models::keykeeper_roles::CustomPermissions>> {
+    if headers.membership_status != MembershipStatus::Confirmed {
+        return Ok(None);
+    }
+    crate::db::models::keykeeper_roles::admitted(request, &headers.membership).await
+}
+
 pub struct AdminHeaders {
     pub host: String,
     pub device: Device,
@@ -1040,9 +1093,15 @@ impl<'r> FromRequest<'r> for AdminHeaders {
         let headers = try_outcome!(OrgHeaders::from_request(request).await);
         // Keykeeper: an API key's token doesn't do admin work for someone
         // two-step login for admins covers (keykeeper_two_step::api_key_refused).
-        if crate::api::core::keykeeper_two_step::api_key_refused(request, &headers.user.uuid).await {
-            err_handler!(crate::api::core::keykeeper_two_step::API_KEY_REFUSED)
+        match crate::api::core::keykeeper_two_step::api_key_refused(request, &headers.user.uuid).await {
+            Ok(false) => {}
+            Ok(true) => err_handler!(crate::api::core::keykeeper_two_step::API_KEY_REFUSED),
+            Err(e) => return not_now(&e),
         }
+        let role = match custom_role(request, &headers).await {
+            Ok(role) => role,
+            Err(e) => return not_now(&e),
+        };
         if headers.is_confirmed_and_admin() {
             Outcome::Success(Self {
                 host: headers.host,
@@ -1053,9 +1112,7 @@ impl<'r> FromRequest<'r> for AdminHeaders {
                 org_id: headers.membership.org_uuid,
                 custom_permissions: None,
             })
-        } else if headers.membership_status == MembershipStatus::Confirmed
-            && let Some(role) = crate::db::models::keykeeper_roles::admitted(request, &headers.membership).await
-        {
+        } else if let Some(role) = role {
             // Keykeeper: a custom role whose permissions cover this endpoint.
             Outcome::Success(Self {
                 host: headers.host,
@@ -1130,17 +1187,17 @@ impl<'r> FromRequest<'r> for ManagerHeaders {
         let headers = try_outcome!(OrgHeaders::from_request(request).await);
         // Keykeeper: an API key's token doesn't do admin work for someone
         // two-step login for admins covers (keykeeper_two_step::api_key_refused).
-        if crate::api::core::keykeeper_two_step::api_key_refused(request, &headers.user.uuid).await {
-            err_handler!(crate::api::core::keykeeper_two_step::API_KEY_REFUSED)
+        match crate::api::core::keykeeper_two_step::api_key_refused(request, &headers.user.uuid).await {
+            Ok(false) => {}
+            Ok(true) => err_handler!(crate::api::core::keykeeper_two_step::API_KEY_REFUSED),
+            Err(e) => return not_now(&e),
         }
         if headers.is_confirmed_and_manager() {
             if let Some(col_id) = get_col_id(request) {
-                let Outcome::Success(conn) = DbConn::from_request(request).await else {
-                    err_handler!("Error getting DB")
-                };
+                let conn = conn_or_not_now!(request);
 
                 // Keykeeper: 404, not 401, which signs the web vault out, and
-                // 500 when the database can't say.
+                // 503 when the database can't say.
                 match Collection::is_coll_manageable_by_user(&col_id, &headers.membership.user_uuid, &conn).await {
                     Ok(true) => {}
                     Ok(false) => {
@@ -1150,7 +1207,7 @@ impl<'r> FromRequest<'r> for ManagerHeaders {
                             "The current user isn't a manager for this collection",
                         ));
                     }
-                    Err(e) => return manager_check_failed(&e),
+                    Err(e) => return not_now(&e),
                 }
             } else {
                 error!(target: "auth", "Not found: error getting the collection id");
@@ -1193,11 +1250,11 @@ impl<'r> FromRequest<'r> for ManagerHeaders {
                     // Keykeeper: a custom role that manages shared folders, on
                     // a folder's routes its permissions cover. The handler
                     // checks the folder is one they reach (keykeeper_roles::Reach).
-                    if headers.membership_status == MembershipStatus::Confirmed
-                        && get_col_id(request).is_some()
-                        && let Some(role) =
-                            crate::db::models::keykeeper_roles::admitted(request, &headers.membership).await
-                    {
+                    let role = match custom_role(request, &headers).await {
+                        Ok(role) => role.filter(|_| get_col_id(request).is_some()),
+                        Err(e) => return not_now(&e),
+                    };
+                    if let Some(role) = role {
                         return Outcome::Success(Self {
                             host: headers.host,
                             device: headers.device,
@@ -1216,17 +1273,10 @@ impl<'r> FromRequest<'r> for ManagerHeaders {
                     )
                     .await
                 }
-                Err(e) => manager_check_failed(&e),
+                Err(e) => not_now(&e),
             }
         }
     }
-}
-
-/// Keykeeper: when the database can't say whether someone manages a folder,
-/// 500, not "not a manager" (404), which would hide the failure.
-fn manager_check_failed<S>(e: &Error) -> Outcome<S, &'static str> {
-    error!(target: "auth", "Error checking who manages a folder: {e}");
-    Outcome::Error((rocket::http::Status::InternalServerError, "Error checking who manages this folder"))
 }
 
 impl From<ManagerHeaders> for Headers {
@@ -1263,9 +1313,15 @@ impl<'r> FromRequest<'r> for ManagerHeadersLoose {
         let headers = try_outcome!(OrgHeaders::from_request(request).await);
         // Keykeeper: an API key's token doesn't do admin work for someone
         // two-step login for admins covers (keykeeper_two_step::api_key_refused).
-        if crate::api::core::keykeeper_two_step::api_key_refused(request, &headers.user.uuid).await {
-            err_handler!(crate::api::core::keykeeper_two_step::API_KEY_REFUSED)
+        match crate::api::core::keykeeper_two_step::api_key_refused(request, &headers.user.uuid).await {
+            Ok(false) => {}
+            Ok(true) => err_handler!(crate::api::core::keykeeper_two_step::API_KEY_REFUSED),
+            Err(e) => return not_now(&e),
         }
+        let role = match custom_role(request, &headers).await {
+            Ok(role) => role,
+            Err(e) => return not_now(&e),
+        };
         if headers.is_confirmed_and_manager() {
             Outcome::Success(Self {
                 custom_permissions: None,
@@ -1276,9 +1332,7 @@ impl<'r> FromRequest<'r> for ManagerHeadersLoose {
                 membership: headers.membership,
                 ip: headers.ip,
             })
-        } else if headers.membership_status == MembershipStatus::Confirmed
-            && let Some(role) = crate::db::models::keykeeper_roles::admitted(request, &headers.membership).await
-        {
+        } else if let Some(role) = role {
             // Keykeeper: a custom role whose permissions cover this endpoint.
             Outcome::Success(Self {
                 custom_permissions: Some(role),
@@ -1319,7 +1373,7 @@ impl<'r> FromRequest<'r> for ManagerHeadersLoose {
                     )
                     .await
                 }
-                Err(e) => manager_check_failed(&e),
+                Err(e) => not_now(&e),
             }
         }
     }
@@ -1381,8 +1435,10 @@ impl<'r> FromRequest<'r> for OwnerHeaders {
         let headers = try_outcome!(OrgHeaders::from_request(request).await);
         // Keykeeper: an API key's token doesn't do admin work for someone
         // two-step login for admins covers (keykeeper_two_step::api_key_refused).
-        if crate::api::core::keykeeper_two_step::api_key_refused(request, &headers.user.uuid).await {
-            err_handler!(crate::api::core::keykeeper_two_step::API_KEY_REFUSED)
+        match crate::api::core::keykeeper_two_step::api_key_refused(request, &headers.user.uuid).await {
+            Ok(false) => {}
+            Ok(true) => err_handler!(crate::api::core::keykeeper_two_step::API_KEY_REFUSED),
+            Err(e) => return not_now(&e),
         }
         if headers.is_confirmed_and_owner() {
             Outcome::Success(Self {
@@ -1746,7 +1802,10 @@ pub async fn refresh_tokens(
     // Keykeeper: by the sign-in session the token is, of the several a device
     // may have (a second tab of the web vault signs in beside the first): the
     // tokens below go on with that session.
-    let Some(mut device) = Device::find_by_session_token(&refresh_claims.device_token, conn).await else {
+    // A database error here, and in each check below, is an error of its own,
+    // never "no such session": the token endpoint answers 503 to it, not
+    // `invalid_grant`, which signs the person out.
+    let Some(mut device) = Device::find_by_session_token(&refresh_claims.device_token, conn).await? else {
         err!("Invalid refresh token")
     };
 
@@ -1758,7 +1817,7 @@ pub async fn refresh_tokens(
         err!("Invalid refresh token")
     }
 
-    let Some(user) = User::find_by_uuid(&device.user_uuid, conn).await else {
+    let Some(user) = User::try_find_by_uuid(&device.user_uuid, conn).await? else {
         err!("Impossible to find user")
     };
 
@@ -1775,14 +1834,14 @@ pub async fn refresh_tokens(
         // Keykeeper: a session an organization's single sign-on started goes on
         // only while the account is still linked where single sign-on is on
         // (unlinking, a tenant change, and turning it off end it).
-        AuthMethod::Sso if !crate::api::core::keykeeper_sso::sso_session_live(&user.uuid, conn).await => {
+        AuthMethod::Sso if !crate::api::core::keykeeper_sso::sso_session_live(&user.uuid, conn).await? => {
             err!("Single sign-on no longer signs in this account. Sign in again.")
         }
         // Keykeeper: someone an organization now requires to sign in with its
         // single sign-on signs in again, there, whether their session started
         // with the master password or with a device's approval.
         AuthMethod::Password | AuthMethod::AuthRequest
-            if crate::api::core::keykeeper_sso::required_identifier(&user.uuid, conn).await.is_some() =>
+            if crate::api::core::keykeeper_sso::required_identifier(&user.uuid, conn).await?.is_some() =>
         {
             err!("Your organization requires you to sign in with single sign-on. Sign in again.")
         }
@@ -1801,7 +1860,7 @@ pub async fn refresh_tokens(
                 },
                 conn,
             )
-            .await =>
+            .await? =>
         {
             err!(crate::api::core::keykeeper_two_step::REFRESH_REFUSED)
         }

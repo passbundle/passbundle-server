@@ -842,7 +842,7 @@ pub async fn in_collection(
 }
 
 /// Whether a confirmed member manages this folder (or every folder). A
-/// database error is an error, not a no: callers answer 500, not "not a
+/// database error is an error, not a no: callers answer 503, not "not a
 /// manager".
 pub async fn manages(user: &UserId, org: &OrganizationId, collection: &CollectionId, conn: &DbConn) -> ApiResult<bool> {
     Ok(in_collection(user, org, collection, conn).await?.is_some_and(|g| g.manage))
@@ -878,7 +878,7 @@ fn route_in(request: &Request<'_>, routes: &[(Method, &str)]) -> bool {
 /// For the manager guards: a confirmed regular member who manages this folder
 /// (with one) or any folder of the organization (without), on a route listed
 /// above. Owners, admins, and managers are admitted as before. A database
-/// error is an error, which the guards answer with 500.
+/// error is an error, which the guards answer with 503.
 pub async fn admits_folder_manager(
     request: &Request<'_>,
     member: &Membership,

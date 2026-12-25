@@ -107,6 +107,12 @@ async fn family_of(enforced: bool, org: &OrganizationId, conn: &DbConn) -> ApiRe
     }
 }
 
+/// Whether the organization is a family (`family_of`), for what else treats a
+/// family's people as personal accounts.
+pub(super) async fn is_family(org: &OrganizationId, conn: &DbConn) -> ApiResult<bool> {
+    Ok(family_of(CONFIG.plans_enforced(), org, conn).await?.is_some())
+}
+
 /// Whether this person is a confirmed owner or admin of the organization.
 async fn owner_or_admin(org: &OrganizationId, user: &UserId, conn: &DbConn) -> Option<Membership> {
     Membership::find_confirmed_by_user_and_org(user, org, conn)
@@ -532,6 +538,7 @@ pub async fn sign_up(
     // As upstream's sign-up after taking an invitation (accounts.rs).
     super::keykeeper_two_step::accepted_without_them(accepted, conn).await?;
     give_link_folder(&link, &org.uuid, &user.uuid, conn).await?;
+    super::keykeeper_joining::tell_who_lets_in(&member, conn).await;
     tell_owners(user, &org, automatic, conn).await;
     Ok(())
 }
@@ -620,6 +627,7 @@ async fn join_family(
     }
     .insert(conn)
     .await?;
+    super::keykeeper_joining::tell_who_lets_in(&member, conn).await;
     Ok(Joined::New)
 }
 

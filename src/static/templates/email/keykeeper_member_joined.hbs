@@ -3,5 +3,5 @@
 {{#if link}}{{email}} {{#if approve}}asked to join{{else}}joined{{/if}} {{org_name}} with your invite link.{{else}}{{#if install}}{{email}} {{#if approve}}asked to join{{else}}joined{{/if}} {{org_name}} with {{#if provider}}your IT provider's{{else}}your{{/if}} install command.{{else}}{{email}} accepted your invitation and joined {{org_name}}.{{/if}}{{/if}}
 
 
-{{#if approve}}They get access once an admin approves them on the Members page: {{{url}}}{{else}}They get access without anyone confirming them. If you don't know who that is, remove them on the Members page: {{{url}}}{{/if}}
+{{#if approve}}They get access once an admin approves them on the Members page: {{{url}}}{{else}}They get access once an owner or admin has PassBundle open in a browser. Nobody has to confirm them. If you don't know who that is, remove them on the Members page: {{{url}}}{{/if}}
 {{> email/email_footer_text }}

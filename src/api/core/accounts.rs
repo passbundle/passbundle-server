@@ -124,6 +124,11 @@ pub struct RegisterData {
 
     master_password_hint: Option<String>,
 
+    /// Keykeeper: the name typed where an invitation's sign-up ends, if any.
+    /// The sign-up form's own is in its token, which wins.
+    #[serde(default)]
+    keykeeper_name: Option<String>,
+
     /// Keykeeper: a family's invite link, with which the account is made only
     /// with its place in that family, and on a server that isn't taking new
     /// accounts too (keykeeper_family_link::sign_up).
@@ -331,22 +336,23 @@ async fn is_email_2fa_required(member_id: Option<MembershipId>, conn: &DbConn) -
 pub use super::keykeeper_family_link::{SignUpLink, sign_up_family};
 
 /// Keykeeper: what signing up with an invitation its sender canceled answers.
-const INVITATION_CANCELED: &str = "This invitation was canceled. Ask whoever sent it for a new one.";
+pub(super) const INVITATION_CANCELED: &str = "This invitation was canceled. Ask whoever sent it for a new one.";
 
 /// Keykeeper: an organization's invitation, at sign-up, only while it's still
 /// there: the invited membership the token names, in its organization, for
 /// its account. One the organization canceled or revoked makes no account.
 /// The operator's invitation from the admin page has no membership: the
 /// account it keeps the address for is its row, with no password yet, and
-/// deleting that cancels it.
-async fn live_invitation(claims: &crate::auth::InviteJwtClaims, conn: &DbConn) -> EmptyResult {
-    if *claims.member_id == crate::api::admin::FAKE_ADMIN_UUID {
-        match User::find_by_uuid(&claims.sub, conn).await {
+/// deleting that cancels it. One the database can't look up isn't canceled:
+/// that's its error.
+pub(super) async fn live_invitation(claims: &crate::auth::InviteJwtClaims, conn: &DbConn) -> EmptyResult {
+    if claims.is_the_operators() {
+        match User::try_find_by_uuid(&claims.sub, conn).await? {
             Some(user) if user.email == claims.email && user.password_hash.is_empty() => return Ok(()),
             _ => err!(INVITATION_CANCELED),
         }
     }
-    match Membership::find_by_uuid_and_org(&claims.member_id, &claims.org_id, conn).await {
+    match Membership::try_find_by_uuid_and_org(&claims.member_id, &claims.org_id, conn).await? {
         Some(member)
             if member.user_uuid == claims.sub
                 && member.status == crate::db::models::MembershipStatus::Invited as i32 => {}
@@ -390,6 +396,9 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         data.keykeeper_recovery_code_wrap.as_deref(),
         data.keykeeper_strict,
     )?;
+
+    // Keykeeper: the organization's invitation this is made with, if any.
+    let mut invitation = None;
 
     // First, validate the provided verification tokens
     let mut email_verified = match (
@@ -441,7 +450,10 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
                 err!("Claim org_user_id does not match organization_user_id")
             }
             // Keykeeper: and never one its organization canceled.
-            live_invitation(&claims, &conn).await?;
+            live_invitation(&claims, &conn).await.map_err(crate::api::identity::try_again)?;
+            if !claims.is_the_operators() {
+                invitation = Some(claims.member_id);
+            }
 
             true
         }
@@ -450,6 +462,11 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             err!("Registration is missing required parameters")
         }
     };
+
+    // Keykeeper: someone with an invitation never saw the form that asks for a
+    // name, so the end of their sign-up does.
+    let name =
+        name.or_else(|| data.keykeeper_name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned));
 
     // Check if the length of the username exceeds 50 characters (Same is Upstream Bitwarden)
     // This also prevents issues with very long usernames causing to large JWT's. See #2419
@@ -581,7 +598,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             let writes = super::keykeeper_recovery::SignUpWrites::of(&user, recovery)?;
             super::keykeeper_family_link::sign_up(&user, read, family, writes, &conn).await?;
         }
-        None => super::keykeeper_recovery::sign_up(&mut user, read, recovery, &conn).await?,
+        None => super::keykeeper_recovery::sign_up(&mut user, read, recovery, invitation, &conn).await?,
     }
 
     // accept any open emergency access invitations
@@ -1806,7 +1823,10 @@ pub async fn prelogin(data: Json<PreloginData>, ip: ClientIp, conn: DbConn) -> J
     // Normalized once, so the lookup and the settings for an unknown email use the same value
     let email = data.email.trim().to_lowercase();
 
-    let (kdf_type, kdf_iter, kdf_mem, kdf_para) = match User::find_by_mail(&email, &conn).await {
+    // Keykeeper: an account that can't be looked up isn't an unknown email,
+    // whose settings would turn the right password into a wrong one.
+    let user = User::try_find_by_mail(&email, &conn).await.map_err(crate::api::identity::try_again)?;
+    let (kdf_type, kdf_iter, kdf_mem, kdf_para) = match user {
         Some(user) => (user.client_kdf_type, user.client_kdf_iter, user.client_kdf_memory, user.client_kdf_parallelism),
         None => unknown_email_kdf(&email),
     };
@@ -2828,6 +2848,16 @@ mod tests {
             if canceled {
                 member.delete(&conn).await.unwrap();
             }
+            // While the database can't say whether it's still there, it isn't
+            // canceled: "try again later", with nothing made.
+            let rename = async |sql: &'static str| {
+                conn.run(move |conn| diesel::RunQueryDsl::execute(diesel::sql_query(sql), conn)).await.unwrap();
+            };
+            rename("ALTER TABLE users_organizations RENAME TO away").await;
+            let answer = register(invited_sign_up(email, &token), pool.get().await.unwrap()).await;
+            assert_eq!(answer.unwrap_err().status_code(), 503, "{email}");
+            assert!(!signed_up(email, &conn).await, "{email}");
+            rename("ALTER TABLE away RENAME TO users_organizations").await;
             let answer = register(invited_sign_up(email, &token), pool.get().await.unwrap()).await;
             if canceled {
                 assert_eq!(refusal(answer), INVITATION_CANCELED);
@@ -2835,6 +2865,8 @@ mod tests {
                 answer.unwrap();
             }
             assert_eq!(signed_up(email, &conn).await, !canceled, "{email}");
+            // Which invitation it was made from is kept with it.
+            assert_eq!(crate::db::models::SignUpInvitation::is(&claims.member_id, &conn).await, !canceled, "{email}");
         }
 
         // The operator's invitation from the admin page, which has no
@@ -2852,8 +2884,21 @@ mod tests {
         )
         .unwrap();
         let token = json!({ "organizationUserId": fake, "token": crate::auth::encode_jwt(&claims) });
+        let mut token = token;
+        // Its sign-up asks for a name; one over the limit is refused with
+        // nothing made, and the invitation still there.
+        token["keykeeperName"] = json!("n".repeat(51));
+        let refused = register(invited_sign_up("operator-invited@example.test", &token), pool.get().await.unwrap());
+        assert_eq!(refusal(refused.await), "The field Name must be a string with a maximum length of 50.");
+        assert!(!signed_up("operator-invited@example.test", &conn).await);
+        token["keykeeperName"] = json!("  Olive Park ");
         register(invited_sign_up("operator-invited@example.test", &token), pool.get().await.unwrap()).await.unwrap();
         assert!(signed_up("operator-invited@example.test", &conn).await);
+        let olive = User::find_by_mail("operator-invited@example.test", &conn).await.unwrap();
+        assert_eq!(olive.given_name(), Some("Olive Park"));
+        // Someone who gave none has none, though the account keeps the email there.
+        let nameless = User::find_by_mail("invited-org@example.test", &conn).await.unwrap();
+        assert_eq!((nameless.name.as_str(), nameless.given_name()), ("invited-org@example.test", None));
 
         let grantor = account("grantor-canceled@example.test", "hash", &conn).await;
         for (email, canceled) in [("canceled-contact@example.test", true), ("invited-contact@example.test", false)] {

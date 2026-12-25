@@ -850,6 +850,19 @@ table! {
     }
 }
 
+table! {
+    way_back_reminders (user_uuid) {
+        user_uuid -> Text,
+        dismissed_at -> Timestamp,
+    }
+}
+
+table! {
+    sign_up_invitations (membership_uuid) {
+        membership_uuid -> Text,
+    }
+}
+
 // The plans' clock forgets what it noted about plans that are gone in one
 // statement, with the plans in a subquery (keykeeper_plan_clock.rs,
 // forget_gone).

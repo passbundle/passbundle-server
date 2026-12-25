@@ -23,6 +23,9 @@ use super::{
     TwoFactorIncomplete,
 };
 
+/// Upstream's answer to deleting an organization's last confirmed owner.
+pub const LAST_OWNER_NOT_DELETED: &str = "Can't delete last owner";
+
 /// Keykeeper: the label and the stored form's prefix of a two-step recovery
 /// code's hash (`User::two_step_recovery_hash`).
 const TWO_STEP_RECOVERY_LABEL: &[u8] = b"passbundle two-step recovery code v1";
@@ -332,6 +335,14 @@ impl User {
             &self.name
         }
     }
+
+    /// Keykeeper: the name this person gave, for where people are listed.
+    /// An account without one is kept with its email as its name, which isn't
+    /// one: a list that shows the email beside it would show it twice.
+    pub fn given_name(&self) -> Option<&str> {
+        let name = self.name.trim();
+        (!name.is_empty() && !name.eq_ignore_ascii_case(self.email.trim())).then_some(name)
+    }
 }
 
 /// Database methods
@@ -431,12 +442,22 @@ impl User {
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
-        for member in Membership::find_confirmed_by_user(&self.uuid, conn).await {
+        // Keykeeper: a membership read that fails is an error, never "owns
+        // nothing".
+        for member in Membership::try_find_confirmed_by_user(&self.uuid, conn).await? {
             if member.atype == MembershipType::Owner
                 && Membership::count_confirmed_by_org_and_type(&member.org_uuid, MembershipType::Owner, conn).await <= 1
             {
-                err!("Can't delete last owner")
+                err!(LAST_OWNER_NOT_DELETED)
             }
+        }
+        // Keykeeper: and their places as an owner go first, in one transaction
+        // that counts each organization's owners again under its lock, as
+        // every change that ends an owner's place does
+        // (keykeeper_stale_memberships): of two owners deleted at once, the
+        // second is refused here, before anything of theirs has changed.
+        if Membership::remove_owner_places(&self.uuid, conn).await?.is_err() {
+            err!(LAST_OWNER_NOT_DELETED)
         }
 
         // Keykeeper: helper entries go both ways first: it can refuse (a
@@ -509,8 +530,31 @@ impl User {
         conn.run(move |conn| users::table.filter(users::email.eq(lower_mail)).first::<Self>(conn).ok()).await
     }
 
+    /// Keykeeper: the same, but a database error is an error, not "no such
+    /// account": for a sign-in, where that says the password is wrong.
+    pub async fn try_find_by_mail(mail: &str, conn: &DbConn) -> crate::api::ApiResult<Option<Self>> {
+        let lower_mail = mail.to_lowercase();
+        conn.run(move |conn| {
+            users::table
+                .filter(users::email.eq(lower_mail))
+                .first::<Self>(conn)
+                .optional()
+                .map_res("Error loading an account")
+        })
+        .await
+    }
+
     pub async fn find_by_uuid(uuid: &UserId, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| users::table.filter(users::uuid.eq(uuid)).first::<Self>(conn).ok()).await
+    }
+
+    /// Keykeeper: the same, but a database error is an error, not "no such
+    /// account": for a refresh, where that would end the session.
+    pub async fn try_find_by_uuid(uuid: &UserId, conn: &DbConn) -> crate::api::ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            users::table.filter(users::uuid.eq(uuid)).first::<Self>(conn).optional().map_res("Error loading an account")
+        })
+        .await
     }
 
     pub async fn find_by_device_for_email2fa(device_uuid: &DeviceId, conn: &DbConn) -> Option<Self> {

@@ -19,8 +19,8 @@ use chrono::{NaiveDateTime, TimeDelta, Utc};
 use job_scheduler_ng::Schedule;
 
 use super::{
-    deleting::finish_delete,
-    notices, second_steps, sends_email,
+    deleting::{finish_delete, only_owner_of},
+    notices, sends_email,
     settings::{apply_strict_policies, cancel_for_policy, policy_org},
 };
 use crate::{
@@ -35,7 +35,7 @@ use crate::{
             User,
             keykeeper_recovery::{
                 CANCELED_BY_NO_EMAIL, RecoveryAttempts, RecoveryChallenge, RecoveryRequest, RecoverySession,
-                RequestKind, RequestSecondStep, RequestState, StateChange, StateChanged,
+                RequestKind, StateChange, StateChanged,
             },
             keykeeper_recovery_helpers::HelperRequest,
             keykeeper_recovery_steps::Finished,
@@ -133,6 +133,11 @@ async fn remind(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
             None
         };
         let device = notices::device_of(&request);
+        let only_owner = if kind == RequestKind::Delete {
+            only_owner_of(&user.uuid, conn).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let notice = match &org {
             Some(org) => RecoveryNotice::ByPolicy {
                 kind,
@@ -145,6 +150,7 @@ async fn remind(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
                 ends: &ends,
                 cancel_token: &token,
                 ends_two_step: request.ends_two_step(),
+                only_owner_of: &only_owner,
             },
         };
         let sending = Utc::now();
@@ -224,26 +230,11 @@ async fn without_helpers(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
 /// lost second step, a code by email nobody can send, a recovery code's "I
 /// lost my second step too", and a delete by the emailed link, whose reminder
 /// can't go), and each account's devices say so at their next unlock. A
-/// recovery code's request past its email goes on.
+/// recovery code's request past its email goes on, unless its person chose
+/// "I lost my second step too". The routes refuse the same ones before this
+/// runs (`RecoveryRequest::needs_email`, one check for both).
 async fn without_email(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
-    let needs_email = |r: &RecoveryRequest| match r.kind() {
-        Some(RequestKind::SecondStep | RequestKind::Delete | RequestKind::Helper) => true,
-        // Its second step isn't settled while it's still asked for.
-        Some(RequestKind::Code) if r.state() == Some(RequestState::SecondStep) => false,
-        Some(RequestKind::Code) => r.state() == Some(RequestState::Email) || r.ends_two_step(),
-        _ => false,
-    };
-    for request in RecoveryRequest::open_where(needs_email, conn).await? {
-        // With no method that counts on the account, its recovery code goes on
-        // without email, as one started now would.
-        let past_email = request.state() != Some(RequestState::Email);
-        if past_email
-            && request.kind() == Some(RequestKind::Code)
-            && request.second_step() == Some(RequestSecondStep::NotCounted)
-            && second_steps(&request.user_uuid, conn).await.counting.is_empty()
-        {
-            continue;
-        }
+    for request in RecoveryRequest::open_where(RecoveryRequest::needs_email, conn).await? {
         let cancel = StateChange::Cancel {
             by: CANCELED_BY_NO_EMAIL.to_owned(),
         };

@@ -209,9 +209,8 @@ async fn disable_authenticator(data: Json<DisableAuthenticatorData>, headers: He
     let user = headers.user;
 
     two_factor::validate_authenticator(&data.user_verification_token, &user.uuid, &data.key, true)?;
-    // Keykeeper: their last method that counts for two-step login for admins
-    // may go, which ends their sessions.
-    let watch = crate::api::core::keykeeper_two_step::Watch::user(&user.uuid, &conn).await?;
+    // Keykeeper: as for every method that goes.
+    let watch = super::before_removing(&user.uuid, &conn).await?;
 
     if let Some(twofactor) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Authenticator, &conn).await {
         if twofactor.data == data.key {

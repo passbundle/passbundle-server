@@ -16,6 +16,7 @@ mod keykeeper_event_streaming;
 mod keykeeper_everyone;
 mod keykeeper_family_link;
 mod keykeeper_folder_looks;
+mod keykeeper_invitations;
 mod keykeeper_joining;
 mod keykeeper_member_health;
 mod keykeeper_msp;
@@ -53,6 +54,7 @@ pub mod keykeeper_two_step;
 mod keykeeper_unlocked_reset;
 mod keykeeper_user_settings;
 mod keykeeper_vault_lock;
+mod keykeeper_way_back;
 mod keykeeper_whole_removals;
 mod keykeeper_whole_saves;
 mod organizations;
@@ -113,6 +115,7 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut organizations::routes());
     routes.append(&mut keykeeper_cipher_history::routes());
     routes.append(&mut keykeeper_joining::routes());
+    routes.append(&mut keykeeper_invitations::routes());
     routes.append(&mut keykeeper_member_health::routes());
     routes.append(&mut keykeeper_event_streaming::routes());
     routes.append(&mut keykeeper_folder_looks::routes());
@@ -150,6 +153,7 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut keykeeper_sso::routes());
     routes.append(&mut keykeeper_two_step::routes());
     routes.append(&mut keykeeper_user_settings::routes());
+    routes.append(&mut keykeeper_way_back::routes());
     routes.append(&mut two_factor::routes());
     routes.append(&mut sends::routes());
     routes.append(&mut public::routes());
@@ -510,6 +514,7 @@ async fn accept_org_invite_as(
         None => member.add_signed_in(signed_in.as_ref(), conn).await?,
     }
     watch.settle(conn).await?;
+    keykeeper_joining::tell_who_lets_in(&member, conn).await;
 
     if CONFIG.mail_enabled() && notify_inviter {
         let Some(org) = Organization::find_by_uuid(&member.org_uuid, conn).await else {

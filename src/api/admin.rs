@@ -25,14 +25,13 @@ use crate::{
         ACTIVE_DB_TYPE, DbConn, DbConnType, backup_sqlite, get_sql_server_version,
         models::{
             Attachment, Billed, Cipher, Collection, Device, Event, EventType, FreeWhy, Group, Invitation, Membership,
-            MembershipId, MembershipType, OrgPolicy, Organization, OrganizationId, Plan, PlanName, PlanOwner,
-            PlanState, PlanWrite, SetBy, SsoUser, Standing, User, UserId, plan_at,
+            MembershipType, OrgPolicy, Organization, OrganizationId, Plan, PlanName, PlanOwner, PlanState, PlanWrite,
+            SetBy, SsoUser, Standing, User, UserId, plan_at,
         },
     },
     error::{Error, MapResult},
     http_client::make_http_request,
     mail,
-    sso::FAKE_SSO_IDENTIFIER,
     util::{
         FeatureFlagFilter, NumberOrString, container_base_image, format_naive_datetime_local, get_active_web_release,
         get_display_size, is_running_in_container, parse_experimental_client_feature_flags,
@@ -325,15 +324,8 @@ async fn get_user_or_404(user_id: &UserId, conn: &DbConn) -> ApiResult<User> {
 async fn invite_user(data: Json<InviteData>, _token: AdminToken, conn: DbConn) -> JsonResult {
     async fn generate_invite(user: &User, conn: &DbConn) -> EmptyResult {
         if CONFIG.mail_enabled() {
-            let org_id: OrganizationId = if CONFIG.sso_enabled() {
-                FAKE_SSO_IDENTIFIER.into()
-            } else {
-                FAKE_ADMIN_UUID.into()
-            };
-            let member_id: MembershipId = FAKE_ADMIN_UUID.to_owned().into();
-            // Keykeeper: a server invitation, not an organization's: the server's lifetime.
-            let hours = i64::from(CONFIG.invitation_expiration_hours());
-            mail::send_invite(user, org_id, member_id, &CONFIG.invitation_org_name(), None, hours, false).await
+            // Keykeeper: a server invitation, not an organization's.
+            mail::send_operator_invite(user).await
         } else {
             let invitation = Invitation::new(&user.email);
             invitation.save(conn).await
@@ -708,15 +700,8 @@ async fn resend_user_invite(user_id: UserId, _token: AdminToken, conn: DbConn) -
         }
 
         if CONFIG.mail_enabled() {
-            let org_id: OrganizationId = if CONFIG.sso_enabled() {
-                FAKE_SSO_IDENTIFIER.into()
-            } else {
-                FAKE_ADMIN_UUID.into()
-            };
-            let member_id: MembershipId = FAKE_ADMIN_UUID.to_owned().into();
-            // Keykeeper: a server invitation, not an organization's: the server's lifetime.
-            let hours = i64::from(CONFIG.invitation_expiration_hours());
-            mail::send_invite(&user, org_id, member_id, &CONFIG.invitation_org_name(), None, hours, false).await
+            // Keykeeper: a server invitation, not an organization's.
+            mail::send_operator_invite(&user).await
         } else {
             Ok(())
         }
@@ -731,6 +716,9 @@ struct MembershipTypeData {
     user_uuid: UserId,
     org_uuid: OrganizationId,
 }
+
+/// Upstream's answer to taking away the last confirmed owner's role.
+const LAST_OWNER_TYPE: &str = "Can't change the type of the last owner";
 
 #[post("/users/org_type", format = "application/json", data = "<data>")]
 async fn update_membership_type(data: Json<MembershipTypeData>, token: AdminToken, conn: DbConn) -> EmptyResult {
@@ -752,7 +740,7 @@ async fn update_membership_type(data: Json<MembershipTypeData>, token: AdminToke
     if member_to_edit.atype == MembershipType::Owner && new_type != MembershipType::Owner {
         // Removing owner permission, check that there is at least one other confirmed owner
         if Membership::count_confirmed_by_org_and_type(&data.org_uuid, MembershipType::Owner, &conn).await <= 1 {
-            err!("Can't change the type of the last owner")
+            err!(LAST_OWNER_TYPE)
         }
     }
 
@@ -769,7 +757,14 @@ async fn update_membership_type(data: Json<MembershipTypeData>, token: AdminToke
         role: crate::db::models::RoleChange::Set(None),
         ..Default::default()
     };
-    member_to_edit.save_edit(&read, &[crate::db::models::MemberColumn::Type], &edit, &conn).await?;
+    // Keykeeper: an owner's role taken away keeps the organization an owner,
+    // counted again in the save, under its lock (keykeeper_stale_memberships,
+    // `KeepOwner`).
+    let columns = [crate::db::models::MemberColumn::Type];
+    let keep = crate::db::models::KeepOwner::Another;
+    if member_to_edit.save_edit_keeping(&read, &columns, &edit, keep, &conn).await?.is_err() {
+        err!(LAST_OWNER_TYPE)
+    }
 
     log_event(
         EventType::OrganizationUserUpdated,

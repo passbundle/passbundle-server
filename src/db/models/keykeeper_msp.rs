@@ -298,15 +298,31 @@ impl Msp {
         conn.run(move |conn| msps::table.filter(msps::uuid.eq(uuid)).first::<Self>(conn).ok()).await
     }
 
-    /// The MSPs someone is staff of, with their role in each.
-    pub async fn find_by_staff_user(user_uuid: &UserId, conn: &DbConn) -> Vec<(Self, MspStaff)> {
-        let mut result = Vec::new();
-        for staff in MspStaff::find_by_user(user_uuid, conn).await {
-            if let Some(msp) = Self::find_by_uuid(&staff.msp_uuid, conn).await {
-                result.push((msp, staff));
+    /// The MSPs someone is staff of, with their role in each. A database error
+    /// is an error, not "none": two-step login for an MSP's staff goes by it.
+    pub async fn find_by_staff_user(
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> Result<Vec<(Self, MspStaff)>, crate::error::Error> {
+        conn.run(move |conn| {
+            let staffed = msp_staff::table
+                .filter(msp_staff::user_uuid.eq(user_uuid))
+                .load::<MspStaff>(conn)
+                .map_res("Error loading someone's MSPs")?;
+            let mut result = Vec::new();
+            for staff in staffed {
+                let msp = msps::table
+                    .filter(msps::uuid.eq(&staff.msp_uuid))
+                    .first::<Self>(conn)
+                    .optional()
+                    .map_res("Error loading an MSP")?;
+                if let Some(msp) = msp {
+                    result.push((msp, staff));
+                }
             }
-        }
-        result
+            Ok(result)
+        })
+        .await
     }
 }
 
@@ -560,6 +576,21 @@ impl MspStaff {
         .await
     }
 
+    /// Whether someone is on this MSP's staff, where a database error is an
+    /// error rather than "no".
+    pub async fn try_is_staff(msp_uuid: &MspId, user_uuid: &UserId, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            msp_staff::table
+                .filter(msp_staff::msp_uuid.eq(msp_uuid))
+                .filter(msp_staff::user_uuid.eq(user_uuid))
+                .count()
+                .get_result::<i64>(conn)
+                .map(|n| n > 0)
+                .map_res("Error loading an MSP's staff")
+        })
+        .await
+    }
+
     pub async fn find_by_msp(msp_uuid: &MspId, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
             msp_staff::table
@@ -790,6 +821,18 @@ impl MspClient {
             .await
     }
 
+    /// The same, but a database error is an error, not "no MSP".
+    pub async fn try_find_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            msp_clients::table
+                .filter(msp_clients::org_uuid.eq(org_uuid))
+                .first::<Self>(conn)
+                .optional()
+                .map_res("Error loading an organization's MSP")
+        })
+        .await
+    }
+
     pub async fn set_templates_collection(&mut self, collection: CollectionId, conn: &DbConn) -> EmptyResult {
         let org = self.org_uuid.clone();
         let saved = collection.clone();
@@ -840,18 +883,21 @@ impl MspClient {
 /// Upstream exempts owners and admins. An MSP's staff are exempt too, whatever
 /// their role in the client, since they work in every client and a technician
 /// with a custom role is a regular member there. See DESIGN.md, "How an MSP
-/// reaches its clients".
-pub async fn exempt_from_member_policies(member: &Membership, conn: &DbConn) -> bool {
-    member.atype >= MembershipType::Admin || MspMembership::find_by_membership(&member.uuid, conn).await.is_some()
+/// reaches its clients". A membership whose origin can't be read is an error:
+/// said to be covered, one of an MSP's people would have what a policy takes
+/// away, such as their recovery code, taken for good.
+pub async fn exempt_from_member_policies(member: &Membership, conn: &DbConn) -> Result<bool, crate::error::Error> {
+    Ok(member.atype >= MembershipType::Admin || MspMembership::try_is_msp_membership(&member.uuid, conn).await?)
 }
 
 /// Whether a client's "Require two-step login" policy skips this membership.
 /// Upstream exempts owners and admins; an MSP's staff aren't exempt, whatever
 /// their role, since they reach the client's items: they can't be confirmed
 /// into a client that requires it until they've set it up. See DESIGN.md,
-/// "MSP staff and two-step login".
-pub async fn exempt_from_two_step_policy(member: &Membership, conn: &DbConn) -> bool {
-    member.atype >= MembershipType::Admin && MspMembership::find_by_membership(&member.uuid, conn).await.is_none()
+/// "MSP staff and two-step login". One whose origin can't be read is an error
+/// here too, never exempt.
+pub async fn exempt_from_two_step_policy(member: &Membership, conn: &DbConn) -> Result<bool, crate::error::Error> {
+    Ok(member.atype >= MembershipType::Admin && !MspMembership::try_is_msp_membership(&member.uuid, conn).await?)
 }
 
 impl MspMembership {

@@ -900,11 +900,16 @@ pub(super) async fn password_emergency_access(
     // family stays with its other owner. The last owner's place passes, as
     // upstream's. Each is recorded as leaving is, so a family's link or an
     // install command the grantor kept only asks to join again.
+    // An owner's place is counted again in its removal, under the
+    // organization's lock, so two owners taken over at once never both go
+    // (keykeeper_stale_memberships, `KeepOwner`).
     for member in Membership::find_any_state_by_user(&grantor_user.uuid, &conn).await {
-        if member.atype == MembershipType::Owner as i32 && !has_another_owner(&member, &conn).await {
+        let owner = member.atype == MembershipType::Owner as i32;
+        if owner && !has_another_owner(&member, &conn).await {
             continue;
         }
-        if member.remove(Some(super::keykeeper_offboarding::LEAVING), &conn).await? {
+        let keep = owner.then_some(crate::db::models::KeepOwner::AnotherOwn);
+        if member.remove_keeping(Some(super::keykeeper_offboarding::LEAVING), keep, &conn).await? == Ok(true) {
             member.after_removed(&conn).await?;
             super::keykeeper_offboarding::after_leaving(&member, &conn).await?;
         }

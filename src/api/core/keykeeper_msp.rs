@@ -322,6 +322,7 @@ pub(super) async fn add_msp_membership(
     if let Some(custom) = &grant.custom {
         keykeeper_roles::set(&member.uuid, Some(custom), conn).await?;
     }
+    super::keykeeper_joining::tell_who_lets_in(&member, conn).await;
     Ok(true)
 }
 
@@ -386,13 +387,19 @@ pub(super) async fn sync_staff_memberships(
                         ..Default::default()
                     };
                     let columns = [crate::db::models::MemberColumn::Type, crate::db::models::MemberColumn::AllItems];
-                    member.save_edit(&read, &columns, &edit, conn).await?;
+                    // Keykeeper: an owner's place taken away keeps the client
+                    // an owner, counted again in the save, under its lock
+                    // (keykeeper_stale_memberships, `KeepOwner`).
+                    let keep = crate::db::models::KeepOwner::Another;
+                    if member.save_edit_keeping(&read, &columns, &edit, keep, conn).await?.is_err() {
+                        return no_owner_left(&member.org_uuid, conn).await;
+                    }
                     if changed {
                         let words = Some(grant.in_words().to_owned());
                         change.record("client_staff_role_changed", &client.org_uuid, words, conn).await?;
                     }
                 } else {
-                    member.delete(conn).await?;
+                    remove_keeping_an_owner(&member, conn).await?;
                     change.record("client_staff_removed", &client.org_uuid, None, conn).await?;
                 }
             }
@@ -429,17 +436,36 @@ async fn staff_memberships(msp_id: &MspId, user_id: &UserId, conn: &DbConn) -> V
     result
 }
 
-/// Refuses a change that would leave a client with no confirmed owner.
+/// Refuses a change that would leave a client with no confirmed owner. The
+/// change counts again under the client's lock (`remove_keeping_an_owner`,
+/// and the role's save in `sync_staff_memberships`).
 async fn ensure_owners_remain(memberships: &[Membership], conn: &DbConn) -> EmptyResult {
     for member in memberships {
         let is_confirmed_owner =
             member.atype == MembershipType::Owner as i32 && member.status == MembershipStatus::Confirmed as i32;
         if is_confirmed_owner && other_confirmed_owners(&member.org_uuid, &member.uuid, conn).await == 0 {
-            let name = Organization::find_by_uuid(&member.org_uuid, conn).await.map(|o| o.name).unwrap_or_default();
-            err!(format!("{name} would have no owner. Make someone else an owner there first."))
+            return no_owner_left(&member.org_uuid, conn).await;
         }
     }
     Ok(())
+}
+
+/// What a change that would leave a client with no confirmed owner answers.
+async fn no_owner_left(org_id: &OrganizationId, conn: &DbConn) -> EmptyResult {
+    let name = Organization::find_by_uuid(org_id, conn).await.map(|o| o.name).unwrap_or_default();
+    err!(format!("{name} would have no owner. Make someone else an owner there first."))
+}
+
+/// Removes one of the MSP's people from a client, keeping the client a
+/// confirmed owner, counted again in the removal, under its lock
+/// (keykeeper_stale_memberships, `KeepOwner`): two staff removed at once
+/// never both take its last owners.
+async fn remove_keeping_an_owner(member: &Membership, conn: &DbConn) -> EmptyResult {
+    match member.remove_keeping(None, Some(crate::db::models::KeepOwner::Another), conn).await? {
+        Ok(true) => member.after_removed(conn).await,
+        Ok(false) => Ok(()),
+        Err(_) => no_owner_left(&member.org_uuid, conn).await,
+    }
 }
 
 /// What someone reads where they'd set up an MSP on a server that doesn't
@@ -451,9 +477,9 @@ const SET_UP_REFUSED: &str = "This server doesn't allow setting up an MSP. Ask t
 /// server lets them set one up, so the console can say so before anyone types
 /// a name (DESIGN.md, "MSP console", "Getting there").
 #[get("/keykeeper/msp")]
-async fn list_msps(headers: Headers, conn: DbConn) -> Json<Value> {
+async fn list_msps(headers: Headers, conn: DbConn) -> JsonResult {
     let msps: Vec<Value> = Msp::find_by_staff_user(&headers.user.uuid, &conn)
-        .await
+        .await?
         .into_iter()
         .filter_map(|(msp, staff)| {
             staff.role().map(|role| {
@@ -465,7 +491,7 @@ async fn list_msps(headers: Headers, conn: DbConn) -> Json<Value> {
             })
         })
         .collect();
-    Json(json!({ "data": msps, "setUpAllowed": CONFIG.msp_signups_allowed() }))
+    Ok(Json(json!({ "data": msps, "setUpAllowed": CONFIG.msp_signups_allowed() })))
 }
 
 #[derive(Deserialize)]
@@ -533,7 +559,7 @@ async fn get_msp(msp_id: MspId, headers: Headers, conn: DbConn) -> JsonResult {
             staff.push(json!({
                 "userId": user.uuid,
                 "email": user.email,
-                "name": user.name,
+                "name": user.given_name(),
                 "role": member_role.as_str(),
                 "access": access,
                 "removedByClient": removed_by,
@@ -833,7 +859,7 @@ async fn create_client(msp_id: MspId, headers: Headers, data: Json<CreateClientD
         None,
         &conn,
     )
-    .await
+    .await?
     {
         err!(
             "You may not create an organization. You belong to an organization which has a policy that prohibits you from being a member of any other organization."
@@ -1400,7 +1426,7 @@ async fn remove_staff(msp_id: MspId, user_id: UserId, headers: Headers, conn: Db
     };
     for member in memberships {
         let org_id = member.org_uuid.clone();
-        member.delete(&conn).await?;
+        remove_keeping_an_owner(&member, &conn).await?;
         change.record("client_staff_removed", &org_id, None, &conn).await?;
     }
     staff.delete(&conn).await?;
@@ -1453,15 +1479,15 @@ async fn pending_confirmations(msp_id: MspId, headers: Headers, conn: DbConn) ->
                 "memberId": member.uuid,
                 "userId": user.uuid,
                 "email": user.email,
-                "name": user.name,
+                "name": user.given_name(),
                 "publicKey": public_key,
                 // Keykeeper: the hybrid key confirming them wraps the
                 // client's key to (keykeeper_hybrid), or none.
                 "keykeeperKemPublicKey": user.keykeeper_kem_public_key,
                 "fromMsp": from_msp,
                 "autoConfirm": crate::db::models::confirms_automatically(auto_confirm, &member, &conn).await
-                    && !keykeeper_two_step::must_accept_first(&member, &conn).await,
-                "needsTwoStep": crate::db::models::OrgPolicy::waits_for_two_step(&member, &conn).await,
+                    && !keykeeper_two_step::must_accept_first(&member, &conn).await?,
+                "needsTwoStep": crate::db::models::OrgPolicy::waits_for_two_step(&member, &conn).await?,
             });
             super::keykeeper_joining::extend(
                 &mut entry,
@@ -1583,7 +1609,7 @@ async fn get_organization_msp(org_id: OrganizationId, headers: Headers, conn: Db
                 "publicKey": user.public_key,
                 "keykeeperKemPublicKey": user.keykeeper_kem_public_key,
                 "email": user.email,
-                "name": user.name,
+                "name": user.given_name(),
                 "type": member.atype,
                 "status": member.status,
                 "role": role,

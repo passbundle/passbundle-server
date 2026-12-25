@@ -151,8 +151,10 @@ fn approval_never_lengthens_the_wait() {
         (RequestKind::Helper, Step::NoTwoStep, 24, 24),
         (RequestKind::Helper, Step::Authenticator, 168, 168),
         (RequestKind::Helper, Step::NotCounted, 240, 168),
+        (RequestKind::Helper, Step::LostToo, 240, 168),
         (RequestKind::Code, Step::Authenticator, 72, 24),
         (RequestKind::Code, Step::NotCounted, 240, 168),
+        (RequestKind::Code, Step::LostToo, 240, 168),
         (RequestKind::SecondStep, Step::NotCounted, 240, 168),
         (RequestKind::SecondStep, Step::NotCounted, 12, 12),
     ] {
@@ -436,7 +438,9 @@ async fn steps_test(pool: DbPool) {
                 TwoFactor::new(ana.uuid.clone(), TwoFactorType::Webauthn, key.kept()).save(&db).await.unwrap();
                 TwoFactor::new(ana.uuid.clone(), TwoFactorType::YubiKey, "{}".into()).save(&db).await.unwrap();
                 let mut used = String::new();
-                for step in [Step::Authenticator, Step::SecurityKey, Step::NotCounted] {
+                // "I lost my second step too", with methods that count: kept
+                // as chosen (`LostToo`), not as an account without any.
+                for step in [Step::Authenticator, Step::SecurityKey, Step::LostToo] {
                     let mut ask = Asking::new(&ana.email);
                     ask.start(&db).await;
                     let (_, body) = refused(ask.enter(&ask.emailed(), &db).await);
@@ -493,7 +497,7 @@ async fn steps_test(pool: DbPool) {
                     assert_eq!(body["KeykeeperRecovery"]["stage"], "waiting", "{body}");
                     let row = RecoveryRequest::find(&ask.id, &db).await.unwrap().unwrap();
                     assert_eq!(row.second_step(), Some(step));
-                    assert_eq!(row.ends_two_step(), step == Step::NotCounted);
+                    assert_eq!(row.ends_two_step(), step == Step::LostToo);
                     assert_eq!(
                         (row.ends_at.unwrap() - row.started_at.unwrap()).num_hours(),
                         if step == Step::SecurityKey {
@@ -502,7 +506,7 @@ async fn steps_test(pool: DbPool) {
                             168
                         }
                     );
-                    if step == Step::NotCounted {
+                    if step == Step::LostToo {
                         // A rule that comes to cover Ana after her request
                         // started refuses it at its release (R2).
                         let org = Organization::new("Acme Dental".into(), "billing@example.test", None, None);

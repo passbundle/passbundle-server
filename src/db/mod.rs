@@ -624,6 +624,60 @@ impl DbConn {
         self.run(move |conn| conn.batch_execute(&undo)).await.expect("the write works again");
     }
 
+    /// Keykeeper: holds this connection at its first statement that `stops`
+    /// picks (its SQL, without the quotes around names, which SQLite and
+    /// PostgreSQL write differently), until the test lets it go, and says
+    /// when it's there:
+    /// before the statement runs, or with `after`, once it has run. Whatever
+    /// that request holds then (a transaction's locks, or none between two),
+    /// it holds while the test has another request run on another
+    /// connection.
+    #[cfg(test)]
+    pub async fn pause_at(
+        &self,
+        stops: impl Fn(&str) -> bool + Send + 'static,
+        after: bool,
+    ) -> (tokio::sync::oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        use diesel::connection::{Instrumentation, InstrumentationEvent};
+        struct Pause<F> {
+            stops: F,
+            after: bool,
+            reached: Option<tokio::sync::oneshot::Sender<()>>,
+            go: std::sync::mpsc::Receiver<()>,
+        }
+        impl<F: Fn(&str) -> bool + Send + 'static> Instrumentation for Pause<F> {
+            fn on_connection_event(&mut self, event: InstrumentationEvent<'_>) {
+                let sql = match event {
+                    InstrumentationEvent::StartQuery {
+                        query,
+                        ..
+                    } if !self.after => query.to_string(),
+                    InstrumentationEvent::FinishQuery {
+                        query,
+                        ..
+                    } if self.after => query.to_string(),
+                    _ => return,
+                };
+                if self.reached.is_some() && (self.stops)(&sql.replace(['"', '`'], "")) {
+                    if let Some(reached) = self.reached.take() {
+                        reached.send(()).ok();
+                    }
+                    self.go.recv().ok();
+                }
+            }
+        }
+        let (reached, there) = tokio::sync::oneshot::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        let pause = Pause {
+            stops,
+            after,
+            reached: Some(reached),
+            go: wait,
+        };
+        self.run(move |conn| conn.set_instrumentation(pause)).await;
+        (there, go)
+    }
+
     /// Keykeeper: commits the transaction `DbPool::another_request` began,
     /// after `for_how_long`, as that request finishes its save. Await the
     /// answer to know it's committed.

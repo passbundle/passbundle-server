@@ -64,15 +64,17 @@ use crate::{
     api::{ApiResult, EmptyResult, JsonResult, PasswordOrOtpData, WS_USERS},
     auth::{ClientIp, Headers, decode_login},
     db::{
-        DbConn,
+        DbConn, DbConnInner,
         models::{
-            Device, EventType, Membership, MembershipStatus, MembershipType, Msp, MspClient, MspId, MspMembership,
-            MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy, Organization, OrganizationId, RevokedUntilAccepted,
-            TwoFactor, TwoFactorType, TwoStepNudgeDismissal, TwoStepScope, TwoStepSetupSession, UnacceptedMembership,
-            User, UserId, keykeeper_roles, qualifying_two_step,
+            Device, EventType, Membership, MembershipId, MembershipStatus, MembershipType, Msp, MspClient, MspId,
+            MspMembership, MspRole, MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy, Organization,
+            OrganizationId, RevokedUntilAccepted, TwoFactor, TwoFactorType, TwoStepNudgeDismissal, TwoStepScope,
+            TwoStepSetupSession, UnacceptedMembership, User, UserId, keykeeper_roles, qualifying_two_step,
         },
     },
+    error::MapResult,
 };
+use diesel::QueryResult;
 
 pub fn routes() -> Vec<Route> {
     routes![
@@ -166,64 +168,208 @@ fn elevated_permissions(p: &keykeeper_roles::CustomPermissions) -> bool {
 /// level, every role. Only once they've joined (accepted or confirmed):
 /// invited and revoked memberships reach nothing, so they aren't covered; nor
 /// is one the server accepted for its person, without email, until they
-/// accept it themselves (UnacceptedMembership).
-pub async fn covered_membership(member: &Membership, scope: TwoStepScope, conn: &DbConn) -> bool {
-    scope.required()
+/// accept it themselves (UnacceptedMembership). A database error is an error,
+/// here and below, not "not covered".
+pub async fn covered_membership(member: &Membership, scope: TwoStepScope, conn: &DbConn) -> ApiResult<bool> {
+    Ok(scope.required()
         && member.status >= MembershipStatus::Accepted as i32
-        && !UnacceptedMembership::is(&member.uuid, conn).await
-        && covered_by(member, scope, conn).await
+        && !UnacceptedMembership::is(&member.uuid, conn).await?
+        && covered_by(member, scope, conn).await?)
 }
 
 /// Whether a setting at this level covers a membership's role, whatever its
 /// status: every role at the everyone level, the admin roles (covered_role)
 /// at the admin level.
-async fn covered_by(member: &Membership, scope: TwoStepScope, conn: &DbConn) -> bool {
+async fn covered_by(member: &Membership, scope: TwoStepScope, conn: &DbConn) -> ApiResult<bool> {
     match scope {
-        TwoStepScope::Off => false,
+        TwoStepScope::Off => Ok(false),
         TwoStepScope::Admins => covered_role(member, conn).await,
-        TwoStepScope::Everyone => true,
+        TwoStepScope::Everyone => Ok(true),
     }
 }
 
 /// Whether a membership's role is one the admin level covers, whatever its
 /// status.
-async fn covered_role(member: &Membership, conn: &DbConn) -> bool {
+async fn covered_role(member: &Membership, conn: &DbConn) -> ApiResult<bool> {
     if member.atype == MembershipType::Owner as i32 || member.atype == MembershipType::Admin as i32 {
-        return true;
+        return Ok(true);
     }
-    if MspMembership::find_by_membership(&member.uuid, conn).await.is_some() {
-        return true;
+    if MspMembership::try_is_msp_membership(&member.uuid, conn).await? {
+        return Ok(true);
     }
-    member.atype == MembershipType::User as i32
-        && keykeeper_roles::find(&member.uuid, conn).await.is_some_and(|p| elevated_permissions(&p))
+    Ok(member.atype == MembershipType::User as i32
+        && keykeeper_roles::try_find(&member.uuid, conn).await?.is_some_and(|p| elevated_permissions(&p)))
 }
 
 /// Everything that requires two-step login of this person. A database error
 /// is an error, so nothing is let through on one.
 pub async fn requirements(user_id: &UserId, conn: &DbConn) -> ApiResult<Vec<Requirement>> {
+    let user_id = user_id.clone();
+    conn.run(move |conn| requirements_in(&user_id, conn)).await.map_res("Error reading two-step login's rules")
+}
+
+/// `requirements`, read in the caller's transaction, with the same rules:
+/// what a recovery that ends without a second step checks again under its
+/// locks as it's saved (keykeeper_recovery_steps, R2), and what every other
+/// check of the rule reads. Each read that fails is an error.
+pub fn requirements_in(user_id: &UserId, conn: &mut DbConnInner) -> QueryResult<Vec<Requirement>> {
+    use crate::db::{
+        keykeeper_schema::{
+            msp_memberships, msp_staff, msp_staff_two_step, msps, org_admin_two_step, unaccepted_memberships,
+        },
+        schema::{organizations, users_organizations},
+    };
+    use diesel::prelude::*;
+
     let mut out = Vec::new();
-    for (msp, staff) in Msp::find_by_staff_user(user_id, conn).await {
-        if staff.role().is_some() && MspStaffTwoStep::required(&msp.uuid, conn).await? {
+    let staff: Vec<(MspId, i32)> = msp_staff::table
+        .filter(msp_staff::user_uuid.eq(user_id))
+        .select((msp_staff::msp_uuid, msp_staff::role))
+        .load(conn)?;
+    for (msp, role) in staff {
+        // A place on the staff of an MSP that's gone counts for nothing.
+        let Some(name) = msps::table.filter(msps::uuid.eq(&msp)).select(msps::name).first::<String>(conn).optional()?
+        else {
+            continue;
+        };
+        // Nor does a role that doesn't parse (`MspStaff::role`). Without its
+        // row, an MSP requires it of its staff (`MspStaffTwoStep::required`).
+        if MspRole::from_i32(role).is_none() {
+            continue;
+        }
+        let required = msp_staff_two_step::table
+            .filter(msp_staff_two_step::msp_uuid.eq(&msp))
+            .select(msp_staff_two_step::required)
+            .first::<bool>(conn)
+            .optional()?
+            .unwrap_or(true);
+        if required {
             out.push(Requirement::MspStaff {
-                msp: msp.uuid,
-                name: msp.name,
+                msp,
+                name,
             });
         }
     }
-    for member in Membership::find_by_user(user_id, conn).await {
-        let scope = OrgAdminTwoStep::scope(&member.org_uuid, conn).await?;
-        if !covered_membership(&member, scope, conn).await {
+    let members: Vec<Membership> =
+        users_organizations::table.filter(users_organizations::user_uuid.eq(user_id)).load(conn)?;
+    for member in members {
+        // Without its row, an organization requires it of nobody.
+        let scope = org_admin_two_step::table
+            .filter(org_admin_two_step::org_uuid.eq(&member.org_uuid))
+            .select((org_admin_two_step::required, org_admin_two_step::everyone))
+            .first::<(bool, bool)>(conn)
+            .optional()?
+            .map_or(TwoStepScope::Off, |(required, everyone)| TwoStepScope::of(required, everyone));
+        if !scope.required() || member.status < MembershipStatus::Accepted as i32 {
             continue;
         }
-        let name = Organization::find_by_uuid(&member.org_uuid, conn).await.map(|o| o.name).unwrap_or_default();
+        let unaccepted = unaccepted_memberships::table
+            .filter(unaccepted_memberships::membership_uuid.eq(&member.uuid))
+            .count()
+            .get_result::<i64>(conn)?
+            > 0;
+        if unaccepted {
+            continue;
+        }
+        let through_msp = msp_memberships::table
+            .filter(msp_memberships::membership_uuid.eq(&member.uuid))
+            .count()
+            .get_result::<i64>(conn)?
+            > 0;
+        let covered = match scope {
+            TwoStepScope::Off => false,
+            TwoStepScope::Everyone => true,
+            // `covered_role`.
+            TwoStepScope::Admins => {
+                member.atype == MembershipType::Owner as i32
+                    || member.atype == MembershipType::Admin as i32
+                    || through_msp
+                    || (member.atype == MembershipType::User as i32
+                        && keykeeper_roles::read(&member.uuid, conn)?.is_some_and(|p| elevated_permissions(&p)))
+            }
+        };
+        if !covered {
+            continue;
+        }
+        let name = organizations::table
+            .filter(organizations::uuid.eq(&member.org_uuid))
+            .select(organizations::name)
+            .first::<String>(conn)
+            .optional()?
+            .unwrap_or_default();
         out.push(Requirement::Organization {
             owner: member.atype == MembershipType::Owner as i32,
-            through_msp: MspMembership::find_by_membership(&member.uuid, conn).await.is_some(),
+            through_msp,
             org: member.org_uuid,
             name,
         });
     }
     Ok(out)
+}
+
+/// On PostgreSQL, locks what decides whether the rule covers this person,
+/// `FOR SHARE`: the organizations they have a place in, in the order of their
+/// ids, then the MSPs whose staff they are, then their memberships. Changing
+/// an organization's or an MSP's rule holds its row `FOR NO KEY UPDATE`
+/// (`OrgAdminTwoStep::set`, `MspStaffTwoStep::set`), and a role's change
+/// holds the membership `FOR UPDATE`, so either is waited for and read, or
+/// waits for the caller's transaction. Taken after the account's lock, as
+/// every transaction that locks a person and an organization takes them, and
+/// the organization before its MSP. A new membership made at that moment
+/// isn't held, only read. On SQLite the transaction holds the write lock
+/// already.
+pub fn lock_rules_in(user_id: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+    match conn {
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(pg) => {
+            use crate::db::{
+                keykeeper_schema::{msp_staff, msps},
+                schema::{organizations, users_organizations},
+            };
+            use diesel::prelude::*;
+            let mut places: Vec<(MembershipId, OrganizationId)> = users_organizations::table
+                .filter(users_organizations::user_uuid.eq(user_id))
+                .select((users_organizations::uuid, users_organizations::org_uuid))
+                .load(pg)?;
+            let mut orgs: Vec<&OrganizationId> = places.iter().map(|(_, org)| org).collect();
+            orgs.sort_by_cached_key(ToString::to_string);
+            orgs.dedup();
+            for org in orgs {
+                organizations::table
+                    .filter(organizations::uuid.eq(org))
+                    .select(organizations::uuid)
+                    .for_share()
+                    .first::<OrganizationId>(pg)
+                    .optional()?;
+            }
+            let mut staff: Vec<MspId> =
+                msp_staff::table.filter(msp_staff::user_uuid.eq(user_id)).select(msp_staff::msp_uuid).load(pg)?;
+            staff.sort_by_cached_key(ToString::to_string);
+            for msp in staff {
+                msps::table.filter(msps::uuid.eq(msp)).select(msps::uuid).for_share().first::<MspId>(pg).optional()?;
+            }
+            places.sort_by_cached_key(|(id, _)| id.to_string());
+            for (id, _) in places {
+                users_organizations::table
+                    .filter(users_organizations::uuid.eq(id))
+                    .select(users_organizations::uuid)
+                    .for_share()
+                    .first::<MembershipId>(pg)
+                    .optional()?;
+            }
+        }
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(_) => {
+            let _ = user_id;
+        }
+    }
+    Ok(())
+}
+
+/// Who requires two-step login of this person, read in the caller's
+/// transaction (`requirements_in`), each named once.
+pub fn required_by_in(user_id: &UserId, conn: &mut DbConnInner) -> QueryResult<Vec<String>> {
+    Ok(requirer_names(&requirements_in(user_id, conn)?))
 }
 
 /// Whether someone has set up a method that counts and this server can use.
@@ -435,24 +581,29 @@ fn approval_refused(names: &[String]) -> String {
 
 /// The organization whose single sign-on started a session, as the rule counts
 /// it: only while that single sign-on still signs this account in.
-async fn counted_sso_orgs(user_id: &UserId, sso_org: Option<&OrganizationId>, conn: &DbConn) -> Vec<OrganizationId> {
-    match sso_org {
-        Some(org) if keykeeper_sso::live_sso_orgs(user_id, conn).await.contains(org) => vec![org.clone()],
+async fn counted_sso_orgs(
+    user_id: &UserId,
+    sso_org: Option<&OrganizationId>,
+    conn: &DbConn,
+) -> ApiResult<Vec<OrganizationId>> {
+    Ok(match sso_org {
+        Some(org) if keykeeper_sso::live_sso_orgs(user_id, conn).await?.contains(org) => vec![org.clone()],
         _ => Vec::new(),
-    }
+    })
 }
 
 /// Whether a session may refresh: its person still meets the rule (or has no
 /// master password yet; see check_sign_in). A session single sign-on started
 /// counts for that one organization (the session's `kk_sso_org`, set only when
 /// the sign-in counts), while its single sign-on still signs this account in.
-/// A database error counts as no.
-pub async fn may_refresh(user: &User, sso_org: Option<&OrganizationId>, conn: &DbConn) -> bool {
+/// A database error is an error: neither a yes, nor a no, which would end the
+/// session.
+pub async fn may_refresh(user: &User, sso_org: Option<&OrganizationId>, conn: &DbConn) -> ApiResult<bool> {
     if user.password_hash.is_empty() {
-        return true;
+        return Ok(true);
     }
-    let sso_orgs = counted_sso_orgs(&user.uuid, sso_org, conn).await;
-    unmet(&user.uuid, &sso_orgs, conn).await.is_ok_and(|u| u.is_empty())
+    let sso_orgs = counted_sso_orgs(&user.uuid, sso_org, conn).await?;
+    Ok(unmet(&user.uuid, &sso_orgs, conn).await?.is_empty())
 }
 
 /// What a refresh says when the rule ends a session.
@@ -501,15 +652,16 @@ pub const API_KEY_REFUSED: &str = "Your role requires two-step login, which an A
 /// owners, admins, and managers, and the MSP console's and organizations'
 /// own endpoints, admin_path). An API key skips two-step login, so it reads
 /// and edits its person's own vault, as the CLI and scripts do, but doesn't do
-/// admin work for someone the rule covers. A database error counts as yes.
-pub async fn api_key_refused(request: &Request<'_>, user_id: &UserId) -> bool {
+/// admin work for someone the rule covers. A database error is an error, and
+/// refuses the request too, as 503.
+pub async fn api_key_refused(request: &Request<'_>, user_id: &UserId) -> ApiResult<bool> {
     if !SessionFacts::of(request).is_some_and(|f| f.api_key) {
-        return false;
+        return Ok(false);
     }
     let Outcome::Success(conn) = request.guard::<DbConn>().await else {
-        return true;
+        err_code!("Error getting DB", Status::ServiceUnavailable.code)
     };
-    requirements(user_id, &conn).await.map_or(true, |r| !r.is_empty())
+    Ok(!requirements(user_id, &conn).await?.is_empty())
 }
 
 /// Whether the request's matched route is one of Keykeeper's own endpoints
@@ -536,7 +688,7 @@ const TURN_OFF_REFUSED: &str = "Set up two-step login for your own account befor
 /// setting, an MSP's for its staff, or its default for clients): otherwise a
 /// session that never had a second step could turn it off for good.
 pub async fn require_caller_meets(user: &User, session: &SessionFacts, conn: &DbConn) -> EmptyResult {
-    let sso_orgs = counted_sso_orgs(&user.uuid, session.sso_org.as_ref(), conn).await;
+    let sso_orgs = counted_sso_orgs(&user.uuid, session.sso_org.as_ref(), conn).await?;
     if !unmet(&user.uuid, &sso_orgs, conn).await?.is_empty() {
         err!(TURN_OFF_REFUSED)
     }
@@ -756,7 +908,7 @@ async fn person_json(member: &Membership, conn: &DbConn) -> Option<Value> {
     let through_msp = MspMembership::find_by_membership(&member.uuid, conn).await.is_some();
     let sso = !through_msp
         && member.atype != MembershipType::Owner as i32
-        && keykeeper_sso::live_sso_orgs(&user.uuid, conn).await.contains(&member.org_uuid);
+        && keykeeper_sso::live_sso_orgs(&user.uuid, conn).await.is_ok_and(|orgs| orgs.contains(&member.org_uuid));
     Some(json!({
         "id": member.uuid,
         "userId": user.uuid,
@@ -774,7 +926,7 @@ async fn person_json(member: &Membership, conn: &DbConn) -> Option<Value> {
 async fn not_set_up(org_id: &OrganizationId, own_only: bool, conn: &DbConn) -> Vec<Value> {
     let mut out = Vec::new();
     for member in Membership::find_by_org(org_id, conn).await {
-        if !covered_membership(&member, TwoStepScope::Admins, conn).await
+        if !covered_membership(&member, TwoStepScope::Admins, conn).await.unwrap_or(false)
             || has_qualifying(&member.user_uuid, conn).await
         {
             continue;
@@ -795,8 +947,8 @@ async fn not_set_up(org_id: &OrganizationId, own_only: bool, conn: &DbConn) -> V
 async fn members_not_set_up(org_id: &OrganizationId, conn: &DbConn) -> Vec<Value> {
     let mut out = Vec::new();
     for member in Membership::find_by_org(org_id, conn).await {
-        if !covered_membership(&member, TwoStepScope::Everyone, conn).await
-            || covered_role(&member, conn).await
+        if !covered_membership(&member, TwoStepScope::Everyone, conn).await.unwrap_or(false)
+            || covered_role(&member, conn).await.unwrap_or(false)
             || has_qualifying(&member.user_uuid, conn).await
         {
             continue;
@@ -853,7 +1005,7 @@ pub async fn set_org_scope(
         // server accepted for them by doing so (hold_unaccepted_roles).
         let mut covered = vec![actor.clone()];
         for member in Membership::find_by_org(org_id, conn).await {
-            if covered_membership(&member, scope, conn).await {
+            if covered_membership(&member, scope, conn).await? {
                 covered.push(member.user_uuid);
             }
         }
@@ -1009,7 +1161,7 @@ async fn msp_view(msp_id: &MspId, caller: &MspStaff, conn: &DbConn) -> ApiResult
                 "userId": user.uuid,
                 "email": user.email,
                 "name": user.name,
-                "role": s.role().map(crate::db::models::MspRole::as_str),
+                "role": s.role().map(MspRole::as_str),
             }));
         }
     }
@@ -1105,11 +1257,17 @@ async fn put_msp_setting(
 /// that sends no email (upstream's invitation of an existing account, a
 /// resent one, directory provisioning, and an invited address's sign-up).
 /// The rule doesn't count them until the person accepts (accept_membership).
-pub async fn accepted_without_them(ids: Vec<crate::db::models::MembershipId>, conn: &DbConn) -> EmptyResult {
-    if CONFIG.mail_enabled() {
-        return Ok(());
+/// And tells the apps of those who can let each person in to look.
+pub async fn accepted_without_them(ids: Vec<MembershipId>, conn: &DbConn) -> EmptyResult {
+    if !CONFIG.mail_enabled() {
+        UnacceptedMembership::mark(ids.clone(), conn).await?;
     }
-    UnacceptedMembership::mark(ids, conn).await
+    for id in &ids {
+        if let Some(member) = Membership::find_by_uuid(id, conn).await {
+            super::keykeeper_joining::tell_who_lets_in(&member, conn).await;
+        }
+    }
+    Ok(())
 }
 
 /// Whether someone waiting to be let in must first accept their role
@@ -1118,19 +1276,18 @@ pub async fn accepted_without_them(ids: Vec<crate::db::models::MembershipId>, co
 /// everyone). The rule doesn't count it until they accept it, so holding it
 /// first would mean holding it without two-step login. The apps don't let
 /// them in on their own, and confirming them is refused until they do. A
-/// database error counts as yes.
-pub async fn must_accept_first(member: &Membership, conn: &DbConn) -> bool {
-    if !UnacceptedMembership::is(&member.uuid, conn).await {
-        return false;
+/// database error is an error, which refuses for now what asked.
+pub async fn must_accept_first(member: &Membership, conn: &DbConn) -> ApiResult<bool> {
+    if !UnacceptedMembership::is(&member.uuid, conn).await? {
+        return Ok(false);
     }
-    let scope = OrgAdminTwoStep::scope(&member.org_uuid, conn).await.unwrap_or(TwoStepScope::Everyone);
-    covered_by(member, scope, conn).await
+    covered_by(member, OrgAdminTwoStep::scope(&member.org_uuid, conn).await?, conn).await
 }
 
 /// Refuses confirming someone whose role waits for them to accept it
 /// (`must_accept_first`), saying so.
 pub async fn require_accepted_to_confirm(member: &Membership, conn: &DbConn) -> EmptyResult {
-    if must_accept_first(member, conn).await {
+    if must_accept_first(member, conn).await? {
         let email = User::find_by_uuid(&member.user_uuid, conn).await.map(|u| u.email);
         err!(format!(
             "{} hasn't accepted their role yet. This server sends no email, so PassBundle asks them first, on their vault page, since the role requires two-step login. Confirm them once they accept it.",
@@ -1147,11 +1304,11 @@ pub async fn require_accepted_to_confirm(member: &Membership, conn: &DbConn) -> 
 pub async fn require_accepted_to_promote(member: &Membership, elevated: bool, conn: &DbConn) -> EmptyResult {
     // Where it's required of everyone, they're covered already, whatever
     // their role: a promotion brings them under nothing new.
-    let scope = OrgAdminTwoStep::scope(&member.org_uuid, conn).await.unwrap_or(TwoStepScope::Admins);
+    let scope = OrgAdminTwoStep::scope(&member.org_uuid, conn).await?;
     if elevated
         && scope.required()
-        && !covered_by(member, scope, conn).await
-        && UnacceptedMembership::is(&member.uuid, conn).await
+        && !covered_by(member, scope, conn).await?
+        && UnacceptedMembership::is(&member.uuid, conn).await?
     {
         let email = User::find_by_uuid(&member.user_uuid, conn).await.map(|u| u.email);
         err!(format!(
@@ -1184,8 +1341,8 @@ async fn hold_unaccepted_roles(
 ) -> EmptyResult {
     for mut member in Membership::find_by_org(org_id, conn).await {
         if member.status != MembershipStatus::Confirmed as i32
-            || !UnacceptedMembership::is(&member.uuid, conn).await
-            || !covered_by(&member, scope, conn).await
+            || !UnacceptedMembership::is(&member.uuid, conn).await?
+            || !covered_by(&member, scope, conn).await?
         {
             continue;
         }
@@ -1199,15 +1356,19 @@ async fn hold_unaccepted_roles(
             continue;
         }
         // Keykeeper: the status and the hold in one save, compared with what
-        // this read (keykeeper_stale_memberships).
+        // this read (keykeeper_stale_memberships), and an owner's counted
+        // again there, under the organization's lock: the last stays.
         let read = crate::db::models::MemberRead::of(&member, conn).await?;
         member.revoke();
         let id = member.uuid.clone();
-        member
-            .save_from_with(&read, &[crate::db::models::MemberColumn::Status], None, conn, |c| {
-                RevokedUntilAccepted::hold_in(&id, c)
-            })
+        let columns = [crate::db::models::MemberColumn::Status];
+        let keep = crate::db::models::KeepOwner::Another;
+        let held = member
+            .save_from_with_keeping(&read, &columns, keep, conn, |c| RevokedUntilAccepted::hold_in(&id, c))
             .await?;
+        if held.is_err() {
+            continue;
+        }
         log_event(EventType::OrganizationUserRevoked, &member.uuid, org_id, actor, device_type, ip, conn).await;
     }
     Ok(())
@@ -1219,7 +1380,7 @@ async fn hold_unaccepted_roles(
 /// If so, they're held (RevokedUntilAccepted), and accepting restores them.
 /// For an owner's or admin's restore and the directory's.
 pub async fn restore_waits_for_them(member: &Membership, conn: &DbConn) -> ApiResult<bool> {
-    if member.get_unrevoked_status() != MembershipStatus::Confirmed as i32 || !must_accept_first(member, conn).await {
+    if member.get_unrevoked_status() != MembershipStatus::Confirmed as i32 || !must_accept_first(member, conn).await? {
         return Ok(false);
     }
     RevokedUntilAccepted::hold(&member.uuid, conn).await?;
@@ -1254,7 +1415,7 @@ async fn role_word(member: &Membership, conn: &DbConn) -> &'static str {
         "owner"
     } else if member.atype == MembershipType::Admin as i32 {
         "admin"
-    } else if covered_role(member, conn).await {
+    } else if covered_role(member, conn).await.unwrap_or(false) {
         "custom"
     } else {
         "member"
@@ -1271,13 +1432,13 @@ async fn role_word(member: &Membership, conn: &DbConn) -> &'static str {
 async fn unaccepted_for_caller(headers: Headers, conn: DbConn) -> JsonResult {
     let mut out = Vec::new();
     for member in Membership::find_by_user(&headers.user.uuid, &conn).await {
-        if !UnacceptedMembership::is(&member.uuid, &conn).await {
+        if !UnacceptedMembership::is(&member.uuid, &conn).await? {
             continue;
         }
         let revoked = RevokedUntilAccepted::is(&member.uuid, &conn).await;
         if !revoked
             && (member.status < MembershipStatus::Accepted as i32
-                || !covered_by(&member, OrgAdminTwoStep::scope(&member.org_uuid, &conn).await?, &conn).await)
+                || !covered_by(&member, OrgAdminTwoStep::scope(&member.org_uuid, &conn).await?, &conn).await?)
         {
             continue;
         }
@@ -1304,7 +1465,7 @@ pub(super) async fn accept_membership(org_id: OrganizationId, headers: Headers, 
     };
     // Keykeeper: as read, for its save (keykeeper_stale_memberships).
     let read = crate::db::models::MemberRead::of(&member, &conn).await?;
-    if UnacceptedMembership::is(&member.uuid, &conn).await {
+    if UnacceptedMembership::is(&member.uuid, &conn).await? {
         let watch = Watch::user(&headers.user.uuid, &conn).await?;
         let held = RevokedUntilAccepted::is(&member.uuid, &conn).await;
         if held && member.restore() {
@@ -1334,6 +1495,7 @@ pub(super) async fn accept_membership(org_id: OrganizationId, headers: Headers, 
             .await;
         }
         watch.settle(&conn).await?;
+        super::keykeeper_joining::tell_who_lets_in(&member, &conn).await;
     }
     Ok(Json(json!({ "accepted": true })))
 }
@@ -1407,13 +1569,13 @@ fn nudge_for<'a>(methods: impl IntoIterator<Item = (i32, &'a str)>) -> Option<Nu
 /// Whether an organization is waiting for this person to turn on two-step
 /// login before it confirms them (upstream's Require two-step login), which
 /// has its own notice ("Joining").
-async fn upstream_waits(user_id: &UserId, conn: &DbConn) -> bool {
+async fn upstream_waits(user_id: &UserId, conn: &DbConn) -> ApiResult<bool> {
     for member in Membership::find_accepted_and_confirmed_by_user(user_id, conn).await {
-        if member.status == MembershipStatus::Accepted as i32 && OrgPolicy::waits_for_two_step(&member, conn).await {
-            return true;
+        if member.status == MembershipStatus::Accepted as i32 && OrgPolicy::waits_for_two_step(&member, conn).await? {
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Which nudge this person sees, if any: to set up two-step login when they
@@ -1428,7 +1590,7 @@ async fn nudge_of(user_id: &UserId, conn: &DbConn) -> ApiResult<Option<Nudge>> {
         return Ok(None);
     };
     if !requirements(user_id, conn).await?.is_empty()
-        || upstream_waits(user_id, conn).await
+        || upstream_waits(user_id, conn).await?
         || TwoStepNudgeDismissal::hidden(user_id, conn).await
     {
         return Ok(None);
@@ -1732,7 +1894,7 @@ mod tests {
 
         // For admins only, a member is let in, and stays.
         set_org_scope(&org.uuid, TwoStepScope::Admins, &olivia.uuid, 0, &ip, &conn).await.unwrap();
-        assert!(!must_accept_first(&waiting, &conn).await);
+        assert!(!must_accept_first(&waiting, &conn).await.unwrap());
         assert!(require_accepted_to_promote(&waiting, true, &conn).await.is_err());
         let still = Membership::find_by_uuid(&confirmed.uuid, &conn).await.unwrap();
         assert_eq!(still.status, MembershipStatus::Confirmed as i32);
@@ -1740,7 +1902,7 @@ mod tests {
         // For everyone, the one waiting accepts first, and the confirmed one
         // is revoked until they accept; a promotion brings nothing new.
         assert!(set_org_scope(&org.uuid, TwoStepScope::Everyone, &olivia.uuid, 0, &ip, &conn).await.unwrap());
-        assert!(must_accept_first(&waiting, &conn).await);
+        assert!(must_accept_first(&waiting, &conn).await.unwrap());
         assert!(require_accepted_to_promote(&waiting, true, &conn).await.is_ok());
         let held = Membership::find_by_uuid(&confirmed.uuid, &conn).await.unwrap();
         assert!(held.status < MembershipStatus::Invited as i32);
@@ -1844,10 +2006,7 @@ mod tests {
         email_codes(&tech, &conn).await;
         let msp = Msp::new("Northwind IT".to_owned());
         msp.insert(&conn).await.unwrap();
-        MspStaff::new(msp.uuid.clone(), tech.uuid.clone(), crate::db::models::MspRole::Technician)
-            .insert(&conn)
-            .await
-            .unwrap();
+        MspStaff::new(msp.uuid.clone(), tech.uuid.clone(), MspRole::Technician).insert(&conn).await.unwrap();
         assert_eq!(nudge_of(&tech.uuid, &conn).await.unwrap(), None);
         MspStaffTwoStep::set(&msp.uuid, false, &conn).await.unwrap();
         assert_eq!(nudge_of(&tech.uuid, &conn).await.unwrap(), Some(Nudge::Stronger));
