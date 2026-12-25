@@ -225,7 +225,7 @@ async fn pay(data: Json<PayData>, headers: Headers, conn: DbConn) -> JsonResult 
             "Ask to pay for a plan this can have: premium for a person, families or business for an organization, msp for an MSP"
         )
     };
-    let url = pay_page(billing, &whose, plan, &back_to_plan(&whose), &conn).await?;
+    let url = pay_page(billing, &whose, plan, &back_to_plan(&whose), &headers.user.uuid, &conn).await?;
     Ok(Json(json!({ "url": url })))
 }
 
@@ -236,7 +236,7 @@ async fn manage(data: Json<WhoseData>, headers: Headers, conn: DbConn) -> JsonRe
     let data = data.into_inner();
     let whose = whose_plan(&headers.user.uuid, data.organization, data.msp)?;
     let billing = payable(&headers.user.uuid, &whose, &conn).await?;
-    let Some(url) = manage_page(billing, &whose, &back_to_plan(&whose), &conn).await? else {
+    let Some(url) = manage_page(billing, &whose, &back_to_plan(&whose), &headers.user.uuid, &conn).await? else {
         err!("Nothing has been paid for this plan yet, so there's nothing to manage.")
     };
     Ok(Json(json!({ "url": url })))

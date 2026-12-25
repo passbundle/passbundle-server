@@ -187,6 +187,10 @@ pub struct PlanInvoice {
     /// because the plan had ended then (DESIGN.md, "Plans and billing",
     /// "Learning who has paid").
     pub ended_days: i32,
+    /// Keykeeper: the plan's reason for its free time when the month was
+    /// worked out, which the line says for its first days: `paid` for days the
+    /// operator recorded as paid by hand. None for a month with none.
+    pub free_why: Option<String>,
 }
 
 fn owner_filter(whose: &PlanOwner) -> Option<(Option<OrganizationId>, Option<MspId>)> {
@@ -256,6 +260,9 @@ impl PlanInvoice {
             "month": self.month,
             "seatDays": self.seat_days,
             "freeDays": self.free_days,
+            // Keykeeper: why its first days weren't billed: `paid` for days
+            // the operator recorded as paid by hand. Null for a month with none.
+            "freeWhy": self.free_why,
             "endedDays": self.ended_days,
             "daysInMonth": self.days_in_month,
             "prorated": crate::api::core::keykeeper_msp_seats::hundredths_value(self.prorated),
