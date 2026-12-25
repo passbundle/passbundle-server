@@ -352,14 +352,13 @@ pub fn lock_rules_in(user_id: &UserId, conn: &mut DbConnInner) -> QueryResult<()
                     .first::<MembershipId>(pg)
                     .optional()?;
             }
-            Ok(())
         }
         #[cfg(sqlite)]
         DbConnInner::Sqlite(_) => {
             let _ = user_id;
-            Ok(())
         }
     }
+    Ok(())
 }
 
 /// Who requires two-step login of this person, read in the caller's
