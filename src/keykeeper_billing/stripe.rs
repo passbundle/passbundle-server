@@ -680,7 +680,7 @@ impl Stripe {
         &self,
         customer: &str,
         invoices: &[InvoiceRead],
-        payments: &Payments,
+        payments: &Payments<'_>,
         barred_default: bool,
     ) -> Result<(), Unreachable> {
         for (invoice, dispute) in &payments.again {
@@ -1103,7 +1103,7 @@ fn read_payments<'a>(
 /// the method on file had a payment disputed (`not_charged_card`,
 /// `not_charged_bank_account`), or a payment disputed and not decided yet
 /// (`disputed`). None otherwise.
-fn payment_note(invoices: &[InvoiceRead], payments: &Payments, default: Option<&str>) -> Option<String> {
+fn payment_note(invoices: &[InvoiceRead], payments: &Payments<'_>, default: Option<&str>) -> Option<String> {
     let waiting = invoices.iter().any(|invoice| {
         invoice.key().is_some()
             && matches!(invoice.status.as_deref(), Some("open" | "uncollectible"))
@@ -1190,7 +1190,7 @@ fn read_pool(
     plan: PlanName,
     card: bool,
     invoices: &[InvoiceRead],
-    payments: &Payments,
+    payments: &Payments<'_>,
 ) -> Result<ProviderAnswer, Unreachable> {
     let mut first_failed: Option<i64> = None;
     for invoice in invoices.iter().filter(|invoice| invoice.key().is_some()) {
@@ -1531,15 +1531,15 @@ impl Provider for Stripe {
             return Err(Unreachable);
         }
         let default = found.invoice_settings.and_then(|settings| id_of(&settings.default_payment_method));
-        let charges = self.charges_read(customer).await?;
-        let barred = barred_methods(&charges.charges, &charges.disputes)?;
-        let charged = default.is_none_or(|method| !barred.contains_key(&method));
-        if !charged {
+        let read = self.charges_read(customer).await?;
+        let barred = barred_methods(&read.charges, &read.disputes)?;
+        let charge_it = default.is_none_or(|method| !barred.contains_key(&method));
+        if !charge_it {
             warn!(
                 "Stripe's customer {customer} has as its default a payment method that had a payment disputed, so its invoice {key} is made for them to pay, not charged."
             );
         }
-        self.make_invoice(customer, month, lines, key, charged).await
+        self.make_invoice(customer, month, lines, key, charge_it).await
     }
 
     fn event(&self, signature: Option<&str>, body: &[u8], now: i64) -> Result<Event, &'static str> {
@@ -1922,7 +1922,7 @@ mod tests {
         pool_paying(card, invoices, &Payments::default())
     }
 
-    fn pool_paying(card: bool, invoices: Vec<Value>, payments: &Payments) -> Result<ProviderAnswer, Unreachable> {
+    fn pool_paying(card: bool, invoices: Vec<Value>, payments: &Payments<'_>) -> Result<ProviderAnswer, Unreachable> {
         let invoices: Vec<InvoiceRead> = serde_json::from_value(Value::Array(invoices)).unwrap();
         read_pool(PlanName::Msp, card, &invoices, payments)
     }

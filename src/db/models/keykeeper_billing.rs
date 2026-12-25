@@ -850,15 +850,9 @@ mod tests {
         assert_eq!(BillingCustomer::whose("standin", "cus_a", &conn).await.unwrap(), Some(ana));
     }
 
-    fn by_the_day(standing: Standing, until: Option<NaiveDateTime>) -> ProviderAnswer {
+    fn answer_by_the_day(standing: Standing, until: Option<NaiveDateTime>) -> ProviderAnswer {
         ProviderAnswer::new(PlanName::Business, standing, until, standing != Standing::None, Billed::ByTheDay, None)
             .unwrap()
-    }
-
-    async fn business(conn: &DbConn) -> PlanOwner {
-        let acme = Organization::new("Acme".to_owned(), "billing@example.test", None, None);
-        acme.save(conn).await.unwrap();
-        PlanOwner::Organization(acme.uuid)
     }
 
     async fn unconfirmed_of(whose: &PlanOwner, conn: &DbConn) -> bool {
@@ -883,36 +877,36 @@ mod tests {
         let made = noon() - days(5);
 
         // A bank account on file: good with no end.
-        write(&acme, Some(&by_the_day(Standing::Open, None)), noon() - days(6), &conn).await;
+        write(&acme, Some(&answer_by_the_day(Standing::Open, None)), noon() - days(6), &conn).await;
         assert_eq!(until_of(&acme, &conn).await, (Standing::Open, None));
         // The month's invoice was made five days ago and its debit failed now:
         // the grace counts from now, not from when it was made.
-        write(&acme, Some(&by_the_day(Standing::Until, Some(made))), noon(), &conn).await;
+        write(&acme, Some(&answer_by_the_day(Standing::Until, Some(made))), noon(), &conn).await;
         assert_eq!(until_of(&acme, &conn).await, (Standing::Until, Some(noon())));
         // Read again a day later, as the billing job or a restart reads it: it stays.
-        assert!(!write(&acme, Some(&by_the_day(Standing::Until, Some(made))), noon() + days(1), &conn).await);
+        assert!(!write(&acme, Some(&answer_by_the_day(Standing::Until, Some(made))), noon() + days(1), &conn).await);
         assert_eq!(until_of(&acme, &conn).await, (Standing::Until, Some(noon())));
         // The provider's date is never moved back: a later invoice still
         // failing once an earlier one is paid counts from its own date.
-        write(&acme, Some(&by_the_day(Standing::Until, Some(noon() + hours(2)))), noon() + days(2), &conn).await;
+        write(&acme, Some(&answer_by_the_day(Standing::Until, Some(noon() + hours(2)))), noon() + days(2), &conn).await;
         assert_eq!(until_of(&acme, &conn).await, (Standing::Until, Some(noon() + hours(2))));
         // Paid: good with no end again, and a later month that fails gets a fresh moment.
-        write(&acme, Some(&by_the_day(Standing::Open, None)), noon() + days(3), &conn).await;
+        write(&acme, Some(&answer_by_the_day(Standing::Open, None)), noon() + days(3), &conn).await;
         assert_eq!(until_of(&acme, &conn).await, (Standing::Open, None));
         let next = noon() + days(30);
-        write(&acme, Some(&by_the_day(Standing::Until, Some(next))), next + days(4), &conn).await;
+        write(&acme, Some(&answer_by_the_day(Standing::Until, Some(next))), next + days(4), &conn).await;
         assert_eq!(until_of(&acme, &conn).await, (Standing::Until, Some(next + days(4))));
         // A payment taken back after it went through (a dispute the provider
         // dates) is the same: from when the server first saw it.
-        write(&acme, Some(&by_the_day(Standing::Open, None)), next + days(5), &conn).await;
-        write(&acme, Some(&by_the_day(Standing::Until, Some(next + days(20)))), next + days(21), &conn).await;
+        write(&acme, Some(&answer_by_the_day(Standing::Open, None)), next + days(5), &conn).await;
+        write(&acme, Some(&answer_by_the_day(Standing::Until, Some(next + days(20)))), next + days(21), &conn).await;
         assert_eq!(until_of(&acme, &conn).await, (Standing::Until, Some(next + days(21))));
 
         // Nothing on file any more (the plan the provider set ends), then a
         // method back with that invoice still unpaid: the provider's date, so
         // putting a card back doesn't start a new grace.
-        write(&acme, Some(&by_the_day(Standing::None, None)), next + days(40), &conn).await;
-        write(&acme, Some(&by_the_day(Standing::Until, Some(next + days(20)))), next + days(41), &conn).await;
+        write(&acme, Some(&answer_by_the_day(Standing::None, None)), next + days(40), &conn).await;
+        write(&acme, Some(&answer_by_the_day(Standing::Until, Some(next + days(20)))), next + days(41), &conn).await;
         assert_eq!(until_of(&acme, &conn).await, (Standing::Until, Some(next + days(20))));
 
         // A plan paid ahead (a yearly subscription's date) is written as given.
@@ -932,7 +926,7 @@ mod tests {
         let conn = pool.get().await.unwrap();
         let acme = business(&conn).await;
         crate::db::models::start_trial_at(&acme, noon(), 60, &conn).await.unwrap();
-        let unconfirmed = |yes: bool| by_the_day(Standing::None, None).with_bank_unconfirmed(yes);
+        let unconfirmed = |yes: bool| answer_by_the_day(Standing::None, None).with_bank_unconfirmed(yes);
         assert!(!unconfirmed_of(&acme, &conn).await);
         // Typed in, not confirmed yet: the trial stands, and the row says so.
         assert!(!write(&acme, Some(&unconfirmed(true)), noon() + TimeDelta::days(1), &conn).await);
@@ -940,7 +934,7 @@ mod tests {
         let row = Plan::find(&acme, &conn).await.unwrap().unwrap();
         assert_eq!((row.set_by.as_str(), row.free_why.as_deref()), ("server", Some("trial")));
         // Confirmed: on file, and the flag goes.
-        write(&acme, Some(&by_the_day(Standing::Open, None)), noon() + TimeDelta::days(3), &conn).await;
+        write(&acme, Some(&answer_by_the_day(Standing::Open, None)), noon() + TimeDelta::days(3), &conn).await;
         assert!(!unconfirmed_of(&acme, &conn).await);
         // A provider's plan whose new bank account waits again, and no answer at all.
         write(&acme, Some(&unconfirmed(true)), noon() + TimeDelta::days(4), &conn).await;
@@ -950,14 +944,14 @@ mod tests {
 
         // What the Plan page says about how it's paid: the provider's word as
         // of its last answer, gone with an answer that doesn't say it.
-        let note = |note: &str| by_the_day(Standing::Open, None).with_payment_note(Some(note.to_owned()));
+        let note = |note: &str| answer_by_the_day(Standing::Open, None).with_payment_note(Some(note.to_owned()));
         write(&acme, Some(&note("disputed")), noon() + TimeDelta::days(6), &conn).await;
         let row = Plan::find(&acme, &conn).await.unwrap().unwrap();
         assert_eq!(row.payment_note.as_deref(), Some("disputed"));
         write(&acme, Some(&note("not_charged_card")), noon() + TimeDelta::days(7), &conn).await;
         let row = Plan::find(&acme, &conn).await.unwrap().unwrap();
         assert_eq!(row.payment_note.as_deref(), Some("not_charged_card"));
-        write(&acme, Some(&by_the_day(Standing::Open, None)), noon() + TimeDelta::days(8), &conn).await;
+        write(&acme, Some(&answer_by_the_day(Standing::Open, None)), noon() + TimeDelta::days(8), &conn).await;
         assert_eq!(Plan::find(&acme, &conn).await.unwrap().unwrap().payment_note, None);
     }
 
