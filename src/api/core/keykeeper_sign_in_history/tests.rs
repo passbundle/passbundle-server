@@ -15,11 +15,18 @@ use rocket::{
 };
 
 use super::{
+    super::keykeeper_device_approval::{approval_can_sign_in, approved_sign_in_rules},
     super::keykeeper_recovery::{
         clock,
-        tests::{account, authenticator, ip, member_of, message, refused, sent, signed_in as session, state, waiting},
+        tests::{
+            PASSWORD, account, authenticator, ip, member_of, message, refused, sent, signed_in as session, state,
+            waiting,
+        },
     },
-    super::keykeeper_two_step::API_KEY_REFUSED,
+    super::keykeeper_two_step::{
+        API_KEY_REFUSED, must_accept_first, require_accepted_to_confirm, require_accepted_to_promote,
+        restore_waits_for_them, set_org_scope,
+    },
     *,
 };
 use crate::{
@@ -29,8 +36,9 @@ use crate::{
         DbPool,
         keykeeper_schema::{keykeeper_not_me_tokens, keykeeper_sign_in_history, new_device_checks},
         models::{
-            AuthRequest, KnownDeviceToken, Membership, MembershipStatus, MembershipType, Msp, MspMembership, MspRole,
-            MspStaff, NewDeviceCheck, OrgAdminTwoStep, Organization, OrganizationId, SsoConfig, SsoLink, TwoStepScope,
+            AuthRequest, KnownDeviceToken, Membership, MembershipStatus, MembershipType, Msp, MspClient, MspMembership,
+            MspRole, MspStaff, MspStaffTwoStep, NewDeviceCheck, OrgAdminTwoStep, OrgPolicy, OrgPolicyType,
+            Organization, OrganizationId, RevokedUntilAccepted, SsoConfig, SsoLink, TwoStepScope, UnacceptedMembership,
             UserId,
             keykeeper_recovery::{
                 AccountRecovery, CANCELED_BY_NOT_ME, RecoveryRequest, RecoverySession, RequestKind, RequestState,
@@ -1610,6 +1618,224 @@ async fn an_outage_ends_no_session(pool: DbPool) {
 }
 
 crate::on_each_database!(outage, 2, an_outage_ends_no_session);
+
+/// Acme Dental, a client of Northwind IT, requires its single sign-on, and
+/// Contoso requires two-step login of its admins: everyone those rules reach
+/// or leave alone, by name, with whether their session goes on.
+async fn under_the_rules(conn: &DbConn) -> (Organization, Organization, Vec<(User, bool)>) {
+    let organization = async |name: &str| {
+        let org = Organization::new(name.to_owned(), "billing@example.test", None, None);
+        org.save(conn).await.unwrap();
+        org
+    };
+    let person = async |name: &str| account(&format!("{name}@example.test"), None, conn).await;
+    let acme = organization("Acme Dental").await;
+    let mut sso = SsoConfig::new(acme.uuid.clone(), "olive@example.test");
+    sso.enabled = true;
+    sso.identifier = "acme".to_owned();
+    sso.tenant_id = "tenant".to_owned();
+    sso.client_id = "client".to_owned();
+    sso.client_secret = Some("sealed".to_owned());
+    sso.save(conn).await.unwrap();
+    OrgPolicy::new(acme.uuid.clone(), OrgPolicyType::RequireSso, true, "null".to_owned()).save(conn).await.unwrap();
+    let msp = Msp::new("Northwind IT".to_owned());
+    msp.insert(conn).await.unwrap();
+    MspStaffTwoStep::set(&msp.uuid, false, conn).await.unwrap();
+    // MspClient::new seals an install token with the server's keys, which
+    // tests don't load.
+    let client = MspClient {
+        org_uuid: acme.uuid.clone(),
+        msp_uuid: msp.uuid.clone(),
+        created_at: Utc::now().naive_utc(),
+        preset: None,
+        enrollment_token: None,
+        enrollment_token_created_at: None,
+        everyone_collection: None,
+        templates_collection: None,
+        enrollment_secret: None,
+        enrollment_token_hash: None,
+        client_seal: None,
+        joined_with_code: false,
+        client_pays: false,
+    };
+    client.insert(conn).await.unwrap();
+
+    // The members it covers: gus, linked, and lee, who isn't.
+    let gus = person("gus").await;
+    member_of(&gus, &acme, MembershipType::User, conn).await;
+    let link =
+        SsoLink::new(acme.uuid.clone(), "tenant".to_owned(), "gus".to_owned(), gus.uuid.clone(), gus.email.clone());
+    assert!(link.insert(conn).await);
+    let lee = person("lee").await;
+    member_of(&lee, &acme, MembershipType::User, conn).await;
+    // Those it doesn't: its owner, a membership that came through its MSP,
+    // and its MSP's staff.
+    let olive = person("olive").await;
+    member_of(&olive, &acme, MembershipType::Owner, conn).await;
+    let tess = person("tess").await;
+    let through = member_of(&tess, &acme, MembershipType::User, conn).await;
+    MspMembership::new(through.uuid, msp.uuid.clone()).insert(conn).await.unwrap();
+    let sam = person("sam").await;
+    member_of(&sam, &acme, MembershipType::User, conn).await;
+    MspStaff::new(msp.uuid, sam.uuid.clone(), MspRole::Technician).insert(conn).await.unwrap();
+    // An admin of Contoso whose role the server accepted for them, and who
+    // hasn't, so its rule doesn't count them yet.
+    let contoso = organization("Contoso").await;
+    let ana = person("ana").await;
+    let unaccepted = member_of(&ana, &contoso, MembershipType::Admin, conn).await;
+    UnacceptedMembership::mark(vec![unaccepted.uuid], conn).await.unwrap();
+    OrgAdminTwoStep::set(&contoso.uuid, TwoStepScope::Admins, conn).await.unwrap();
+    (acme, contoso, vec![(gus, false), (lee, false), (olive, true), (tess, true), (sam, true), (ana, true)])
+}
+
+/// The tables each of them is judged by, past the ones everyone is.
+fn judged_by(name: &str) -> Vec<&'static str> {
+    let staff = ["org_policies", "msp_memberships", "msp_clients", "msp_staff"];
+    match name {
+        "gus" | "lee" => [&staff[..], &["keykeeper_sso"]].concat(),
+        "olive" => vec!["org_policies"],
+        "tess" => vec!["org_policies", "msp_memberships"],
+        "sam" => staff.to_vec(),
+        "ana" => vec!["org_policies", "org_admin_two_step", "unaccepted_memberships"],
+        _ => unreachable!(),
+    }
+}
+
+/// While an organization's rule can't be read, a refresh neither ends the
+/// session of someone it leaves alone nor lets one go on that it ends: it's
+/// "try again later" for both, and each gets their own answer once it can
+/// be. Required single sign-on leaves alone owners and an MSP's people, and
+/// two-step login for admins someone who hasn't accepted their role.
+async fn an_unread_rule_decides_nobodys_session(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let endpoint = token_endpoint(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let (_, _, people) = under_the_rules(&conn).await;
+    let mut wrong = Vec::new();
+    for (user, goes_on) in &people {
+        let name = user.email.split('@').next().unwrap();
+        let token = signs_in_with_password(user, "browser", &conn).await.refresh_token();
+        let own_answer = async |when: &str| {
+            let answer = refresh_answer(&endpoint, &token).await;
+            if *goes_on {
+                assert_eq!(answer.0, 200, "{name}, {when}")
+            } else {
+                assert_eq!(answer, over(), "{name}, {when}")
+            }
+        };
+        own_answer("before").await;
+        for table in judged_by(name) {
+            let (status, body) = without_table(table, &conn, refresh_answer(&endpoint, &token)).await;
+            if status == 503 {
+                assert_not_now(&(status, body), &format!("{name}, {table}"));
+            } else {
+                wrong.push(format!("{name} without {table}: {status}"));
+            }
+            own_answer(table).await;
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+crate::on_each_database!(outage_of_a_rule, 2, an_unread_rule_decides_nobodys_session);
+
+/// A sign-in with this account's password, at the token endpoint, from an
+/// address of its own.
+async fn password_answer(endpoint: &Client, user: &User, address: &str) -> (u16, String) {
+    let password = PASSWORD.replace('=', "%3D");
+    let form = format!(
+        "grant_type=password&username={}&password={password}&scope=api%20offline_access&client_id=web&device_identifier=tablet&device_name=firefox&device_type=10",
+        user.email.replace('@', "%40"),
+    );
+    let request = endpoint.post("/identity/connect/token").header(ContentType::Form).body(form);
+    let answer = request.remote(format!("{address}:443").parse().unwrap()).dispatch().await;
+    (answer.status().code, answer.into_string().await.unwrap_or_default())
+}
+
+/// The same rules where they're asked about for something else: a sign-in
+/// with a password or a device's approval, approving one, confirming,
+/// promoting, or restoring someone, and turning two-step login on.
+/// While one can't be read, each is refused for now, with nothing changed:
+/// nobody is let past the rule, and nobody is told it applies.
+async fn an_unread_rule_lets_nobody_past(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let endpoint = token_endpoint(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let (acme, contoso, people) = under_the_rules(&conn).await;
+    let device = Device::new(DeviceId::from("laptop".to_owned()), people[0].0.uuid.clone(), "firefox".to_owned(), 10);
+    let mut wrong = Vec::new();
+    let mut n = 0;
+    for (user, goes_on) in &people {
+        let name = user.email.split('@').next().unwrap();
+        for table in judged_by(name) {
+            n += 1;
+            let (password, sign_in, approving) = without_table(table, &conn, async {
+                (
+                    password_answer(&endpoint, user, &format!("203.0.113.{n}")).await,
+                    approved_sign_in_rules(user, &device, &conn).await,
+                    approval_can_sign_in(user, &conn).await,
+                )
+            })
+            .await;
+            if password.0 != 503 || password.1.contains("SsoOrganizationIdentifier") {
+                wrong.push(format!("{name} signs in without {table}: {password:?}"));
+            }
+            for (what, answer) in [("an approved sign-in", sign_in), ("approving", approving)] {
+                if !answer.as_ref().is_err_and(|e| e.is_database()) {
+                    wrong.push(format!("{name}, {what} without {table}: {answer:?}"));
+                }
+            }
+        }
+        let own = approval_can_sign_in(user, &conn).await;
+        assert_eq!(own.is_ok(), *goes_on, "{name}");
+    }
+    // Linked or not decides which way in a password gets.
+    let unlinked =
+        without_table("keykeeper_sso_links", &conn, password_answer(&endpoint, &people[0].0, "203.0.113.99"));
+    let unlinked = unlinked.await;
+    if unlinked.0 != 503 {
+        wrong.push(format!("gus signs in without keykeeper_sso_links: {unlinked:?}"));
+    }
+
+    // Contoso: ana, and someone in no role its rule covers.
+    let ana = Membership::find_by_user_and_org(&people[5].0.uuid, &contoso.uuid, &conn).await.unwrap();
+    let ben = account("ben@example.test", None, &conn).await;
+    let ben = member_of(&ben, &contoso, MembershipType::User, &conn).await;
+    UnacceptedMembership::mark(vec![ben.uuid.clone()], &conn).await.unwrap();
+    let mut revoked = Membership::find_by_uuid(&ana.uuid, &conn).await.unwrap();
+    revoked.revoke();
+    for table in ["unaccepted_memberships", "org_admin_two_step"] {
+        let answers = without_table(table, &conn, async {
+            [
+                ("waiting to accept", must_accept_first(&ana, &conn).await.map(|_| ())),
+                ("confirming", require_accepted_to_confirm(&ana, &conn).await),
+                ("promoting", require_accepted_to_promote(&ben, true, &conn).await),
+                ("restoring", restore_waits_for_them(&revoked, &conn).await.map(|_| ())),
+            ]
+        })
+        .await;
+        for (what, answer) in answers {
+            if !answer.as_ref().is_err_and(|e| e.is_database()) {
+                wrong.push(format!("{what} without {table}: {answer:?}"));
+            }
+        }
+        assert!(!RevokedUntilAccepted::is(&ana.uuid, &conn).await, "{table}");
+    }
+    assert!(must_accept_first(&ana, &conn).await.unwrap());
+    // Acme turns it on while one of its admins hasn't accepted their role.
+    let olive = &people[2].0.uuid;
+    let sam = Membership::find_by_user_and_org(&people[4].0.uuid, &acme.uuid, &conn).await.unwrap();
+    UnacceptedMembership::mark(vec![sam.uuid.clone()], &conn).await.unwrap();
+    let turn_on = async || set_org_scope(&acme.uuid, TwoStepScope::Everyone, olive, 0, &ip().ip, &conn).await;
+    let answer = without_table("unaccepted_memberships", &conn, turn_on()).await;
+    if !answer.as_ref().is_err_and(|e| e.is_database()) {
+        wrong.push(format!("turning two-step login on: {answer:?}"));
+    }
+    assert_eq!(OrgAdminTwoStep::scope(&acme.uuid, &conn).await.unwrap(), TwoStepScope::Off);
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+crate::on_each_database!(outage_lets_nobody_past, 2, an_unread_rule_lets_nobody_past);
 
 /// A session that's really over is over, in the one answer it always was,
 /// whatever the reason, so it tells a stranger nothing: a token that isn't

@@ -250,6 +250,42 @@ impl OrgPolicy {
         Self::in_force(vec![policy], conn).await.pop()
     }
 
+    /// Keykeeper: the same, but a database error is an error, neither "no
+    /// policy" nor one that holds: for what a session goes on by, which either
+    /// answer could end.
+    pub async fn try_find_in_force(
+        org_uuid: &OrganizationId,
+        policy_type: OrgPolicyType,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Self>> {
+        Self::try_find_in_force_on(CONFIG.plans_enforced(), org_uuid, policy_type, Utc::now().naive_utc(), conn).await
+    }
+
+    async fn try_find_in_force_on(
+        enforced: bool,
+        org_uuid: &OrganizationId,
+        policy_type: OrgPolicyType,
+        at: NaiveDateTime,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Self>> {
+        let policy = conn
+            .run(move |conn| {
+                org_policies::table
+                    .filter(org_policies::org_uuid.eq(org_uuid))
+                    .filter(org_policies::atype.eq(policy_type as i32))
+                    .first::<Self>(conn)
+                    .optional()
+                    .map_res("Error loading org_policy")
+            })
+            .await?;
+        if policy.is_none() || !enforced {
+            return Ok(policy);
+        }
+        let whose = super::PlanOwner::Organization(org_uuid.clone());
+        let plan = super::plan_at(&whose, None, at, conn).await?;
+        Ok(policy.filter(|_| plan.company_features()))
+    }
+
     pub async fn find_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> ApiResult<Vec<Self>> {
         conn.run(move |conn| {
             org_policies::table
@@ -620,5 +656,30 @@ mod tests {
         assert_eq!(OrgPolicy::in_force_on(false, both().await, now, &conn).await.len(), 2);
         // Still stored, for its owners to read and turn off.
         assert_eq!(OrgPolicy::find_by_org(&family.uuid, &conn).await.unwrap().len(), 1);
+
+        // The one a session goes on by says the same.
+        let held = async |org: &Organization, policy, enforced| {
+            OrgPolicy::try_find_in_force_on(enforced, &org.uuid, policy, now, &conn).await.map(|p| p.is_some())
+        };
+        assert!(!held(&family, OrgPolicyType::PersonalOwnership, true).await.unwrap());
+        assert!(held(&family, OrgPolicyType::PersonalOwnership, false).await.unwrap());
+        assert!(held(&business, OrgPolicyType::SingleOrg, true).await.unwrap());
+        assert!(!held(&business, OrgPolicyType::PersonalOwnership, true).await.unwrap());
+        // With the policies or the plans out of reach it says neither.
+        for table in ["org_policies", "plans"] {
+            let rename = async |from: &str, to: &str| {
+                let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+                conn.run(move |conn| diesel::sql_query(sql).execute(conn)).await.unwrap();
+            };
+            rename(table, "away").await;
+            let answers = [
+                held(&family, OrgPolicyType::PersonalOwnership, true).await,
+                held(&business, OrgPolicyType::SingleOrg, true).await,
+            ];
+            rename("away", table).await;
+            for answer in answers {
+                assert!(answer.is_err_and(|e| e.is_database()), "{table}");
+            }
+        }
     }
 }

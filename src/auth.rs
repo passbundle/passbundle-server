@@ -1830,7 +1830,7 @@ pub async fn refresh_tokens(
         // single sign-on signs in again, there, whether their session started
         // with the master password or with a device's approval.
         AuthMethod::Password | AuthMethod::AuthRequest
-            if crate::api::core::keykeeper_sso::required_identifier(&user.uuid, conn).await.is_some() =>
+            if crate::api::core::keykeeper_sso::required_identifier(&user.uuid, conn).await?.is_some() =>
         {
             err!("Your organization requires you to sign in with single sign-on. Sign in again.")
         }

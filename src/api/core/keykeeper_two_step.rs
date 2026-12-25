@@ -171,7 +171,7 @@ fn elevated_permissions(p: &keykeeper_roles::CustomPermissions) -> bool {
 pub async fn covered_membership(member: &Membership, scope: TwoStepScope, conn: &DbConn) -> ApiResult<bool> {
     Ok(scope.required()
         && member.status >= MembershipStatus::Accepted as i32
-        && !UnacceptedMembership::is(&member.uuid, conn).await
+        && !UnacceptedMembership::is(&member.uuid, conn).await?
         && covered_by(member, scope, conn).await?)
 }
 
@@ -219,7 +219,7 @@ pub async fn requirements(user_id: &UserId, conn: &DbConn) -> ApiResult<Vec<Requ
         let name = Organization::find_by_uuid(&member.org_uuid, conn).await.map(|o| o.name).unwrap_or_default();
         out.push(Requirement::Organization {
             owner: member.atype == MembershipType::Owner as i32,
-            through_msp: MspMembership::find_by_membership(&member.uuid, conn).await.is_some(),
+            through_msp: MspMembership::try_is_msp_membership(&member.uuid, conn).await?,
             org: member.org_uuid,
             name,
         });
@@ -1125,19 +1125,18 @@ pub async fn accepted_without_them(ids: Vec<crate::db::models::MembershipId>, co
 /// everyone). The rule doesn't count it until they accept it, so holding it
 /// first would mean holding it without two-step login. The apps don't let
 /// them in on their own, and confirming them is refused until they do. A
-/// database error counts as yes.
-pub async fn must_accept_first(member: &Membership, conn: &DbConn) -> bool {
-    if !UnacceptedMembership::is(&member.uuid, conn).await {
-        return false;
+/// database error is an error, which refuses for now what asked.
+pub async fn must_accept_first(member: &Membership, conn: &DbConn) -> ApiResult<bool> {
+    if !UnacceptedMembership::is(&member.uuid, conn).await? {
+        return Ok(false);
     }
-    let scope = OrgAdminTwoStep::scope(&member.org_uuid, conn).await.unwrap_or(TwoStepScope::Everyone);
-    covered_by(member, scope, conn).await.unwrap_or(true)
+    covered_by(member, OrgAdminTwoStep::scope(&member.org_uuid, conn).await?, conn).await
 }
 
 /// Refuses confirming someone whose role waits for them to accept it
 /// (`must_accept_first`), saying so.
 pub async fn require_accepted_to_confirm(member: &Membership, conn: &DbConn) -> EmptyResult {
-    if must_accept_first(member, conn).await {
+    if must_accept_first(member, conn).await? {
         let email = User::find_by_uuid(&member.user_uuid, conn).await.map(|u| u.email);
         err!(format!(
             "{} hasn't accepted their role yet. This server sends no email, so PassBundle asks them first, on their vault page, since the role requires two-step login. Confirm them once they accept it.",
@@ -1154,11 +1153,11 @@ pub async fn require_accepted_to_confirm(member: &Membership, conn: &DbConn) -> 
 pub async fn require_accepted_to_promote(member: &Membership, elevated: bool, conn: &DbConn) -> EmptyResult {
     // Where it's required of everyone, they're covered already, whatever
     // their role: a promotion brings them under nothing new.
-    let scope = OrgAdminTwoStep::scope(&member.org_uuid, conn).await.unwrap_or(TwoStepScope::Admins);
+    let scope = OrgAdminTwoStep::scope(&member.org_uuid, conn).await?;
     if elevated
         && scope.required()
         && !covered_by(member, scope, conn).await?
-        && UnacceptedMembership::is(&member.uuid, conn).await
+        && UnacceptedMembership::is(&member.uuid, conn).await?
     {
         let email = User::find_by_uuid(&member.user_uuid, conn).await.map(|u| u.email);
         err!(format!(
@@ -1191,7 +1190,7 @@ async fn hold_unaccepted_roles(
 ) -> EmptyResult {
     for mut member in Membership::find_by_org(org_id, conn).await {
         if member.status != MembershipStatus::Confirmed as i32
-            || !UnacceptedMembership::is(&member.uuid, conn).await
+            || !UnacceptedMembership::is(&member.uuid, conn).await?
             || !covered_by(&member, scope, conn).await?
         {
             continue;
@@ -1226,7 +1225,7 @@ async fn hold_unaccepted_roles(
 /// If so, they're held (RevokedUntilAccepted), and accepting restores them.
 /// For an owner's or admin's restore and the directory's.
 pub async fn restore_waits_for_them(member: &Membership, conn: &DbConn) -> ApiResult<bool> {
-    if member.get_unrevoked_status() != MembershipStatus::Confirmed as i32 || !must_accept_first(member, conn).await {
+    if member.get_unrevoked_status() != MembershipStatus::Confirmed as i32 || !must_accept_first(member, conn).await? {
         return Ok(false);
     }
     RevokedUntilAccepted::hold(&member.uuid, conn).await?;
@@ -1278,7 +1277,7 @@ async fn role_word(member: &Membership, conn: &DbConn) -> &'static str {
 async fn unaccepted_for_caller(headers: Headers, conn: DbConn) -> JsonResult {
     let mut out = Vec::new();
     for member in Membership::find_by_user(&headers.user.uuid, &conn).await {
-        if !UnacceptedMembership::is(&member.uuid, &conn).await {
+        if !UnacceptedMembership::is(&member.uuid, &conn).await? {
             continue;
         }
         let revoked = RevokedUntilAccepted::is(&member.uuid, &conn).await;
@@ -1311,7 +1310,7 @@ pub(super) async fn accept_membership(org_id: OrganizationId, headers: Headers, 
     };
     // Keykeeper: as read, for its save (keykeeper_stale_memberships).
     let read = crate::db::models::MemberRead::of(&member, &conn).await?;
-    if UnacceptedMembership::is(&member.uuid, &conn).await {
+    if UnacceptedMembership::is(&member.uuid, &conn).await? {
         let watch = Watch::user(&headers.user.uuid, &conn).await?;
         let held = RevokedUntilAccepted::is(&member.uuid, &conn).await;
         if held && member.restore() {
@@ -1739,7 +1738,7 @@ mod tests {
 
         // For admins only, a member is let in, and stays.
         set_org_scope(&org.uuid, TwoStepScope::Admins, &olivia.uuid, 0, &ip, &conn).await.unwrap();
-        assert!(!must_accept_first(&waiting, &conn).await);
+        assert!(!must_accept_first(&waiting, &conn).await.unwrap());
         assert!(require_accepted_to_promote(&waiting, true, &conn).await.is_err());
         let still = Membership::find_by_uuid(&confirmed.uuid, &conn).await.unwrap();
         assert_eq!(still.status, MembershipStatus::Confirmed as i32);
@@ -1747,7 +1746,7 @@ mod tests {
         // For everyone, the one waiting accepts first, and the confirmed one
         // is revoked until they accept; a promotion brings nothing new.
         assert!(set_org_scope(&org.uuid, TwoStepScope::Everyone, &olivia.uuid, 0, &ip, &conn).await.unwrap());
-        assert!(must_accept_first(&waiting, &conn).await);
+        assert!(must_accept_first(&waiting, &conn).await.unwrap());
         assert!(require_accepted_to_promote(&waiting, true, &conn).await.is_ok());
         let held = Membership::find_by_uuid(&confirmed.uuid, &conn).await.unwrap();
         assert!(held.status < MembershipStatus::Invited as i32);

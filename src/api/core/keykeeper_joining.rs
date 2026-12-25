@@ -371,7 +371,7 @@ pub(super) async fn pending_for_caller(headers: Headers, conn: DbConn) -> JsonRe
                 "keykeeperKemPublicKey": user.keykeeper_kem_public_key,
                 "fromMsp": from_msp,
                 "autoConfirm": confirms_automatically(joining.auto_confirm, &member, &conn).await
-                    && !super::keykeeper_two_step::must_accept_first(&member, &conn).await,
+                    && !super::keykeeper_two_step::must_accept_first(&member, &conn).await?,
                 "needsTwoStep": OrgPolicy::waits_for_two_step(&member, &conn).await,
             });
             extend(&mut entry, vouching(&caller.org_uuid, &member, &user.email, from_msp, &conn).await);
@@ -379,7 +379,7 @@ pub(super) async fn pending_for_caller(headers: Headers, conn: DbConn) -> JsonRe
             // let in on the link's terms, never the organization's joining
             // setting (DESIGN.md, "A family's invite link").
             if let Some((link, automatic)) = super::keykeeper_family_link::link_join_entry(&member, &conn).await {
-                let automatic = automatic && !super::keykeeper_two_step::must_accept_first(&member, &conn).await;
+                let automatic = automatic && !super::keykeeper_two_step::must_accept_first(&member, &conn).await?;
                 extend(&mut entry, json!({ "familyLink": link, "autoConfirm": automatic }));
             }
             pending.push(entry);

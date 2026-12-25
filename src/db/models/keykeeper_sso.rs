@@ -373,6 +373,23 @@ impl SsoLink {
         .await
     }
 
+    /// The same, but a database error is an error, not "not linked".
+    pub async fn try_find_by_user(
+        org_uuid: &OrganizationId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            keykeeper_sso_links::table
+                .filter(keykeeper_sso_links::org_uuid.eq(org_uuid))
+                .filter(keykeeper_sso_links::user_uuid.eq(user_uuid))
+                .first::<Self>(conn)
+                .optional()
+                .map_res("Error loading a single sign-on link")
+        })
+        .await
+    }
+
     /// Every organization's link to this account. A database error is an
     /// error, not "none".
     pub async fn find_all_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {

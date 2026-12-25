@@ -576,6 +576,21 @@ impl MspStaff {
         .await
     }
 
+    /// Whether someone is on this MSP's staff, where a database error is an
+    /// error rather than "no".
+    pub async fn try_is_staff(msp_uuid: &MspId, user_uuid: &UserId, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            msp_staff::table
+                .filter(msp_staff::msp_uuid.eq(msp_uuid))
+                .filter(msp_staff::user_uuid.eq(user_uuid))
+                .count()
+                .get_result::<i64>(conn)
+                .map(|n| n > 0)
+                .map_res("Error loading an MSP's staff")
+        })
+        .await
+    }
+
     pub async fn find_by_msp(msp_uuid: &MspId, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
             msp_staff::table
@@ -804,6 +819,18 @@ impl MspClient {
     pub async fn find_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| msp_clients::table.filter(msp_clients::org_uuid.eq(org_uuid)).first::<Self>(conn).ok())
             .await
+    }
+
+    /// The same, but a database error is an error, not "no MSP".
+    pub async fn try_find_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            msp_clients::table
+                .filter(msp_clients::org_uuid.eq(org_uuid))
+                .first::<Self>(conn)
+                .optional()
+                .map_res("Error loading an organization's MSP")
+        })
+        .await
     }
 
     pub async fn set_templates_collection(&mut self, collection: CollectionId, conn: &DbConn) -> EmptyResult {

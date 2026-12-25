@@ -179,21 +179,29 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
         }
     }
 
-    login_result
+    login_result.map_err(|err| {
+        if err.is_database() {
+            not_now(err)
+        } else {
+            err
+        }
+    })
 }
 
-/// Keykeeper: what a refresh says while the database can't be asked, or can't
-/// write, whoever asks.
-const REFRESH_NOT_NOW: &str = "The server can't do this just now. Try again in a moment.";
+/// Keykeeper: what a refresh or a sign-in says while the database can't be
+/// asked, or can't write, whoever asks.
+const TRY_AGAIN: &str = "The server can't do this just now. Try again in a moment.";
 
-/// Keykeeper: a refresh the database is the reason for not answering. It says
-/// "try again later" (503), never `invalid_grant`, which every client takes
-/// for a session that's over: the web vault and the extension sign out, and
-/// our apps take the organizations' items off the device. The refresh token
-/// is as good as it was, since a refresh never replaces it (AuthTokens::new
-/// keeps the session's own).
-fn refresh_not_now(err: crate::error::Error) -> crate::error::Error {
-    err.with_msg(REFRESH_NOT_NOW).with_code(Status::ServiceUnavailable.code)
+/// Keykeeper: a refresh or a sign-in the database is the reason for not
+/// answering. It says "try again later" (503). A refresh never says
+/// `invalid_grant` for it, which every client takes for a session that's over:
+/// the web vault and the extension sign out, and our apps take the
+/// organizations' items off the device. The refresh token is as good as it
+/// was, since a refresh never replaces it (AuthTokens::new keeps the session's
+/// own). A sign-in whose organizations' rules can't be read is neither let in
+/// past them nor told they apply.
+fn not_now(err: crate::error::Error) -> crate::error::Error {
+    err.with_msg(TRY_AGAIN).with_code(Status::ServiceUnavailable.code)
 }
 
 async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonResult {
@@ -213,7 +221,7 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
     // ---
     // let members = Membership::find_confirmed_by_user(&user.uuid, conn).await;
     match auth::refresh_tokens(ip, &refresh_token, data.client_id, conn).await {
-        Err(err) if err.is_database() => Err(refresh_not_now(err)),
+        Err(err) if err.is_database() => Err(not_now(err)),
         Err(err) => {
             err_json!(
                 json!({"error": "invalid_grant"}),
@@ -225,7 +233,7 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
             // Keykeeper: only while the session is still the device's
             // (Device::session_used): a device signed out, or an account
             // whose sessions ended, while this was answered gets no tokens.
-            if !device.session_used(conn).await.map_err(refresh_not_now)? {
+            if !device.session_used(conn).await.map_err(not_now)? {
                 err_json!(json!({"error": "invalid_grant"}), "The session ended while it was refreshed")
             }
 
@@ -599,7 +607,7 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     // required. Someone not linked to it yet goes on to two-step login, and
     // then gets a linking session instead of a login (below). See
     // keykeeper_sso::password_requirement.
-    let requirement = keykeeper_sso::password_requirement(&user.uuid, conn).await;
+    let requirement = keykeeper_sso::password_requirement(&user.uuid, conn).await?;
     let use_sso = match &requirement {
         Some(keykeeper_sso::PasswordRequirement::UseSso(identifier)) => Some(identifier.clone()),
         // Signing in with a device's approval proves no password: it can't
@@ -858,7 +866,7 @@ pub async fn recovered_sign_in(
     if let Some(
         keykeeper_sso::PasswordRequirement::UseSso(identifier)
         | keykeeper_sso::PasswordRequirement::LinkFirst(_, identifier),
-    ) = keykeeper_sso::password_requirement(&user.uuid, conn).await
+    ) = keykeeper_sso::password_requirement(&user.uuid, conn).await?
     {
         let message = "Your organization requires you to sign in with single sign-on.";
         err_json!(

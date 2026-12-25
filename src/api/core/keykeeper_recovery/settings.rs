@@ -90,7 +90,7 @@ pub async fn policy_of(user: &UserId, conn: &DbConn) -> ApiResult<StrictPolicy> 
             continue;
         };
         if exempt_from_member_policies(&member, conn).await
-            || crate::db::models::UnacceptedMembership::is(&member.uuid, conn).await
+            || crate::db::models::UnacceptedMembership::is(&member.uuid, conn).await?
         {
             continue;
         }

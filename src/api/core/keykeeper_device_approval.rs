@@ -184,7 +184,7 @@ pub fn is_requesting_device(request: &AuthRequest, device_identifier: Option<&De
 ///   (keykeeper_two_step::check_approved_sign_in). The password's path starts
 ///   one instead (keykeeper_two_step::check_sign_in).
 pub async fn approved_sign_in_rules(user: &User, _device: &Device, conn: &DbConn) -> EmptyResult {
-    if let Some(identifier) = keykeeper_sso::required_identifier(&user.uuid, conn).await {
+    if let Some(identifier) = keykeeper_sso::required_identifier(&user.uuid, conn).await? {
         let message = "Your organization requires you to sign in with single sign-on.";
         err_json!(
             json!({
@@ -224,7 +224,7 @@ pub const SSO_REQUIRED_APPROVAL: &str = "Your organization requires single sign-
 /// up, then approve again (keykeeper_two_step::check_approval). Single
 /// sign-on first, as at the sign-in.
 pub async fn approval_can_sign_in(user: &User, conn: &DbConn) -> EmptyResult {
-    if keykeeper_sso::required_identifier(&user.uuid, conn).await.is_some() {
+    if keykeeper_sso::required_identifier(&user.uuid, conn).await?.is_some() {
         err!(SSO_REQUIRED_APPROVAL)
     }
     keykeeper_two_step::check_approval(user, conn).await
