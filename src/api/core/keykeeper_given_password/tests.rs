@@ -130,6 +130,9 @@ async fn server(pool: &DbPool) -> Client {
     Client::untracked(server).await.unwrap()
 }
 
+/// A device ID as long as a real one: PostgreSQL pads a shorter one.
+const PHONE: &str = "8a1f6c1e-2b7d-4c53-9d0e-5f3a7b2c9e14";
+
 /// An address nobody else calls from.
 fn address() -> std::net::SocketAddr {
     (super::super::keykeeper_recovery::tests::ip().ip, 443).into()
@@ -594,7 +597,7 @@ async fn what_was_signed_in_before(pool: DbPool) {
     let approved = async |code: &str, from: std::net::SocketAddr| {
         let mut request = AuthRequest::new(
             mia.uuid.clone(),
-            DeviceId::from("phone".to_owned()),
+            DeviceId::from(PHONE.to_owned()),
             10,
             from.ip().to_string(),
             code.to_owned(),
@@ -608,7 +611,7 @@ async fn what_was_signed_in_before(pool: DbPool) {
         request.uuid
     };
     let uses = async |id: String, code: &str, from: std::net::SocketAddr| {
-        let form = sign_in_form(mia, code, "phone", App::Asks, &format!("&authRequest={id}"));
+        let form = sign_in_form(mia, code, PHONE, App::Asks, &format!("&authRequest={id}"));
         let request = server.post("/identity/connect/token").header(ContentType::Form).body(form).remote(from);
         let answer = request.dispatch().await;
         (answer.status().code, answer.into_json::<Value>().await.unwrap_or_default())
