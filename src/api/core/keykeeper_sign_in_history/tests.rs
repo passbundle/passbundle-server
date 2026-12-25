@@ -3,29 +3,51 @@
 //! their links go through the meta repo's end-to-end tests; here a link's
 //! token is made as its email would carry it.
 
+use std::sync::Arc;
+
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use diesel::prelude::*;
+use rocket::{
+    Data, Request,
+    http::{ContentType, Header},
+    local::asynchronous::Client,
+    request::{FromRequest, Outcome},
+};
 
 use super::{
+    super::keykeeper_device_approval::{approval_can_sign_in, approved_sign_in_rules},
     super::keykeeper_recovery::{
-        clock,
-        tests::{account, authenticator, ip, message, refused, sent, signed_in as session, state, waiting},
+        apply_strict_policies, clock,
+        tests::{
+            PASSWORD, Signer, account, authenticator, code, ip, member_of, message, refused, sent,
+            signed_in as session, state, waiting,
+        },
     },
+    super::keykeeper_two_step::{
+        API_KEY_REFUSED, must_accept_first, require_accepted_to_confirm, require_accepted_to_promote,
+        restore_waits_for_them, set_org_scope,
+    },
+    super::organizations::{PolicyData, set_policy},
     *,
 };
 use crate::{
-    api::ApiResult,
+    api::{ApiResult, WS_ANONYMOUS_SUBSCRIPTIONS, WS_USERS},
+    auth::{LoginJwtClaims, NOT_NOW, encode_jwt},
     db::{
         DbPool,
         keykeeper_schema::{keykeeper_not_me_tokens, keykeeper_sign_in_history, new_device_checks},
         models::{
-            AuthRequest, KnownDeviceToken, NewDeviceCheck, UserId,
+            AuthRequest, KnownDeviceToken, Membership, MembershipStatus, MembershipType, Msp, MspClient, MspMembership,
+            MspRole, MspStaff, MspStaffTwoStep, NewDeviceCheck, OrgAdminTwoStep, OrgPolicy, OrgPolicyType,
+            Organization, OrganizationId, RevokedUntilAccepted, SsoConfig, SsoLink, TwoFactor, TwoStepScope,
+            UnacceptedMembership, UserId,
             keykeeper_recovery::{
-                AccountRecovery, CANCELED_BY_NOT_ME, RecoveryRequest, RecoverySession, RequestKind, RequestState,
-                StateChange, StateChanged,
+                AccountRecovery, CANCELED_BY_NOT_ME, RecoveryCode, RecoveryRequest, RecoverySession, RequestKind,
+                RequestState, StateChange, StateChanged, Strict,
             },
             keykeeper_recovery_sign_ins::{DeviceProof, DeviceSession},
             keykeeper_recovery_steps::DeviceOut,
+            keykeeper_roles::{self, CANT_DO_THAT_HERE, CustomPermissions},
             sso_hash,
         },
         schema::{auth_requests, devices},
@@ -1117,21 +1139,21 @@ crate::on_each_database!(earlier_links, 2, earlier_links_end);
 /// token of a device signed out since, or from before the account's sessions
 /// ended.
 async fn the_hub_takes_only_a_session_that_goes_on(pool: DbPool) {
-    use crate::auth::{LoginJwtClaims, session_goes_on};
+    use crate::auth::session_goes_on;
     crate::auth::signing_key_for_tests();
     let conn = pool.get().await.unwrap();
     let ana = account("ana@example.test", None, &conn).await;
     let laptop = session(&ana, "laptop", &conn).await.device;
     let phone = session(&ana, "phone", &conn).await.device;
     let token = |device: &Device| LoginJwtClaims::default(device, &ana, &AuthMethod::Password, None);
-    assert!(session_goes_on(&token(&laptop), &conn).await);
-    assert!(session_goes_on(&token(&phone), &conn).await);
+    assert!(session_goes_on(&token(&laptop), &conn).await.unwrap());
+    assert!(session_goes_on(&token(&phone), &conn).await.unwrap());
 
     sign_out(phone.uuid.clone(), session(&ana, "laptop", &conn).await, pool.get().await.unwrap()).await.unwrap();
-    assert!(!session_goes_on(&token(&phone), &conn).await, "signed out");
+    assert!(!session_goes_on(&token(&phone), &conn).await.unwrap(), "signed out");
     let mut ended = User::find_by_uuid(&ana.uuid, &conn).await.unwrap();
     ended.end_sessions_now(&conn).await.unwrap();
-    assert!(!session_goes_on(&token(&laptop), &conn).await, "every session ended");
+    assert!(!session_goes_on(&token(&laptop), &conn).await.unwrap(), "every session ended");
 }
 
 crate::on_each_database!(hub_sessions, 2, the_hub_takes_only_a_session_that_goes_on);
@@ -1233,7 +1255,7 @@ crate::on_each_database!(approvals_go, 2, new_device_approvals_go_with_their_dev
 /// live; one from a session that ended never comes back, whatever signs in on
 /// that device after, in the same second or not.
 async fn each_token_names_its_session(pool: DbPool) {
-    use crate::auth::{LoginJwtClaims, session_goes_on};
+    use crate::auth::session_goes_on;
     crate::auth::signing_key_for_tests();
     let conn = pool.get().await.unwrap();
     let ana = account("ana@example.test", None, &conn).await;
@@ -1251,7 +1273,7 @@ async fn each_token_names_its_session(pool: DbPool) {
     assert_eq!(api_key().await, first, "one API key session for the device");
     let mut by_key = token(&tablet, AuthMethod::UserApiKey);
     by_key.keykeeper_session = Some(first.clone());
-    assert!(session_goes_on(&signed_in, &conn).await && session_goes_on(&by_key, &conn).await);
+    assert!(session_goes_on(&signed_in, &conn).await.unwrap() && session_goes_on(&by_key, &conn).await.unwrap());
     let kept = Device::find_by_uuid_and_user(&tablet.uuid, &ana.uuid, &conn).await.unwrap();
     assert_eq!(kept.refresh_token, tablet.refresh_token, "the sign-in's session is as it was");
 
@@ -1266,24 +1288,24 @@ async fn each_token_names_its_session(pool: DbPool) {
     again.updated_at = again.created_at;
     let fresh_key = again.save_api_key_signed_in(&ana, None, &conn).await.unwrap();
     assert_ne!(fresh_key, first);
-    assert!(!session_goes_on(&signed_in, &conn).await, "a signed-out sign-in's token");
-    assert!(!session_goes_on(&by_key, &conn).await, "a signed-out API key session's token");
+    assert!(!session_goes_on(&signed_in, &conn).await.unwrap(), "a signed-out sign-in's token");
+    assert!(!session_goes_on(&by_key, &conn).await.unwrap(), "a signed-out API key session's token");
     by_key.keykeeper_session = Some(fresh_key);
-    assert!(session_goes_on(&by_key, &conn).await);
+    assert!(session_goes_on(&by_key, &conn).await.unwrap());
     let mut unnamed = token(&tablet, AuthMethod::Password);
     unnamed.keykeeper_session = None;
-    assert!(!session_goes_on(&unnamed, &conn).await, "a token that names no session");
+    assert!(!session_goes_on(&unnamed, &conn).await.unwrap(), "a token that names no session");
 
     // Ending every sign-in session another way (single sign-on unlinked): the
     // history shows none, and their tokens aren't taken either.
     let laptop = session(&ana, "sso-laptop", &conn).await.device;
     let by_sso = token(&laptop, AuthMethod::Sso);
-    assert!(session_goes_on(&by_sso, &conn).await);
+    assert!(session_goes_on(&by_sso, &conn).await.unwrap());
     Device::rotate_refresh_tokens_by_user(&ana.uuid, &conn).await.unwrap();
     let shown =
         sign_ins(session(&ana, "my-laptop", &conn).await, pool.get().await.unwrap()).await.unwrap().into_inner();
     assert!(!shown["signedIn"].as_array().unwrap().iter().any(|d| d["deviceIdentifier"] == "sso-laptop"));
-    assert!(!session_goes_on(&by_sso, &conn).await);
+    assert!(!session_goes_on(&by_sso, &conn).await.unwrap());
 }
 
 crate::on_each_database!(token_sessions, 2, each_token_names_its_session);
@@ -1363,7 +1385,7 @@ async fn signs_in_with_password(user: &User, id: &str, conn: &DbConn) -> crate::
 
 /// Whether a session's access token is still taken.
 async fn taken(tokens: &crate::auth::AuthTokens, conn: &DbConn) -> bool {
-    crate::auth::session_goes_on(&tokens.access_claims, conn).await
+    crate::auth::session_goes_on(&tokens.access_claims, conn).await.unwrap()
 }
 
 /// The tokens a refresh of this session answers with, if it's refreshed.
@@ -1482,9 +1504,1028 @@ async fn ten_sign_in_sessions_a_device(pool: DbPool) {
         .await;
     assert_eq!(kinds.iter().filter(|k| *k == "refresh").count(), 10);
     assert_eq!(kinds.iter().filter(|k| *k == "api-key").count(), 1, "the API key's session stays");
-    let mut by_key_token = crate::auth::LoginJwtClaims::default(&read, &ana, &AuthMethod::UserApiKey, None);
+    let mut by_key_token = LoginJwtClaims::default(&read, &ana, &AuthMethod::UserApiKey, None);
     by_key_token.keykeeper_session = Some(by_key);
-    assert!(crate::auth::session_goes_on(&by_key_token, &conn).await);
+    assert!(crate::auth::session_goes_on(&by_key_token, &conn).await.unwrap());
 }
 
 crate::on_each_database!(ten_a_device, 2, ten_sign_in_sessions_a_device);
+
+/// The token endpoint as the apps reach it, on this test's database.
+async fn token_endpoint(pool: &DbPool) -> Client {
+    Client::tracked(rocket::build().manage(pool.clone()).mount("/identity", crate::api::identity_routes()))
+        .await
+        .unwrap()
+}
+
+/// What it answers to a refresh: the status and the body, whole.
+async fn refresh_answer(endpoint: &Client, token: &str) -> (u16, String) {
+    let form = format!("grant_type=refresh_token&client_id=web&refresh_token={token}");
+    let answer = endpoint.post("/identity/connect/token").header(ContentType::Form).body(form).dispatch().await;
+    (answer.status().code, answer.into_string().await.unwrap_or_default())
+}
+
+/// The one answer that ends a session, the same bytes whatever the reason.
+fn over() -> (u16, String) {
+    (400, r#"{"error":"invalid_grant"}"#.to_owned())
+}
+
+/// "Try again later": not the answer that ends a session, in any of the
+/// ways a client could read it.
+fn assert_not_now((status, body): &(u16, String), what: &str) {
+    assert_eq!(*status, 503, "{what}: {body}");
+    assert!(!body.contains("invalid_grant"), "{what}: {body}");
+    let said: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(said["message"], "The server can't do this just now. Try again in a moment.", "{what}");
+}
+
+/// Runs `ask` while `table` can't be read, as with a locked or lost database.
+async fn without_table<T>(table: &str, conn: &DbConn, ask: impl Future<Output = T>) -> T {
+    let rename = async |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        conn.run(move |conn| diesel::sql_query(sql).execute(conn)).await.unwrap();
+    };
+    rename(table, "away").await;
+    let answer = ask.await;
+    rename("away", table).await;
+    answer
+}
+
+/// While the database can't be asked or can't write, a refresh says "try
+/// again later", and the same refresh token works once it can: nobody is
+/// signed out by an outage. What it was doing when the database failed
+/// doesn't matter: finding the session, its device, its account, or what the
+/// person's organizations require, or noting the session's use.
+async fn an_outage_ends_no_session(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let endpoint = token_endpoint(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let ana = account("ana@example.test", None, &conn).await;
+    let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    acme.save(&conn).await.unwrap();
+    let mut member = Membership::new(ana.uuid.clone(), acme.uuid.clone(), None);
+    member.status = MembershipStatus::Confirmed as i32;
+    member.save(&conn).await.unwrap();
+    let mut sso = SsoConfig::new(acme.uuid.clone(), &ana.email);
+    sso.enabled = true;
+    sso.identifier = "acme".to_owned();
+    sso.tenant_id = "tenant".to_owned();
+    sso.client_id = "client".to_owned();
+    sso.client_secret = Some("sealed".to_owned());
+    sso.save(&conn).await.unwrap();
+    let link =
+        SsoLink::new(acme.uuid.clone(), "tenant".to_owned(), "ana".to_owned(), ana.uuid.clone(), ana.email.clone());
+    assert!(link.insert(&conn).await);
+
+    let password = signs_in_with_password(&ana, "browser", &conn).await;
+    let device = Device::find_by_uuid_and_user(&DeviceId::from("browser".to_owned()), &ana.uuid, &conn).await.unwrap();
+    let by_sso = crate::auth::AuthTokens::new(&device, &ana, AuthMethod::Sso, Some("web".to_owned()))
+        .with_sso_org(Some(acme.uuid.clone()));
+
+    let both = ["keykeeper_device_sessions", "devices", "users", "org_admin_two_step"];
+    let sso_only = ["keykeeper_sso_links", "keykeeper_sso"];
+    for (how, tokens, tables) in
+        [("password", &password, both.to_vec()), ("single sign-on", &by_sso, [&both[..], &sso_only[..]].concat())]
+    {
+        let token = tokens.refresh_token();
+        for table in tables {
+            let what = format!("{how}, {table}");
+            let answer = without_table(table, &conn, refresh_answer(&endpoint, &token)).await;
+            assert_not_now(&answer, &what);
+            assert_eq!(refresh_answer(&endpoint, &token).await.0, 200, "{what}: once it's back");
+        }
+        // Upstream's lookups that stop the request instead: a server error,
+        // which ends no session either.
+        for table in ["users_organizations", "twofactor"] {
+            let (status, body) = without_table(table, &conn, refresh_answer(&endpoint, &token)).await;
+            assert_eq!(status, 500, "{how}, {table}: {body}");
+            assert!(!body.contains("invalid_grant"), "{how}, {table}: {body}");
+            assert_eq!(refresh_answer(&endpoint, &token).await.0, 200, "{how}, {table}: once it's back");
+        }
+        // The session is found, and noting its use fails: nothing is half done.
+        conn.make_writes_fail("UPDATE ON devices").await;
+        let answer = refresh_answer(&endpoint, &token).await;
+        conn.writes_work_again("UPDATE ON devices").await;
+        assert_not_now(&answer, how);
+        let (status, body) = refresh_answer(&endpoint, &token).await;
+        assert_eq!(status, 200, "{how}: {body}");
+        // The refresh token it already had goes on, as does the one it gets.
+        let answered: Value = serde_json::from_str(&body).unwrap();
+        for next in [token.as_str(), answered["refresh_token"].as_str().unwrap()] {
+            assert_eq!(refresh_answer(&endpoint, next).await.0, 200, "{how}");
+        }
+        assert!(taken(tokens, &conn).await, "{how}: the access token too");
+    }
+}
+
+crate::on_each_database!(outage, 2, an_outage_ends_no_session);
+
+/// Acme Dental, a client of Northwind IT, requires its single sign-on, and
+/// Contoso requires two-step login of its admins: everyone those rules reach
+/// or leave alone, by name, with whether their session goes on.
+async fn under_the_rules(conn: &DbConn) -> (Organization, Organization, Vec<(User, bool)>) {
+    let organization = async |name: &str| {
+        let org = Organization::new(name.to_owned(), "billing@example.test", None, None);
+        org.save(conn).await.unwrap();
+        org
+    };
+    let person = async |name: &str| account(&format!("{name}@example.test"), None, conn).await;
+    let acme = organization("Acme Dental").await;
+    let mut sso = SsoConfig::new(acme.uuid.clone(), "olive@example.test");
+    sso.enabled = true;
+    sso.identifier = "acme".to_owned();
+    sso.tenant_id = "tenant".to_owned();
+    sso.client_id = "client".to_owned();
+    sso.client_secret = Some("sealed".to_owned());
+    sso.save(conn).await.unwrap();
+    OrgPolicy::new(acme.uuid.clone(), OrgPolicyType::RequireSso, true, "null".to_owned()).save(conn).await.unwrap();
+    let msp = Msp::new("Northwind IT".to_owned());
+    msp.insert(conn).await.unwrap();
+    MspStaffTwoStep::set(&msp.uuid, false, conn).await.unwrap();
+    // MspClient::new seals an install token with the server's keys, which
+    // tests don't load.
+    let client = MspClient {
+        org_uuid: acme.uuid.clone(),
+        msp_uuid: msp.uuid.clone(),
+        created_at: Utc::now().naive_utc(),
+        preset: None,
+        enrollment_token: None,
+        enrollment_token_created_at: None,
+        everyone_collection: None,
+        templates_collection: None,
+        enrollment_secret: None,
+        enrollment_token_hash: None,
+        client_seal: None,
+        joined_with_code: false,
+        client_pays: false,
+    };
+    client.insert(conn).await.unwrap();
+
+    // The members it covers: gus, linked, and lee, who isn't.
+    let gus = person("gus").await;
+    member_of(&gus, &acme, MembershipType::User, conn).await;
+    let link =
+        SsoLink::new(acme.uuid.clone(), "tenant".to_owned(), "gus".to_owned(), gus.uuid.clone(), gus.email.clone());
+    assert!(link.insert(conn).await);
+    let lee = person("lee").await;
+    member_of(&lee, &acme, MembershipType::User, conn).await;
+    // Those it doesn't: its owner, a membership that came through its MSP,
+    // and its MSP's staff.
+    let olive = person("olive").await;
+    member_of(&olive, &acme, MembershipType::Owner, conn).await;
+    let tess = person("tess").await;
+    let through = member_of(&tess, &acme, MembershipType::User, conn).await;
+    MspMembership::new(through.uuid, msp.uuid.clone()).insert(conn).await.unwrap();
+    let sam = person("sam").await;
+    member_of(&sam, &acme, MembershipType::User, conn).await;
+    MspStaff::new(msp.uuid, sam.uuid.clone(), MspRole::Technician).insert(conn).await.unwrap();
+    // An admin of Contoso whose role the server accepted for them, and who
+    // hasn't, so its rule doesn't count them yet.
+    let contoso = organization("Contoso").await;
+    let ana = person("ana").await;
+    let unaccepted = member_of(&ana, &contoso, MembershipType::Admin, conn).await;
+    UnacceptedMembership::mark(vec![unaccepted.uuid], conn).await.unwrap();
+    OrgAdminTwoStep::set(&contoso.uuid, TwoStepScope::Admins, conn).await.unwrap();
+    (acme, contoso, vec![(gus, false), (lee, false), (olive, true), (tess, true), (sam, true), (ana, true)])
+}
+
+/// The tables each of them is judged by, past the ones everyone is.
+fn judged_by(name: &str) -> Vec<&'static str> {
+    let staff = ["org_policies", "msp_memberships", "msp_clients", "msp_staff"];
+    match name {
+        "gus" | "lee" => [&staff[..], &["keykeeper_sso"]].concat(),
+        "olive" => vec!["org_policies"],
+        "tess" => vec!["org_policies", "msp_memberships"],
+        "sam" => staff.to_vec(),
+        "ana" => vec!["org_policies", "org_admin_two_step", "unaccepted_memberships"],
+        _ => unreachable!(),
+    }
+}
+
+/// While an organization's rule can't be read, a refresh neither ends the
+/// session of someone it leaves alone nor lets one go on that it ends: it's
+/// "try again later" for both, and each gets their own answer once it can
+/// be. Required single sign-on leaves alone owners and an MSP's people, and
+/// two-step login for admins someone who hasn't accepted their role.
+async fn an_unread_rule_decides_nobodys_session(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let endpoint = token_endpoint(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let (_, _, people) = under_the_rules(&conn).await;
+    let mut wrong = Vec::new();
+    for (user, goes_on) in &people {
+        let name = user.email.split('@').next().unwrap();
+        let token = signs_in_with_password(user, "browser", &conn).await.refresh_token();
+        let own_answer = async |when: &str| {
+            let answer = refresh_answer(&endpoint, &token).await;
+            if *goes_on {
+                assert_eq!(answer.0, 200, "{name}, {when}")
+            } else {
+                assert_eq!(answer, over(), "{name}, {when}")
+            }
+        };
+        own_answer("before").await;
+        for table in judged_by(name) {
+            let (status, body) = without_table(table, &conn, refresh_answer(&endpoint, &token)).await;
+            if status == 503 {
+                assert_not_now(&(status, body), &format!("{name}, {table}"));
+            } else {
+                wrong.push(format!("{name} without {table}: {status}"));
+            }
+            own_answer(table).await;
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+crate::on_each_database!(outage_of_a_rule, 2, an_unread_rule_decides_nobodys_session);
+
+/// A sign-in with this account's password, at the token endpoint, from an
+/// address of its own.
+async fn password_answer(endpoint: &Client, user: &User, address: &str) -> (u16, String) {
+    let password = PASSWORD.replace('=', "%3D");
+    let form = format!(
+        "grant_type=password&username={}&password={password}&scope=api%20offline_access&client_id=web&device_identifier=tablet&device_name=firefox&device_type=10",
+        user.email.replace('@', "%40"),
+    );
+    let request = endpoint.post("/identity/connect/token").header(ContentType::Form).body(form);
+    let answer = request.remote(format!("{address}:443").parse().unwrap()).dispatch().await;
+    (answer.status().code, answer.into_string().await.unwrap_or_default())
+}
+
+/// The same rules where they're asked about for something else: a sign-in
+/// with a password or a device's approval, approving one, confirming,
+/// promoting, or restoring someone, and turning two-step login on.
+/// While one can't be read, each is refused for now, with nothing changed:
+/// nobody is let past the rule, and nobody is told it applies.
+async fn an_unread_rule_lets_nobody_past(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let endpoint = token_endpoint(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let (acme, contoso, people) = under_the_rules(&conn).await;
+    let device = Device::new(DeviceId::from("laptop".to_owned()), people[0].0.uuid.clone(), "firefox".to_owned(), 10);
+    let mut wrong = Vec::new();
+    let mut n = 0;
+    for (user, goes_on) in &people {
+        let name = user.email.split('@').next().unwrap();
+        for table in judged_by(name) {
+            n += 1;
+            let (password, sign_in, approving) = without_table(table, &conn, async {
+                (
+                    password_answer(&endpoint, user, &format!("203.0.113.{n}")).await,
+                    approved_sign_in_rules(user, &device, &conn).await,
+                    approval_can_sign_in(user, &conn).await,
+                )
+            })
+            .await;
+            if password.0 != 503 || password.1.contains("SsoOrganizationIdentifier") {
+                wrong.push(format!("{name} signs in without {table}: {password:?}"));
+            }
+            for (what, answer) in [("an approved sign-in", sign_in), ("approving", approving)] {
+                if !answer.as_ref().is_err_and(|e| e.is_database()) {
+                    wrong.push(format!("{name}, {what} without {table}: {answer:?}"));
+                }
+            }
+        }
+        let own = approval_can_sign_in(user, &conn).await;
+        assert_eq!(own.is_ok(), *goes_on, "{name}");
+    }
+    // Linked or not decides which way in a password gets.
+    let unlinked =
+        without_table("keykeeper_sso_links", &conn, password_answer(&endpoint, &people[0].0, "203.0.113.99"));
+    let unlinked = unlinked.await;
+    if unlinked.0 != 503 {
+        wrong.push(format!("gus signs in without keykeeper_sso_links: {unlinked:?}"));
+    }
+
+    // Contoso: ana, and someone in no role its rule covers.
+    let ana = Membership::find_by_user_and_org(&people[5].0.uuid, &contoso.uuid, &conn).await.unwrap();
+    let ben = account("ben@example.test", None, &conn).await;
+    let ben = member_of(&ben, &contoso, MembershipType::User, &conn).await;
+    UnacceptedMembership::mark(vec![ben.uuid.clone()], &conn).await.unwrap();
+    let mut revoked = Membership::find_by_uuid(&ana.uuid, &conn).await.unwrap();
+    revoked.revoke();
+    for table in ["unaccepted_memberships", "org_admin_two_step"] {
+        let answers = without_table(table, &conn, async {
+            [
+                ("waiting to accept", must_accept_first(&ana, &conn).await.map(|_| ())),
+                ("confirming", require_accepted_to_confirm(&ana, &conn).await),
+                ("promoting", require_accepted_to_promote(&ben, true, &conn).await),
+                ("restoring", restore_waits_for_them(&revoked, &conn).await.map(|_| ())),
+            ]
+        })
+        .await;
+        for (what, answer) in answers {
+            if !answer.as_ref().is_err_and(|e| e.is_database()) {
+                wrong.push(format!("{what} without {table}: {answer:?}"));
+            }
+        }
+        assert!(!RevokedUntilAccepted::is(&ana.uuid, &conn).await, "{table}");
+    }
+    assert!(must_accept_first(&ana, &conn).await.unwrap());
+    // Acme turns it on while one of its admins hasn't accepted their role.
+    let olive = &people[2].0.uuid;
+    let sam = Membership::find_by_user_and_org(&people[4].0.uuid, &acme.uuid, &conn).await.unwrap();
+    UnacceptedMembership::mark(vec![sam.uuid.clone()], &conn).await.unwrap();
+    let turn_on = async || set_org_scope(&acme.uuid, TwoStepScope::Everyone, olive, 0, &ip().ip, &conn).await;
+    let answer = without_table("unaccepted_memberships", &conn, turn_on()).await;
+    if !answer.as_ref().is_err_and(|e| e.is_database()) {
+        wrong.push(format!("turning two-step login on: {answer:?}"));
+    }
+    assert_eq!(OrgAdminTwoStep::scope(&acme.uuid, &conn).await.unwrap(), TwoStepScope::Off);
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+crate::on_each_database!(outage_lets_nobody_past, 2, an_unread_rule_lets_nobody_past);
+
+/// A policy isn't saved while the database can't say who came from an MSP,
+/// whom most policies leave alone: the answer is "try again later", and
+/// nobody is changed. Strict forced on takes the recovery code of each member
+/// it covers for good, and requiring two-step login or a single organization
+/// revokes them. The same change goes through once it can be told.
+async fn an_unread_member_is_changed_by_no_policy(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let northwind = Msp::new("Northwind IT".to_owned());
+    northwind.insert(&conn).await.unwrap();
+    let elsewhere = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
+    elsewhere.save(&conn).await.unwrap();
+    let person = async |name: String| {
+        let user = account(&format!("{name}@example.test"), Some(&signer), &conn).await;
+        member_of(&user, &elsewhere, MembershipType::User, &conn).await;
+        user
+    };
+    let place = async |user: &User, org: &Organization, atype, from_msp| {
+        let place = member_of(user, org, atype, &conn).await;
+        if from_msp {
+            MspMembership::new(place.uuid, northwind.uuid.clone()).insert(&conn).await.unwrap();
+        }
+    };
+    let is_strict = async |user: &User| Strict::of(&user.uuid, &conn).await.unwrap().on;
+    let has_code = async |user: &User| RecoveryCode::find(&user.uuid, &conn).await.unwrap().is_some();
+    let mut wrong = Vec::new();
+    let mut check = |right: bool, what: String| {
+        if !right {
+            wrong.push(what);
+        }
+    };
+
+    for (name, policy, covers_msp) in [
+        ("strict", OrgPolicyType::Strict, false),
+        ("two-step", OrgPolicyType::TwoFactorAuthentication, true),
+        ("one-organization", OrgPolicyType::SingleOrg, false),
+    ] {
+        let org = Organization::new(name.to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let olive = person(format!("{name}-olive")).await;
+        place(&olive, &org, MembershipType::Owner, false).await;
+        // Before the MSP's people, so what covers him is known first.
+        let ben = person(format!("{name}-ben")).await;
+        place(&ben, &org, MembershipType::User, false).await;
+        let tess = person(format!("{name}-tess")).await;
+        place(&tess, &org, MembershipType::User, true).await;
+        let tom = person(format!("{name}-tom")).await;
+        place(&tom, &org, MembershipType::Admin, true).await;
+        let save = async || {
+            let data = PolicyData {
+                enabled: true,
+                data: (policy == OrgPolicyType::Strict).then(|| json!({ "strict": "on" })),
+            };
+            set_policy(&org.uuid, policy, data, &olive.uuid, 9, &ip().ip, &conn).await.map(|_| ())
+        };
+
+        let before = conn.every_row().await;
+        let answer = without_table("msp_memberships", &conn, save()).await;
+        let after = conn.every_row().await;
+        for (table, rows) in &before {
+            check(after[table] == *rows, format!("{name}: {table} changed"));
+        }
+        let said = answer.as_ref().map_err(|e| (e.status_code(), e.message().to_owned()));
+        let not_now = (503, "The server can't do this just now. Try again in a moment.".to_owned());
+        check(said == Err(not_now), format!("{name}: {said:?}"));
+        for user in [&tess, &tom] {
+            check(has_code(user).await && !is_strict(user).await, format!("{name}: {} is set to Strict", user.email));
+        }
+
+        // Once it's back.
+        save().await.unwrap();
+        let strict = policy == OrgPolicyType::Strict;
+        for (user, covered) in [(&olive, false), (&ben, true), (&tess, covers_msp), (&tom, covers_msp)] {
+            let member = Membership::find_by_user_and_org(&user.uuid, &org.uuid, &conn).await.unwrap();
+            let confirmed = member.status == MembershipStatus::Confirmed as i32;
+            check(confirmed == (strict || !covered), format!("{name}, once it's back: {}'s place", user.email));
+            let kept = has_code(user).await && !is_strict(user).await;
+            check(kept == !(strict && covered), format!("{name}, once it's back: {}'s recovery code", user.email));
+        }
+        if !strict {
+            continue;
+        }
+
+        // Someone who joins after it was saved is the job's to change: not
+        // while it can't be told, and then once, with one email.
+        let zoe = person(format!("{name}-zoe")).await;
+        place(&zoe, &org, MembershipType::User, false).await;
+        let max = person(format!("{name}-max")).await;
+        place(&max, &org, MembershipType::User, true).await;
+        without_table("msp_memberships", &conn, apply_strict_policies(&conn)).await;
+        for user in [&zoe, &max] {
+            check(has_code(user).await && !is_strict(user).await, format!("the job: {} is set to Strict", user.email));
+        }
+        for _ in 0..2 {
+            apply_strict_policies(&conn).await;
+        }
+        check(is_strict(&zoe).await && !has_code(&zoe).await, "the job, once it's back: zoe isn't".to_owned());
+        check(has_code(&max).await && !is_strict(&max).await, "the job, once it's back: max is".to_owned());
+        for (user, times) in [(&olive, 0), (&ben, 1), (&zoe, 1), (&tess, 0), (&tom, 0), (&max, 0)] {
+            let told = sent(&user.email).iter().filter(|notice| notice.starts_with("StrictOn")).count();
+            check(told == times, format!("{} is told {told} times", user.email));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+crate::on_each_database!(outage_changes_nobody, 1, an_unread_member_is_changed_by_no_policy);
+
+/// Joining an organization, being confirmed or restored in one, and what its
+/// policies forbid: while a policy, or whether it covers someone, can't be
+/// read, each is refused for now, neither let past nor told that it applies.
+async fn an_unread_policy_lets_nobody_in(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    acme.save(&conn).await.unwrap();
+    for policy in [OrgPolicyType::TwoFactorAuthentication, OrgPolicyType::SingleOrg] {
+        OrgPolicy::new(acme.uuid.clone(), policy, true, "null".to_owned()).save(&conn).await.unwrap();
+    }
+    let northwind = Msp::new("Northwind IT".to_owned());
+    northwind.insert(&conn).await.unwrap();
+    let ben = account("ben@example.test", None, &conn).await;
+    let ben = member_of(&ben, &acme, MembershipType::User, &conn).await;
+    let tom = account("tom@example.test", None, &conn).await;
+    let tom = member_of(&tom, &acme, MembershipType::Admin, &conn).await;
+    MspMembership::new(tom.uuid.clone(), northwind.uuid).insert(&conn).await.unwrap();
+
+    let answers = async |member: &Membership| {
+        [
+            ("joining", OrgPolicy::check_user_allowed(member, "join", &conn).await),
+            ("waiting for two-step login", OrgPolicy::waits_for_two_step(member, &conn).await.map(|_| ())),
+        ]
+    };
+    let forbids =
+        async || OrgPolicy::is_applicable_to_user(&ben.user_uuid, OrgPolicyType::SingleOrg, None, &conn).await;
+    let mut wrong = Vec::new();
+    // Whether an admin came from an MSP decides whether two-step login is
+    // required of them; a member's own role does that by itself.
+    for (name, member, table) in
+        [("ben", &ben, "org_policies"), ("tom", &tom, "org_policies"), ("tom", &tom, "msp_memberships")]
+    {
+        for (what, answer) in without_table(table, &conn, answers(member)).await {
+            if !answer.as_ref().is_err_and(|e| e.is_database()) {
+                wrong.push(format!("{what}, {name} without {table}: {answer:?}"));
+            }
+        }
+    }
+    for table in ["org_policies", "msp_memberships"] {
+        let answer = without_table(table, &conn, forbids()).await;
+        if !answer.as_ref().is_err_and(|e| e.is_database()) {
+            wrong.push(format!("what a single organization forbids without {table}: {answer:?}"));
+        }
+    }
+    // The membership alone: finding the policy takes fewer of its columns.
+    let rename = async |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE users_organizations RENAME COLUMN {from} TO {to}");
+        conn.run(move |conn| diesel::sql_query(sql).execute(conn)).await.unwrap();
+    };
+    rename("external_id", "away").await;
+    let answer = forbids().await;
+    rename("away", "external_id").await;
+    if !answer.as_ref().is_err_and(|e| e.is_database()) {
+        wrong.push(format!("what a single organization forbids without the membership: {answer:?}"));
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    // Once they're back, both are told to turn two-step login on.
+    for member in [&ben, &tom] {
+        assert!(OrgPolicy::waits_for_two_step(member, &conn).await.unwrap());
+        let refused = OrgPolicy::check_user_allowed(member, "join", &conn).await.unwrap_err();
+        assert!(!refused.is_database() && refused.message().contains("2FA is required"), "{refused:?}");
+    }
+    assert!(forbids().await.unwrap());
+}
+
+crate::on_each_database!(outage_lets_nobody_in, 1, an_unread_policy_lets_nobody_in);
+
+/// While accounts can't be looked up, no way of signing in says that what was
+/// typed is wrong, or gives the settings of an email nobody has: it's "try
+/// again later", the same whether the address has an account or not, and
+/// nothing is written down about it. Then each gets their own answer.
+async fn an_outage_is_no_wrong_password(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let endpoint = token_endpoint(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let mut ana = account("ana@example.test", Some(&signer), &conn).await;
+    ana.save_new_api_key(false, &conn).await.unwrap();
+    let key = ana.api_key.clone().unwrap();
+    let mut nobody = User::new("nobody@example.test", None);
+    nobody.uuid = UserId::from(crate::util::get_uuid());
+    let (proof, ..) = code(0);
+    let proof = proof.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D");
+    let from = std::cell::Cell::new(0);
+    let post = async |path: &str, kind: ContentType, body: String| {
+        from.set(from.get() + 1);
+        let address = format!("198.51.100.{}:443", from.get());
+        let request = endpoint.post(path.to_owned()).header(kind).body(body).remote(address.parse().unwrap());
+        let answer = request.dispatch().await;
+        (answer.status().code, answer.into_string().await.unwrap_or_default())
+    };
+    let answers = async |user: &User| {
+        let email = user.email.replace('@', "%40");
+        let device = "device_identifier=tablet&device_name=firefox&device_type=10";
+        let token = "/identity/connect/token";
+        from.set(from.get() + 1);
+        [
+            ("a password", password_answer(&endpoint, user, &format!("198.51.100.{}", from.get())).await),
+            (
+                "an API key",
+                post(
+                    token,
+                    ContentType::Form,
+                    format!(
+                        "grant_type=client_credentials&client_id=user.{}&client_secret={key}&scope=api&{device}",
+                        user.uuid
+                    ),
+                )
+                .await,
+            ),
+            (
+                "a recovery code",
+                post(
+                    token,
+                    ContentType::Form,
+                    format!(
+                        "grant_type=keykeeper_recovery_code&client_id=web&username={email}&keykeeperRecoveryProof={proof}&{device}"
+                    ),
+                )
+                .await,
+            ),
+            (
+                "the settings a password is worked out with",
+                post("/identity/accounts/prelogin", ContentType::JSON, json!({ "email": user.email }).to_string()).await,
+            ),
+        ]
+    };
+
+    let before = conn.every_row().await;
+    let (hers, nobodys) = without_table("users", &conn, async { (answers(&ana).await, answers(&nobody).await) }).await;
+    let mut wrong = Vec::new();
+    for ((what, hers), (_, nobodys)) in hers.iter().zip(&nobodys) {
+        if hers.0 != 503 || !hers.1.contains("Try again in a moment.") {
+            wrong.push(format!("{what}: {hers:?}"));
+        }
+        if hers != nobodys {
+            wrong.push(format!("{what}, for an address nobody has: {nobodys:?}"));
+        }
+    }
+    // Nor is an approval that can't be looked up a failed sign-in.
+    let approved = async || {
+        let form = format!(
+            "grant_type=password&username=ana%40example.test&password=code&authrequest={}&scope=api%20offline_access&client_id=web&device_identifier=tablet&device_name=firefox&device_type=10",
+            nobody.uuid
+        );
+        post("/identity/connect/token", ContentType::Form, form).await
+    };
+    let unread = without_table("auth_requests", &conn, approved()).await;
+    if unread.0 != 503 {
+        wrong.push(format!("a device's approval: {unread:?}"));
+    }
+    let after = conn.every_row().await;
+    wrong.extend(before.iter().filter(|(t, rows)| after[*t] != **rows).map(|(t, _)| format!("{t} changed")));
+    assert_eq!(wrong, Vec::<String>::new());
+
+    assert!(approved().await.1.contains("Auth request not found"));
+    let (hers, nobodys) = (answers(&ana).await, answers(&nobody).await);
+    assert!(hers[0].1.0 == 200 && hers[1].1.0 == 200 && hers[3].1.0 == 200, "{hers:?}");
+    assert!(nobodys[0].1.1.contains("Username or password is incorrect"), "{nobodys:?}");
+    assert_eq!(nobodys.map(|(_, answer)| answer.0), [400, 400, 400, 200]);
+}
+
+crate::on_each_database!(outage_is_no_wrong_password, 2, an_outage_is_no_wrong_password);
+
+/// A two-step login method isn't removed while what someone's organizations
+/// require can't be read: removed anyway, it left them in one that requires
+/// two-step login without any. The same request works once it can be, and
+/// revokes them there.
+async fn an_unread_rule_keeps_the_method(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let server = guarded(Some(&pool)).await;
+    let conn = pool.get().await.unwrap();
+    let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    acme.save(&conn).await.unwrap();
+    let mut policy = OrgPolicy::new(acme.uuid.clone(), OrgPolicyType::TwoFactorAuthentication, true, "null".to_owned());
+    policy.save(&conn).await.unwrap();
+    let northwind = Msp::new("Northwind IT".to_owned());
+    northwind.insert(&conn).await.unwrap();
+    // An MSP's admin is under the rule and the client's own admin isn't, which
+    // is what the last table says.
+    let tom = account("tom@example.test", None, &conn).await;
+    let place = member_of(&tom, &acme, MembershipType::Admin, &conn).await;
+    MspMembership::new(place.uuid, northwind.uuid).insert(&conn).await.unwrap();
+    let ben = account("ben@example.test", None, &conn).await;
+    member_of(&ben, &acme, MembershipType::User, &conn).await;
+    let mut wrong = Vec::new();
+    for (user, tables) in [(&tom, &["org_policies", "msp_memberships"][..]), (&ben, &["org_policies"][..])] {
+        authenticator(user, &conn).await;
+        let token = signs_in_with_password(user, "laptop", &conn).await.access_token();
+        let bearer = || Header::new("Authorization", format!("Bearer {token}"));
+        let shown = server
+            .post("/real/two-factor/get-authenticator")
+            .header(ContentType::JSON)
+            .header(bearer())
+            .body(json!({ "masterPasswordHash": PASSWORD }).to_string());
+        let shown: Value = serde_json::from_str(&shown.dispatch().await.into_string().await.unwrap()).unwrap();
+        let body = json!({
+            "key": shown["authenticator"]["key"],
+            "userVerificationToken": shown["userVerificationToken"],
+        });
+        let remove = async || {
+            let request = server.delete("/real/two-factor/authenticator").header(ContentType::JSON).header(bearer());
+            let answer = request.body(body.to_string()).dispatch().await;
+            (answer.status().code, answer.into_string().await.unwrap_or_default())
+        };
+        let left = async || {
+            let member = Membership::find_by_user_and_org(&user.uuid, &acme.uuid, &conn).await.unwrap();
+            let methods = TwoFactor::find_by_user(&user.uuid, &conn).await.len();
+            (methods, member.status == MembershipStatus::Confirmed as i32)
+        };
+        for table in tables {
+            let answer = without_table(table, &conn, remove()).await;
+            let left = left().await;
+            if answer.0 != 503 || left != (1, true) {
+                wrong.push(format!("{} without {table}: {answer:?}, left with {left:?}", user.email));
+            }
+            if left.0 == 0 {
+                authenticator(user, &conn).await;
+            }
+        }
+        let answer = remove().await;
+        if answer.0 != 200 || left().await != (0, false) {
+            wrong.push(format!("{} once it's back: {answer:?}, left with {:?}", user.email, left().await));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+crate::on_each_database!(outage_keeps_the_method, 2, an_unread_rule_keeps_the_method);
+
+/// A session that's really over is over, in the one answer it always was,
+/// whatever the reason, so it tells a stranger nothing: a token that isn't
+/// one, one the server never kept, a device signed out, sessions ended, and
+/// an account turned off or gone. While the database is away, the server
+/// can't tell a session it has from one it doesn't, and says so to both.
+async fn a_session_thats_over_is_over(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let endpoint = token_endpoint(&pool).await;
+    let conn = pool.get().await.unwrap();
+    assert_eq!(refresh_answer(&endpoint, "not-a-token").await, over());
+
+    let ana = account("ana@example.test", None, &conn).await;
+    let live = signs_in_with_password(&ana, "laptop", &conn).await;
+    let stranger = Device::new(DeviceId::from("stranger".to_owned()), ana.uuid.clone(), "firefox".to_owned(), 10);
+    let unknown = crate::auth::AuthTokens::new(&stranger, &ana, AuthMethod::Password, Some("web".to_owned()));
+    assert_eq!(refresh_answer(&endpoint, &unknown.refresh_token()).await, over(), "never kept");
+    let (known, not) = without_table("keykeeper_device_sessions", &conn, async {
+        let known = refresh_answer(&endpoint, &live.refresh_token()).await;
+        (known, refresh_answer(&endpoint, &unknown.refresh_token()).await)
+    })
+    .await;
+    assert_not_now(&known, "during an outage");
+    assert_eq!(known, not, "the same to a stranger");
+    assert_eq!(refresh_answer(&endpoint, "not-a-token").await, over());
+
+    let id = DeviceId::from("laptop".to_owned());
+    RecoveryRequest::sign_device_out(&ana.uuid, &id, None, Utc::now().naive_utc(), &conn).await.unwrap();
+    assert_eq!(refresh_answer(&endpoint, &live.refresh_token()).await, over(), "a device signed out");
+
+    let tokens = signs_in_with_password(&ana, "phone", &conn).await;
+    User::find_by_uuid(&ana.uuid, &conn).await.unwrap().end_sessions_now(&conn).await.unwrap();
+    assert_eq!(refresh_answer(&endpoint, &tokens.refresh_token()).await, over(), "sessions ended");
+
+    // Turned off as the admin page does it, and deleted.
+    let mut bo = account("bo@example.test", None, &conn).await;
+    let tokens = signs_in_with_password(&bo, "laptop", &conn).await;
+    assert_eq!(refresh_answer(&endpoint, &tokens.refresh_token()).await.0, 200);
+    bo.enabled = false;
+    bo.save(&conn).await.unwrap();
+    Device::delete_all_by_user(&bo.uuid, &conn).await.unwrap();
+    assert_eq!(refresh_answer(&endpoint, &tokens.refresh_token()).await, over(), "an account turned off");
+    bo.delete(&conn).await.unwrap();
+    assert_eq!(refresh_answer(&endpoint, &tokens.refresh_token()).await, over(), "an account deleted");
+}
+
+crate::on_each_database!(really_over, 2, a_session_thats_over_is_over);
+
+/// What a guard says to a request: "let in", or its status and its words.
+fn says<'r, T: for<'x> FromRequest<'x, Error = &'static str>>(
+    request: &'r Request<'_>,
+    _data: Data<'r>,
+) -> rocket::route::BoxFuture<'r> {
+    Box::pin(async move {
+        let said = match T::from_request(request).await {
+            Outcome::Success(_) => LET_IN.to_owned(),
+            Outcome::Error((status, words)) => format!("{} {words}", status.code),
+            Outcome::Forward(status) => format!("forward {}", status.code),
+        };
+        rocket::route::Outcome::from(request, said)
+    })
+}
+
+const LET_IN: &str = "let in";
+
+/// Every guard a signed-in request passes, on paths of its own or, where a
+/// custom role's permissions go by the path, on one they cover, then the real
+/// endpoints of an account and of the notifications hub.
+async fn guarded(pool: Option<&DbPool>) -> Client {
+    use crate::auth::{AdminHeaders, ManagerHeaders, ManagerHeadersLoose, OrgHeaders, OrgMemberHeaders, OwnerHeaders};
+    let get = |path: &str, handler: for<'r> fn(&'r Request<'_>, Data<'r>) -> rocket::route::BoxFuture<'r>| {
+        Route::new(rocket::http::Method::Get, path, handler)
+    };
+    let guards = vec![
+        get("/anyone", says::<Headers>),
+        get("/keykeeper/organizations/anyone", says::<Headers>),
+        get("/organizations/<org_id>/guard", says::<OrgHeaders>),
+        get("/organizations/<org_id>/member", says::<OrgMemberHeaders>),
+        get("/organizations/<org_id>/owner", says::<OwnerHeaders>),
+        get("/organizations/<org_id>/users", says::<AdminHeaders>),
+        get("/organizations/<org_id>/admin", says::<AdminHeaders>),
+        get("/organizations/<org_id>/collections/details", says::<ManagerHeadersLoose>),
+        get("/organizations/<org_id>/collections/<col_id>/details", says::<ManagerHeaders>),
+    ];
+    let mut server = rocket::build()
+        .mount("/api", guards)
+        .mount("/notifications", crate::api::notifications_routes())
+        .manage(Arc::clone(&WS_USERS))
+        .manage(Arc::clone(&WS_ANONYMOUS_SUBSCRIPTIONS));
+    if let Some(pool) = pool {
+        // One of the endpoints won't start without a database at all.
+        server = server.manage(pool.clone()).mount("/real", crate::api::core_routes());
+    }
+    Client::tracked(server).await.unwrap()
+}
+
+/// What `path` answers to this access token: its status, and what it says.
+async fn asked(server: &Client, path: &str, token: &str) -> (u16, String) {
+    let mut request = server.get(path.to_owned()).header(Header::new("Authorization", format!("Bearer {token}")));
+    if path.starts_with("/notifications") {
+        for (name, value) in [
+            ("Connection", "Upgrade"),
+            ("Upgrade", "websocket"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ] {
+            request.add_header(Header::new(name, value));
+        }
+    }
+    let answer = request.dispatch().await;
+    let status = answer.status().code;
+    // A connection taken by the hub has no body to read to its end.
+    if status == 101 {
+        return (status, String::new());
+    }
+    (status, answer.into_string().await.unwrap_or_default())
+}
+
+/// The people the guards are asked about, and an organization.
+struct Asking {
+    org: OrganizationId,
+    /// The owner's access token, and one of theirs from an API key.
+    owner: String,
+    owner_key: String,
+    /// A member whose custom role manages users and shared folders.
+    custom: String,
+    /// API keys' tokens of others the admins' rule covers: that custom role,
+    /// an MSP's technician in a client with a regular member's role, and
+    /// someone on an MSP's staff in no organization.
+    covered_keys: [String; 3],
+    /// A regular member.
+    member: String,
+    /// Someone signed in, in no organization.
+    stranger: String,
+    /// The owner's, from a device signed out, and from a session that isn't
+    /// the device's.
+    signed_out: String,
+    ended: String,
+}
+
+impl Asking {
+    async fn set_up(conn: &DbConn) -> Self {
+        crate::auth::signing_key_for_tests();
+        let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+        acme.save(conn).await.unwrap();
+        let ana = account("ana@example.test", None, conn).await;
+        member_of(&ana, &acme, MembershipType::Owner, conn).await;
+        let cam = account("cam@example.test", None, conn).await;
+        let custom = member_of(&cam, &acme, MembershipType::User, conn).await;
+        let role = CustomPermissions {
+            manage_users: true,
+            manage_collections: true,
+            ..CustomPermissions::default()
+        };
+        keykeeper_roles::set(&custom.uuid, Some(&role), conn).await.unwrap();
+        let ben = account("ben@example.test", None, conn).await;
+        member_of(&ben, &acme, MembershipType::User, conn).await;
+        let sam = account("sam@example.test", None, conn).await;
+
+        let owner = signs_in_with_password(&ana, "laptop", conn).await;
+        let by_key = async |user: &User| {
+            signs_in_with_password(user, "script", conn).await;
+            let id = DeviceId::from("script".to_owned());
+            let mut script = Device::find_by_uuid_and_user(&id, &user.uuid, conn).await.unwrap();
+            let mut claims = LoginJwtClaims::default(&script, user, &AuthMethod::UserApiKey, None);
+            claims.keykeeper_session = Some(script.save_api_key_signed_in(user, None, conn).await.unwrap());
+            encode_jwt(&claims)
+        };
+        let northwind = Msp::new("Northwind IT".to_owned());
+        northwind.insert(conn).await.unwrap();
+        let tia = account("tia@example.test", None, conn).await;
+        let place = member_of(&tia, &acme, MembershipType::User, conn).await;
+        MspMembership::new(place.uuid, northwind.uuid.clone()).insert(conn).await.unwrap();
+        let max = account("max@example.test", None, conn).await;
+        MspStaff::new(northwind.uuid.clone(), max.uuid.clone(), MspRole::Technician).insert(conn).await.unwrap();
+        let id = DeviceId::from("laptop".to_owned());
+        let laptop = Device::find_by_uuid_and_user(&id, &ana.uuid, conn).await.unwrap();
+        let mut ended = LoginJwtClaims::default(&laptop, &ana, &AuthMethod::Password, None);
+        ended.keykeeper_session = Some("another".to_owned());
+        let phone = signs_in_with_password(&ana, "phone", conn).await;
+        let id = DeviceId::from("phone".to_owned());
+        RecoveryRequest::sign_device_out(&ana.uuid, &id, None, Utc::now().naive_utc(), conn).await.unwrap();
+        Self {
+            org: acme.uuid,
+            owner: owner.access_token(),
+            owner_key: by_key(&ana).await,
+            covered_keys: [by_key(&cam).await, by_key(&tia).await, by_key(&max).await],
+            custom: signs_in_with_password(&cam, "laptop", conn).await.access_token(),
+            member: signs_in_with_password(&ben, "laptop", conn).await.access_token(),
+            stranger: signs_in_with_password(&sam, "laptop", conn).await.access_token(),
+            signed_out: phone.access_token(),
+            ended: encode_jwt(&ended),
+        }
+    }
+
+    /// The guards' own paths: a session's, and an organization's.
+    fn paths(&self) -> (Vec<String>, Vec<String>) {
+        let org = &self.org;
+        let folder = "11111111-1111-4111-8111-111111111111";
+        (
+            vec!["/api/anyone".to_owned(), "/api/keykeeper/organizations/anyone".to_owned()],
+            ["guard", "member", "owner", "users", "admin", "collections/details"]
+                .into_iter()
+                .map(|path| format!("/api/organizations/{org}/{path}"))
+                .chain([format!("/api/organizations/{org}/collections/{folder}/details")])
+                .collect(),
+        )
+    }
+}
+
+/// When the database can't say who's asking or what they may do, each guard
+/// answers "try again later" and not 401, which signs the web vault and the
+/// extension out. Once it can, the same token gets what it got before.
+async fn a_guard_that_cant_ask_signs_nobody_out(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let asking = Asking::set_up(&conn).await;
+    let server = guarded(Some(&pool)).await;
+    let not_now = format!("503 {NOT_NOW}");
+    let (anyone, in_org) = asking.paths();
+    let of_a_session = ["devices", "users", "keykeeper_device_sessions"];
+
+    let check = async |path: &str, token: &str, table: &str, before: &str| {
+        let what = format!("{path}, {table}");
+        assert_eq!(asked(&server, path, token).await.1, before, "{what}: before");
+        assert_eq!(without_table(table, &conn, asked(&server, path, token)).await.1, not_now, "{what}");
+        assert_eq!(asked(&server, path, token).await.1, before, "{what}: once it's back");
+    };
+    for path in anyone.iter().chain(in_org.iter().take(6)) {
+        for table in of_a_session {
+            check(path, &asking.owner, table, LET_IN).await;
+        }
+    }
+    for path in in_org.iter().take(6) {
+        check(path, &asking.owner, "users_organizations", LET_IN).await;
+    }
+    // A custom role: what it covers, and what it doesn't, where the answer
+    // is a 404 so that it signs nobody out.
+    let [_, _, owner, users, admin, folders, folder] = &in_org[..] else {
+        panic!("seven guards")
+    };
+    for path in [users, folders, folder] {
+        check(path, &asking.custom, "membership_permissions", LET_IN).await;
+    }
+    for path in [owner, admin] {
+        check(path, &asking.custom, "membership_permissions", &format!("404 {CANT_DO_THAT_HERE}")).await;
+    }
+    // An API key's token, where admins act.
+    for path in [&anyone[1], owner, users, folders] {
+        check(path, &asking.owner_key, "org_admin_two_step", LET_IN).await;
+    }
+    OrgAdminTwoStep::set(&asking.org, TwoStepScope::Admins, &conn).await.unwrap();
+    for path in [&anyone[1], owner, users, folders, folder] {
+        check(path, &asking.owner_key, "org_admin_two_step", &format!("401 {API_KEY_REFUSED}")).await;
+    }
+
+    // No connection at all.
+    let away = guarded(None).await;
+    for path in anyone.iter().chain(&in_org) {
+        assert_eq!(asked(&away, path, &asking.owner).await.1, not_now, "{path}: no connection");
+    }
+
+    // The endpoints themselves answer with that status, and so does the
+    // notifications hub.
+    let hub = format!("/notifications/hub?access_token={}", asking.owner);
+    for path in ["/real/accounts/revision-date", &hub] {
+        assert_eq!(asked(&server, path, &asking.owner).await.0, 200, "{path}");
+        for table in of_a_session {
+            let (status, body) = without_table(table, &conn, asked(&server, path, &asking.owner)).await;
+            assert_eq!(status, 503, "{path}, {table}: {body}");
+        }
+        assert_eq!(asked(&server, path, &asking.owner).await.0, 200, "{path}: once it's back");
+    }
+    assert_eq!(asked(&away, &hub, &asking.owner).await.0 / 100, 5, "no connection");
+}
+
+// The test's own connection, the request's, and one each for its API key and
+// its role.
+crate::on_each_database!(guards_outage, 4, a_guard_that_cant_ask_signs_nobody_out);
+
+/// And a guard that can't ask lets nobody in: whichever lookup fails, whoever
+/// was refused still is, and so is whoever that lookup would have let in. When
+/// nothing fails, someone whose session or membership is really gone gets the
+/// 401 and the words they always did.
+async fn a_guard_that_cant_ask_lets_nobody_in(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let asking = Asking::set_up(&conn).await;
+    OrgAdminTwoStep::set(&asking.org, TwoStepScope::Admins, &conn).await.unwrap();
+    let server = guarded(Some(&pool)).await;
+    let (anyone, in_org) = asking.paths();
+    let every: Vec<&String> = anyone.iter().chain(&in_org).collect();
+    let [_, _, owner, users, admin, folders, folder] = &in_org[..] else {
+        panic!("seven guards")
+    };
+    let by_key = format!("401 {API_KEY_REFUSED}");
+    let by_role = format!("404 {CANT_DO_THAT_HERE}");
+    let mut refused = vec![
+        (&asking.signed_out, every.clone(), "401 Invalid device id"),
+        (&asking.ended, every, "401 This device's session has ended"),
+        (&asking.stranger, in_org.iter().collect(), "401 The current user isn't member of the organization"),
+        (&asking.owner_key, vec![&anyone[1], owner, users, admin, folders, folder], &by_key),
+        (&asking.custom, vec![owner, admin], &by_role),
+        (&asking.member, vec![owner], "401 You need to be Owner to call this endpoint"),
+        (&asking.member, vec![users, admin], "401 You need to be Admin or Owner to call this endpoint"),
+        (&asking.member, vec![folders, folder], "404 You need to be a Manager, Admin or Owner to call this endpoint"),
+    ];
+    refused.extend(asking.covered_keys.iter().map(|token| (token, vec![&anyone[1]], by_key.as_str())));
+    let lookups = [
+        "devices",
+        "users",
+        "keykeeper_device_sessions",
+        "users_organizations",
+        "membership_permissions",
+        "org_admin_two_step",
+        "msp_memberships",
+        "msp_staff",
+        "msps",
+        "msp_staff_two_step",
+    ];
+    for (token, paths, words) in refused {
+        for path in paths {
+            assert_eq!(asked(&server, path, token).await.1, words, "{path}");
+            for table in lookups {
+                let (_, said) = without_table(table, &conn, asked(&server, path, token)).await;
+                assert_ne!(said, LET_IN, "{path}, {table}");
+            }
+        }
+    }
+    let let_in = [
+        (&asking.owner, in_org.iter().take(6).collect::<Vec<_>>(), &lookups[..4]),
+        (&asking.owner, anyone.iter().collect(), &lookups[..3]),
+        (&asking.custom, vec![users, folders, folder], &lookups[..5]),
+    ];
+    for (token, paths, needed) in let_in {
+        for path in paths {
+            assert_eq!(asked(&server, path, token).await.1, LET_IN, "{path}");
+            for table in needed {
+                let (_, said) = without_table(table, &conn, asked(&server, path, token)).await;
+                assert_ne!(said, LET_IN, "{path}, {table}");
+            }
+        }
+    }
+
+    let hub = |token: &str| format!("/notifications/hub?access_token={token}");
+    for path in ["/real/accounts/revision-date".to_owned(), hub(&asking.signed_out)] {
+        assert_eq!(asked(&server, &path, &asking.signed_out).await.0, 401, "{path}");
+        for table in &lookups[..3] {
+            let (status, _) = without_table(table, &conn, asked(&server, &path, &asking.signed_out)).await;
+            assert!([401, 503].contains(&status), "{path}, {table}: {status}");
+        }
+    }
+    assert_eq!(asked(&server, &hub(&asking.ended), &asking.ended).await.0, 401);
+}
+
+crate::on_each_database!(guards_refuse, 4, a_guard_that_cant_ask_lets_nobody_in);

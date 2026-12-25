@@ -71,7 +71,9 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
         // Keykeeper: this checks a master password too, so the account's own
         // limits apply here as at login (DESIGN.md, "Login limits").
         crate::ratelimit::check_limit_login_account(email, &client_headers.ip.ip)?;
-        let Some(user) = User::find_by_mail(email, &conn).await else {
+        // Keykeeper: an account that can't be looked up isn't a wrong password.
+        let found = User::try_find_by_mail(email, &conn).await.map_err(crate::api::identity::try_again)?;
+        let Some(user) = found else {
             err!(
                 "Username or password is incorrect. Try again",
                 format!("IP: {}. Username: {}.", client_headers.ip.ip, email.escape_debug())
@@ -276,8 +278,8 @@ async fn email(data: Json<EmailData>, headers: Headers, conn: DbConn) -> JsonRes
 #[delete("/two-factor/email", data = "<data>")]
 async fn disable_email(data: Json<VerificationTokenData>, headers: Headers, conn: DbConn) -> EmptyResult {
     let user = headers.user;
-    // Keykeeper: as for every method that goes (keykeeper_two_step::Watch).
-    let watch = crate::api::core::keykeeper_two_step::Watch::user(&user.uuid, &conn).await?;
+    // Keykeeper: as for every method that goes.
+    let watch = super::before_removing(&user.uuid, &conn).await?;
 
     if let Some(twofactor) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Email, &conn).await {
         let twofactor_data = EmailTokenData::from_json(&twofactor.data)?;

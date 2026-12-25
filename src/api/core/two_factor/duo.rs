@@ -173,9 +173,8 @@ async fn activate_duo_put(data: Json<EnableDuoData>, headers: SetupHeaders, conn
 #[delete("/two-factor/duo", data = "<data>")]
 async fn disable_duo(data: Json<VerificationTokenData>, headers: Headers, conn: DbConn) -> EmptyResult {
     let user = headers.user;
-    // Keykeeper: their last method that counts for two-step login for admins
-    // may go, which ends their sessions.
-    let watch = crate::api::core::keykeeper_two_step::Watch::user(&user.uuid, &conn).await?;
+    // Keykeeper: as for every method that goes.
+    let watch = super::before_removing(&user.uuid, &conn).await?;
 
     if let Some(twofactor) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Duo, &conn).await {
         // Apply the same transformation than in `get_duo` to check we are disabling the correct one

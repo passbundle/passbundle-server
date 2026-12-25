@@ -262,6 +262,25 @@ impl Device {
         .await
     }
 
+    /// Keykeeper: the same, but a database error is an error, not "no such
+    /// device": for the guard every signed-in request passes, where that
+    /// would sign the person out.
+    pub async fn try_find_by_uuid_and_user(
+        uuid: &DeviceId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            devices::table
+                .filter(devices::uuid.eq(uuid))
+                .filter(devices::user_uuid.eq(user_uuid))
+                .first::<Self>(conn)
+                .optional()
+                .map_res("Error loading a device")
+        })
+        .await
+    }
+
     pub async fn find_with_auth_request_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<DeviceWithAuthRequest> {
         let devices = Self::find_by_user(user_uuid, conn).await;
         let mut result = Vec::new();

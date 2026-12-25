@@ -95,7 +95,7 @@ async fn what_it_is(claims: &InviteJwtClaims, conn: &DbConn) -> ApiResult<Value>
         } else {
             "ownersAndAdmins"
         }),
-        "strict": strict_for_invited(&member, conn).await,
+        "strict": strict_for_invited(&member, conn).await?,
         "object": "keykeeperInvitation",
     }))
 }
