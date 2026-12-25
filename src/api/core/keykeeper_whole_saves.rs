@@ -2160,6 +2160,7 @@ mod tests {
             ("INSERT ON folders", "1 = 1"),
             ("INSERT ON ciphers", "NEW.name = 'imported:three'"),
             ("INSERT ON keykeeper_cipher_saves", "1 = 1"),
+            ("INSERT ON keykeeper_cipher_creators", "1 = 1"),
             ("INSERT ON folders_ciphers", "1 = 1"),
             ("INSERT ON favorites", "1 = 1"),
             ("INSERT ON archives", "1 = 1"),
@@ -2173,8 +2174,16 @@ mod tests {
 
         assert_eq!(import_personal(&mia, personal_import(&mia), &pool).await, Ok(()));
         let after = conn.every_row().await;
-        let expected =
-            ["archives", "ciphers", "favorites", "folders", "folders_ciphers", "keykeeper_cipher_saves", "users"];
+        let expected = [
+            "archives",
+            "ciphers",
+            "favorites",
+            "folders",
+            "folders_ciphers",
+            "keykeeper_cipher_creators",
+            "keykeeper_cipher_saves",
+            "users",
+        ];
         assert_eq!(changed(&before, &after), expected);
         let folder = Folder::find_by_user(&mia.user.uuid, &conn)
             .await
@@ -2257,6 +2266,7 @@ mod tests {
             ("INSERT ON collections", "1 = 1"),
             ("INSERT ON ciphers", "NEW.name = 'imported:three'"),
             ("INSERT ON keykeeper_cipher_saves", "1 = 1"),
+            ("INSERT ON keykeeper_cipher_creators", "1 = 1"),
             ("INSERT ON favorites", "1 = 1"),
             ("INSERT ON archives", "1 = 1"),
             ("INSERT ON ciphers_collections", "1 = 1"),
@@ -2285,6 +2295,7 @@ mod tests {
             "ciphers_collections",
             "collections",
             "favorites",
+            "keykeeper_cipher_creators",
             "keykeeper_cipher_saves",
             "users",
         ];

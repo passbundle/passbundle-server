@@ -1757,7 +1757,14 @@ async fn save_attachment(
     // (keykeeper_stale_saves). A row that can't be saved takes the file with
     // it (keykeeper_attachment_uploads).
     let signed_in = cipher.organization_uuid.is_none().then(|| SignedIn::of(&headers.user));
-    super::keykeeper_attachment_uploads::write_then_save(&attachment, data.data, signed_in.as_ref(), &conn).await?;
+    super::keykeeper_attachment_uploads::write_then_save(
+        &attachment,
+        data.data,
+        signed_in.as_ref(),
+        &headers.user.uuid,
+        &conn,
+    )
+    .await?;
 
     notify_attachment_created(&cipher, headers, &conn, &nt).await;
 
@@ -2324,7 +2331,9 @@ pub enum CipherDeleteOptions {
     HardMulti,
 }
 
-async fn delete_cipher_by_uuid(
+// Keykeeper: visible to its siblings, for moving a sorted item out of Work
+// (keykeeper_sorted_items.rs), which deletes it as this does.
+pub(super) async fn delete_cipher_by_uuid(
     cipher_id: &CipherId,
     headers: &Headers,
     conn: &DbConn,
@@ -2343,7 +2352,7 @@ async fn delete_cipher_by_uuid(
     if *delete_options == CipherDeleteOptions::SoftSingle || *delete_options == CipherDeleteOptions::SoftMulti {
         cipher.deleted_at = Some(Utc::now().naive_utc());
         // Keykeeper: only when, so the rest stays as it's stored (keykeeper_stale_saves).
-        save_deleted_at(&mut cipher, conn).await?;
+        save_deleted_at(&mut cipher, None, conn).await?;
         if *delete_options == CipherDeleteOptions::SoftSingle {
             nt.send_cipher_update(
                 UpdateType::SyncCipherUpdate,
@@ -2430,8 +2439,11 @@ async fn restore_cipher_by_uuid(
     }
 
     cipher.deleted_at = None;
-    // Keykeeper: only when, so the rest stays as it's stored (keykeeper_stale_saves).
-    save_deleted_at(&mut cipher, conn).await?;
+    // Keykeeper: only when, so the rest stays as it's stored
+    // (keykeeper_stale_saves), with who restored it, in the same transaction:
+    // someone else taking an item out of the trash keeps it in Work
+    // (keykeeper_sorted_items).
+    save_deleted_at(&mut cipher, Some(&headers.user.uuid), conn).await?;
 
     if !multi_restore {
         nt.send_cipher_update(
@@ -2519,7 +2531,9 @@ async fn delete_cipher_attachment_by_id(
     }
 
     // Delete attachment
-    attachment.delete(conn).await?;
+    // Keykeeper: with who deleted it, in the same transaction
+    // (keykeeper_sorted_items).
+    attachment.delete_noting(&headers.user.uuid, conn).await?;
     nt.send_cipher_update(
         UpdateType::SyncCipherUpdate,
         &cipher,
@@ -2677,6 +2691,10 @@ pub struct CipherSyncData {
     /// and in organizations where they reach every folder (DESIGN.md,
     /// "Folders and permissions").
     pub access: Access,
+    /// Keykeeper: when an import sorted each of the person's items that one
+    /// sorted for them, for 7 days of moving it to the other account
+    /// (DESIGN.md, "Work and personal", "Fixing a sort").
+    pub sorted: HashMap<CipherId, NaiveDateTime>,
 }
 
 #[derive(Eq, PartialEq)]
@@ -2739,6 +2757,12 @@ impl CipherSyncData {
         // per-collection rows.
         let access = Access::of(user_id, conn).await?;
 
+        // Keykeeper: the person's own sorted items, only in their own sync.
+        let sorted = match sync_type {
+            CipherSyncType::User => crate::db::models::SortedItem::for_user(user_id, conn).await,
+            CipherSyncType::Organization => HashMap::new(),
+        };
+
         Ok(Self {
             cipher_attachments,
             cipher_folders,
@@ -2747,6 +2771,7 @@ impl CipherSyncData {
             cipher_archives,
             members,
             access,
+            sorted,
         })
     }
 }

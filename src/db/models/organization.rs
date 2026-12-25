@@ -501,6 +501,14 @@ impl Membership {
         // and those verified for single sign-on), for the desktop app's
         // import from browsers (EnrollmentDomains::for_members).
         let email_domains = super::EnrollmentDomains::for_members(&self.org_uuid, conn).await;
+        // Keykeeper: the work sites its owners and admins listed, for the
+        // classifier on the member's devices (DESIGN.md, "Work and
+        // personal", "Work sites").
+        let work_sites = super::WorkSites::for_org(&self.org_uuid, conn).await;
+        // Keykeeper: its MSP's name, for an MSP's client, so the apps can say
+        // who sees a work account's contents (DESIGN.md, "Saying plainly
+        // what's the company's").
+        let msp_name = super::msp_name_of(&self.org_uuid, conn).await;
         // Keykeeper: whether this membership came from an MSP, which is what
         // exempt_from_member_policies goes by. Off when it can't be read, so
         // the apps keep applying the organization's member policies.
@@ -629,6 +637,13 @@ impl Membership {
         // a passkey sign-in (D38)"). Upstream's apps ignore it. Set here, not
         // in the literal above, which is as large as `json!` expands.
         answer["keykeeperPasskeyAskAgain"] = passkey_ask_again.to_json();
+        // Keykeeper: the organization's work sites: a login for one counts as
+        // work, whatever its username (DESIGN.md, "Work and personal"). Only
+        // the classifier on the member's own devices reads them. And its MSP,
+        // by name, for an MSP's client; null for any other. Upstream's apps
+        // ignore both. Set here too, for the same reason.
+        answer["keykeeperWorkSites"] = json!(work_sites);
+        answer["keykeeperMspName"] = json!(msp_name);
         answer
     }
 

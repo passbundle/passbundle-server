@@ -182,7 +182,7 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
             // Keykeeper: the organization's invitation lifetime, and whether
             // its admins see members' own passwords' numbers.
             let hours = invite_hours(&org_id, &conn).await;
-            let member_health = crate::db::models::OrgMemberHealth::enabled(&org_id, &conn).await?;
+            let notes = crate::api::core::keykeeper_own_folders::invite_notes(&org_id, &conn).await?;
             if CONFIG.mail_enabled()
                 && let Err(e) = mail::send_invite(
                     &user,
@@ -191,7 +191,7 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
                     &org_name,
                     Some(org_email),
                     hours,
-                    member_health,
+                    &notes,
                 )
                 .await
             {

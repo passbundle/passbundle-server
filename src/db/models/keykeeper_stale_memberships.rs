@@ -670,18 +670,26 @@ impl MemberEdit {
     fn write(&self, member: &Membership, conn: &mut DbConnInner) -> QueryResult<()> {
         if let Some((removed, grants)) = &self.grants {
             // Their grants to the organization's shared folders, as they are
-            // now (`CollectionUser::find_by_organization_and_user_uuid`).
-            let theirs: Vec<CollectionId> = users_collections::table
+            // now (`CollectionUser::find_by_organization_and_user_uuid`), with
+            // whose own folder each is.
+            let theirs: Vec<(CollectionId, Option<MembershipId>)> = users_collections::table
                 .filter(users_collections::user_uuid.eq(&member.user_uuid))
                 .inner_join(collections::table.on(collections::uuid.eq(users_collections::collection_uuid)))
                 .filter(collections::org_uuid.eq(&member.org_uuid))
-                .select(users_collections::collection_uuid)
+                .select((users_collections::collection_uuid, collections::keykeeper_own_member))
                 .order(users_collections::collection_uuid)
                 .load(conn)?;
-            for collection in theirs {
+            for (collection, own_member) in theirs {
                 if let GrantsRemoved::Within(reach) = removed
                     && !reach.contains(&collection)
                 {
+                    continue;
+                }
+                // Keykeeper: their own folder stays theirs (DESIGN.md, "Each
+                // member's own folder"): an edit that doesn't say what they
+                // get there leaves their grant as it is now, untouched in this
+                // transaction, never one read before it.
+                if own_member.as_ref() == Some(&member.uuid) && !grants.iter().any(|(c, _)| *c == collection) {
                     continue;
                 }
                 // Our grid's row goes with it (ON DELETE CASCADE).

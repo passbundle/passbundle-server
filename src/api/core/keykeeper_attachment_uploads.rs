@@ -18,7 +18,9 @@ use crate::{
     crypto,
     db::{
         DbConn, DbPool,
-        models::{Attachment, AttachmentId, Cipher, CipherId, EventType, SignedIn, UPLOAD_TIME, UnfinishedUpload},
+        models::{
+            Attachment, AttachmentId, Cipher, CipherId, EventType, SignedIn, UPLOAD_TIME, UnfinishedUpload, UserId,
+        },
     },
 };
 
@@ -127,6 +129,7 @@ pub(super) async fn write_then_save(
     attachment: &Attachment,
     file: TempFile<'_>,
     signed_in: Option<&SignedIn>,
+    by: &UserId,
     conn: &DbConn,
 ) -> EmptyResult {
     let path = attachment.get_file_path();
@@ -134,7 +137,7 @@ pub(super) async fn write_then_save(
         forget_file(&path).await;
         return Err(e);
     }
-    if let Err(e) = attachment.save_signed_in(signed_in, conn).await {
+    if let Err(e) = attachment.save_signed_in(signed_in, Some(by), conn).await {
         forget_file(&path).await;
         return Err(e);
     }

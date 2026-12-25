@@ -53,6 +53,8 @@ mod keykeeper_stale_memberships;
 mod keykeeper_stale_saves;
 mod keykeeper_two_step;
 mod keykeeper_user_settings;
+// Keykeeper: work and personal accounts (DESIGN.md, "Work and personal").
+mod keykeeper_work_and_personal;
 mod org_policy;
 mod organization;
 mod send;
@@ -82,7 +84,7 @@ pub use self::keykeeper_browser_autofill::{BrowserAutofillMode, OrgBrowserAutofi
 #[cfg(test)]
 pub use self::keykeeper_cipher_versions::KEY_CHANGE_ALLOWANCE;
 pub use self::keykeeper_cipher_versions::{
-    CipherVersion, History, ItemSave, MAX_ITEM_BYTES, MAX_PASSWORD_HISTORY, encrypted_size, lock_own_items,
+    CipherVersion, History, ItemSave, MAX_ITEM_BYTES, MAX_PASSWORD_HISTORY, encrypted_size, lock_item, lock_own_items,
 };
 pub use self::keykeeper_event_streaming::{
     Added as DestinationAdded, EVENT_EXTRAS, EventDelivery, EventDestination, Kind as EventKind, MAX_DESTINATIONS,
@@ -135,6 +137,9 @@ pub use self::keykeeper_password_change::OrgPasswordChange;
 pub use self::keykeeper_plans::{
     Billed, FreeWhy, Plan, PlanName, PlanNow, PlanOwner, PlanState, PlanWrite, SetBy, Standing, Terms, may_manage_plan,
     not_enforced_json, people_a_plan_reaches, plan_at, put_on_organization, shared_items_closed_to,
+};
+pub use self::keykeeper_work_and_personal::{
+    CipherCreator, SortedItem, WorkSites, msp_name_of, removes_individual_vault, work_sites,
 };
 // Keykeeper: no save puts back an older copy's key, password, or stamp
 // (`src/db/models/keykeeper_stale_saves.rs`).

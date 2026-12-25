@@ -669,9 +669,12 @@ async fn the_migration_deletes_links_to_another_organizations_folder(pool: DbPoo
     let before = conn.every_row().await;
     conn.migrate_again_from("2026-12-02-000000").await;
     let after = conn.every_row().await;
-    // Besides when the migration ran.
+    // Besides when the migration ran, and who made each item: undoing and
+    // running again the later migrations, as this does, empties that record
+    // (keykeeper_cipher_creators, made with work and personal accounts),
+    // which a real server never undoes.
     let mut what_changed = changed(&before, &after);
-    what_changed.retain(|table| table != "__diesel_schema_migrations");
+    what_changed.retain(|table| table != "__diesel_schema_migrations" && table != "keykeeper_cipher_creators");
     assert_eq!(what_changed, vec!["ciphers_collections".to_owned()], "only links change");
     let gone: Vec<&String> =
         before["ciphers_collections"].iter().filter(|r| !after["ciphers_collections"].contains(r)).collect();

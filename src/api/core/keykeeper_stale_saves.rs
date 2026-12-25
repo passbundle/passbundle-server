@@ -1496,7 +1496,7 @@ mod checks {
                     Box::pin(async move {
                         let mut file = Attachment::find_by_id(&kit.file.id, conn).await.unwrap();
                         file.akey = Some("stale:file-key".to_owned());
-                        answer(file.save_signed_in(Some(signed_in), conn).await)
+                        answer(file.save_signed_in(Some(signed_in), None, conn).await)
                     })
                 }),
                 ("settings", |kit, signed_in, conn| {

@@ -86,10 +86,34 @@ impl Attachment {
             |conn| {
                 diesel::insert_into(attachments::table).values(self).execute(conn)?;
                 diesel::insert_into(attachment_uploads::table).values(&upload).execute(conn)?;
+                // A file added to someone else's item: its change, in the same
+                // transaction (CipherCreator).
+                super::CipherCreator::note_change(&self.cipher_uuid, by, conn)?;
                 Ok(())
             },
         )
         .await
+    }
+
+    /// Deletes a file someone chose to delete: its row, and the note that
+    /// it's a change of someone else's item (CipherCreator), in one
+    /// transaction, then its file, as upstream's delete does.
+    pub async fn delete_noting(&self, by: &UserId, conn: &DbConn) -> EmptyResult {
+        let file = self;
+        conn.run(move |conn| {
+            conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                diesel::delete(attachments::table.filter(attachments::id.eq(&file.id))).execute(conn)?;
+                super::CipherCreator::note_change(&file.cipher_uuid, by, conn)
+            })
+            .map_res("Error deleting attachment")
+        })
+        .await?;
+        let operator = crate::CONFIG.opendal_operator_for_path_type(&crate::config::PathType::Attachments)?;
+        let path = self.get_file_path();
+        match operator.delete(&path).await {
+            Err(e) if e.kind() != opendal::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 
     /// The note of a file whose upload hasn't finished, or was cancelled.
