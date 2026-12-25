@@ -264,7 +264,7 @@ impl User {
         cancel: Option<&str>,
         conn: &DbConn,
     ) -> ApiResult<Vec<RecoveryRequest>> {
-        self.save_canceling_then(read, cancel, false, conn).await
+        self.save_canceling_then(read, cancel, false, conn, |_, _| Ok(())).await.map(|(canceled, ())| canceled)
     }
 
     /// `save_canceling` for a new master key: a new master password, KDF
@@ -281,21 +281,36 @@ impl User {
         cancel: Option<&str>,
         conn: &DbConn,
     ) -> ApiResult<Vec<RecoveryRequest>> {
-        self.save_canceling_then(read, cancel, true, conn).await
+        self.save_new_master_key_with(read, cancel, conn, |_, _| Ok(())).await.map(|(canceled, ())| canceled)
     }
 
-    async fn save_canceling_then(
+    /// `save_new_master_key`, with what `also` writes in the same
+    /// transaction, after the rest, so all of it is saved or none: a legacy
+    /// contact's takeover turns the account's two-step login off there.
+    pub async fn save_new_master_key_with<T: std::marker::Send + 'static>(
+        &mut self,
+        read: &Credentials,
+        cancel: Option<&str>,
+        conn: &DbConn,
+        also: impl FnOnce(&Self, &mut DbConnInner) -> QueryResult<T> + std::marker::Send,
+    ) -> ApiResult<(Vec<RecoveryRequest>, T)> {
+        self.save_canceling_then(read, cancel, true, conn, also).await
+    }
+
+    async fn save_canceling_then<T: std::marker::Send + 'static>(
         &mut self,
         read: &Credentials,
         cancel: Option<&str>,
         contacts_back: bool,
         conn: &DbConn,
-    ) -> ApiResult<Vec<RecoveryRequest>> {
+        also: impl FnOnce(&Self, &mut DbConnInner) -> QueryResult<T> + std::marker::Send,
+    ) -> ApiResult<(Vec<RecoveryRequest>, T)> {
         self.save_with(read, cancel.is_some(), conn, |user, conn| {
             if contacts_back {
                 EmergencyAccess::back_to_confirmed(&user.uuid, user.updated_at, conn)?;
             }
-            cancel_requests(user, cancel, conn)
+            let canceled = cancel_requests(user, cancel, conn)?;
+            Ok((canceled, also(user, conn)?))
         })
         .await
     }

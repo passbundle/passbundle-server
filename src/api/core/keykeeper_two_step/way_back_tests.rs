@@ -11,12 +11,20 @@ use rocket::{
 };
 use serde_json::{Value, json};
 
-use super::super::keykeeper_recovery::tests::{PASSWORD, account, authenticator, member_of, signed_in, totp};
+use super::super::{
+    emergency_access::{EmergencyAccessPasswordData, password_emergency_access, taken_over_in},
+    keykeeper_device_approval::SignInMethod,
+    keykeeper_recovery::{
+        CANCELED_BY_PASSWORD_CHANGE,
+        tests::{NEW_PASSWORD, PASSWORD, account, authenticator, member_of, signed_in, totp},
+    },
+};
 use crate::db::{
     DbConn, DbPool,
     models::{
-        Device, DeviceId, MembershipType, OrgAdminTwoStep, Organization, OrganizationId, SetupCause, SetupMark,
-        TwoFactor, TwoFactorType, TwoStepScope, TwoStepSetupSession, User, keykeeper_recovery::AccountRecovery,
+        Credentials, Device, DeviceId, EmergencyAccess, EmergencyAccessStatus, EmergencyAccessType, MembershipType,
+        OrgAdminTwoStep, Organization, OrganizationId, SetupCause, SetupMark, TwoFactor, TwoFactorType, TwoStepScope,
+        TwoStepSetupSession, User, keykeeper_recovery::AccountRecovery,
     },
 };
 
@@ -813,3 +821,98 @@ async fn the_own_reset_is_refused(pool: DbPool) {
 }
 
 crate::on_each_database!(own_reset, 4, the_own_reset_is_refused);
+
+// A legacy contact's takeover (DESIGN.md, "Legacy contacts").
+
+/// A takeover's body: a new master password for `grantor`, with their own
+/// KDF settings.
+fn takeover_body(grantor: &User, hash: &str) -> rocket::serde::json::Json<EmergencyAccessPasswordData> {
+    let kdf = json!({
+        "kdfType": grantor.client_kdf_type,
+        "iterations": grantor.client_kdf_iter,
+        "memory": grantor.client_kdf_memory,
+        "parallelism": grantor.client_kdf_parallelism,
+    });
+    let salt = grantor.master_password_salt();
+    rocket::serde::json::Json(
+        serde_json::from_value(json!({
+            "authenticationData": {"salt": salt, "kdf": kdf, "masterPasswordAuthenticationHash": hash},
+            "unlockData": {"salt": salt, "kdf": kdf, "masterKeyWrappedUserKey": "2.new-key"},
+        }))
+        .unwrap(),
+    )
+}
+
+/// `contact` is `grantor`'s legacy contact for takeover, approved.
+async fn approved_contact(grantor: &User, contact: &User, conn: &DbConn) -> EmergencyAccess {
+    let mut access = EmergencyAccess::new(
+        grantor.uuid.clone(),
+        contact.email.clone(),
+        EmergencyAccessStatus::RecoveryApproved as i32,
+        EmergencyAccessType::Takeover as i32,
+        1,
+    );
+    access.grantee_uuid = Some(contact.uuid.clone());
+    access.save(conn).await.unwrap();
+    access
+}
+
+/// The account's methods' types.
+async fn methods_of(user: &User, conn: &DbConn) -> Vec<i32> {
+    TwoFactor::find_by_user(&user.uuid, conn).await.into_iter().map(|t| t.atype).collect()
+}
+
+/// A takeover turns the grantor's two-step login off in the transaction
+/// that saves the new master password, so both are saved or neither: a save
+/// refused because the account changed since the takeover read it leaves the
+/// methods, a failure after the methods went leaves the password and the
+/// methods, and a takeover that's saved leaves no method.
+async fn a_takeover_s_methods_go_with_its_password(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let ivy = account("ivy@example.test", None, &conn).await;
+    authenticator(&ivy, &conn).await;
+    let jack = account("jack@example.test", None, &conn).await;
+
+    // Refused: Ivy's account changed after the takeover read it.
+    let mut taking = User::find_by_uuid(&ivy.uuid, &conn).await.unwrap();
+    let read = Credentials::of(&taking);
+    let mut meanwhile = User::find_by_uuid(&ivy.uuid, &conn).await.unwrap();
+    meanwhile.set_password(NEW_PASSWORD, Some("2.meanwhile-key".to_owned()), true, None, &conn).await.unwrap();
+    meanwhile.save_from(&read, &conn).await.unwrap();
+    taking.set_password("taken", Some("2.taken-key".to_owned()), true, None, &conn).await.unwrap();
+    let refused = taking.save_new_master_key_with(&read, Some(CANCELED_BY_PASSWORD_CHANGE), &conn, taken_over_in).await;
+    assert!(refused.is_err(), "a save from an older copy");
+    assert_eq!(methods_of(&ivy, &conn).await, [TwoFactorType::Authenticator as i32], "refused: the methods stay");
+    assert!(!User::find_by_uuid(&ivy.uuid, &conn).await.unwrap().check_valid_password("taken"));
+
+    // A failure after the methods went, in the same transaction: nothing.
+    let mut taking = User::find_by_uuid(&ivy.uuid, &conn).await.unwrap();
+    let read = Credentials::of(&taking);
+    taking.set_password("taken", Some("2.taken-key".to_owned()), true, None, &conn).await.unwrap();
+    let failed = taking
+        .save_new_master_key_with(&read, Some(CANCELED_BY_PASSWORD_CHANGE), &conn, |user, conn| {
+            taken_over_in(user, conn)?;
+            Err::<(), _>(diesel::result::Error::RollbackTransaction)
+        })
+        .await;
+    assert!(failed.is_err());
+    assert_eq!(methods_of(&ivy, &conn).await, [TwoFactorType::Authenticator as i32], "failed: the methods stay");
+    assert!(User::find_by_uuid(&ivy.uuid, &conn).await.unwrap().check_valid_password(NEW_PASSWORD));
+
+    // Saved, through the takeover itself: the new password, and no method.
+    let access = approved_contact(&ivy, &jack, &conn).await;
+    let ivy = User::find_by_uuid(&ivy.uuid, &conn).await.unwrap();
+    password_emergency_access(
+        access.uuid.clone(),
+        takeover_body(&ivy, "taken"),
+        signed_in(&jack, "jack-laptop", &conn).await,
+        SignInMethod::master_password(),
+        pool.get().await.unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(User::find_by_uuid(&ivy.uuid, &conn).await.unwrap().check_valid_password("taken"));
+    assert!(methods_of(&ivy, &conn).await.is_empty(), "saved: no method");
+}
+
+crate::on_each_database!(takeover_together, 4, a_takeover_s_methods_go_with_its_password);
