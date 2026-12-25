@@ -473,14 +473,22 @@ pub fn cannot_be_skipped(names: &[String]) -> String {
     format!("{names} {verb} two-step login for your role, so it can't be skipped.")
 }
 
-/// `cannot_be_skipped`, said to this person before a way back starts ("I
-/// lost my second step"), with only what's true for them: their two-step
-/// recovery code, which works to the end where a rule requires two-step
-/// login (DESIGN.md, "The two-step recovery code where a company requires
-/// two-step login"), and who could really get them in (`who_can_help`).
-pub async fn cannot_be_skipped_for(user_id: &UserId, names: &[String], conn: &DbConn) -> ApiResult<String> {
+/// `cannot_be_skipped`, said to this person before a way back starts, with
+/// only what's true for them: their two-step recovery code where they've
+/// proven their master password (`password_proven`: "I lost my second step"
+/// from a sign-in), since it works to the end there where a rule requires
+/// two-step login (DESIGN.md, "The two-step recovery code where a company
+/// requires two-step login") but needs the master password, which the ways
+/// back for a forgotten one don't have and whose second step it isn't; and
+/// who could really get them in (`who_can_help`).
+pub async fn cannot_be_skipped_for(
+    user_id: &UserId,
+    names: &[String],
+    password_proven: bool,
+    conn: &DbConn,
+) -> ApiResult<String> {
     let start = cannot_be_skipped(names);
-    let code = User::find_by_uuid(user_id, conn).await.is_some_and(|u| u.totp_recover.is_some());
+    let code = password_proven && User::find_by_uuid(user_id, conn).await.is_some_and(|u| u.totp_recover.is_some());
     Ok(match (code, who_can_help(user_id, conn).await?) {
         (true, Some(who)) => format!("{start} Use your two-step recovery code, or ask {who}."),
         (true, None) => format!("{start} Use your two-step recovery code."),

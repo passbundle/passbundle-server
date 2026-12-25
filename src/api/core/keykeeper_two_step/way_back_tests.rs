@@ -640,10 +640,12 @@ async fn the_refusal_says_only_what_s_true(pool: DbPool) {
 
 crate::on_each_database!(only_what_s_true, 4, the_refusal_says_only_what_s_true);
 
-/// "I lost my second step" for someone a rule covers says only what's true
-/// for them: Kim, Acme Dental's only owner and only admin, is told nobody's
-/// name; her two-step recovery code, once she has one; and another owner,
-/// once there is one.
+/// A way back that would skip the second step, for someone a rule covers,
+/// says only what's true for them: Kim, Acme Dental's only owner and only
+/// admin, is told nobody's name; her two-step recovery code once she has one,
+/// but only where she proved her master password ("I lost my second step"
+/// from a sign-in), since the code needs it and isn't a second step of the
+/// ways back for a forgotten one; and another owner, once there is one.
 async fn can_t_be_skipped_says_only_what_s_true(pool: DbPool) {
     let conn = pool.get().await.unwrap();
     let kim = account("kim@example.test", None, &conn).await;
@@ -652,22 +654,27 @@ async fn can_t_be_skipped_says_only_what_s_true(pool: DbPool) {
     member_of(&kim, &acme, MembershipType::Owner, &conn).await;
     OrgAdminTwoStep::set(&acme.uuid, TwoStepScope::Admins, &conn).await.unwrap();
     let names = vec!["Acme Dental".to_owned()];
-    let said = async || super::cannot_be_skipped_for(&kim.uuid, &names, &conn).await.unwrap();
+    let said = async |password_proven: bool| {
+        super::cannot_be_skipped_for(&kim.uuid, &names, password_proven, &conn).await.unwrap()
+    };
     let start = "Acme Dental requires two-step login for your role, so it can't be skipped.";
 
-    assert_eq!(said().await, start);
+    assert_eq!(said(true).await, start);
+    assert_eq!(said(false).await, start);
     let mut with_code = User::find_by_uuid(&kim.uuid, &conn).await.unwrap();
     with_code.save_recovery_code(Some(User::two_step_recovery_hash(CODE)), false, &conn).await.unwrap();
-    assert_eq!(said().await, format!("{start} Use your two-step recovery code."));
+    assert_eq!(said(true).await, format!("{start} Use your two-step recovery code."));
+    assert_eq!(said(false).await, start, "a forgotten master password: the code needs it");
 
     let lee = account("lee@example.test", None, &conn).await;
     member_of(&lee, &acme, MembershipType::Owner, &conn).await;
     assert_eq!(
-        said().await,
+        said(true).await,
         format!("{start} Use your two-step recovery code, or ask an owner of Acme Dental for help.")
     );
+    assert_eq!(said(false).await, format!("{start} Ask an owner of Acme Dental for help."));
     with_code.save_recovery_code(None, false, &conn).await.unwrap();
-    assert_eq!(said().await, format!("{start} Ask an owner of Acme Dental for help."));
+    assert_eq!(said(true).await, format!("{start} Ask an owner of Acme Dental for help."));
 }
 
 crate::on_each_database!(cant_be_skipped, 4, can_t_be_skipped_says_only_what_s_true);
