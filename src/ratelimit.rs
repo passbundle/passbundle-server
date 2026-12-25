@@ -157,7 +157,7 @@ static LIMITER_RECOVERY_SETUP_EMAIL: LazyLock<Limiter<String>> =
 /// Whether the email that a setup session the recovery code started has begun
 /// may go to this account now.
 pub fn recovery_setup_email_due(user: &UserId) -> bool {
-    LIMITER_RECOVERY_SETUP_EMAIL.check_key(&user.to_string()).is_ok()
+    LIMITER_RECOVERY_SETUP_EMAIL.check_key(user.as_ref()).is_ok()
 }
 
 pub fn check_limit_new_device_check(user: &UserId, device: &DeviceId) -> Result<(), Error> {

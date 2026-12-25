@@ -280,7 +280,7 @@ async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: SetupHeaders
     let data: EnableWebauthnData = data.into_inner();
     let mut user = headers.user;
     let mut registrations: Vec<_> = setup_registrations(headers.session.as_ref(), &user.uuid, &conn).await?.1;
-    let recovery = headers.session.as_ref().is_some_and(|s| s.is_recovery());
+    let recovery = headers.session.as_ref().is_some_and(TwoStepSetupSession::is_recovery);
     let keys: Vec<i32> = registrations.iter().map(|r| r.id).collect();
     two_factor::validate_webauthn(&data.user_verification_token, &user.uuid, &keys, !keys.is_empty())?;
 

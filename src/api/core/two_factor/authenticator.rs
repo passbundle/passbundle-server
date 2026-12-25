@@ -12,7 +12,7 @@ use crate::{
     crypto,
     db::{
         DbConn,
-        models::{EventType, TwoFactor, TwoFactorType, UserId},
+        models::{EventType, TwoFactor, TwoFactorType, TwoStepSetupSession, UserId},
     },
     util::NumberOrString,
 };
@@ -35,7 +35,7 @@ async fn generate_authenticator(data: Json<PasswordOrOtpData>, headers: SetupHea
     // Keykeeper: a setup session the two-step recovery code started gets a
     // new key, never the one the account has (DESIGN.md, "The two-step
     // recovery code where a company requires two-step login").
-    let twofactor = if headers.session.as_ref().is_some_and(|s| s.is_recovery()) {
+    let twofactor = if headers.session.as_ref().is_some_and(TwoStepSetupSession::is_recovery) {
         None
     } else {
         TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Authenticator, &conn).await
@@ -91,7 +91,7 @@ async fn activate_authenticator(
     // Keykeeper: a setup session the two-step recovery code started checks the
     // code against the new key without writing anything, and saves it in the
     // one transaction that takes every old method (`finish_recovery_setup`).
-    if headers.session.as_ref().is_some_and(|s| s.is_recovery()) {
+    if headers.session.as_ref().is_some_and(TwoStepSetupSession::is_recovery) {
         let mut method = TwoFactor::new(user.uuid.clone(), TwoFactorType::Authenticator, key.to_uppercase());
         method.last_used = new_key_time_step(&token, &decoded_key, &headers.ip)?;
         let mut answer = json!({

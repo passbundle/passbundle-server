@@ -12,7 +12,7 @@ use crate::{
     crypto,
     db::{
         DbConn,
-        models::{EventType, TwoFactor, TwoFactorType, User, UserId},
+        models::{EventType, TwoFactor, TwoFactorType, TwoStepSetupSession, User, UserId},
     },
     error::MapResult,
     http_client::make_http_request,
@@ -54,7 +54,7 @@ async fn get_duo(data: Json<PasswordOrOtpData>, headers: SetupHeaders, conn: DbC
     // Keykeeper: a setup session the two-step recovery code started shows
     // nothing of the Duo the account has (DESIGN.md, "The two-step recovery
     // code where a company requires two-step login").
-    let status = if headers.session.as_ref().is_some_and(|s| s.is_recovery()) {
+    let status = if headers.session.as_ref().is_some_and(TwoStepSetupSession::is_recovery) {
         DuoStatus::Disabled(false)
     } else {
         get_user_duo_data(&user.uuid, &conn).await
@@ -141,7 +141,7 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: SetupHeaders, conn: Db
     // Keykeeper: a setup session the two-step recovery code started saves this
     // server's Duo in the one transaction that takes every old method
     // (`finish_recovery_setup`).
-    if headers.session.as_ref().is_some_and(|s| s.is_recovery()) {
+    if headers.session.as_ref().is_some_and(TwoStepSetupSession::is_recovery) {
         let method = TwoFactor::new(user.uuid.clone(), TwoFactorType::Duo, String::new());
         let data = DuoData::secret();
         let mut answer = json!({

@@ -547,7 +547,8 @@ pub fn methods_hash_in(user: &UserId, conn: &mut DbConnInner) -> QueryResult<Str
         .load(conn)?;
     let mut all = String::new();
     for (atype, enabled, data) in rows {
-        all.push_str(&format!("{atype}\0{enabled}\0{}\0", sso_hash(&data)));
+        use std::fmt::Write as _;
+        let _ = write!(all, "{atype}\0{enabled}\0{}\0", sso_hash(&data));
     }
     Ok(sso_hash(&all))
 }
