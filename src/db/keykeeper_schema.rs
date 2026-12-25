@@ -607,6 +607,9 @@ table! {
         user_uuid -> Text,
         device_type -> Integer,
         created_at -> Timestamp,
+        recovery_stamp -> Nullable<Text>,
+        recovery_methods -> Nullable<Text>,
+        recovery_code -> Nullable<Text>,
     }
 }
 

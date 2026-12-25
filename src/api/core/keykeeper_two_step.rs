@@ -68,8 +68,9 @@ use crate::{
         models::{
             Device, EventType, Membership, MembershipId, MembershipStatus, MembershipType, Msp, MspClient, MspId,
             MspMembership, MspRole, MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy, Organization,
-            OrganizationId, RevokedUntilAccepted, TwoFactor, TwoFactorType, TwoStepNudgeDismissal, TwoStepScope,
-            TwoStepSetupSession, UnacceptedMembership, User, UserId, keykeeper_roles, qualifying_two_step,
+            OrganizationId, RecoverySetup, RevokedUntilAccepted, TwoFactor, TwoFactorType, TwoStepNudgeDismissal,
+            TwoStepScope, TwoStepSetupSession, UnacceptedMembership, User, UserId, keykeeper_roles,
+            qualifying_two_step,
         },
     },
     error::MapResult,
@@ -495,8 +496,19 @@ pub async fn check_sign_in(
     user: &User,
     sso_org: Option<&OrganizationId>,
     device_type: i32,
+    by_recovery_code: bool,
     conn: &DbConn,
 ) -> EmptyResult {
+    // The two-step recovery code got someone a rule covers past two-step
+    // login, and took nothing: a setup session, whatever methods they have,
+    // whose save takes the old ones (`finish_recovery_setup`).
+    if by_recovery_code {
+        let names = requirer_names(&requirements(&user.uuid, conn).await?);
+        let (token, row) = TwoStepSetupSession::generate_recovery(&user.uuid, device_type, conn).await?;
+        row.insert(conn).await?;
+        recovery_setup_started(user, conn).await;
+        return setup_answer(user, &names, &token);
+    }
     if user.password_hash.is_empty() {
         return Ok(());
     }
@@ -506,9 +518,14 @@ pub async fn check_sign_in(
         return Ok(());
     }
     let names = requirer_names(&unmet);
-    let required = required_sentence(&names);
     let (token, row) = TwoStepSetupSession::generate(user.uuid.clone(), device_type);
     row.insert(conn).await?;
+    setup_answer(user, &names, &token)
+}
+
+/// The answer that gives a sign-in a setup session instead of a login.
+fn setup_answer(user: &User, names: &[String], token: &str) -> EmptyResult {
+    let required = required_sentence(names);
     let message = format!(
         "{required} Set it up in the web vault at {} (an authenticator app, a security key or passkey, or Duo), then sign in again.",
         CONFIG.domain()
@@ -874,6 +891,65 @@ pub async fn finish_setup(
     user.save_recovery_code(Some(made.hash), false, conn).await?;
     answer["keykeeperRecoveryCode"] = json!(made.code);
     Ok(())
+}
+
+/// The email that a setup session the two-step recovery code started has
+/// begun, at most once an hour for an account: nothing has changed yet.
+async fn recovery_setup_started(user: &User, conn: &DbConn) {
+    let _ = conn;
+    if !CONFIG.mail_enabled() || !crate::ratelimit::recovery_setup_email_due(&user.uuid) {
+        return;
+    }
+    if let Err(e) = crate::mail::send_two_step_recovery_started(&user.email, &chrono::Utc::now().naive_utc()).await {
+        error!("Error sending the email that the two-step recovery code was used: {e:#?}");
+    }
+}
+
+/// What refuses the save of a setup session the recovery code started, when
+/// something it began with changed.
+pub const RECOVERY_SETUP_CHANGED: &str = "Your account's two-step login changed since you signed in with your recovery code, so nothing was saved. Sign in again.";
+
+/// The save of a setup session the two-step recovery code started
+/// (`check_sign_in`): `method`, a new method that counts, takes the place of
+/// every old one, with a new two-step recovery code, all in one transaction
+/// (TwoStepSetupSession::finish_recovery), which the answer carries. Then the
+/// events, the email that two-step login was recovered, and the push that
+/// signs the account's apps out. Refused with nothing saved when anything it
+/// began with changed. True when the session is one of these, so the caller
+/// saves nothing itself.
+pub async fn finish_recovery_setup(
+    session: Option<&TwoStepSetupSession>,
+    user: &User,
+    device_type: i32,
+    ip: &ClientIp,
+    method: TwoFactor,
+    answer: &mut Value,
+    conn: &DbConn,
+) -> ApiResult<bool> {
+    let Some(session) = session.filter(|s| s.is_recovery()) else {
+        return Ok(false);
+    };
+    if !counts(&method) {
+        err!("That doesn't count for two-step login for your role. Choose another method.")
+    }
+    let made = new_recovery_code();
+    if matches!(session.finish_recovery(method, made.hash, conn).await?, RecoverySetup::Changed) {
+        err!(RECOVERY_SETUP_CHANGED)
+    }
+    super::forget_reload_keys(&user.uuid);
+    super::keykeeper_recovery::second_step_set_up(&user.uuid, conn).await;
+    for event in [EventType::UserRecovered2fa, EventType::UserUpdated2fa] {
+        super::log_user_event(event, &user.uuid, device_type, &ip.ip, conn).await;
+    }
+    if CONFIG.mail_enabled()
+        && let Err(e) =
+            crate::mail::send_recover_twofactor(&user.email, &ip.ip.to_string(), &chrono::Utc::now().naive_utc()).await
+    {
+        error!("Error sending two-step login recovered email: {e:#?}");
+    }
+    WS_USERS.send_logout(user, None, conn).await;
+    answer["keykeeperRecoveryCode"] = json!(made.code);
+    Ok(true)
 }
 
 /// What the web vault's setup page shows: whose rule it is, the account, and
@@ -1615,6 +1691,9 @@ async fn dismiss_nudge(headers: Headers, conn: DbConn) -> JsonResult {
     TwoStepNudgeDismissal::dismiss(&headers.user.uuid, &conn).await?;
     Ok(Json(nudge_json(None)))
 }
+
+#[cfg(test)]
+mod way_back_tests;
 
 #[cfg(test)]
 mod tests {

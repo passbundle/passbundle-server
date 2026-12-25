@@ -16,11 +16,16 @@ use crate::{
             msp_staff_two_step, org_admin_two_step, revoked_until_accepted, two_step_nudge_dismissals,
             two_step_setup_sessions, unaccepted_memberships,
         },
+        schema::{twofactor, users},
     },
     error::MapResult,
 };
 
-use super::{MembershipId, MspId, OrganizationId, TwoFactorType, UserId, sso_hash, sso_random};
+use super::{
+    MembershipId, MspId, OrganizationId, TwoFactor, TwoFactorType, UserId,
+    keykeeper_recovery::{RecoveryRequest, Strict},
+    sso_hash, sso_random,
+};
 
 /// The second steps that count for a role two-step login is required of: an
 /// authenticator app, a security key or passkey, and Duo. Email codes don't:
@@ -414,6 +419,42 @@ pub struct TwoStepSetupSession {
     /// The device type the sign-in came from, for the events setup logs.
     pub device_type: i32,
     pub created_at: NaiveDateTime,
+    /// For a session the two-step recovery code started, for someone a rule
+    /// covers (`generate_recovery`): the account's security stamp, a hash of
+    /// its two-step methods (`methods_hash_in`), and the code's hash, as they
+    /// were then. Its save goes through only while all three still are
+    /// (`finish_recovery`). None for any other setup session.
+    pub recovery_stamp: Option<String>,
+    pub recovery_methods: Option<String>,
+    pub recovery_code: Option<String>,
+}
+
+/// What the account's two-step login is now, as one hash: each method's type,
+/// whether it's on, and its data, in type order. Upstream's challenges, kept
+/// beside them as rows of their own (types from 1000), aren't methods, and a
+/// security key's setup writes one, so they're left out.
+pub fn methods_hash_in(user: &UserId, conn: &mut DbConnInner) -> QueryResult<String> {
+    let rows: Vec<(i32, bool, String)> = twofactor::table
+        .filter(twofactor::user_uuid.eq(user))
+        .filter(twofactor::atype.lt(1000))
+        .select((twofactor::atype, twofactor::enabled, twofactor::data))
+        .order(twofactor::atype)
+        .load(conn)?;
+    let mut all = String::new();
+    for (atype, enabled, data) in rows {
+        all.push_str(&format!("{atype}\0{enabled}\0{}\0", sso_hash(&data)));
+    }
+    Ok(sso_hash(&all))
+}
+
+/// How a save from a setup session the recovery code started ended.
+pub enum RecoverySetup {
+    /// Saved: the new method and the new code are the account's.
+    Saved,
+    /// Nothing saved: the session ended, or the account's security stamp, its
+    /// methods, or its code changed since it began, or Strict's tick for only
+    /// a passkey or security key was turned on.
+    Changed,
 }
 
 impl TwoStepSetupSession {
@@ -425,8 +466,93 @@ impl TwoStepSetupSession {
             user_uuid,
             device_type,
             created_at: Utc::now().naive_utc(),
+            recovery_stamp: None,
+            recovery_methods: None,
+            recovery_code: None,
         };
         (token, row)
+    }
+
+    /// A setup session the two-step recovery code started for someone a rule
+    /// covers: nothing is taken yet, and what decides its save is read now
+    /// (`finish_recovery`).
+    pub async fn generate_recovery(user_uuid: &UserId, device_type: i32, conn: &DbConn) -> ApiResult<(String, Self)> {
+        let (token, mut row) = Self::generate(user_uuid.clone(), device_type);
+        let user = user_uuid.clone();
+        let (stamp, code, methods) = conn
+            .run(move |conn| {
+                let (stamp, code): (String, Option<String>) = users::table
+                    .filter(users::uuid.eq(&user))
+                    .select((users::security_stamp, users::totp_recover))
+                    .first(conn)?;
+                Ok::<_, diesel::result::Error>((stamp, code, methods_hash_in(&user, conn)?))
+            })
+            .await
+            .map_res("Error starting two-step login setup")?;
+        let Some(code) = code else {
+            err!("Two-step token is invalid. Try again.")
+        };
+        row.recovery_stamp = Some(stamp);
+        row.recovery_methods = Some(methods);
+        row.recovery_code = Some(code);
+        Ok((token, row))
+    }
+
+    /// Whether the two-step recovery code started it (`generate_recovery`).
+    pub fn is_recovery(&self) -> bool {
+        self.recovery_code.is_some()
+    }
+
+    /// The save of a setup session the recovery code started, all in one
+    /// transaction under the locks of the account's open requests and of the
+    /// account: only while the session is live and the account's security
+    /// stamp, methods, and code are as when it began, and Strict's tick for
+    /// only a passkey or security key is off. Then every method goes and
+    /// `method` takes their place, the code is replaced with `new_code_hash`,
+    /// and the account's sessions end (a new stamp, its devices' refresh
+    /// tokens and remembered two-step login, and every setup session, this
+    /// one included).
+    pub async fn finish_recovery(
+        &self,
+        method: TwoFactor,
+        new_code_hash: String,
+        conn: &DbConn,
+    ) -> ApiResult<RecoverySetup> {
+        let session = self.clone();
+        let user = self.user_uuid.clone();
+        let oldest = Self::oldest();
+        RecoveryRequest::account_locked(&self.user_uuid, conn, move |conn| {
+            let live = two_step_setup_sessions::table
+                .filter(two_step_setup_sessions::session_hash.eq(&session.session_hash))
+                .filter(two_step_setup_sessions::created_at.ge(oldest))
+                .count()
+                .get_result::<i64>(conn)?
+                > 0;
+            let (stamp, code): (String, Option<String>) = users::table
+                .filter(users::uuid.eq(&user))
+                .select((users::security_stamp, users::totp_recover))
+                .first(conn)?;
+            let unchanged = live
+                && session.recovery_stamp.as_deref() == Some(stamp.as_str())
+                && session.recovery_code.is_some()
+                && session.recovery_code == code
+                && session.recovery_methods.as_deref() == Some(methods_hash_in(&user, conn)?.as_str());
+            if !unchanged || Strict::read(&user, conn)?.passkey_only {
+                return Ok(RecoverySetup::Changed);
+            }
+            diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(&user))).execute(conn)?;
+            diesel::insert_into(twofactor::table).values(&method).execute(conn)?;
+            diesel::update(users::table.filter(users::uuid.eq(&user)))
+                .set((
+                    users::totp_recover.eq(Some(new_code_hash)),
+                    users::security_stamp.eq(crate::util::get_uuid()),
+                    users::updated_at.eq(Utc::now().naive_utc()),
+                ))
+                .execute(conn)?;
+            crate::api::core::end_sessions(&user, conn)?;
+            Ok(RecoverySetup::Saved)
+        })
+        .await
     }
 
     fn oldest() -> NaiveDateTime {

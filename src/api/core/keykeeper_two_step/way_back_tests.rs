@@ -1,0 +1,306 @@
+//! The two-step recovery code for someone a rule covers, through the token
+//! endpoint and the setup endpoints as the apps reach them, on a real
+//! database: it takes nothing until a new method that counts is saved, and
+//! then takes everything at once (DESIGN.md, "The two-step recovery code where
+//! a company requires two-step login").
+
+use data_encoding::BASE32;
+use rocket::{
+    http::{ContentType, Header},
+    local::asynchronous::Client,
+};
+use serde_json::{Value, json};
+
+use super::super::keykeeper_recovery::tests::{PASSWORD, account, authenticator, member_of, signed_in};
+use crate::db::{
+    DbConn, DbPool,
+    models::{
+        Device, DeviceId, MembershipType, OrgAdminTwoStep, Organization, OrganizationId, TwoFactor, TwoFactorType,
+        TwoStepScope, TwoStepSetupSession, User, keykeeper_recovery::AccountRecovery,
+    },
+};
+
+const CODE: &str = "abcdefghijklmnopqrstuvwxyz234567";
+
+/// The token endpoint and the two-step setup endpoints, on this test's
+/// database.
+async fn server(pool: &DbPool) -> Client {
+    crate::auth::signing_key_for_tests();
+    Client::tracked(
+        rocket::build()
+            .manage(pool.clone())
+            .mount("/identity", crate::api::identity_routes())
+            .mount("/api", crate::api::core::two_factor::routes()),
+    )
+    .await
+    .unwrap()
+}
+
+/// An address of its own for each sign-in, so the login limits by network
+/// never decide a test.
+fn address() -> std::net::SocketAddr {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let [_, a, b, c] = (n << 8 | 9).to_be_bytes();
+    std::net::SocketAddr::from(([10, a, b, c], 443))
+}
+
+/// Ana owns Acme Dental, which requires two-step login of its admins, as a
+/// new Business does; she has an authenticator app, the two-step recovery
+/// code `CODE`, and a laptop she's signed in on.
+async fn ana(conn: &DbConn) -> (User, OrganizationId) {
+    let ana = account("ana@example.test", None, conn).await;
+    let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    acme.save(conn).await.unwrap();
+    member_of(&ana, &acme, MembershipType::Owner, conn).await;
+    OrgAdminTwoStep::set(&acme.uuid, TwoStepScope::Admins, conn).await.unwrap();
+    authenticator(&ana, conn).await;
+    let mut ana = User::find_by_uuid(&ana.uuid, conn).await.unwrap();
+    ana.save_recovery_code(Some(User::two_step_recovery_hash(CODE)), false, conn).await.unwrap();
+    signed_in(&ana, "laptop", conn).await;
+    (User::find_by_uuid(&ana.uuid, conn).await.unwrap(), acme.uuid)
+}
+
+/// A sign-in with the master password and a two-step recovery code, from
+/// `device` of `device_type`: the status and the body.
+async fn with_code(
+    server: &Client,
+    user: &User,
+    password: &str,
+    code: &str,
+    device: &str,
+    device_type: u8,
+) -> (u16, Value) {
+    let form = format!(
+        "grant_type=password&username={}&password={}&scope=api%20offline_access&client_id=web&device_identifier={device}&device_name=firefox&device_type={device_type}&twoFactorProvider=8&twoFactorToken={code}",
+        user.email.replace('@', "%40"),
+        password.replace('=', "%3D"),
+    );
+    let answer =
+        server.post("/identity/connect/token").header(ContentType::Form).body(form).remote(address()).dispatch().await;
+    let status = answer.status().code;
+    (status, answer.into_json::<Value>().await.unwrap_or_default())
+}
+
+/// The setup session a sign-in got, or a panic saying what it got instead.
+fn setup_session((status, body): &(u16, Value), what: &str) -> String {
+    assert_eq!(*status, 400, "{what}: {body}");
+    body["KeykeeperTwoStepSetup"].as_str().unwrap_or_else(|| panic!("{what}: no setup session: {body}")).to_owned()
+}
+
+/// A setup endpoint, with a setup session's token.
+async fn setup(server: &Client, session: &str, path: &str, body: Value) -> (u16, Value) {
+    let answer = server
+        .post(format!("/api/two-factor/{path}"))
+        .header(ContentType::JSON)
+        .header(Header::new("Authorization", format!("Bearer {session}")))
+        .body(body.to_string())
+        .dispatch()
+        .await;
+    let status = answer.status().code;
+    (status, answer.into_json::<Value>().await.unwrap_or_default())
+}
+
+/// A new authenticator key's code now.
+fn code_for(key: &str) -> String {
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+    totp_lite::totp_custom::<totp_lite::Sha1>(30, 6, &BASE32.decode(key.to_uppercase().as_bytes()).unwrap(), now)
+}
+
+/// Sets up a new authenticator app in `session`: what saving it answered.
+async fn new_authenticator(server: &Client, session: &str) -> (u16, Value) {
+    let (status, got) = setup(server, session, "get-authenticator", json!({ "masterPasswordHash": PASSWORD })).await;
+    assert_eq!(status, 200, "{got}");
+    let key = got["authenticator"]["key"].as_str().unwrap().to_owned();
+    let body = json!({
+        "key": key,
+        "token": code_for(&key),
+        "userVerificationToken": got["userVerificationToken"],
+    });
+    setup(server, session, "authenticator", body).await
+}
+
+/// What the account's two-step login is: its methods (type and data), its
+/// code's hash, its security stamp, and its devices' remembered tokens.
+async fn as_it_is(user: &User, conn: &DbConn) -> (Vec<(i32, String)>, Option<String>, String, Vec<Option<String>>) {
+    let user = User::find_by_uuid(&user.uuid, conn).await.unwrap();
+    let mut methods: Vec<(i32, String)> =
+        TwoFactor::find_by_user(&user.uuid, conn).await.into_iter().map(|t| (t.atype, t.data)).collect();
+    methods.sort();
+    let remembered = Device::find_by_user(&user.uuid, conn).await.into_iter().map(|d| d.twofactor_remember).collect();
+    (methods, user.totp_recover, user.security_stamp, remembered)
+}
+
+/// The code gets someone a rule covers a session to set up a new method,
+/// though they still have one that counts, and takes nothing: their methods,
+/// the code, their remembered devices, and their other sessions stay. Given
+/// up at any step, the code works again, from the same device, a new one,
+/// and an app.
+async fn the_code_takes_nothing_until_a_new_method_is_saved(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let (ana, _) = ana(&conn).await;
+    let mut laptop =
+        Device::find_by_uuid_and_user(&DeviceId::from("laptop".to_owned()), &ana.uuid, &conn).await.unwrap();
+    laptop.twofactor_remember = Some("remembered".to_owned());
+    laptop.save(false, &conn).await.unwrap();
+    let before = as_it_is(&ana, &conn).await;
+
+    let session = setup_session(&with_code(&server, &ana, PASSWORD, CODE, "browser", 10).await, "the code");
+    assert_eq!(as_it_is(&ana, &conn).await, before, "the code took nothing");
+
+    // Each step given up halfway: the session's new key, a wrong code for it.
+    let (status, got) = setup(&server, &session, "get-authenticator", json!({ "masterPasswordHash": PASSWORD })).await;
+    assert_eq!(status, 200, "{got}");
+    let key = got["authenticator"]["key"].as_str().unwrap();
+    assert_ne!(key, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", "never the account's own key");
+    assert_eq!(got["authenticator"]["enabled"], false);
+    let wrong = json!({ "key": key, "token": "000000", "userVerificationToken": got["userVerificationToken"] });
+    let (status, _) = setup(&server, &session, "authenticator", wrong).await;
+    assert_eq!(status, 400);
+    assert_eq!(as_it_is(&ana, &conn).await, before, "given up halfway");
+
+    for (device, device_type) in [("browser", 10), ("other-computer", 10), ("phone", 0)] {
+        let again = with_code(&server, &ana, PASSWORD, CODE, device, device_type).await;
+        setup_session(&again, &format!("the code again from {device}"));
+        assert_eq!(as_it_is(&ana, &conn).await, before, "{device}");
+    }
+}
+
+crate::on_each_database!(takes_nothing, 4, the_code_takes_nothing_until_a_new_method_is_saved);
+
+/// Saving a method that counts in that session takes every old one, the old
+/// code, the remembered devices, and every other session, at once, and
+/// answers with a new code; the old one is refused from then on.
+async fn saving_takes_everything_at_once(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let (ana, _) = ana(&conn).await;
+    TwoFactor::new(ana.uuid.clone(), TwoFactorType::Email, "{}".to_owned()).save(&conn).await.unwrap();
+    let (_, code_before, stamp_before, _) = as_it_is(&ana, &conn).await;
+
+    let session = setup_session(&with_code(&server, &ana, PASSWORD, CODE, "browser", 10).await, "the code");
+    let (status, saved) = new_authenticator(&server, &session).await;
+    assert_eq!(status, 200, "{saved}");
+    let new_code = saved["keykeeperRecoveryCode"].as_str().expect("a new code").to_owned();
+
+    let (methods, code, stamp, remembered) = as_it_is(&ana, &conn).await;
+    assert_eq!(methods.len(), 1, "{methods:?}");
+    assert_eq!(methods[0].0, TwoFactorType::Authenticator as i32);
+    assert_eq!(methods[0].1, saved["authenticator"]["key"].as_str().unwrap().to_uppercase());
+    assert_ne!(code, code_before);
+    assert_eq!(code, Some(User::two_step_recovery_hash(&new_code.to_ascii_lowercase())));
+    assert_ne!(stamp, stamp_before, "every other session ended");
+    assert!(remembered.iter().all(Option::is_none));
+    assert!(TwoStepSetupSession::find(&session, &conn).await.is_none(), "the session ended");
+
+    let (status, body) = with_code(&server, &ana, PASSWORD, CODE, "browser", 10).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["KeykeeperTwoStepSetup"].is_null(), "the old code is used up: {body}");
+}
+
+crate::on_each_database!(saves_at_once, 4, saving_takes_everything_at_once);
+
+/// A save is refused, with nothing changed, when what the session began with
+/// changed meanwhile: a method added, the master password changed, the code
+/// made again, or Strict's tick for only a passkey or security key turned on.
+/// A second session from the code ends the first one.
+async fn a_change_meanwhile_refuses_the_save(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    for (n, change) in ["a method", "the password", "the code", "the tick", "another session"].into_iter().enumerate() {
+        let ana = account(&format!("ana{n}@example.test"), None, &conn).await;
+        let acme = Organization::new(format!("Acme {n}"), "billing@example.test", None, None);
+        acme.save(&conn).await.unwrap();
+        member_of(&ana, &acme, MembershipType::Owner, &conn).await;
+        OrgAdminTwoStep::set(&acme.uuid, TwoStepScope::Admins, &conn).await.unwrap();
+        authenticator(&ana, &conn).await;
+        let mut ana = User::find_by_uuid(&ana.uuid, &conn).await.unwrap();
+        ana.save_recovery_code(Some(User::two_step_recovery_hash(CODE)), false, &conn).await.unwrap();
+
+        let session = setup_session(&with_code(&server, &ana, PASSWORD, CODE, "browser", 10).await, change);
+        let mut ana = User::find_by_uuid(&ana.uuid, &conn).await.unwrap();
+        match change {
+            "a method" => {
+                TwoFactor::new(ana.uuid.clone(), TwoFactorType::Email, "{}".to_owned()).save(&conn).await.unwrap()
+            }
+            "the password" => ana.end_sessions_now(&conn).await.unwrap(),
+            "the code" => {
+                ana.save_recovery_code(Some(User::two_step_recovery_hash("other")), false, &conn).await.unwrap()
+            }
+            "the tick" => {
+                let mut row = AccountRecovery::new(&ana.uuid);
+                row.strict_passkey_only = true;
+                row.save(&conn).await.unwrap();
+            }
+            _ => {
+                setup_session(&with_code(&server, &ana, PASSWORD, CODE, "phone", 0).await, change);
+            }
+        }
+        let changed = as_it_is(&ana, &conn).await;
+        let (status, body) = new_authenticator(&server, &session).await;
+        assert!(status == 400 || status == 401, "{change}: {status} {body}");
+        assert!(body["keykeeperRecoveryCode"].is_null(), "{change}: {body}");
+        assert_eq!(as_it_is(&ana, &conn).await, changed, "{change}: nothing saved");
+    }
+}
+
+crate::on_each_database!(changed_meanwhile, 4, a_change_meanwhile_refuses_the_save);
+
+/// The rule turned off between the session's start and its save: the save
+/// still does all of it.
+async fn the_rule_turned_off_meanwhile(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let (ana, acme) = ana(&conn).await;
+    let session = setup_session(&with_code(&server, &ana, PASSWORD, CODE, "browser", 10).await, "the code");
+    OrgAdminTwoStep::set(&acme, TwoStepScope::Off, &conn).await.unwrap();
+    let (status, saved) = new_authenticator(&server, &session).await;
+    assert_eq!(status, 200, "{saved}");
+    let (methods, _, _, _) = as_it_is(&ana, &conn).await;
+    assert_eq!(methods.len(), 1, "{methods:?}");
+}
+
+crate::on_each_database!(rule_off_meanwhile, 4, the_rule_turned_off_meanwhile);
+
+/// A wrong master password or a wrong code says what it said before, and
+/// changes nothing; someone no rule covers is as before: the code turns
+/// two-step login off and signs them in.
+async fn wrong_and_uncovered_as_before(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let (ana, _) = ana(&conn).await;
+    let before = as_it_is(&ana, &conn).await;
+    let (status, body) = with_code(&server, &ana, PASSWORD, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "browser", 10).await;
+    assert_eq!((status, body["message"].as_str()), (400, Some("Two-step token is invalid. Try again.")), "{body}");
+    let (status, body) = with_code(&server, &ana, "d3Jvbmc=", CODE, "browser", 10).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["message"].as_str().unwrap().starts_with("Username or password is incorrect"), "{body}");
+    assert_eq!(as_it_is(&ana, &conn).await, before);
+
+    let ben = account("ben@example.test", None, &conn).await;
+    authenticator(&ben, &conn).await;
+    let mut ben = User::find_by_uuid(&ben.uuid, &conn).await.unwrap();
+    ben.save_recovery_code(Some(User::two_step_recovery_hash(CODE)), false, &conn).await.unwrap();
+    let (status, body) = with_code(&server, &ben, PASSWORD, CODE, "browser", 10).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["access_token"].is_string(), "{body}");
+    let (methods, code, _, _) = as_it_is(&ben, &conn).await;
+    assert!(methods.is_empty() && code.is_none(), "{methods:?}");
+}
+
+crate::on_each_database!(as_before, 4, wrong_and_uncovered_as_before);
+
+/// No other route turns two-step login off with the master password and the
+/// code: upstream's `/two-factor/recover` isn't served.
+#[rocket::async_test]
+async fn no_older_route_takes_the_code() {
+    let server = server(&DbPool::for_test_pool_of(1)).await;
+    let answer = server
+        .post("/api/two-factor/recover")
+        .header(ContentType::JSON)
+        .body(json!({ "email": "ana@example.test", "masterPasswordHash": PASSWORD, "recoveryCode": CODE }).to_string())
+        .dispatch()
+        .await;
+    assert_eq!(answer.status().code, 404);
+}

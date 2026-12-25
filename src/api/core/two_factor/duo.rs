@@ -4,7 +4,7 @@ use rocket::{Route, serde::json::Json};
 use crate::{
     api::{
         ApiResult, EmptyResult, JsonResult, PasswordOrOtpData,
-        core::keykeeper_two_step::{SetupHeaders, finish_setup},
+        core::keykeeper_two_step::{SetupHeaders, finish_recovery_setup, finish_setup},
         core::log_user_event,
         core::two_factor::{VerificationTokenData, generate_recover_code, show_recovery_code},
     },
@@ -51,7 +51,15 @@ async fn get_duo(data: Json<PasswordOrOtpData>, headers: SetupHeaders, conn: DbC
 
     data.validate(&user, false, &conn).await?;
 
-    let (enabled, duo) = match get_user_duo_data(&user.uuid, &conn).await {
+    // Keykeeper: a setup session the two-step recovery code started shows
+    // nothing of the Duo the account has (DESIGN.md, "The two-step recovery
+    // code where a company requires two-step login").
+    let status = if headers.session.as_ref().is_some_and(|s| s.is_recovery()) {
+        DuoStatus::Disabled(false)
+    } else {
+        get_user_duo_data(&user.uuid, &conn).await
+    };
+    let (enabled, duo) = match status {
         DuoStatus::Global(_) => (true, Some(DuoData::secret())),
         DuoStatus::User(data) => (true, Some(data.obscure())),
         DuoStatus::Disabled(true) => (false, Some(DuoData::msg(DISABLED_MESSAGE_DEFAULT))),
@@ -129,6 +137,32 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: SetupHeaders, conn: Db
                 "This server has no Duo account of its own, so Duo doesn't count for your role. Choose another method."
             )
         }
+    }
+    // Keykeeper: a setup session the two-step recovery code started saves this
+    // server's Duo in the one transaction that takes every old method
+    // (`finish_recovery_setup`).
+    if headers.session.as_ref().is_some_and(|s| s.is_recovery()) {
+        let method = TwoFactor::new(user.uuid.clone(), TwoFactorType::Duo, String::new());
+        let data = DuoData::secret();
+        let mut answer = json!({
+            "duo": json!({
+                "enabled": true,
+                "host": data.host,
+                "clientSecret": data.sk,
+                "clientId": data.ik,
+            }),
+        });
+        finish_recovery_setup(
+            headers.session.as_ref(),
+            &user,
+            headers.device_type,
+            &headers.ip,
+            method,
+            &mut answer,
+            &conn,
+        )
+        .await?;
+        return Ok(Json(answer));
     }
     let watch = crate::api::core::keykeeper_two_step::Watch::user(&user.uuid, &conn).await?;
 

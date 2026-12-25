@@ -4,7 +4,7 @@ use rocket::{Route, serde::json::Json};
 use crate::{
     api::{
         EmptyResult, JsonResult, PasswordOrOtpData,
-        core::keykeeper_two_step::{SetupHeaders, finish_setup},
+        core::keykeeper_two_step::{SetupHeaders, finish_recovery_setup, finish_setup},
         core::log_user_event,
         core::two_factor::{generate_recover_code, show_recovery_code},
     },
@@ -32,7 +32,14 @@ async fn generate_authenticator(data: Json<PasswordOrOtpData>, headers: SetupHea
 
     data.validate(&user, false, &conn).await?;
 
-    let twofactor = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Authenticator, &conn).await;
+    // Keykeeper: a setup session the two-step recovery code started gets a
+    // new key, never the one the account has (DESIGN.md, "The two-step
+    // recovery code where a company requires two-step login").
+    let twofactor = if headers.session.as_ref().is_some_and(|s| s.is_recovery()) {
+        None
+    } else {
+        TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Authenticator, &conn).await
+    };
 
     let (enabled, key) = match twofactor {
         Some(tf) => (true, tf.data),
@@ -81,6 +88,31 @@ async fn activate_authenticator(
         err!("Invalid key length")
     }
 
+    // Keykeeper: a setup session the two-step recovery code started checks the
+    // code against the new key without writing anything, and saves it in the
+    // one transaction that takes every old method (`finish_recovery_setup`).
+    if headers.session.as_ref().is_some_and(|s| s.is_recovery()) {
+        let mut method = TwoFactor::new(user.uuid.clone(), TwoFactorType::Authenticator, key.to_uppercase());
+        method.last_used = new_key_time_step(&token, &decoded_key, &headers.ip)?;
+        let mut answer = json!({
+            "authenticator": json!({
+                "enabled": true,
+                "key": key,
+            }),
+        });
+        finish_recovery_setup(
+            headers.session.as_ref(),
+            &user,
+            headers.device_type,
+            &headers.ip,
+            method,
+            &mut answer,
+            &conn,
+        )
+        .await?;
+        return Ok(Json(answer));
+    }
+
     // Validate the token provided with the key, and save new twofactor
     validate_totp_code(&user.uuid, &token, &key.to_uppercase(), &headers.ip, &conn).await?;
 
@@ -108,6 +140,31 @@ async fn activate_authenticator_put(
     conn: DbConn,
 ) -> JsonResult {
     activate_authenticator(data, headers, conn).await
+}
+
+/// Keykeeper: the time step a new key's first code is for, within the drift
+/// `validate_totp_code` allows, without reading or writing anything: a key
+/// no method has yet, so nothing was used with it before.
+fn new_key_time_step(totp_code: &str, decoded_secret: &[u8], ip: &ClientIp) -> crate::api::ApiResult<i64> {
+    use totp_lite::{Sha1, totp_custom};
+
+    let steps = i64::from(!CONFIG.authenticator_disable_time_drift());
+    let current_time = chrono::Utc::now();
+    let current_timestamp = current_time.timestamp();
+    if totp_code.chars().all(char::is_numeric) {
+        for step in -steps..=steps {
+            let time: u64 = (current_timestamp + step * 30i64).cast_unsigned();
+            if totp_custom::<Sha1>(30, 6, decoded_secret, time) == totp_code {
+                return Ok(current_timestamp / 30i64 + step);
+            }
+        }
+    }
+    err!(
+        format!("Invalid TOTP code! Server time: {} IP: {}", current_time.format("%F %T UTC"), ip.ip),
+        ErrorEvent {
+            event: EventType::UserFailedLogIn2fa
+        }
+    );
 }
 
 pub async fn validate_totp_code_str(

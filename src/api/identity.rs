@@ -413,7 +413,13 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
         Some((mut user, sso_user)) => {
             let mut device = get_device_for_session(&data, conn, &user).await?;
 
-            let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
+            let past = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
+            // Keykeeper: the recovery code gets someone a rule covers only a
+            // session to set up a new method, which this sign-in can't give.
+            if past.by_recovery_code {
+                err!("Sign in with your master password to use your two-step recovery code.")
+            }
+            let twofactor_token = past.remember;
 
             if user.private_key.is_none() {
                 // User was invited a stub was created
@@ -479,7 +485,8 @@ async fn keykeeper_sso_login(
     *user_id = Some(user.uuid.clone());
 
     let mut device = get_device_for_session(&data, conn, &user).await?;
-    let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
+    let past = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
+    let twofactor_token = past.remember;
     // Keykeeper: past two-step login, the code is used up, whether this ends
     // in a login or in a session to set up two-step login, so it makes one
     // of either, never more.
@@ -500,7 +507,7 @@ async fn keykeeper_sso_login(
     // records it for its refreshes; any other that isn't met gets a setup
     // session instead of a login.
     let sso_org = login.counts_for_two_step().then(|| login.org_id().clone());
-    keykeeper_two_step::check_sign_in(&user, sso_org.as_ref(), device.atype, conn).await?;
+    keykeeper_two_step::check_sign_in(&user, sso_org.as_ref(), device.atype, past.by_recovery_code, conn).await?;
 
     keykeeper_sso::finish_login(&login, &user, device.atype, &ip.ip, conn).await?;
     let second_step = counted_second_step(&user, &data, conn).await;
@@ -696,10 +703,11 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
         None
     };
     let recovered = past_second_step.is_some();
-    let twofactor_token = if recovered {
-        past_second_step
+    let (twofactor_token, by_recovery_code) = if recovered {
+        (past_second_step, false)
     } else {
-        twofactor_auth(&mut user, &data, &mut device, ip, conn).await?
+        let past = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
+        (past.remember, past.by_recovery_code)
     };
 
     // Keykeeper: the organizations' rules for a sign-in with a device's
@@ -772,9 +780,10 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     // or passkey, or Duo; email codes don't) gets a setup session, which can
     // only set one up, instead of a login. A device's approval proves no
     // password, so it gets none: approved_sign_in_rules refused it above.
-    // See keykeeper_two_step.
+    // The two-step recovery code gets someone a rule covers a setup session
+    // whatever methods they have (twofactor_auth). See keykeeper_two_step.
     if data.auth_request.is_none() {
-        keykeeper_two_step::check_sign_in(&user, None, device.atype, conn).await?;
+        keykeeper_two_step::check_sign_in(&user, None, device.atype, by_recovery_code, conn).await?;
     }
 
     // Like upstream, an auth request can be used for one login only. Marked after 2FA so a 2FA prompt doesn't use it up.
@@ -887,7 +896,7 @@ pub async fn recovered_sign_in(
             format!("IP: {}. Username: {}. Recovered; single sign-on required.", ip.ip, user.email)
         )
     }
-    keykeeper_two_step::check_sign_in(user, None, device.atype, conn).await?;
+    keykeeper_two_step::check_sign_in(user, None, device.atype, false, conn).await?;
     let device_token = KnownDeviceToken::issue(&user.uuid, &device.uuid, Utc::now().naive_utc(), conn).await;
     let auth_tokens = auth::AuthTokens::new(device, user, AuthMethod::Password, client_id);
     let answer = signed_in_answer(user, device, &auth_tokens, Some(device_token), None, conn, ip).await?;
@@ -1224,19 +1233,32 @@ async fn get_device_for_session(data: &ConnectData, conn: &DbConn, user: &User) 
     Ok(device)
 }
 
+/// Keykeeper: what two-step login let through.
+struct PastTwoStep {
+    /// The device's remembered two-step login token, when it asked for one.
+    remember: Option<String>,
+    /// The two-step recovery code got someone a rule covers past it. Nothing
+    /// was taken: the sign-in gets a session to set up a new method, whose
+    /// save takes the old ones (keykeeper_two_step::check_sign_in).
+    by_recovery_code: bool,
+}
+
 async fn twofactor_auth(
     user: &mut User,
     data: &ConnectData,
     device: &mut Device,
     ip: &ClientIp,
     conn: &DbConn,
-) -> ApiResult<Option<String>> {
+) -> ApiResult<PastTwoStep> {
     let twofactors = TwoFactor::find_by_user(&user.uuid, conn).await;
 
     // No twofactor token if twofactor is disabled
     if twofactors.is_empty() {
         enforce_2fa_policy(user, &user.uuid, device.atype, &ip.ip, conn).await?;
-        return Ok(None);
+        return Ok(PastTwoStep {
+            remember: None,
+            by_recovery_code: false,
+        });
     }
 
     TwoFactorIncomplete::mark_incomplete(&user.uuid, &device.uuid, &device.name, device.atype, ip, conn).await?;
@@ -1329,6 +1351,27 @@ async fn twofactor_auth(
             // non-breaking space at either end included, is refused: this
             // used to trim every kind of white space first.
             let recovery_code = User::two_step_recovery_canonical(twofactor_code);
+            // Keykeeper: someone a rule covers keeps every method, the code,
+            // their remembered devices, and their other sessions until a new
+            // method that counts is saved, all in one transaction then
+            // (keykeeper_two_step, `finish_recovery_setup`). So a setup given up
+            // halfway changes nothing, and the code still works. Strict's tick
+            // refused the code above.
+            if !keykeeper_two_step::requirements(&user.uuid, conn).await?.is_empty() {
+                if !recovery_code.is_some_and(|code| user.check_valid_recovery_code(&code)) {
+                    err!(
+                        "Two-step token is invalid. Try again.",
+                        ErrorEvent {
+                            event: EventType::UserFailedLogIn2fa
+                        }
+                    )
+                }
+                TwoFactorIncomplete::mark_complete(&user.uuid, &device.uuid, conn).await?;
+                return Ok(PastTwoStep {
+                    remember: None,
+                    by_recovery_code: true,
+                });
+            }
             // Keykeeper: checked again, and every method, the code, and the
             // remembered devices removed, in one transaction under the
             // account's lock, which a tick for only a passkey or security key
@@ -1398,7 +1441,10 @@ async fn twofactor_auth(
     } else {
         None
     };
-    Ok(two_factor)
+    Ok(PastTwoStep {
+        remember: two_factor,
+        by_recovery_code: false,
+    })
 }
 
 fn selected_data(tf: Option<TwoFactor>) -> ApiResult<String> {
@@ -2092,7 +2138,7 @@ mod keykeeper_tests {
                 two_factor_remember: Some(1),
                 ..ConnectData::default()
             };
-            twofactor_auth(&mut user, &data, &mut device, &ip(), &conn).await.unwrap()
+            twofactor_auth(&mut user, &data, &mut device, &ip(), &conn).await.unwrap().remember
         };
 
         with_api_key().await.expect("without the tick, it signs in");

@@ -148,6 +148,18 @@ static LIMITER_NEW_DEVICE_STATUS: LazyLock<Limiter> = LazyLock::new(|| {
 });
 static NEW_DEVICE_CHECKS: AtomicU32 = AtomicU32::new(0);
 
+// Keykeeper: the email that someone signed in with the master password and
+// the two-step recovery code, at most once an hour for an account (DESIGN.md,
+// "The two-step recovery code where a company requires two-step login").
+static LIMITER_RECOVERY_SETUP_EMAIL: LazyLock<Limiter<String>> =
+    LazyLock::new(|| RateLimiter::keyed(Quota::per_hour(NonZeroU32::new(1).expect("one"))));
+
+/// Whether the email that a setup session the recovery code started has begun
+/// may go to this account now.
+pub fn recovery_setup_email_due(user: &UserId) -> bool {
+    LIMITER_RECOVERY_SETUP_EMAIL.check_key(&user.to_string()).is_ok()
+}
+
 pub fn check_limit_new_device_check(user: &UserId, device: &DeviceId) -> Result<(), Error> {
     if NEW_DEVICE_CHECKS.fetch_add(1, Ordering::Relaxed) % 1024 == 1023 {
         LIMITER_NEW_DEVICE_CHECK.retain_recent();
