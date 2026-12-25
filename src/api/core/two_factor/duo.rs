@@ -182,7 +182,8 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: SetupHeaders, conn: Db
     // Keykeeper: one's own Duo application doesn't count, so it doesn't take
     // the place of the server's Duo as someone's last method that counts
     // while a two-step rule covers them (under the account's lock).
-    let saved = AccountRecovery::remove_counted_method(&user.uuid, type_, None, Some(twofactor), &conn).await?;
+    let saved =
+        AccountRecovery::remove_counted_method(&user.uuid, TwoFactorType::Duo, None, Some(twofactor), &conn).await?;
     super::removal_said(saved, &user.uuid, &conn).await?;
 
     let made = generate_recover_code(&mut user, &conn).await;

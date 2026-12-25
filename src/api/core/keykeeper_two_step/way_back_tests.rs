@@ -715,10 +715,11 @@ async fn covered_with(email: &str, app: bool, key: bool, conn: &DbConn) -> (User
 async fn the_last_method_stays(pool: DbPool) {
     use crate::db::models::keykeeper_recovery_steps::KeysRemoved;
     let conn = pool.get().await.unwrap();
-    let app = |user: &User| {
-        AccountRecovery::remove_counted_method(&user.uuid, TwoFactorType::Authenticator, None, None, &conn)
+    let app = async |user: &User| {
+        AccountRecovery::remove_counted_method(&user.uuid, TwoFactorType::Authenticator, None, None, &conn).await
     };
-    let keys = |user: &User, read: String| AccountRecovery::remove_webauthn_keys(&user.uuid, read, None, &conn);
+    let keys =
+        async |user: &User, read: String| AccountRecovery::remove_webauthn_keys(&user.uuid, read, None, &conn).await;
     let methods = async |user: &User| TwoFactor::find_by_user(&user.uuid, &conn).await.len();
 
     // The last one, of each kind.
@@ -753,7 +754,7 @@ async fn the_last_method_stays(pool: DbPool) {
 
     // Strict's tick keeps the last key with its own words, covered or not.
     for (email, covered) in [("strict@example.test", false), ("strict-covered@example.test", true)] {
-        let (who, kept) = if covered {
+        let (who, _kept) = if covered {
             covered_with(email, false, true, &conn).await
         } else {
             let who = account(email, None, &conn).await;
@@ -765,7 +766,6 @@ async fn the_last_method_stays(pool: DbPool) {
         row.strict_passkey_only = true;
         row.save(&conn).await.unwrap();
         let read = TwoFactor::find_by_user_and_type(&who.uuid, TwoFactorType::Webauthn, &conn).await.unwrap().data;
-        let _ = kept;
         assert_eq!(keys(&who, read).await.unwrap(), KeysRemoved::LastKeyStays, "{email}");
     }
 
