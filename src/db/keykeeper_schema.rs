@@ -760,6 +760,8 @@ table! {
         provider_subscription -> Nullable<Text>,
         checked_at -> Nullable<Timestamp>,
         updated_at -> Timestamp,
+        bank_unconfirmed -> Bool,
+        payment_note -> Nullable<Text>,
     }
 }
 

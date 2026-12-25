@@ -1004,6 +1004,8 @@ mod tests {
             provider_subscription: None,
             checked_at: None,
             updated_at: at(1, 0),
+            bank_unconfirmed: false,
+            payment_note: None,
         }
     }
 

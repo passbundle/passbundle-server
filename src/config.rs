@@ -702,6 +702,8 @@ make_config! {
         billing_provider:       String, false,  def,    String::new();
         /// Payment provider's API address |> PassBundle: for tests only, the address the provider's adapter calls instead of the provider's own. The stand-in needs one, and it has to be a loopback address. With Stripe it's empty, for Stripe's own address, and the server won't start with it set beside a live key. Set only in the environment.
         billing_api_base:       String, false,  def,    String::new();
+        /// Billing contact |> PassBundle: the email address the Plan page names for someone whose payment was returned or disputed and is being looked at, to write to if that's a mistake. Empty: it says to write to whoever runs this server. The hosted service uses hello@passbundle.com.
+        billing_contact:        String, true,   def,    String::new();
         /// Plan grace (days) |> PassBundle: how many days a plan that was set to renew stays in effect past the date it was good through, while a failed payment is retried. A trial gets none. Only where plans are enforced.
         plan_grace_days:        i64,    true,   def,    7;
         /// Owners only after (days) |> PassBundle: how many days after an organization's plan stops being in effect its members can still open its shared items. After that, until it's paid for, only its own owners can (for an MSP's client, its own owners, not the MSP's staff). Nothing is deleted, and its own owners can always export it. Only where plans are enforced.
@@ -1625,6 +1627,15 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
     }
 
     // Keykeeper: what plans give (DESIGN.md, "Plans and billing").
+    let contact = cfg.billing_contact.trim();
+    if !contact.is_empty()
+        && (contact.chars().any(char::is_whitespace)
+            || contact.split('@').count() != 2
+            || contact.starts_with('@')
+            || contact.ends_with('@'))
+    {
+        err!("`BILLING_CONTACT` is an email address, such as hello@example.com")
+    }
     if !(0..=366).contains(&cfg.plan_grace_days) {
         err!("`PLAN_GRACE_DAYS` must be between 0 and 366")
     }
