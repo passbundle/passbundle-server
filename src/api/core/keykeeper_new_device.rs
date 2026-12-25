@@ -151,9 +151,8 @@ pub async fn check_sign_in(s: SignIn<'_>, conn: &DbConn) -> ApiResult<Option<Str
     let approvers = live_approvers(user, &device.uuid, now, conn).await;
     // Someone a rule covers gets no code by email, unless the server left them
     // with no method that counts and they have to set one up (SetupMark):
-    // then it's offered at once.
-    let marked = SetupMark::stands(user, conn).await?;
-    let covered = email_refused(user, marked, conn).await?;
+    // then the check treats them exactly as people no rule covers.
+    let covered = email_refused(user, conn).await?;
 
     let mut check = if let Some(check) = open {
         check
@@ -187,13 +186,7 @@ pub async fn check_sign_in(s: SignIn<'_>, conn: &DbConn) -> ApiResult<Option<Str
                 .await;
                 return Ok(Some(KnownDeviceToken::issue(user, &device.uuid, now, conn).await));
             }
-            // Without email, as for people no rule covers.
-            let email_after = if marked && CONFIG.mail_enabled() {
-                Some(now)
-            } else {
-                carried_wait
-            };
-            start(s.user, device, s.ip, now, email_after, conn).await?
+            start(s.user, device, s.ip, now, carried_wait, conn).await?
         }
     };
 
@@ -216,9 +209,13 @@ pub async fn check_sign_in(s: SignIn<'_>, conn: &DbConn) -> ApiResult<Option<Str
 
 /// Whether no code by email is offered to this person: someone a rule covers
 /// (email codes don't count for them), unless they have to set up two-step
-/// login (`marked`, SetupMark).
-async fn email_refused(user: &UserId, marked: bool, conn: &DbConn) -> ApiResult<bool> {
-    Ok(!marked && !keykeeper_two_step::requirements(user, conn).await?.is_empty())
+/// login (SetupMark), who is then treated exactly as people no rule covers.
+/// The mark is read only for someone a rule covers.
+async fn email_refused(user: &UserId, conn: &DbConn) -> ApiResult<bool> {
+    if keykeeper_two_step::requirements(user, conn).await?.is_empty() {
+        return Ok(false);
+    }
+    Ok(!SetupMark::stands(user, conn).await?)
 }
 
 /// Upstream's message for a sign-in its new device verification holds, so
@@ -550,7 +547,7 @@ async fn status(data: Json<CheckToken>, ip: ClientIp, conn: DbConn) -> JsonResul
     if check.approved_at != before {
         check.save(&conn).await?;
     }
-    let covered = email_refused(&user.uuid, SetupMark::stands(&user.uuid, &conn).await?, &conn).await?;
+    let covered = email_refused(&user.uuid, &conn).await?;
     let approvers = approvers_for(&check, now, &conn).await;
     let mut state = state_json(&check, approvers, covered, now);
     if check.code_sends > 0 {
@@ -570,7 +567,7 @@ async fn email(data: Json<CheckToken>, ip: ClientIp, conn: DbConn) -> JsonResult
     if !check.is_waiting(now) {
         err!("This sign-in isn't waiting for approval anymore.")
     }
-    let covered = email_refused(&user.uuid, SetupMark::stands(&user.uuid, &conn).await?, &conn).await?;
+    let covered = email_refused(&user.uuid, &conn).await?;
     let approvers = approvers_for(&check, now, &conn).await;
     let device = describe_device(check.device_type, &check.device_name);
     let check_ip: IpAddr = check.ip.parse().unwrap_or(ip.ip);

@@ -557,3 +557,42 @@ async fn a_code_made_again_meanwhile_starts_nothing(pool: DbPool) {
 }
 
 crate::on_each_database!(code_made_again, 4, a_code_made_again_meanwhile_starts_nothing);
+
+/// The mark is read only for someone a rule covers: while it can't be read,
+/// someone no rule covers still gets through the new-device check as before
+/// (here, a server without email and no device to approve).
+async fn the_mark_decides_nothing_for_anyone_else(pool: DbPool) {
+    use crate::api::core::keykeeper_new_device::{SignIn, check_sign_in};
+    use diesel::prelude::*;
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let ben = account("ben@example.test", None, &conn).await;
+    let (status, body) = with_device_token(&server, &ben, "laptop", None).await;
+    assert_eq!(status, 200, "{body}");
+    // His sessions ended since, so no device of his can approve.
+    let mut ben = User::find_by_uuid(&ben.uuid, &conn).await.unwrap();
+    ben.end_sessions_now(&conn).await.unwrap();
+    let phone = Device::new(DeviceId::from("phone".to_owned()), ben.uuid.clone(), "phone".to_owned(), 0);
+    let rename = async |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        conn.run(move |conn| diesel::sql_query(sql).execute(conn)).await.unwrap();
+    };
+    rename("two_step_setup_marks", "away").await;
+    let ip: std::net::IpAddr = [10, 9, 9, 9].into();
+    let checked = check_sign_in(
+        SignIn {
+            user: &ben,
+            device: &phone,
+            ip: &ip,
+            two_step_on: false,
+            remembered: None,
+            otp: None,
+        },
+        &conn,
+    )
+    .await;
+    rename("away", "two_step_setup_marks").await;
+    assert!(checked.is_ok_and(|token| token.is_some()), "through, as before");
+}
+
+crate::on_each_database!(mark_unread, 4, the_mark_decides_nothing_for_anyone_else);
