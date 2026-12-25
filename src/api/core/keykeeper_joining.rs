@@ -458,9 +458,9 @@ async fn waiting_to_join(headers: Headers, conn: DbConn) -> JsonResult {
     let mut waiting = Vec::new();
     for member in Membership::find_accepted_and_confirmed_by_user(&headers.user.uuid, &conn).await {
         if member.status != MembershipStatus::Accepted as i32
-            || UnacceptedMembership::is(&member.uuid, &conn).await
+            || UnacceptedMembership::is(&member.uuid, &conn).await?
             || MspMembership::find_by_membership(&member.uuid, &conn).await.is_some()
-            || OrgPolicy::waits_for_two_step(&member, &conn).await
+            || OrgPolicy::waits_for_two_step(&member, &conn).await?
             || super::keykeeper_plan_limits::refuse_if_ended(&member.org_uuid, &conn).await.is_err()
         {
             continue;

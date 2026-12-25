@@ -435,6 +435,19 @@ impl Organization {
         conn.run(move |conn| organizations::table.filter(organizations::uuid.eq(uuid)).first::<Self>(conn).ok()).await
     }
 
+    /// Keykeeper: the same, but a database error is an error, not "no such
+    /// organization": for what an invitation is.
+    pub async fn try_find_by_uuid(uuid: &OrganizationId, conn: &DbConn) -> ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            organizations::table
+                .filter(organizations::uuid.eq(uuid))
+                .first::<Self>(conn)
+                .optional()
+                .map_res("Error loading an organization")
+        })
+        .await
+    }
+
     pub async fn find_by_name(name: &str, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| organizations::table.filter(organizations::name.eq(name)).first::<Self>(conn).ok()).await
     }
@@ -879,6 +892,24 @@ impl Membership {
                 .filter(users_organizations::org_uuid.eq(org_uuid))
                 .first::<Self>(conn)
                 .ok()
+        })
+        .await
+    }
+
+    /// Keykeeper: the same, but a database error is an error, not "no such
+    /// membership": for whether an invitation still waits.
+    pub async fn try_find_by_uuid_and_org(
+        uuid: &MembershipId,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            users_organizations::table
+                .filter(users_organizations::uuid.eq(uuid))
+                .filter(users_organizations::org_uuid.eq(org_uuid))
+                .first::<Self>(conn)
+                .optional()
+                .map_res("Error loading a membership")
         })
         .await
     }
