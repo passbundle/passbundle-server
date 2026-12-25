@@ -335,6 +335,14 @@ impl User {
             &self.name
         }
     }
+
+    /// Keykeeper: the name this person gave, for where people are listed.
+    /// An account without one is kept with its email as its name, which isn't
+    /// one: a list that shows the email beside it would show it twice.
+    pub fn given_name(&self) -> Option<&str> {
+        let name = self.name.trim();
+        (!name.is_empty() && !name.eq_ignore_ascii_case(self.email.trim())).then_some(name)
+    }
 }
 
 /// Database methods

@@ -345,6 +345,54 @@ fn invite_text(
     )
 }
 
+/// Keykeeper: an invitation from whoever runs this server, sent from the admin
+/// page: to make an account here, in no organization, so it has an email and a
+/// link of its own (DESIGN.md, "An invitation from the server's operator"). The
+/// link carries only the token: the page it opens asks this server what the
+/// invitation is (keykeeper_invitations).
+pub async fn send_operator_invite(user: &User) -> EmptyResult {
+    let expire_hours = i64::from(CONFIG.invitation_expiration_hours());
+    let org_id = if CONFIG.sso_enabled() {
+        crate::sso::FAKE_SSO_IDENTIFIER
+    } else {
+        crate::api::FAKE_ADMIN_UUID
+    };
+    let claims = generate_invite_claims(
+        user.uuid.clone(),
+        user.email.clone(),
+        org_id.to_owned().into(),
+        crate::api::FAKE_ADMIN_UUID.to_owned().into(),
+        None,
+        expire_hours,
+    )?;
+    let url = format!("{}/#/accept-invitation?token={}", CONFIG.domain(), encode_jwt(&claims));
+    let (subject, body_html, body_text) =
+        operator_invite_text(&url, &CONFIG.invitation_org_name(), &CONFIG.domain(), expire_hours)?;
+
+    send_email(&user.email, &subject, body_html, body_text).await
+}
+
+/// The operator's invitation's subject and its HTML and plain text: from
+/// `server_name`, at the address people reach the server by.
+fn operator_invite_text(
+    url: &str,
+    server_name: &str,
+    domain: &str,
+    expire_hours: i64,
+) -> Result<(String, String, String), Error> {
+    let host = url::Url::parse(domain).ok().and_then(|u| u.host_str().map(str::to_owned));
+    get_text(
+        "email/keykeeper_operator_invite",
+        json!({
+            "url": url,
+            "img_src": CONFIG._smtp_img_src(),
+            "server_name": server_name,
+            "server_host": host.unwrap_or_else(|| domain.to_owned()),
+            "expires_in": lifetime_words(expire_hours),
+        }),
+    )
+}
+
 /// Keykeeper: an invitation's lifetime in words: "2 hours", "1 day", "5 days".
 pub fn lifetime_words(hours: i64) -> String {
     if hours % 24 == 0 {
@@ -1937,6 +1985,38 @@ mod tests {
         }
         assert!(text.contains("You have been invited to join the *Harbor Dental* organization."), "{text}");
         assert!(text.contains(&format!("Click here to join: {url}")), "{text}");
+    }
+
+    /// An organization's name is written as it is in the plain text, which
+    /// isn't HTML.
+    #[test]
+    fn an_invitations_plain_text_has_the_organizations_name_as_it_is() {
+        let url = "https://vault.example.test/#/accept-organization/?token=t";
+        let (subject, html, text) = invite_text(url, "Harbor & Sons", 120, false).unwrap();
+        assert_eq!(subject, "Join Harbor & Sons");
+        assert!(text.contains("to join the *Harbor & Sons* organization."), "{text}");
+        assert!(html.contains("Harbor &amp; Sons"), "{html}");
+    }
+
+    /// The operator's invitation: who it's from, what PassBundle is, what to
+    /// do, and how long the link lasts, with no organization in it.
+    #[test]
+    fn the_operators_invitation_is_to_an_account_not_an_organization() {
+        let url = "https://vault.example.test/#/accept-invitation?token=t";
+        for name in ["PassBundle", "Rivera & Sons"] {
+            let (subject, html, text) = operator_invite_text(url, name, "https://vault.example.test", 120).unwrap();
+            assert_eq!(subject, format!("Your invitation to {name}"));
+            assert!(text.contains(&format!("The people who run {name}, at vault.example.test, invited you")), "{text}");
+            assert!(html.contains(&name.replace('&', "&amp;")), "{html}");
+            assert!(text.contains(&format!("Make your account: {url}")), "{text}");
+            for body in [&html, &text] {
+                assert!(body.contains("PassBundle is a password manager"), "{body}");
+                assert!(body.contains("The link works for 5 days"), "{body}");
+                assert!(!body.to_lowercase().contains("organization"), "{body}");
+                assert!(!body.contains("Join"), "{body}");
+            }
+            assert!(html.contains(&format!("href=\"{url}\"")), "{html}");
+        }
     }
 
     fn message_to(address: &str, subject: &str, text: &str) -> Message {
