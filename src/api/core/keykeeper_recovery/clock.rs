@@ -19,7 +19,7 @@ use chrono::{NaiveDateTime, TimeDelta, Utc};
 use job_scheduler_ng::Schedule;
 
 use super::{
-    deleting::finish_delete,
+    deleting::{finish_delete, only_owner_of},
     notices, sends_email,
     settings::{apply_strict_policies, cancel_for_policy, policy_org},
 };
@@ -133,6 +133,11 @@ async fn remind(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
             None
         };
         let device = notices::device_of(&request);
+        let only_owner = if kind == RequestKind::Delete {
+            only_owner_of(&user.uuid, conn).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let notice = match &org {
             Some(org) => RecoveryNotice::ByPolicy {
                 kind,
@@ -145,6 +150,7 @@ async fn remind(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
                 ends: &ends,
                 cancel_token: &token,
                 ends_two_step: request.ends_two_step(),
+                only_owner_of: &only_owner,
             },
         };
         let sending = Utc::now();

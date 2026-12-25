@@ -22,6 +22,7 @@ use serde_json::Value;
 
 use super::{
     clock,
+    deleting::put_only_owner_of,
     finishing::{FinishData, NewKdf, finish_with},
     grants::{StatusData, status},
     notices::{LinkData, cancel_by_email, cancel_by_email_about, sign_out_by_email},
@@ -1765,6 +1766,8 @@ async fn deleting_with_email(conn: &DbConn) {
     clock::run(Utc::now().naive_utc(), conn).await;
     assert!(User::find_by_uuid(&owner.uuid, conn).await.is_some());
     assert_eq!(state(&asked, conn).await, Some(RequestState::Expired));
+    let told = sent("owner@example.test").pop().unwrap();
+    assert!(told.starts_with("NotDeleted") && told.contains(r#"only_owner_of: ["Smith Family"]"#), "{told}");
 
     let strict = account("strict@example.test", None, conn).await;
     AccountRecovery::turn_strict_on(&strict.uuid, false, "laptop", now, conn).await.unwrap();
@@ -1774,6 +1777,80 @@ async fn deleting_with_email(conn: &DbConn) {
 }
 
 crate::on_each_database!(delete_link, 1, deleting_by_the_emailed_link);
+
+/// A delete an organization's only owner asked for says so wherever it says
+/// when: the link's answer, the devices' list (`put_only_owner_of`), and the
+/// emails name the organizations that keep the account. Only those: not one
+/// with another confirmed owner, one they're an admin or a member of, one
+/// whose owner they were only invited to be, or anyone else's. Once each has
+/// another owner, nothing keeps the account, and nothing says so.
+async fn an_only_owner_is_told_the_account_stays(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let maria = account("maria@example.test", None, &conn).await;
+    let ben = account("ben@example.test", None, &conn).await;
+    let org = async |name: &str| {
+        let org = Organization::new(name.to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        org
+    };
+    let lone = org("Harbor Print Co").await;
+    member_of(&maria, &lone, MembershipType::Owner, &conn).await;
+    member_of(&ben, &lone, MembershipType::Admin, &conn).await;
+    let family = org("Delgado Family").await;
+    member_of(&maria, &family, MembershipType::Owner, &conn).await;
+    let mut invited = member_of(&ben, &family, MembershipType::Owner, &conn).await;
+    invited.status = MembershipStatus::Accepted as i32;
+    invited.save(&conn).await.unwrap();
+    let shared = org("Harbor Signs").await;
+    member_of(&maria, &shared, MembershipType::Owner, &conn).await;
+    member_of(&ben, &shared, MembershipType::Owner, &conn).await;
+    for (name, role) in [("Pier Cafe", MembershipType::Admin), ("Dock Books", MembershipType::User)] {
+        let theirs = org(name).await;
+        member_of(&ben, &theirs, MembershipType::Owner, &conn).await;
+        member_of(&maria, &theirs, role, &conn).await;
+    }
+    let not_yet = org("Quay Bikes").await;
+    let mut asked = member_of(&maria, &not_yet, MembershipType::Owner, &conn).await;
+    asked.status = MembershipStatus::Invited as i32;
+    asked.save(&conn).await.unwrap();
+
+    let keep = json!(["Delgado Family", "Harbor Print Co"]);
+    let first = followed(&maria, &conn).await.unwrap();
+    let again = followed(&maria, &conn).await.unwrap();
+    assert_eq!((&first["onlyOwnerOf"], &again["onlyOwnerOf"]), (&keep, &keep));
+    let named = r#"only_owner_of: ["Delgado Family", "Harbor Print Co"]"#;
+    let told = |kind: &str| sent("maria@example.test").into_iter().rfind(|n| n.starts_with(kind)).unwrap_or_default();
+    assert!(told("DeleteStarted").contains(named), "{}", told("DeleteStarted"));
+
+    let request = open_of(&maria, RequestKind::Delete, &conn).await.remove(0);
+    let mut listed = json!({ "kind": "delete" });
+    put_only_owner_of(&mut listed, &request, &conn).await;
+    assert_eq!(listed["onlyOwnerOf"], keep);
+    // Only a delete: nothing else about the account ends for it.
+    let other = waiting(&maria, RequestKind::Code, None, &conn).await;
+    let mut listed = json!({ "kind": "code" });
+    put_only_owner_of(&mut listed, &other, &conn).await;
+    assert_eq!(listed, json!({ "kind": "code" }));
+    // Ben owns others' organizations beside another owner, or alone: his own
+    // delete names his alone.
+    let bens = followed(&ben, &conn).await.unwrap();
+    assert_eq!(bens["onlyOwnerOf"], json!(["Dock Books", "Pier Cafe"]));
+
+    // The day before.
+    let day_before = request.ends_at.unwrap() - TimeDelta::hours(23);
+    SENDS_EMAIL.scope(true, MAIL_WORKS.scope(true, job_at(day_before, &conn))).await;
+    assert!(told("Reminder").contains(named), "{}", told("Reminder"));
+
+    // Each gets another owner: nothing keeps the account.
+    invited.status = MembershipStatus::Confirmed as i32;
+    invited.save(&conn).await.unwrap();
+    let cy = account("cy@example.test", None, &conn).await;
+    member_of(&cy, &lone, MembershipType::Owner, &conn).await;
+    let now = followed(&maria, &conn).await.unwrap();
+    assert_eq!(now.get("onlyOwnerOf"), None, "{now}");
+}
+
+crate::on_each_database!(only_owner_told, 1, an_only_owner_is_told_the_account_stays);
 
 /// An emailed delete link holds for the account as it was when it was made:
 /// not after a Cancel, however it was canceled, a new master password, or
@@ -2528,7 +2605,7 @@ async fn a_sign_up_is_whole(pool: DbPool) {
         let mut user = User::new(email, None);
         user.password_iterations = 1_000;
         user.set_password(PASSWORD, Some("2.key".to_owned()), true, None, &conn).await.unwrap();
-        sign_up(&mut user, None, recovery, &conn).await.map(|()| user)
+        sign_up(&mut user, None, recovery, None, &conn).await.map(|()| user)
     };
     let ana = up("ana@example.test", with(0)).await.unwrap();
     assert!(RecoveryCode::find(&ana.uuid, &conn).await.unwrap().unwrap().proof_matches(&code(0).0));

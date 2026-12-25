@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use super::{
     EMAIL_STOPPED,
+    deleting::put_only_owner_of,
     settings::{policy_org, wait_json},
 };
 use crate::{
@@ -282,6 +283,7 @@ async fn waiting(headers: Headers, conn: DbConn) -> JsonResult {
     let mut open = Vec::new();
     for row in requests.iter().filter(|r| matches!(r.state(), Some(RequestState::Waiting | RequestState::Released))) {
         let mut body = request_json(row, &headers.device.uuid, policy.as_deref());
+        put_only_owner_of(&mut body, row, &conn).await;
         if matches!(row.kind(), Some(RequestKind::Helper | RequestKind::Code | RequestKind::SecondStep))
             && let Some(helper) =
                 crate::db::models::keykeeper_recovery_helpers::HelperRequest::opener(&row.uuid, &conn).await?
