@@ -1083,6 +1083,25 @@ impl Membership {
         .await
     }
 
+    /// Keykeeper: the same, but a database error is an error, not "not a
+    /// member": for the organization guards, where that would sign the person
+    /// out.
+    pub async fn try_find_by_user_and_org(
+        user_uuid: &UserId,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            users_organizations::table
+                .filter(users_organizations::user_uuid.eq(user_uuid))
+                .filter(users_organizations::org_uuid.eq(org_uuid))
+                .first::<Self>(conn)
+                .optional()
+                .map_res("Error loading a membership")
+        })
+        .await
+    }
+
     pub async fn find_confirmed_by_user_and_org(
         user_uuid: &UserId,
         org_uuid: &OrganizationId,
@@ -1099,6 +1118,25 @@ impl Membership {
         .await
     }
 
+    /// Keykeeper: the same, but a database error is an error, not "not a
+    /// member": for whether a policy covers someone.
+    pub async fn try_find_confirmed_by_user_and_org(
+        user_uuid: &UserId,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            users_organizations::table
+                .filter(users_organizations::user_uuid.eq(user_uuid))
+                .filter(users_organizations::org_uuid.eq(org_uuid))
+                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                .first::<Self>(conn)
+                .optional()
+                .map_res("Error loading a membership")
+        })
+        .await
+    }
+
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
             users_organizations::table
@@ -1109,7 +1147,12 @@ impl Membership {
         .await
     }
 
-    pub async fn find_by_user_and_policy(user_uuid: &UserId, policy_type: OrgPolicyType, conn: &DbConn) -> Vec<Self> {
+    /// Keykeeper: a database error is an error, not "no organization has it".
+    pub async fn find_by_user_and_policy(
+        user_uuid: &UserId,
+        policy_type: OrgPolicyType,
+        conn: &DbConn,
+    ) -> ApiResult<Vec<Self>> {
         conn.run(move |conn| {
             users_organizations::table
                 .inner_join(
@@ -1122,7 +1165,7 @@ impl Membership {
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                 .select(users_organizations::all_columns)
                 .load::<Self>(conn)
-                .unwrap_or_default()
+                .map_res("Error loading memberships")
         })
         .await
     }
@@ -1393,7 +1436,7 @@ mod tests {
             assert_eq!(json["type"], client_type, "{}", member.uuid);
             assert_eq!(member.atype, MembershipType::User as i32);
             // All three are regular members, so it's the server's exemption.
-            assert_eq!(exempt_from_member_policies(member, &conn).await, from_msp, "{}", member.uuid);
+            assert_eq!(exempt_from_member_policies(member, &conn).await.unwrap(), from_msp, "{}", member.uuid);
         }
     }
 }

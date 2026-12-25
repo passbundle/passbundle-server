@@ -972,7 +972,7 @@ mod tests {
         assert!(admin.status < MembershipStatus::Invited as i32);
         assert_eq!(admin.get_unrevoked_status(), MembershipStatus::Confirmed as i32);
         assert!(RevokedUntilAccepted::is(&admin.uuid, &conn).await);
-        assert!(UnacceptedMembership::is(&admin.uuid, &conn).await);
+        assert!(UnacceptedMembership::is(&admin.uuid, &conn).await.unwrap());
         // A regular member's role isn't one the rule covers.
         let member = Membership::find_by_uuid(&member.uuid, &conn).await.unwrap();
         assert_eq!(member.status, MembershipStatus::Confirmed as i32);
@@ -980,7 +980,7 @@ mod tests {
         // Whoever turned it on accepted their own role by doing so.
         let actor = Membership::find_by_uuid(&actor.uuid, &conn).await.unwrap();
         assert_eq!(actor.status, MembershipStatus::Confirmed as i32);
-        assert!(!UnacceptedMembership::is(&actor.uuid, &conn).await);
+        assert!(!UnacceptedMembership::is(&actor.uuid, &conn).await.unwrap());
 
         // An owner's restore waits for them, and says so; once they accept,
         // nothing holds it.

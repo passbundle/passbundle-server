@@ -476,9 +476,9 @@ const SET_UP_REFUSED: &str = "This server doesn't allow setting up an MSP. Ask t
 /// server lets them set one up, so the console can say so before anyone types
 /// a name (DESIGN.md, "MSP console", "Getting there").
 #[get("/keykeeper/msp")]
-async fn list_msps(headers: Headers, conn: DbConn) -> Json<Value> {
+async fn list_msps(headers: Headers, conn: DbConn) -> JsonResult {
     let msps: Vec<Value> = Msp::find_by_staff_user(&headers.user.uuid, &conn)
-        .await
+        .await?
         .into_iter()
         .filter_map(|(msp, staff)| {
             staff.role().map(|role| {
@@ -490,7 +490,7 @@ async fn list_msps(headers: Headers, conn: DbConn) -> Json<Value> {
             })
         })
         .collect();
-    Json(json!({ "data": msps, "setUpAllowed": CONFIG.msp_signups_allowed() }))
+    Ok(Json(json!({ "data": msps, "setUpAllowed": CONFIG.msp_signups_allowed() })))
 }
 
 #[derive(Deserialize)]
@@ -858,7 +858,7 @@ async fn create_client(msp_id: MspId, headers: Headers, data: Json<CreateClientD
         None,
         &conn,
     )
-    .await
+    .await?
     {
         err!(
             "You may not create an organization. You belong to an organization which has a policy that prohibits you from being a member of any other organization."
@@ -1485,8 +1485,8 @@ async fn pending_confirmations(msp_id: MspId, headers: Headers, conn: DbConn) ->
                 "keykeeperKemPublicKey": user.keykeeper_kem_public_key,
                 "fromMsp": from_msp,
                 "autoConfirm": crate::db::models::confirms_automatically(auto_confirm, &member, &conn).await
-                    && !keykeeper_two_step::must_accept_first(&member, &conn).await,
-                "needsTwoStep": crate::db::models::OrgPolicy::waits_for_two_step(&member, &conn).await,
+                    && !keykeeper_two_step::must_accept_first(&member, &conn).await?,
+                "needsTwoStep": crate::db::models::OrgPolicy::waits_for_two_step(&member, &conn).await?,
             });
             super::keykeeper_joining::extend(
                 &mut entry,

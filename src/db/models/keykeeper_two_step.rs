@@ -258,15 +258,17 @@ impl UnacceptedMembership {
         .await
     }
 
-    /// Whether the person hasn't accepted this membership.
-    pub async fn is(id: &MembershipId, conn: &DbConn) -> bool {
+    /// Whether the person hasn't accepted this membership. A database error
+    /// is an error, not "they have".
+    pub async fn is(id: &MembershipId, conn: &DbConn) -> ApiResult<bool> {
         let id = id.clone();
         conn.run(move |conn| {
             unaccepted_memberships::table
                 .filter(unaccepted_memberships::membership_uuid.eq(id))
                 .count()
                 .first::<i64>(conn)
-                .is_ok_and(|n| n > 0)
+                .map(|n| n > 0)
+                .map_res("Error loading a membership its person hasn't accepted")
         })
         .await
     }

@@ -34,7 +34,7 @@ use num_traits::FromPrimitive;
 use rocket::Route;
 use serde_json::Value;
 
-pub(in crate::api::core) use self::settings::check_strict_policy;
+pub(in crate::api::core) use self::settings::{check_strict_policy, check_strict_reach};
 pub use self::{
     clock::recovery_job,
     deleting::{LINK_ENDED, delete_link_followed, deleting, send_delete_link},

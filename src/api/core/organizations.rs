@@ -10,6 +10,7 @@ use crate::{
     api::{
         ApiResult, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType,
         core::{CipherSyncData, CipherSyncType, accept_org_invite, log_event, two_factor},
+        identity::try_again,
     },
     auth::{
         AdminHeaders, ClientIp, Headers, ManagerHeaders, ManagerHeadersLoose, OrgMemberHeaders, OwnerHeaders,
@@ -276,7 +277,7 @@ async fn create_organization(headers: Headers, data: Json<OrgData>, conn: DbConn
     if !CONFIG.is_org_creation_allowed(&headers.user.email) {
         err!("User not allowed to create organizations")
     }
-    if OrgPolicy::is_applicable_to_user(&headers.user.uuid, OrgPolicyType::SingleOrg, None, &conn).await {
+    if OrgPolicy::is_applicable_to_user(&headers.user.uuid, OrgPolicyType::SingleOrg, None, &conn).await? {
         err!(
             "You may not create an organization. You belong to an organization which has a policy that prohibits you from being a member of any other organization."
         )
@@ -2826,8 +2827,22 @@ async fn put_policy(
 }
 
 /// Keykeeper: put_policy's body, unchanged except for its parameters. Also
-/// used to apply an MSP's default policies to its clients.
+/// used to apply an MSP's default policies to its clients. Stopped by the
+/// database, it says "try again later" (503). Who a policy covers is read
+/// before anyone is changed, so one that can't be read changes nobody.
 pub(super) async fn set_policy(
+    org_id: &OrganizationId,
+    pol_type_enum: OrgPolicyType,
+    data: PolicyData,
+    act_user_id: &UserId,
+    device_type: i32,
+    ip: &std::net::IpAddr,
+    conn: &DbConn,
+) -> ApiResult<OrgPolicy> {
+    save_policy(org_id, pol_type_enum, data, act_user_id, device_type, ip, conn).await.map_err(try_again)
+}
+
+async fn save_policy(
     org_id: &OrganizationId,
     pol_type_enum: OrgPolicyType,
     data: PolicyData,
@@ -2900,9 +2915,11 @@ pub(super) async fn set_policy(
         super::keykeeper_vault_lock::check(&data)?;
     }
 
-    // Keykeeper: only Strict set to on or off (keykeeper_recovery).
+    // Keykeeper: only Strict set to on or off, and only while it can be told
+    // who it covers (keykeeper_recovery).
     if pol_type_enum == OrgPolicyType::Strict {
         super::keykeeper_recovery::check_strict_policy(&data)?;
+        super::keykeeper_recovery::check_strict_reach(org_id, conn).await?;
     }
 
     if pol_type_enum == OrgPolicyType::FillAssist {
@@ -2943,40 +2960,46 @@ pub(super) async fn set_policy(
 
     // When enabling the SingleOrg policy, remove this org's members that are members of other orgs
     if pol_type_enum == OrgPolicyType::SingleOrg && data.enabled {
-        for mut member in Membership::find_by_org(org_id, conn).await {
+        // Keykeeper: who it applies to is settled before anyone is revoked,
+        // so one that can't be read refuses the change with nobody revoked.
+        let mut elsewhere = Vec::new();
+        for member in Membership::find_by_org(org_id, conn).await {
             // Policy only applies to non-Owner/non-Admin members who have accepted joining the org
             // Exclude invited and revoked users when checking for this policy.
             // Those users will not be allowed to accept or be activated because of the policy checks done there.
             // Keykeeper: and not to MSP staff.
-            if !exempt_from_member_policies(&member, conn).await
+            if !exempt_from_member_policies(&member, conn).await?
                 && member.status != MembershipStatus::Invited as i32
                 && Membership::count_accepted_and_confirmed_by_user(&member.user_uuid, &member.org_uuid, conn).await > 0
             {
-                // Keykeeper: only the status, compared with what this read
-                // (keykeeper_stale_memberships); emailed and logged once it's
-                // saved.
-                let read = MemberRead::of(&member, conn).await?;
-                member.revoke();
-                member.save_from(&read, &[MemberColumn::Status], conn).await?;
-
-                if CONFIG.mail_enabled() {
-                    let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
-                    let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
-
-                    mail::send_single_org_removed_from_org(&user.email, &org.name).await?;
-                }
-
-                log_event(
-                    EventType::OrganizationUserRevokedSingleOrganizationNonCompliance,
-                    &member.uuid,
-                    org_id,
-                    act_user_id,
-                    device_type,
-                    ip,
-                    conn,
-                )
-                .await;
+                elsewhere.push(member);
             }
+        }
+        for mut member in elsewhere {
+            // Keykeeper: only the status, compared with what this read
+            // (keykeeper_stale_memberships); emailed and logged once it's
+            // saved.
+            let read = MemberRead::of(&member, conn).await?;
+            member.revoke();
+            member.save_from(&read, &[MemberColumn::Status], conn).await?;
+
+            if CONFIG.mail_enabled() {
+                let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
+                let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
+
+                mail::send_single_org_removed_from_org(&user.email, &org.name).await?;
+            }
+
+            log_event(
+                EventType::OrganizationUserRevokedSingleOrganizationNonCompliance,
+                &member.uuid,
+                org_id,
+                act_user_id,
+                device_type,
+                ip,
+                conn,
+            )
+            .await;
         }
     }
 

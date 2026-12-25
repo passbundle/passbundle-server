@@ -3,7 +3,7 @@ use num_traits::FromPrimitive;
 use rocket::{
     Route,
     form::{Form, FromForm},
-    http::{Accept, Cookie, CookieJar, MediaType, SameSite},
+    http::{Accept, Cookie, CookieJar, MediaType, SameSite, Status},
     response::Redirect,
     serde::json::Json,
 };
@@ -179,7 +179,34 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
         }
     }
 
-    login_result
+    login_result.map_err(try_again)
+}
+
+/// Keykeeper: what a refresh, a sign-in, or a policy change says while the
+/// database can't be asked, or can't write, whoever asks.
+const TRY_AGAIN: &str = "The server can't do this just now. Try again in a moment.";
+
+/// Keykeeper: a refresh or a sign-in the database is the reason for not
+/// answering. It says "try again later" (503). A refresh never says
+/// `invalid_grant` for it, which every client takes for a session that's over:
+/// the web vault and the extension sign out, and our apps take the
+/// organizations' items off the device. The refresh token is as good as it
+/// was, since a refresh never replaces it (AuthTokens::new keeps the session's
+/// own). A sign-in whose organizations' rules can't be read is neither let in
+/// past them nor told they apply. Nor is a policy saved while the database
+/// can't say who it covers (`set_policy`).
+fn not_now(err: crate::error::Error) -> crate::error::Error {
+    err.with_msg(TRY_AGAIN).with_code(Status::ServiceUnavailable.code)
+}
+
+/// Keykeeper: `not_now` for what the database is the reason for, and anything
+/// else as it is.
+pub(super) fn try_again(err: crate::error::Error) -> crate::error::Error {
+    if err.is_database() {
+        not_now(err)
+    } else {
+        err
+    }
 }
 
 async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonResult {
@@ -199,6 +226,7 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
     // ---
     // let members = Membership::find_confirmed_by_user(&user.uuid, conn).await;
     match auth::refresh_tokens(ip, &refresh_token, data.client_id, conn).await {
+        Err(err) if err.is_database() => Err(not_now(err)),
         Err(err) => {
             err_json!(
                 json!({"error": "invalid_grant"}),
@@ -210,7 +238,7 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
             // Keykeeper: only while the session is still the device's
             // (Device::session_used): a device signed out, or an account
             // whose sessions ended, while this was answered gets no tokens.
-            if !device.session_used(conn).await? {
+            if !device.session_used(conn).await.map_err(not_now)? {
                 err_json!(json!({"error": "invalid_grant"}), "The session ended while it was refreshed")
             }
 
@@ -491,7 +519,9 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     // Get the user
     let username = data.username.as_ref().unwrap().trim();
     let log_username = username.escape_debug();
-    let found = User::find_by_mail(username, conn).await;
+    // Keykeeper: an account that can't be looked up is neither a wrong password
+    // nor a try against the account's limits, whoever asks (`try_again`).
+    let found = User::try_find_by_mail(username, conn).await?;
     // Keykeeper: and the account's own limits, whether or not it exists. A
     // device already signed in to it gets a limit of its own across the
     // account instead, so its owner's own devices get through guesses from
@@ -520,7 +550,8 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     let mut approved_by = None;
     // If we get an auth request, we don't check the user's password, but the access code of the auth request
     if let Some(ref auth_request_id) = data.auth_request {
-        let Some(auth_request) = AuthRequest::find_by_uuid_and_user(auth_request_id, &user.uuid, conn).await else {
+        let Some(auth_request) = AuthRequest::try_find_by_uuid_and_user(auth_request_id, &user.uuid, conn).await?
+        else {
             err!(
                 "Auth request not found. Try again.",
                 format!("IP: {}. Username: {log_username}.", ip.ip),
@@ -584,7 +615,7 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     // required. Someone not linked to it yet goes on to two-step login, and
     // then gets a linking session instead of a login (below). See
     // keykeeper_sso::password_requirement.
-    let requirement = keykeeper_sso::password_requirement(&user.uuid, conn).await;
+    let requirement = keykeeper_sso::password_requirement(&user.uuid, conn).await?;
     let use_sso = match &requirement {
         Some(keykeeper_sso::PasswordRequirement::UseSso(identifier)) => Some(identifier.clone()),
         // Signing in with a device's approval proves no password: it can't
@@ -843,7 +874,7 @@ pub async fn recovered_sign_in(
     if let Some(
         keykeeper_sso::PasswordRequirement::UseSso(identifier)
         | keykeeper_sso::PasswordRequirement::LinkFirst(_, identifier),
-    ) = keykeeper_sso::password_requirement(&user.uuid, conn).await
+    ) = keykeeper_sso::password_requirement(&user.uuid, conn).await?
     {
         let message = "Your organization requires you to sign in with single sign-on.";
         err_json!(
@@ -990,7 +1021,7 @@ async fn user_api_key_login(
         err!("Malformed client_id", format!("IP: {}.", ip.ip))
     };
     let client_user_id: UserId = client_user_id.into();
-    let Some(user) = User::find_by_uuid(&client_user_id, conn).await else {
+    let Some(user) = User::try_find_by_uuid(&client_user_id, conn).await? else {
         err!("Invalid client_id", format!("IP: {}.", ip.ip))
     };
 

@@ -113,14 +113,14 @@ async fn invitation_gives_one_where(mail: bool, member: &Membership, conn: &DbCo
 
 /// Whether the organization keeps Strict on for someone it invited, once
 /// they're in (`keykeeper_recovery::settings::policy_of`): they can't make a
-/// recovery code then.
-pub(super) async fn strict_for_invited(member: &Membership, conn: &DbConn) -> bool {
-    let Some(policy) = OrgPolicy::find_in_force(&member.org_uuid, OrgPolicyType::Strict, conn).await else {
-        return false;
+/// recovery code then. A database error is an error, not "no".
+pub(super) async fn strict_for_invited(member: &Membership, conn: &DbConn) -> ApiResult<bool> {
+    let Some(policy) = OrgPolicy::try_find_in_force(&member.org_uuid, OrgPolicyType::Strict, conn).await? else {
+        return Ok(false);
     };
-    policy.enabled
+    Ok(policy.enabled
         && serde_json::from_str::<StrictPolicyData>(&policy.data).is_ok_and(|d| matches!(d.strict, StrictRule::On))
-        && !exempt_from_member_policies(member, conn).await
+        && !exempt_from_member_policies(member, conn).await?)
 }
 
 /// Whether joining the organization enrolls everyone in its account recovery.

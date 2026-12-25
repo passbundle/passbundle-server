@@ -150,9 +150,11 @@ async fn websockets_hub<'r>(
     };
     // Keykeeper: only a session that still is one, as every other route
     // takes it (auth.rs, `Headers`): its device not signed out since, and the
-    // account's sessions not ended.
-    if !crate::auth::session_goes_on(&claims, &conn).await {
-        err_code!("Invalid token", 401)
+    // account's sessions not ended. 503 when the database can't say.
+    match crate::auth::session_goes_on(&claims, &conn).await {
+        Ok(true) => {}
+        Ok(false) => err_code!("Invalid token", 401),
+        Err(e) => return Err(e.with_msg(crate::auth::NOT_NOW).with_code(503)),
     }
 
     let (mut rx, guard) = {
