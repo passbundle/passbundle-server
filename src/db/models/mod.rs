@@ -101,8 +101,8 @@ pub use self::keykeeper_install_tokens::{
     StoredToken, init_install_token_key, open_install_token, token_hash, upgrade_install_tokens,
 };
 pub use self::keykeeper_joining::{
-    INVITE_HOURS, Joining, JoiningSource, MspJoining, OrgJoining, confirms_automatically, effective_joining,
-    invite_hours, msp_default,
+    INVITE_HOURS, Joining, JoiningSource, MspJoining, OrgJoining, SignUpInvitation, confirms_automatically,
+    effective_joining, invite_hours, msp_default,
 };
 pub use self::keykeeper_member_health::{MemberHealth, OrgMemberHealth, OwnCounts, msp_memberships_among};
 pub use self::keykeeper_msp::{

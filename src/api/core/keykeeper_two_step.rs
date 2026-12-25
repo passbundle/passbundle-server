@@ -1470,11 +1470,17 @@ async fn put_msp_setting(
 /// that sends no email (upstream's invitation of an existing account, a
 /// resent one, directory provisioning, and an invited address's sign-up).
 /// The rule doesn't count them until the person accepts (accept_membership).
+/// And tells the apps of those who can let each person in to look.
 pub async fn accepted_without_them(ids: Vec<MembershipId>, conn: &DbConn) -> EmptyResult {
-    if CONFIG.mail_enabled() {
-        return Ok(());
+    if !CONFIG.mail_enabled() {
+        UnacceptedMembership::mark(ids.clone(), conn).await?;
     }
-    UnacceptedMembership::mark(ids, conn).await
+    for id in &ids {
+        if let Some(member) = Membership::find_by_uuid(id, conn).await {
+            super::keykeeper_joining::tell_who_lets_in(&member, conn).await;
+        }
+    }
+    Ok(())
 }
 
 /// Whether someone waiting to be let in must first accept their role
@@ -1702,6 +1708,7 @@ pub(super) async fn accept_membership(org_id: OrganizationId, headers: Headers, 
             .await;
         }
         watch.settle(&conn).await?;
+        super::keykeeper_joining::tell_who_lets_in(&member, &conn).await;
     }
     Ok(Json(json!({ "accepted": true })))
 }

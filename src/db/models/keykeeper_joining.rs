@@ -13,13 +13,13 @@ use crate::{
     CONFIG,
     api::EmptyResult,
     db::{
-        DbConn,
-        keykeeper_schema::{msp_joining, org_joining},
+        DbConn, DbConnInner,
+        keykeeper_schema::{msp_joining, org_joining, sign_up_invitations},
     },
     error::MapResult,
 };
 
-use super::{MspClient, MspId, OrganizationId};
+use super::{MembershipId, MspClient, MspId, OrganizationId};
 
 /// Whether someone waiting to join gets in without an owner or admin
 /// approving them: the organization confirms automatically, and if they
@@ -44,6 +44,31 @@ pub async fn confirms_automatically(org_auto_confirm: bool, member: &super::Memb
         return !super::EnrollmentDomains::for_org(&member.org_uuid, conn).await.is_empty();
     }
     !super::ScimUser::awaits_let_in(member, conn).await
+}
+
+/// The organization's invitation an account was made from, by its membership.
+/// Someone who closed the tab before they had joined is still only invited,
+/// and their apps say so (`waiting_to_join`), for this invitation and no
+/// other: anyone can invite any address, and name the organization as they
+/// like, so one nobody answered shows nothing in anyone's vault. See
+/// DESIGN.md, "Joining".
+pub struct SignUpInvitation;
+
+impl SignUpInvitation {
+    /// Written in the transaction that makes the account, from the
+    /// invitation's own signed token. An invitation canceled meanwhile has no
+    /// membership, so it makes no account.
+    pub fn record(id: &MembershipId, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::insert_into(sign_up_invitations::table)
+            .values(sign_up_invitations::membership_uuid.eq(id))
+            .execute(conn)
+            .map(|_: usize| ())
+    }
+
+    pub async fn is(id: &MembershipId, conn: &DbConn) -> bool {
+        let id = id.clone();
+        conn.run(move |conn| sign_up_invitations::table.find(id).count().first::<i64>(conn).is_ok_and(|n| n > 0)).await
+    }
 }
 
 /// Invitations last between an hour and 30 days.
