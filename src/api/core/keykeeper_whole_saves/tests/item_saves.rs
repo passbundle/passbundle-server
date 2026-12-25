@@ -403,7 +403,7 @@ impl Movable {
                 format!("The field Notes exceeds the maximum encrypted value length of {note_limit} characters."),
             ),
             (format!("{at}/folderId"), json!(self.mia.others_folder.uuid), "Invalid folder".into()),
-            (format!("{at}/lastKnownRevisionDate"), json!(older), STALE.into()),
+            (format!("{at}/lastKnownRevisionDate"), json!(older), CHANGED_ELSEWHERE.into()),
         ]
     }
 }

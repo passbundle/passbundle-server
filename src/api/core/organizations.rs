@@ -1512,7 +1512,7 @@ async fn send_invite(
                 org_id.clone(),
                 new_member.uuid.clone(),
                 &org_name,
-                Some(headers.user.email.clone()),
+                mail::InvitedBy::Person(headers.user.email.clone()),
                 // Keykeeper: the organization's invitation lifetime, and
                 // whether its admins see members' own passwords' numbers.
                 invite_hours(&org_id, &conn).await,
@@ -1685,7 +1685,7 @@ async fn reinvite_member_impl(
             org_id.clone(),
             member.uuid,
             &org_name,
-            Some(invited_by_email.to_owned()),
+            mail::InvitedBy::Person(invited_by_email.to_owned()),
             hours,
             member_health,
         )

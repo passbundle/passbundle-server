@@ -37,6 +37,10 @@ use super::{
     sends::SIZE_525_MB,
 };
 
+/// Keykeeper: what someone who saves an item is told when it was saved
+/// somewhere else after their app last read it.
+pub const CHANGED_ELSEWHERE: &str = "This item was changed somewhere else while you had it open, so nothing was saved. Copy anything you typed, close it, and open it again.";
+
 pub fn routes() -> Vec<Route> {
     // Note that many routes have an `admin` variant; this seems to be
     // because the stored procedure that upstream Bitwarden uses to determine
@@ -477,7 +481,12 @@ async fn check_cipher_data(
             // ISO 8601 format
             Err(err) => warn!("Error parsing LastKnownRevisionDate '{}': {err}", dt.escape_debug()),
             Ok(dt) if cipher.updated_at.signed_duration_since(dt).num_seconds() > 1 => {
-                err!("The client copy of this cipher is out of date. Resync the client and try again.")
+                // Keykeeper: what someone who pressed Save can do about it. The
+                // apps show it as it is. A key change has nothing typed to keep.
+                if matches!(save, ItemSave::Rotation) {
+                    err!("The client copy of this cipher is out of date. Resync the client and try again.")
+                }
+                err!(CHANGED_ELSEWHERE)
             }
             Ok(_) => (),
         }
