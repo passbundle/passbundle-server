@@ -47,7 +47,7 @@ use crate::{
             AuthRequest, AuthRequestId, Device, DeviceId, EventType, Invitation, KnownDeviceToken,
             OIDCCodeResponseError, OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser, TwoFactor,
             TwoFactorIncomplete, TwoFactorType, User, UserId,
-            keykeeper_recovery::{AccountRecovery, RequestSecondStep},
+            keykeeper_recovery::RequestSecondStep,
             keykeeper_recovery_sign_ins::{self, KeptSignIn},
         },
     },
@@ -919,7 +919,8 @@ async fn signed_in_answer(
     // Keykeeper: whether they were given this master password, before anything
     // is saved, so a database that can't say signs nobody in. Until they've
     // chosen their own, the device isn't told of changes to the vault either.
-    let password_given = AccountRecovery::password_is_given(&user.uuid, conn).await?;
+    let password_given =
+        crate::db::models::keykeeper_recovery::AccountRecovery::password_is_given(&user.uuid, conn).await?;
 
     // register push device
     if !device.is_new() && !password_given {
