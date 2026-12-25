@@ -2582,7 +2582,7 @@ async fn a_sign_up_is_whole(pool: DbPool) {
         let mut user = User::new(email, None);
         user.password_iterations = 1_000;
         user.set_password(PASSWORD, Some("2.key".to_owned()), true, None, &conn).await.unwrap();
-        sign_up(&mut user, None, recovery, &conn).await.map(|()| user)
+        sign_up(&mut user, None, recovery, None, &conn).await.map(|()| user)
     };
     let ana = up("ana@example.test", with(0)).await.unwrap();
     assert!(RecoveryCode::find(&ana.uuid, &conn).await.unwrap().unwrap().proof_matches(&code(0).0));

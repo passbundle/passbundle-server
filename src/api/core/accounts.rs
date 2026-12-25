@@ -396,6 +396,9 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         data.keykeeper_strict,
     )?;
 
+    // Keykeeper: the organization's invitation this is made with, if any.
+    let mut invitation = None;
+
     // First, validate the provided verification tokens
     let mut email_verified = match (
         &data.email_verification_token,
@@ -447,6 +450,9 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             }
             // Keykeeper: and never one its organization canceled.
             live_invitation(&claims, &conn).await?;
+            if !claims.is_the_operators() {
+                invitation = Some(claims.member_id);
+            }
 
             true
         }
@@ -591,7 +597,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             let writes = super::keykeeper_recovery::SignUpWrites::of(&user, recovery)?;
             super::keykeeper_family_link::sign_up(&user, read, family, writes, &conn).await?;
         }
-        None => super::keykeeper_recovery::sign_up(&mut user, read, recovery, &conn).await?,
+        None => super::keykeeper_recovery::sign_up(&mut user, read, recovery, invitation, &conn).await?,
     }
 
     // accept any open emergency access invitations
@@ -2845,6 +2851,8 @@ mod tests {
                 answer.unwrap();
             }
             assert_eq!(signed_up(email, &conn).await, !canceled, "{email}");
+            // Which invitation it was made from is kept with it.
+            assert_eq!(crate::db::models::SignUpInvitation::is(&claims.member_id, &conn).await, !canceled, "{email}");
         }
 
         // The operator's invitation from the admin page, which has no

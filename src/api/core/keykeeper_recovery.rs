@@ -52,7 +52,8 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         models::{
-            Credentials, Device, DeviceId, SignedIn, TwoFactor, TwoFactorType, User, UserId,
+            Credentials, Device, DeviceId, MembershipId, SignUpInvitation, SignedIn, TwoFactor, TwoFactorType, User,
+            UserId,
             keykeeper_recovery::{
                 AccountRecovery, CANCELED_BY_KEY_CHANGE, RecoveryCode, RecoveryRequest, RequestKind, RequestState,
                 Strict,
@@ -283,9 +284,20 @@ impl SignUp {
 /// behind. A new account is added (`User::create_with`); one an invitation
 /// made, as `read` was, is set up (`User::save_with`), never brought back if
 /// it was deleted meanwhile.
-pub async fn sign_up(user: &mut User, read: Option<&Credentials>, recovery: SignUp, conn: &DbConn) -> EmptyResult {
+/// With an organization's invitation, which one it was is saved with it too
+/// (`SignUpInvitation`).
+pub async fn sign_up(
+    user: &mut User,
+    read: Option<&Credentials>,
+    recovery: SignUp,
+    invitation: Option<MembershipId>,
+    conn: &DbConn,
+) -> EmptyResult {
     let writes = SignUpWrites::of(user, recovery)?;
-    let also = move |user: &User, conn: &mut DbConnInner| writes.write(user, conn);
+    let also = move |user: &User, conn: &mut DbConnInner| {
+        writes.write(user, conn)?;
+        invitation.map_or(Ok(()), |id| SignUpInvitation::record(&id, conn))
+    };
     match read {
         Some(read) => user.save_with(read, true, conn, also).await,
         None => user.create_with(conn, also).await,

@@ -321,7 +321,8 @@ pub async fn send_invite(
 
     // `url.Url` would place the anchor `#` after the query parameters
     let url = format!("{}/#/accept-organization/?{query_string}", CONFIG.domain());
-    let (subject, body_html, body_text) = invite_text(&url, org_name, expire_hours, member_health)?;
+    let (subject, body_html, body_text) =
+        invite_text(&url, org_name, expire_hours, member_health, user.private_key.is_some())?;
 
     send_email(&user.email, &subject, body_html, body_text).await
 }
@@ -332,6 +333,7 @@ fn invite_text(
     org_name: &str,
     expire_hours: i64,
     member_health: bool,
+    has_account: bool,
 ) -> Result<(String, String, String), Error> {
     get_text(
         "email/send_org_invite",
@@ -341,6 +343,7 @@ fn invite_text(
             "org_name": org_name,
             "expires_in": lifetime_words(expire_hours),
             "member_health": member_health,
+            "has_account": has_account,
         }),
     )
 }
@@ -2017,7 +2020,7 @@ mod tests {
     #[test]
     fn an_invitation_says_when_admins_will_see_how_many_of_the_persons_passwords_are_weak() {
         let url = "https://vault.example.test/#/accept-organization/?token=t";
-        let (subject, html, text) = invite_text(url, "Harbor Dental", 120, true).unwrap();
+        let (subject, html, text) = invite_text(url, "Harbor Dental", 120, true, false).unwrap();
         assert_eq!(subject, "Join Harbor Dental");
         assert!(text.contains(SEEN), "{text}");
         assert!(html.contains(SEEN), "{html}");
@@ -2027,7 +2030,7 @@ mod tests {
         assert!(text.contains("This invitation works for 5 days."), "{text}");
 
         // With the setting off, the invitation says nothing of it.
-        let (_, html, text) = invite_text(url, "Harbor Dental", 120, false).unwrap();
+        let (_, html, text) = invite_text(url, "Harbor Dental", 120, false, false).unwrap();
         for body in [&html, &text] {
             assert!(!body.contains("Admins at"), "{body}");
             assert!(!body.contains("weak, reused, or exposed"), "{body}");
@@ -2036,12 +2039,26 @@ mod tests {
         assert!(text.contains(&format!("Click here to join: {url}")), "{text}");
     }
 
+    /// Someone who made their account and closed the tab before they had
+    /// joined gets it again, and signs in (DESIGN.md, "Joining").
+    #[test]
+    fn an_invitation_to_someone_with_an_account_says_to_sign_in() {
+        const SIGN_IN: &str = "You already have an account here, so sign in to join.";
+        let url = "https://vault.example.test/#/accept-organization/?token=t";
+        for has_account in [true, false] {
+            let (_, html, text) = invite_text(url, "Harbor Dental", 120, false, has_account).unwrap();
+            for body in [&html, &text] {
+                assert_eq!(body.matches(SIGN_IN).count(), usize::from(has_account), "{body}");
+            }
+        }
+    }
+
     /// An organization's name is written as it is in the plain text, which
     /// isn't HTML.
     #[test]
     fn an_invitations_plain_text_has_the_organizations_name_as_it_is() {
         let url = "https://vault.example.test/#/accept-organization/?token=t";
-        let (subject, html, text) = invite_text(url, "Harbor & Sons", 120, false).unwrap();
+        let (subject, html, text) = invite_text(url, "Harbor & Sons", 120, false, false).unwrap();
         assert_eq!(subject, "Join Harbor & Sons");
         assert!(text.contains("to join the *Harbor & Sons* organization."), "{text}");
         assert!(html.contains("Harbor &amp; Sons"), "{html}");

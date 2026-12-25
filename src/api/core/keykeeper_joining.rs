@@ -21,7 +21,7 @@ use crate::{
         models::{
             EnrollmentDomains, INVITE_HOURS, JoinSeal, Joining, JoiningSeal, JoiningSealSource, JoiningSource,
             Membership, MembershipStatus, MembershipType, Msp, MspClient, MspEnrollmentJoin, MspId, MspJoining,
-            MspMembership, OrgJoining, OrgPolicy, OrgSetup, Organization, OrganizationId, SealKind,
+            MspMembership, OrgJoining, OrgPolicy, OrgSetup, Organization, OrganizationId, SealKind, SignUpInvitation,
             UnacceptedMembership, User, confirms_automatically, effective_joining, msp_default, valid_expiring_seal,
         },
     },
@@ -447,6 +447,12 @@ async fn let_in_on_its_own(member: &Membership, user: &User, conn: &DbConn) -> b
 /// or their MSP gave them, and not where they first have to turn on two-step
 /// login, which they're asked to do (two_step_needed). Nor where the plan has
 /// ended: nobody gets in there until it's back.
+///
+/// With none of those, the one whose invitation they made their account from,
+/// if they haven't accepted it yet (`invited`), for someone who closed the
+/// tab first. Never another's: anyone can invite any address, and name the
+/// organization as they like (SignUpInvitation). And only to a verified
+/// address.
 #[get("/keykeeper/organizations/waiting-to-join")]
 async fn waiting_to_join(headers: Headers, conn: DbConn) -> JsonResult {
     let mut waiting = Vec::new();
@@ -465,7 +471,26 @@ async fn waiting_to_join(headers: Headers, conn: DbConn) -> JsonResult {
                 "name": org.name,
                 "automatic": let_in_on_its_own(&member, &headers.user, &conn).await,
                 "ownersOnly": member.atype != MembershipType::User as i32,
+                "invited": false,
             }));
+        }
+    }
+    if waiting.is_empty() && headers.user.verified_at.is_some() {
+        for member in Membership::find_invited_by_user(&headers.user.uuid, &conn).await {
+            if !SignUpInvitation::is(&member.uuid, &conn).await
+                || super::keykeeper_plan_limits::refuse_if_ended(&member.org_uuid, &conn).await.is_err()
+            {
+                continue;
+            }
+            if let Some(org) = Organization::find_by_uuid(&member.org_uuid, &conn).await {
+                waiting.push(json!({
+                    "organizationId": org.uuid,
+                    "name": org.name,
+                    "automatic": false,
+                    "ownersOnly": member.atype != MembershipType::User as i32,
+                    "invited": true,
+                }));
+            }
         }
     }
     Ok(Json(json!({ "data": waiting })))
@@ -473,7 +498,9 @@ async fn waiting_to_join(headers: Headers, conn: DbConn) -> JsonResult {
 
 /// Tells the open apps of everyone who can let this person in, now that
 /// they've joined, to look for who's waiting, instead of at their next look a
-/// few minutes from now. Who that is stays upstream's rule: owners let in
+/// few minutes from now. And their own, to ask again what they wait for
+/// (waiting_to_join), so none of them still says to open the invitation's
+/// link. Who can let them in stays upstream's rule: owners let in
 /// anyone, admins only regular members. A look is all it asks for: whether
 /// they get in is still for those apps to check, and a notice that's lost
 /// costs only the wait.
@@ -481,6 +508,7 @@ pub(super) async fn tell_who_lets_in(joined: &Membership, conn: &DbConn) {
     if joined.status != MembershipStatus::Accepted as i32 {
         return;
     }
+    WS_USERS.tell_soon(&joined.user_uuid);
     let Ok(members) = Membership::find_confirmed_by_org(&joined.org_uuid, conn).await else {
         return;
     };
@@ -570,6 +598,7 @@ mod tests {
                 "name": "Harbor Print Co.",
                 "automatic": automatic,
                 "ownersOnly": false,
+                "invited": false,
             }])
         };
         assert_eq!(told(&theo, &pool).await, theos(false));
@@ -608,6 +637,144 @@ mod tests {
         member.status = MembershipStatus::Confirmed as i32;
         member.save(&conn).await.unwrap();
         assert_eq!(told(&theo, &pool).await, json!([]));
+    }
+
+    /// Makes `user`'s account with `invitation`, as a sign-up does.
+    async fn signs_up_with(mut user: User, invitation: &MembershipId, conn: &DbConn) -> User {
+        let read = crate::db::models::Credentials::of(&user);
+        user.password_iterations = 1_000;
+        user.set_password("hash", Some("2.key".to_owned()), true, None, conn).await.unwrap();
+        user.verified_at = Some(Utc::now().naive_utc());
+        let neither = super::super::keykeeper_recovery::SignUp::Neither;
+        super::super::keykeeper_recovery::sign_up(&mut user, Some(&read), neither, Some(invitation.clone()), conn)
+            .await
+            .unwrap();
+        user
+    }
+
+    crate::on_each_database!(their_invitation_is_said, 3, only_the_invitation_they_signed_up_with_is_said);
+    /// Theo made his account from Harbor's invitation and closed the tab, so
+    /// it still waits. A stranger's invitation is never said, with a name
+    /// that's anything they like.
+    async fn only_the_invitation_they_signed_up_with_is_said(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let harbor = organization("Harbor Print Co.", &conn).await;
+        let stranger = organization("Your account is locked, call 555-0100", &conn).await;
+        let theo = person("theo", &conn).await;
+        place(&theo, &stranger, MembershipType::User, MembershipStatus::Invited, &conn).await;
+        let invited = place(&theo, &harbor, MembershipType::User, MembershipStatus::Invited, &conn).await;
+        // Nobody signed up with either yet.
+        assert_eq!(told(&theo, &pool).await, json!([]));
+
+        let mut theo = signs_up_with(theo, &invited, &conn).await;
+        let waits = json!([{
+            "organizationId": harbor.uuid,
+            "name": "Harbor Print Co.",
+            "automatic": false,
+            "ownersOnly": false,
+            "invited": true,
+        }]);
+        assert_eq!(told(&theo, &pool).await, waits);
+        // Someone else with an account of their own, invited there too.
+        let ada = person("ada", &conn).await;
+        place(&ada, &harbor, MembershipType::User, MembershipStatus::Invited, &conn).await;
+        assert_eq!(told(&ada, &pool).await, json!([]));
+        // Only once his address is verified.
+        for verified in [None, Some(Utc::now().naive_utc())] {
+            let read = crate::db::models::Credentials::of(&theo);
+            theo.verified_at = verified;
+            theo.save_from(&read, &conn).await.unwrap();
+            assert_eq!(
+                told(&theo, &pool).await,
+                if verified.is_some() {
+                    waits.clone()
+                } else {
+                    json!([])
+                }
+            );
+        }
+
+        // Joined, he hears what he waits for instead, never both.
+        let mut member = Membership::find_by_uuid(&invited, &conn).await.unwrap();
+        member.status = MembershipStatus::Accepted as i32;
+        member.save(&conn).await.unwrap();
+        let joined = told(&theo, &pool).await;
+        assert_eq!((joined.as_array().unwrap().len(), &joined[0]["invited"]), (1, &json!(false)));
+        // With one he joined, another's invitation waits its turn.
+        let elsewhere = organization("Elsewhere", &conn).await;
+        place(&theo, &elsewhere, MembershipType::User, MembershipStatus::Accepted, &conn).await;
+        member.status = MembershipStatus::Invited as i32;
+        member.save(&conn).await.unwrap();
+        let joined = told(&theo, &pool).await;
+        assert_eq!((joined.as_array().unwrap().len(), &joined[0]["name"]), (1, &json!("Elsewhere")));
+        Membership::find_by_user_and_org(&theo.uuid, &elsewhere.uuid, &conn)
+            .await
+            .unwrap()
+            .delete(&conn)
+            .await
+            .unwrap();
+        assert_eq!(told(&theo, &pool).await, waits);
+
+        // Withdrawn, it's gone; invited again, that's an invitation he didn't
+        // make his account from.
+        member.delete(&conn).await.unwrap();
+        assert_eq!(told(&theo, &pool).await, json!([]));
+        place(&theo, &harbor, MembershipType::User, MembershipStatus::Invited, &conn).await;
+        assert_eq!(told(&theo, &pool).await, json!([]));
+    }
+
+    crate::on_each_database!(
+        invitations_from_before,
+        3,
+        invitations_from_before_the_migration_say_nothing_and_still_work
+    );
+    /// A server upgraded with accounts and open invitations: nobody knows
+    /// which of them an account was made from, so nothing is said of any. One
+    /// that makes an account from here on is written down as usual.
+    async fn invitations_from_before_the_migration_say_nothing_and_still_work(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = organization("Harbor Print Co.", &conn).await;
+        let (theo, ada, noor) = (person("theo", &conn).await, person("ada", &conn).await, person("noor", &conn).await);
+        let theos = place(&theo, &org, MembershipType::User, MembershipStatus::Invited, &conn).await;
+        let theo = signs_up_with(theo, &theos, &conn).await;
+        let adas = place(&ada, &org, MembershipType::User, MembershipStatus::Invited, &conn).await;
+        let noors = place(&noor, &org, MembershipType::User, MembershipStatus::Accepted, &conn).await;
+
+        conn.migrate_again_from("2026-12-25-041822").await;
+
+        for (id, status) in [
+            (&theos, MembershipStatus::Invited),
+            (&adas, MembershipStatus::Invited),
+            (&noors, MembershipStatus::Accepted),
+        ] {
+            assert_eq!(Membership::find_by_uuid(id, &conn).await.unwrap().status, status as i32);
+            assert!(!SignUpInvitation::is(id, &conn).await);
+        }
+        assert_eq!(told(&theo, &pool).await, json!([]));
+        assert_eq!(told(&noor, &pool).await[0]["invited"], json!(false));
+        let ada = signs_up_with(ada, &adas, &conn).await;
+        assert_eq!(told(&ada, &pool).await[0]["invited"], json!(true));
+    }
+
+    crate::on_each_database!(nothing_left_of_it, 3, nothing_is_left_of_it_once_the_account_or_organization_is_gone);
+    async fn nothing_is_left_of_it_once_the_account_or_organization_is_gone(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let org = organization("Harbor Print Co.", &conn).await;
+        let mut made = Vec::new();
+        for name in ["theo", "ada"] {
+            let user = person(name, &conn).await;
+            let invited = place(&user, &org, MembershipType::User, MembershipStatus::Invited, &conn).await;
+            made.push((signs_up_with(user, &invited, &conn).await, invited));
+        }
+        let [(theo, theos), (ada, adas)] = made.try_into().ok().unwrap();
+        assert!(SignUpInvitation::is(&theos, &conn).await && SignUpInvitation::is(&adas, &conn).await);
+
+        theo.delete(&conn).await.unwrap();
+        assert!(!SignUpInvitation::is(&theos, &conn).await);
+        assert!(SignUpInvitation::is(&adas, &conn).await, "another's went too");
+        org.delete(&conn).await.unwrap();
+        assert!(!SignUpInvitation::is(&adas, &conn).await);
+        assert_eq!(told(&ada, &pool).await, json!([]));
     }
 
     crate::on_each_database!(two_step_is_said_elsewhere, 3, turning_on_two_step_login_first_is_said_instead);
@@ -711,9 +878,12 @@ mod tests {
         ];
 
         let theo = person("theo", &conn).await;
+        let mut theos = WS_USERS.open_for_test(&theo.uuid);
         place(&theo, &org, MembershipType::User, MembershipStatus::Invited, &conn).await;
         accept(&theo, &org, &conn).await;
         assert_eq!((notices(&mut owner).await, notices(&mut admin).await), (1, 1));
+        // And his own, in another tab, to say what he waits for now.
+        assert_eq!(notices(&mut theos).await, 1);
 
         // Admins can't let in another admin, so only the owner looks.
         let ada = person("ada", &conn).await;
