@@ -67,7 +67,7 @@ use crate::{
         DbConn, DbConnInner,
         models::{
             Device, EventType, Membership, MembershipId, MembershipStatus, MembershipType, Msp, MspClient, MspId,
-            MspMembership, MspRole, MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy, Organization,
+            MspMembership, MspRole, MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy, OrgPolicyType, Organization,
             OrganizationId, RecoverySetup, RevokedUntilAccepted, SetupCause, SetupMark, TwoFactor, TwoFactorType,
             TwoStepNudgeDismissal, TwoStepScope, TwoStepSetupSession, UnacceptedMembership, User, UserId,
             keykeeper_roles, qualifying_two_step,
@@ -529,6 +529,85 @@ pub async fn check_sign_in(
         SetupMark::set(&user.uuid, SetupCause::SetUpAnswer, conn).await?;
     }
     setup_answer(user, &names, &token, device_token)
+}
+
+/// Who can get someone a rule covers in, when the new-device check refuses
+/// them (no device can approve, and no code by email for them): only people
+/// who really can, for this person. Someone who can reset their two-step
+/// login with "Recover account" (they're enrolled in account recovery there,
+/// it's on and the server sends email, and the other is an owner, or an
+/// admin for someone who isn't an owner); otherwise another owner of an
+/// organization that requires it, or another admin of an MSP that does, who
+/// can change their role or the rule. None when nobody can.
+pub async fn who_can_help(user_id: &UserId, conn: &DbConn) -> ApiResult<Option<String>> {
+    let mut help = None;
+    for requirement in requirements(user_id, conn).await? {
+        match requirement {
+            Requirement::Organization {
+                org,
+                name,
+                through_msp: false,
+                ..
+            } => {
+                let Some(member) = Membership::find_by_user_and_org(user_id, &org, conn).await else {
+                    continue;
+                };
+                let others: Vec<Membership> = Membership::find_by_org(&org, conn)
+                    .await
+                    .into_iter()
+                    .filter(|m| m.user_uuid != *user_id && m.status == MembershipStatus::Confirmed as i32)
+                    .collect();
+                let owner = others.iter().any(|m| m.atype == MembershipType::Owner as i32);
+                let admin = others.iter().any(|m| m.atype == MembershipType::Admin as i32);
+                let they_run_it = member.atype == MembershipType::Owner as i32;
+                let recovers = CONFIG.mail_enabled()
+                    && member.reset_password_key.is_some()
+                    && !MspStaff::is_staff_anywhere(user_id, conn).await
+                    && super::keykeeper_plan_limits::company_features_on(&org, conn).await?
+                    && OrgPolicy::find_by_org_and_type(&org, OrgPolicyType::ResetPassword, conn)
+                        .await
+                        .is_some_and(|p| p.enabled);
+                if recovers && (owner || (admin && !they_run_it)) {
+                    let who = if they_run_it || !admin {
+                        "an owner"
+                    } else if owner {
+                        "an owner or admin"
+                    } else {
+                        "an admin"
+                    };
+                    return Ok(Some(format!("{who} of {name} to reset your two-step login")));
+                }
+                if owner && help.is_none() {
+                    help = Some(format!("an owner of {name} for help"));
+                }
+            }
+            Requirement::MspStaff {
+                msp,
+                name,
+            } => {
+                let admin = MspStaff::find_by_msp(&msp, conn)
+                    .await
+                    .iter()
+                    .any(|s| s.user_uuid != *user_id && s.role() == Some(MspRole::Admin));
+                if admin && help.is_none() {
+                    help = Some(format!("an admin of {name} for help"));
+                }
+            }
+            Requirement::Organization {
+                ..
+            } => {}
+        }
+    }
+    Ok(help)
+}
+
+/// What the new-device check says when it refuses someone a rule covers.
+pub async fn refused_sentence(user_id: &UserId, conn: &DbConn) -> ApiResult<String> {
+    let start = "Your organization requires two-step login for your role, so this new device needs approval from a device where you're signed in, and none is. Sign in on a device you've used before";
+    Ok(match who_can_help(user_id, conn).await? {
+        Some(who) => format!("{start}, or ask {who}."),
+        None => format!("{start}."),
+    })
 }
 
 /// The answer that gives a sign-in a setup session instead of a login, with

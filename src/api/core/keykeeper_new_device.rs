@@ -160,8 +160,10 @@ pub async fn check_sign_in(s: SignIn<'_>, conn: &DbConn) -> ApiResult<Option<Str
     } else {
         {
             if !approvers && covered {
+                // Naming only who can really get them in (DESIGN.md, "When
+                // the new-device check refuses").
                 err!(
-                    "Your organization requires two-step login for your role, so this new device needs approval from a device where you're signed in, and none is. Sign in on a device you've used before.",
+                    keykeeper_two_step::refused_sentence(user, conn).await?,
                     format!(
                         "New-device check: no device can approve for {}, and email codes don't count",
                         s.user.email

@@ -22,6 +22,10 @@ use crate::db::{
 
 const CODE: &str = "abcdefghijklmnopqrstuvwxyz234567";
 
+/// What the new-device check says first when it refuses someone a rule
+/// covers.
+const NOBODY: &str = "Your organization requires two-step login for your role, so this new device needs approval from a device where you're signed in, and none is. Sign in on a device you've used before";
+
 /// The token endpoint and the two-step setup endpoints, on this test's
 /// database.
 async fn server(pool: &DbPool) -> Client {
@@ -422,6 +426,8 @@ async fn the_mark_lets_a_new_device_in(pool: DbPool) {
     let (status, body) = with_device_token(&server, &carla, "third-browser", None).await;
     assert_eq!(status, 400, "{body}");
     assert!(body["KeykeeperTwoStepSetup"].is_null(), "without the mark: {body}");
+    // Acme Dental's only owner: nobody can get her in, so nobody is named.
+    assert_eq!(body["message"], format!("{NOBODY}."), "{body}");
     assert!(!SetupMark::stands(&carla.uuid, &conn).await.unwrap(), "a refused sign-in never sets it");
 
     // Dana is an admin of Contoso, which turns the rule on: she has no method.
@@ -436,3 +442,34 @@ async fn the_mark_lets_a_new_device_in(pool: DbPool) {
 }
 
 crate::on_each_database!(mark_lets_in, 4, the_mark_lets_a_new_device_in);
+
+/// The refusal names only someone who can really get them in. Erin, an
+/// admin of Acme Dental, isn't enrolled in account recovery, but Frank, an
+/// owner, can change her role or the rule: she's told to ask an owner of Acme
+/// Dental for help. Once Frank makes her a member, whom the rule doesn't
+/// cover, her new device gets in (here, a server without email, so it goes
+/// through).
+async fn the_refusal_names_who_can_help(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let frank = account("frank@example.test", None, &conn).await;
+    let erin = account("erin@example.test", None, &conn).await;
+    let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    acme.save(&conn).await.unwrap();
+    member_of(&frank, &acme, MembershipType::Owner, &conn).await;
+    let mut erins = member_of(&erin, &acme, MembershipType::Admin, &conn).await;
+    OrgAdminTwoStep::set(&acme.uuid, TwoStepScope::Admins, &conn).await.unwrap();
+
+    setup_session(&with_device_token(&server, &erin, "browser", None).await, "her first sign-in");
+    SetupMark::end(&erin.uuid, &conn).await.unwrap();
+    let (status, body) = with_device_token(&server, &erin, "other-browser", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["message"], format!("{NOBODY}, or ask an owner of Acme Dental for help."), "{body}");
+
+    erins.atype = MembershipType::User as i32;
+    erins.save(&conn).await.unwrap();
+    let (status, body) = with_device_token(&server, &erin, "other-browser", None).await;
+    assert_eq!(status, 200, "once she's a member: {body}");
+}
+
+crate::on_each_database!(names_who_can_help, 4, the_refusal_names_who_can_help);
