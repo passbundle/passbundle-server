@@ -149,7 +149,8 @@ pub use self::keykeeper_stale_saves::{
 #[cfg(test)]
 pub use self::keykeeper_stale_memberships::{CONTACT_CHANGED, MEMBERSHIP_CHANGED};
 pub use self::keykeeper_stale_memberships::{
-    ContactColumn, ContactRead, GrantsRemoved, MemberColumn, MemberEdit, MemberRead, RemovalRecord, RoleChange,
+    ContactColumn, ContactRead, GrantsRemoved, KeepOwner, MemberColumn, MemberEdit, MemberRead, NoOwnerLeft,
+    RemovalRecord, RoleChange,
 };
 // Keykeeper: the trial clock and the reminders (`src/api/core/keykeeper_plan_clock.rs`).
 pub use self::keykeeper_plan_clock::{
@@ -202,6 +203,8 @@ pub use self::sso_auth::{OIDCAuthenticatedUser, OIDCCodeResponseError, SsoAuth};
 pub use self::two_factor::{TwoFactor, TwoFactorType};
 pub use self::two_factor_duo_context::TwoFactorDuoContext;
 pub use self::two_factor_incomplete::TwoFactorIncomplete;
+#[cfg(test)]
+pub use self::user::LAST_OWNER_NOT_DELETED;
 pub use self::user::{Invitation, KeyId, SsoUser, User, UserId, UserKdfType, UserStampException};
 
 /// Keykeeper: what our own features put in an account's profile, which the

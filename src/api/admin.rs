@@ -717,6 +717,9 @@ struct MembershipTypeData {
     org_uuid: OrganizationId,
 }
 
+/// Upstream's answer to taking away the last confirmed owner's role.
+const LAST_OWNER_TYPE: &str = "Can't change the type of the last owner";
+
 #[post("/users/org_type", format = "application/json", data = "<data>")]
 async fn update_membership_type(data: Json<MembershipTypeData>, token: AdminToken, conn: DbConn) -> EmptyResult {
     let data: MembershipTypeData = data.into_inner();
@@ -737,7 +740,7 @@ async fn update_membership_type(data: Json<MembershipTypeData>, token: AdminToke
     if member_to_edit.atype == MembershipType::Owner && new_type != MembershipType::Owner {
         // Removing owner permission, check that there is at least one other confirmed owner
         if Membership::count_confirmed_by_org_and_type(&data.org_uuid, MembershipType::Owner, &conn).await <= 1 {
-            err!("Can't change the type of the last owner")
+            err!(LAST_OWNER_TYPE)
         }
     }
 
@@ -754,7 +757,14 @@ async fn update_membership_type(data: Json<MembershipTypeData>, token: AdminToke
         role: crate::db::models::RoleChange::Set(None),
         ..Default::default()
     };
-    member_to_edit.save_edit(&read, &[crate::db::models::MemberColumn::Type], &edit, &conn).await?;
+    // Keykeeper: an owner's role taken away keeps the organization an owner,
+    // counted again in the save, under its lock (keykeeper_stale_memberships,
+    // `KeepOwner`).
+    let columns = [crate::db::models::MemberColumn::Type];
+    let keep = crate::db::models::KeepOwner::Another;
+    if member_to_edit.save_edit_keeping(&read, &columns, &edit, keep, &conn).await?.is_err() {
+        err!(LAST_OWNER_TYPE)
+    }
 
     log_event(
         EventType::OrganizationUserUpdated,

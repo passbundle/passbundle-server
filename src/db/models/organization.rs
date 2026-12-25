@@ -850,7 +850,8 @@ impl Membership {
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
-        for member in Self::find_any_state_by_user(user_uuid, conn).await {
+        // Keykeeper: a read that fails is an error, not "no memberships".
+        for member in Self::try_find_any_state_by_user(user_uuid, conn).await? {
             member.delete(conn).await?;
         }
         Ok(())
@@ -910,6 +911,31 @@ impl Membership {
                 .first::<Self>(conn)
                 .optional()
                 .map_res("Error loading a membership")
+        })
+        .await
+    }
+
+    /// Keykeeper: `find_confirmed_by_user`, where a read that fails is an
+    /// error, not "none": for checks of who owns what before a deletion.
+    pub async fn try_find_confirmed_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {
+        conn.run(move |conn| {
+            users_organizations::table
+                .filter(users_organizations::user_uuid.eq(user_uuid))
+                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                .load::<Self>(conn)
+                .map_res("Error loading memberships")
+        })
+        .await
+    }
+
+    /// Keykeeper: `find_any_state_by_user`, where a read that fails is an
+    /// error, not "none".
+    pub async fn try_find_any_state_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {
+        conn.run(move |conn| {
+            users_organizations::table
+                .filter(users_organizations::user_uuid.eq(user_uuid))
+                .load::<Self>(conn)
+                .map_res("Error loading memberships")
         })
         .await
     }

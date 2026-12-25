@@ -23,6 +23,9 @@ use super::{
     TwoFactorIncomplete,
 };
 
+/// Upstream's answer to deleting an organization's last confirmed owner.
+pub const LAST_OWNER_NOT_DELETED: &str = "Can't delete last owner";
+
 /// Keykeeper: the label and the stored form's prefix of a two-step recovery
 /// code's hash (`User::two_step_recovery_hash`).
 const TWO_STEP_RECOVERY_LABEL: &[u8] = b"passbundle two-step recovery code v1";
@@ -439,12 +442,22 @@ impl User {
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
-        for member in Membership::find_confirmed_by_user(&self.uuid, conn).await {
+        // Keykeeper: a membership read that fails is an error, never "owns
+        // nothing".
+        for member in Membership::try_find_confirmed_by_user(&self.uuid, conn).await? {
             if member.atype == MembershipType::Owner
                 && Membership::count_confirmed_by_org_and_type(&member.org_uuid, MembershipType::Owner, conn).await <= 1
             {
-                err!("Can't delete last owner")
+                err!(LAST_OWNER_NOT_DELETED)
             }
+        }
+        // Keykeeper: and their places as an owner go first, in one transaction
+        // that counts each organization's owners again under its lock, as
+        // every change that ends an owner's place does
+        // (keykeeper_stale_memberships): of two owners deleted at once, the
+        // second is refused here, before anything of theirs has changed.
+        if Membership::remove_owner_places(&self.uuid, conn).await?.is_err() {
+            err!(LAST_OWNER_NOT_DELETED)
         }
 
         // Keykeeper: helper entries go both ways first: it can refuse (a

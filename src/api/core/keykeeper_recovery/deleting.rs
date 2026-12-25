@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::notices;
 use crate::{
     CONFIG,
-    api::{EmptyResult, JsonResult, WS_USERS, push_logout_to_relay},
+    api::{ApiResult, EmptyResult, JsonResult, WS_USERS, push_logout_to_relay},
     auth::DeleteJwtClaims,
     db::{
         DbConn,
@@ -73,10 +73,13 @@ pub async fn send_delete_link(email: &str, conn: &DbConn) -> EmptyResult {
 }
 
 /// The organizations the person is the only owner of, by name, which can't
-/// lose them: upstream never leaves one without an owner.
-pub(super) async fn only_owner_of(user: &UserId, conn: &DbConn) -> Vec<String> {
+/// lose them: upstream never leaves one without an owner. A membership read
+/// that fails is an error, never "none"; the emails and answers that only
+/// warn go without it then. The deletion counts again under the
+/// organization's lock (`User::delete`).
+pub(super) async fn only_owner_of(user: &UserId, conn: &DbConn) -> ApiResult<Vec<String>> {
     let mut names = Vec::new();
-    for member in Membership::find_confirmed_by_user(user, conn).await {
+    for member in Membership::try_find_confirmed_by_user(user, conn).await? {
         if member.atype == MembershipType::Owner as i32
             && Membership::count_confirmed_by_org_and_type(&member.org_uuid, MembershipType::Owner, conn).await <= 1
         {
@@ -84,7 +87,7 @@ pub(super) async fn only_owner_of(user: &UserId, conn: &DbConn) -> Vec<String> {
         }
     }
     names.sort_unstable();
-    names
+    Ok(names)
 }
 
 /// Adds `onlyOwnerOf` to what's said of a delete that waits: the names of the
@@ -95,7 +98,7 @@ pub(super) async fn put_only_owner_of(body: &mut Value, request: &RecoveryReques
     if request.kind() != Some(RequestKind::Delete) {
         return;
     }
-    let names = only_owner_of(&request.user_uuid, conn).await;
+    let names = only_owner_of(&request.user_uuid, conn).await.unwrap_or_default();
     if !names.is_empty() {
         body["onlyOwnerOf"] = json!(names);
     }
@@ -126,7 +129,8 @@ pub async fn delete_link_followed(user: &User, claims: DeleteJwtClaims, ip: &IpA
     let request = match request.start_delete(link, sso_hash(&token), now, conn).await? {
         Started::Waiting(request) => {
             let ends = request.ends_at.unwrap_or(now);
-            let only_owner = only_owner_of(&user.uuid, conn).await;
+            // Only the first email's warning: the request has started.
+            let only_owner = only_owner_of(&user.uuid, conn).await.unwrap_or_default();
             let notice = RecoveryNotice::DeleteStarted {
                 ip: &request.ip,
                 at: &now,
@@ -169,14 +173,7 @@ pub async fn finish_delete(request: &RecoveryRequest, now: NaiveDateTime, conn: 
     let Some(user) = User::find_by_uuid(&request.user_uuid, conn).await else {
         return Ok(());
     };
-    let only_owner = only_owner_of(&user.uuid, conn).await;
-    if !only_owner.is_empty() {
-        if RecoveryRequest::end_delete(&request.uuid, ENDED_ONLY_OWNER, now, conn).await? {
-            let notice = RecoveryNotice::NotDeleted {
-                only_owner_of: &only_owner,
-            };
-            notices::tell(&user, &notice, conn).await;
-        }
+    if kept_as_only_owner(request, &user, now, conn).await? {
         return Ok(());
     }
     if request.state() == Some(RequestState::Waiting) && !RecoveryRequest::take_delete(&request.uuid, now, conn).await?
@@ -185,7 +182,15 @@ pub async fn finish_delete(request: &RecoveryRequest, now: NaiveDateTime, conn: 
     }
     // The devices are deleted together with the user, so check for push devices beforehand
     let has_push_device = CONFIG.push_enabled() && Device::check_user_has_push_device(&user.uuid, conn).await;
-    user.delete(conn).await?;
+    if let Err(e) = user.delete(conn).await {
+        // Another owner left at the same moment, which the deletion counts
+        // under the organization's lock, before anything of theirs changed:
+        // kept and told, as above.
+        if kept_as_only_owner(request, &user, now, conn).await? {
+            return Ok(());
+        }
+        return Err(e);
+    }
     WS_USERS.send_logout(&user, None, conn).await;
     if has_push_device {
         push_logout_to_relay(&user, None);
@@ -199,4 +204,25 @@ pub async fn finish_delete(request: &RecoveryRequest, now: NaiveDateTime, conn: 
     };
     notices::send(&user.email, &notice).await;
     Ok(())
+}
+
+/// An organization's only owner isn't deleted: the request ends, and the
+/// person is told why. Whether they're one.
+async fn kept_as_only_owner(
+    request: &RecoveryRequest,
+    user: &User,
+    now: NaiveDateTime,
+    conn: &DbConn,
+) -> ApiResult<bool> {
+    let only_owner = only_owner_of(&user.uuid, conn).await?;
+    if only_owner.is_empty() {
+        return Ok(false);
+    }
+    if RecoveryRequest::end_delete(&request.uuid, ENDED_ONLY_OWNER, now, conn).await? {
+        let notice = RecoveryNotice::NotDeleted {
+            only_owner_of: &only_owner,
+        };
+        notices::tell(user, &notice, conn).await;
+    }
+    Ok(true)
 }

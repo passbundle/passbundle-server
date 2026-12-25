@@ -69,6 +69,26 @@ tokio::task_local! {
     /// What runs after a finish is saved fails, as an organization's notice
     /// may when the mail service refuses it (`after_the_save`).
     static FAILS_AFTER_THE_SAVE: bool;
+    /// What another request does, on a connection of its own, while a
+    /// finish's notice goes out (`while_finishing`), or between a release's
+    /// check and its save (`while_releasing`).
+    static ELSEWHERE: Elsewhere;
+}
+
+/// Another request's work, which a test has run at one moment of a step.
+type Elsewhere = std::sync::Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// `work`, as another request's (`ELSEWHERE`).
+fn elsewhere<F: Future<Output = ()> + Send + 'static>(work: impl Fn() -> F + Send + Sync + 'static) -> Elsewhere {
+    std::sync::Arc::new(move || Box::pin(work()))
+}
+
+/// Runs what the test has another request do between a release's check of
+/// two-step login's rule and its save (`ELSEWHERE`).
+pub async fn while_releasing() {
+    if let Ok(work) = ELSEWHERE.try_with(std::sync::Arc::clone) {
+        work().await;
+    }
 }
 
 /// What runs after a finish is saved, failing if the test asked
@@ -111,6 +131,9 @@ pub async fn while_finishing(request: &str, conn: &DbConn) {
             by: CANCELED_BY_EMAIL_LINK.to_owned(),
         };
         RecoveryRequest::change_state(request, cancel, Utc::now().naive_utc(), conn).await.unwrap();
+    }
+    if let Ok(work) = ELSEWHERE.try_with(std::sync::Arc::clone) {
+        work().await;
     }
 }
 
@@ -3178,3 +3201,607 @@ async fn a_confirmation_in_settings_is_proof(pool: DbPool) {
 }
 
 crate::on_each_database!(settings_proof, 2, a_confirmation_in_settings_is_proof);
+
+// ---------------------------------------------------------------------------
+// At the same moment: two requests, each on a connection of its own, one held
+// at a statement while the other goes.
+
+/// How long a test lets another request run, or reach the lock it waits for:
+/// far longer than either takes, and far less than SQLite's busy timeout.
+const ANOTHER_SAVE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Whether `sql` counts an organization's confirmed owners, as the checks
+/// before an owner's place ends do (`count_confirmed_by_org_and_type`).
+fn counts_owners(sql: &str) -> bool {
+    sql.starts_with("SELECT COUNT(*) FROM users_organizations") && sql.contains(".atype") && sql.contains(".status")
+}
+
+/// Waits for a connection held by `pause_at` to reach its statement.
+async fn reached(there: tokio::sync::oneshot::Receiver<()>) {
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(60), there).await;
+    waited.expect("it reached the statement it's held at").unwrap();
+}
+
+async fn delete_at_once(user: User, conn: DbConn) -> Result<(), String> {
+    user.delete(&conn).await.map_err(|e| e.message().to_owned())
+}
+
+async fn delete_by_link(request: RecoveryRequest, conn: DbConn) -> Result<(), String> {
+    deleting::finish_delete(&request, Utc::now().naive_utc(), &conn).await.map_err(|e| e.message().to_owned())
+}
+
+/// Two owners of one family deleted at the same moment: Ann at once, from
+/// her app, and Olivia as her emailed link's 7 days end. Each reads two
+/// owners before the other's deletion is saved. One goes, and the other
+/// stays the family's owner, with nothing of hers changed: her folder is
+/// there, and Olivia's request ends as an only owner's does (R6). Each
+/// order, held after the last count either makes outside its locks, and
+/// again inside the first one's own transaction, where on PostgreSQL the
+/// second waits for the family's row. Before, both counted two and both
+/// were deleted, leaving the family with no owner.
+async fn two_owners_deleted_at_once(pool: DbPool) {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let runs = [(true, true), (false, true), (true, false), (false, false)];
+    for (n, (at_once_held, at_the_count)) in runs.into_iter().enumerate() {
+        let conn = pool.get().await.unwrap();
+        let family = Organization::new(format!("Smith Family {n}"), "billing@example.test", None, None);
+        family.save(&conn).await.unwrap();
+        let ann = account(&format!("ann-{n}@example.test"), None, &conn).await;
+        let olivia = account(&format!("olivia-{n}@example.test"), None, &conn).await;
+        for owner in [&ann, &olivia] {
+            member_of(owner, &family, MembershipType::Owner, &conn).await;
+            crate::db::models::Folder::new(owner.uuid.clone(), "Taxes".to_owned()).save(&conn).await.unwrap();
+        }
+        let link = waiting(&olivia, RequestKind::Delete, None, &conn).await;
+        reminded(&link, &conn).await;
+        end_wait(&link.uuid, &conn).await;
+        let link = RecoveryRequest::find(&link.uuid, &conn).await.unwrap().unwrap();
+        let ann_now = fresh(&ann, &conn).await;
+
+        let (held, other) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+        let (there, go) = if at_the_count {
+            // The deletion's own count, and before it, the link's check.
+            let last = if at_once_held {
+                1
+            } else {
+                2
+            };
+            let seen = AtomicUsize::new(0);
+            held.pause_at(move |sql| counts_owners(sql) && seen.fetch_add(1, SeqCst) + 1 == last, true).await
+        } else {
+            held.pause_at(|sql| sql.starts_with("DELETE FROM") && sql.contains("groups_users"), false).await
+        };
+        let (first, second) = if at_once_held {
+            let first = tokio::spawn(delete_at_once(ann_now, held));
+            reached(there).await;
+            (first, tokio::spawn(delete_by_link(link.clone(), other)))
+        } else {
+            let first = tokio::spawn(delete_by_link(link.clone(), held));
+            reached(there).await;
+            (first, tokio::spawn(delete_at_once(ann_now, other)))
+        };
+        let second = if at_the_count {
+            // It holds nothing, so the other goes all the way first.
+            let second = second.await.unwrap();
+            go.send(()).unwrap();
+            second
+        } else {
+            tokio::time::sleep(ANOTHER_SAVE).await;
+            go.send(()).unwrap();
+            second.await.unwrap()
+        };
+        let first = first.await.unwrap();
+        let (ann_answer, link_answer) = if at_once_held {
+            (first, second)
+        } else {
+            (second, first)
+        };
+
+        let what = format!("run {n}: Ann {ann_answer:?}, Olivia {link_answer:?}");
+        let mut kept = Vec::new();
+        for user in [&ann, &olivia] {
+            if User::find_by_uuid(&user.uuid, &conn).await.is_some() {
+                kept.push(user);
+            }
+        }
+        assert_eq!(kept.len(), 1, "{what}");
+        let owners: Vec<_> = Membership::find_by_org(&family.uuid, &conn)
+            .await
+            .into_iter()
+            .filter(|m| m.atype == MembershipType::Owner as i32 && m.status == MembershipStatus::Confirmed as i32)
+            .map(|m| m.user_uuid)
+            .collect();
+        assert_eq!(owners, vec![kept[0].uuid.clone()], "{what}");
+        assert_eq!(crate::db::models::Folder::find_by_user(&kept[0].uuid, &conn).await.len(), 1, "{what}");
+        if kept[0].uuid == ann.uuid {
+            assert_eq!(ann_answer, Err(crate::db::models::LAST_OWNER_NOT_DELETED.to_owned()), "{what}");
+        } else {
+            assert_eq!(link_answer, Ok(()), "{what}");
+            assert_eq!(state(&link, &conn).await, Some(RequestState::Expired), "{what}");
+        }
+    }
+}
+
+crate::on_each_database!(owners_deleted_at_once, 3, two_owners_deleted_at_once);
+
+/// A membership read that fails is an error, never "owns nothing": deleting
+/// a family's only owner while her memberships can't be read changes
+/// nothing. Before, it read none, deleted her folder and the rest, and
+/// failed only at the end.
+async fn an_owner_whose_memberships_cant_be_read(pool: DbPool) {
+    use diesel::connection::SimpleConnection;
+
+    let conn = pool.get().await.unwrap();
+    let family = Organization::new("Lee Family".to_owned(), "billing@example.test", None, None);
+    family.save(&conn).await.unwrap();
+    let ann = account("ann@example.test", None, &conn).await;
+    member_of(&ann, &family, MembershipType::Owner, &conn).await;
+    crate::db::models::Folder::new(ann.uuid.clone(), "Taxes".to_owned()).save(&conn).await.unwrap();
+    let ann = fresh(&ann, &conn).await;
+    let before = conn.every_row().await;
+    let rename = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
+    let (away, back) =
+        (rename("users_organizations", "memberships_away"), rename("memberships_away", "users_organizations"));
+    conn.run(move |conn| conn.batch_execute(&away)).await.unwrap();
+    let deleted = ann.delete(&conn).await;
+    conn.run(move |conn| conn.batch_execute(&back)).await.unwrap();
+    assert!(deleted.is_err());
+    assert_eq!(conn.every_row().await, before, "nothing changed");
+}
+
+crate::on_each_database!(memberships_unread, 1, an_owner_whose_memberships_cant_be_read);
+
+async fn put_strict_from(data: Json<settings::StrictData>, session: Headers, conn: DbConn) -> Result<(), String> {
+    let method = crate::api::core::keykeeper_device_approval::SignInMethod::master_password();
+    settings::put_strict(data, session, method, conn).await.map(drop).map_err(|e| e.message().to_owned())
+}
+
+async fn remove_keys_from(token: String, session: Headers, conn: DbConn) -> Result<(), String> {
+    let removed = crate::api::core::two_factor::webauthn::inner_delete_webauthns(&token, |_| false, session, &conn);
+    removed.await.map(drop).map_err(|e| e.message().to_owned())
+}
+
+/// Strict's tick for only a passkey or security key, from one of Ana's
+/// sessions, and the removal of her last key, from another, at the same
+/// moment: one wins whole, and the tick is never on with no key left. The
+/// removal held just before its delete while the tick goes: it's saved, and
+/// the tick is refused. The tick held as it's saved while the removal goes:
+/// it's saved, and the last key stays. Before, each checked the other
+/// before either was saved, and both were.
+async fn a_tick_and_the_last_keys_removal_at_once(pool: DbPool) {
+    use crate::api::core::{keykeeper_recovery::LAST_KEY_STAYS, two_factor::webauthn::TestKey};
+    crate::auth::signing_key_for_tests();
+
+    for removal_held in [true, false] {
+        let conn = pool.get().await.unwrap();
+        let ana = account(&format!("tick-{removal_held}@example.test"), None, &conn).await;
+        let key = TestKey::new();
+        TwoFactor::new(ana.uuid.clone(), TwoFactorType::Webauthn, key.kept()).save(&conn).await.unwrap();
+        let strict = |token: Option<String>| {
+            let data = json!({ "masterPasswordHash": PASSWORD, "passkeyOnly": true, "twoFactorToken": token });
+            Json(serde_json::from_value::<settings::StrictData>(data).unwrap())
+        };
+        let laptop = signed_in(&ana, "laptop", &conn).await;
+        let method = crate::api::core::keykeeper_device_approval::SignInMethod::master_password();
+        let (_, asked) = refused(settings::put_strict(strict(None), laptop, method, pool.get().await.unwrap()).await);
+        let tick = strict(Some(key.touch(&asked["TwoFactorProviders2"]["7"])));
+        let token = crate::auth::two_factor::webauthn_token(ana.uuid.clone(), vec![1], true);
+        let (laptop, tablet) = (signed_in(&ana, "laptop", &conn).await, signed_in(&ana, "tablet", &conn).await);
+
+        let (held, other) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+        let (removed, ticked) = if removal_held {
+            let (there, go) = held.pause_at(|sql| sql.starts_with("DELETE FROM twofactor "), false).await;
+            let removing = tokio::spawn(remove_keys_from(token, tablet, held));
+            reached(there).await;
+            let ticking = tokio::spawn(put_strict_from(tick, laptop, other));
+            tokio::time::sleep(ANOTHER_SAVE).await;
+            go.send(()).unwrap();
+            (removing.await.unwrap(), ticking.await.unwrap())
+        } else {
+            let (there, go) =
+                held.pause_at(|sql| sql.starts_with("INSERT") && sql.contains("strict_passkey_only"), false).await;
+            let ticking = tokio::spawn(put_strict_from(tick, laptop, held));
+            reached(there).await;
+            let removing = tokio::spawn(remove_keys_from(token, tablet, other));
+            tokio::time::sleep(ANOTHER_SAVE).await;
+            go.send(()).unwrap();
+            (removing.await.unwrap(), ticking.await.unwrap())
+        };
+
+        let what = format!("removal held: {removal_held}, removed {removed:?}, ticked {ticked:?}");
+        let has_key = TwoFactor::find_by_user_and_type(&ana.uuid, TwoFactorType::Webauthn, &conn).await.is_some();
+        let tick_on = Strict::of(&ana.uuid, &conn).await.unwrap().passkey_only;
+        assert!(has_key || !tick_on, "the tick with no key: {what}");
+        if removal_held {
+            assert!(removed.is_ok() && ticked.is_err() && !has_key && !tick_on, "{what}");
+        } else {
+            assert_eq!(removed, Err(LAST_KEY_STAYS.to_owned()), "{what}");
+            assert!(ticked.is_ok() && has_key && tick_on, "{what}");
+        }
+    }
+}
+
+crate::on_each_database!(tick_and_last_key, 3, a_tick_and_the_last_keys_removal_at_once);
+
+/// Strict's tick for only a passkey or security key, from one of Ana's
+/// sessions, and a sign-in with her two-step recovery code at the same
+/// moment, each held at its write while the other runs. The code turns
+/// every method off, the tick deletes the code: either the code goes first
+/// and the tick, finding no key, is refused, or the tick goes first and the
+/// code is refused. Never the tick on with no key. Before, the sign-in
+/// checked the code it had read and then removed every method, unlocked.
+async fn a_tick_and_a_two_step_recovery_code_at_once(pool: DbPool) {
+    use crate::api::core::two_factor::webauthn::TestKey;
+    crate::auth::signing_key_for_tests();
+
+    for code_held in [true, false] {
+        let conn = pool.get().await.unwrap();
+        let mut ana = account(&format!("tick-code-{code_held}@example.test"), None, &conn).await;
+        let key = TestKey::new();
+        TwoFactor::new(ana.uuid.clone(), TwoFactorType::Webauthn, key.kept()).save(&conn).await.unwrap();
+        let code = "abcdefghijklmnopqrstuvwxyz234567".to_owned();
+        ana.save_recovery_code(Some(User::two_step_recovery_hash(&code)), false, &conn).await.unwrap();
+        let strict = |token: Option<String>| {
+            let data = json!({ "masterPasswordHash": PASSWORD, "passkeyOnly": true, "twoFactorToken": token });
+            Json(serde_json::from_value::<settings::StrictData>(data).unwrap())
+        };
+        let laptop = signed_in(&ana, "laptop", &conn).await;
+        let method = crate::api::core::keykeeper_device_approval::SignInMethod::master_password();
+        let (_, asked) = refused(settings::put_strict(strict(None), laptop, method, pool.get().await.unwrap()).await);
+        let tick = strict(Some(key.touch(&asked["TwoFactorProviders2"]["7"])));
+        let laptop = signed_in(&ana, "laptop", &conn).await;
+
+        let (held, other) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+        async fn take(conn: DbConn, user: UserId, code: String) -> bool {
+            AccountRecovery::take_two_step_recovery_code(&user, code, &conn).await.unwrap()
+        }
+        let (taken, ticked) = if code_held {
+            let (there, go) = held.pause_at(|sql| sql.starts_with("DELETE FROM twofactor "), false).await;
+            let taking = tokio::spawn(take(held, ana.uuid.clone(), code.clone()));
+            reached(there).await;
+            let ticking = tokio::spawn(put_strict_from(tick, laptop, other));
+            tokio::time::sleep(ANOTHER_SAVE).await;
+            go.send(()).unwrap();
+            (taking.await.unwrap(), ticking.await.unwrap())
+        } else {
+            let (there, go) =
+                held.pause_at(|sql| sql.starts_with("INSERT") && sql.contains("strict_passkey_only"), false).await;
+            let ticking = tokio::spawn(put_strict_from(tick, laptop, held));
+            reached(there).await;
+            let taking = tokio::spawn(take(other, ana.uuid.clone(), code.clone()));
+            tokio::time::sleep(ANOTHER_SAVE).await;
+            go.send(()).unwrap();
+            (taking.await.unwrap(), ticking.await.unwrap())
+        };
+
+        let what = format!("code held: {code_held}, taken {taken}, ticked {ticked:?}");
+        let has_key = TwoFactor::find_by_user_and_type(&ana.uuid, TwoFactorType::Webauthn, &conn).await.is_some();
+        let tick_on = Strict::of(&ana.uuid, &conn).await.unwrap().passkey_only;
+        assert!(has_key || !tick_on, "the tick with no key: {what}");
+        if code_held {
+            assert!(taken && ticked.is_err() && !has_key && !tick_on, "{what}");
+        } else {
+            assert!(!taken && ticked.is_ok() && has_key && tick_on, "{what}");
+        }
+    }
+}
+
+crate::on_each_database!(tick_and_code, 3, a_tick_and_a_two_step_recovery_code_at_once);
+
+/// An organization of its own for `user`, with them an admin, whose two-step
+/// rule is off for now.
+async fn admin_of(user: &User, name: &str, conn: &DbConn) -> Organization {
+    let org = Organization::new(name.to_owned(), "billing@example.test", None, None);
+    org.save(conn).await.unwrap();
+    member_of(user, &org, MembershipType::Admin, conn).await;
+    org
+}
+
+/// The organization turns two-step login for admins on (`on`) or off, from
+/// another request on a connection of its own.
+fn rule_turned(pool: &DbPool, org: &Organization, on: bool) -> Elsewhere {
+    let (pool, org) = (pool.clone(), org.uuid.clone());
+    let scope = if on {
+        TwoStepScope::Admins
+    } else {
+        TwoStepScope::Off
+    };
+    elsewhere(move || {
+        let (pool, org) = (pool.clone(), org.clone());
+        async move {
+            let conn = pool.get().await.unwrap();
+            OrgAdminTwoStep::set(&org, scope, &conn).await.unwrap();
+        }
+    })
+}
+
+fn cant(org: &str) -> String {
+    format!("{org} requires two-step login for your role, so it can't be skipped. Ask an admin of {org} for help.")
+}
+
+/// Every row but the clock's and the two-step rules', which the tests below
+/// change on purpose.
+async fn rows_but_the_rules(conn: &DbConn) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut rows = rows_but_the_clock(conn).await;
+    rows.remove("org_admin_two_step");
+    rows
+}
+
+/// Two-step login's rule, turned on for an admin by another request while
+/// her recovery that skips her second step is being saved: while the
+/// finish's notice goes out, and between a release's check and its save.
+/// Each checks again under its locks and is refused, with nothing saved: her
+/// password and her methods stay, and the request is as it was. A lost
+/// second step's finish too. Once the rule covers her no more, the same
+/// requests are released and finish. Before, the check came only before
+/// the notice, and the finish erased the methods the rule requires.
+async fn a_rule_that_comes_while_saving(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let device = DeviceId::from("new".to_owned());
+    let (proof, ..) = code(0);
+
+    // A finish.
+    let ana = account("ana@example.test", Some(&signer), &conn).await;
+    authenticator(&ana, &conn).await;
+    let acme = admin_of(&ana, "Acme A", &conn).await;
+    let (request, session, challenge) = released(&ana, RequestSecondStep::NotCounted, &conn).await;
+    let data = finish_data(&signer, &ana.uuid, &request.uuid, &challenge, 1);
+    let (before, from) = (rows_but_the_rules(&conn).await, ip());
+    let finished = ELSEWHERE.scope(rule_turned(&pool, &acme, true), finish_with(&session, &data, &from, &conn));
+    assert_eq!(message(finished.await), cant("Acme A"));
+    assert_eq!(rows_but_the_rules(&conn).await, before, "nothing saved");
+
+    // A release.
+    let ben = account("ben@example.test", Some(&signer), &conn).await;
+    authenticator(&ben, &conn).await;
+    let bens = admin_of(&ben, "Acme B", &conn).await;
+    let mut waits = waiting(&ben, RequestKind::Code, None, &conn).await;
+    waits.set_second_step(RequestSecondStep::NotCounted);
+    waits.token_hash = Some(sso_hash("token"));
+    (waits.device_uuid, waits.device_type) = (Some(device.clone()), Some(10));
+    save_whole(&waits, &conn).await;
+    end_wait(&waits.uuid, &conn).await;
+    let back = GrantFields {
+        request_id: Some(&waits.uuid),
+        request_token: Some("token"),
+        ..fields(&device, "ben@example.test", &proof)
+    };
+    let (before, from) = (rows_but_the_rules(&conn).await, ip());
+    let released_now = ELSEWHERE.scope(rule_turned(&pool, &bens, true), code_grant(&back, &from, &conn));
+    assert_eq!(message(released_now.await), cant("Acme B"));
+    assert_eq!(rows_but_the_rules(&conn).await, before, "nothing released");
+
+    // A lost second step's finish.
+    let mut cleo = account("cleo@example.test", None, &conn).await;
+    authenticator(&cleo, &conn).await;
+    let cleos = admin_of(&cleo, "Acme C", &conn).await;
+    let mut laptop = signed_in(&cleo, "laptop", &conn).await.device;
+    let mut lost = waiting(&cleo, RequestKind::SecondStep, Some(&laptop), &conn).await;
+    let token = lost.new_token();
+    set_token(&lost, &conn).await;
+    end_wait(&lost.uuid, &conn).await;
+    let id = laptop.uuid.clone();
+    let lost_back = GrantFields {
+        request_id: Some(&lost.uuid),
+        request_token: Some(&token),
+        ..fields(&id, "cleo@example.test", "")
+    };
+    let from = ip();
+    let finished = lost_second_step(&lost_back, &mut cleo, &mut laptop, &from, &conn);
+    let finished = SENDS_EMAIL.scope(true, ELSEWHERE.scope(rule_turned(&pool, &cleos, true), finished)).await;
+    assert_eq!(finished.unwrap_err().message(), cant("Acme C"));
+    assert_eq!(state(&lost, &conn).await, Some(RequestState::Waiting));
+    assert!(!TwoFactor::find_by_user(&cleo.uuid, &conn).await.is_empty());
+
+    // The rule covers them no more: each goes on, the same request.
+    for org in [&acme, &bens, &cleos] {
+        OrgAdminTwoStep::set(&org.uuid, TwoStepScope::Off, &conn).await.unwrap();
+    }
+    finish_with(&session, &data, &ip(), &conn).await.unwrap();
+    assert!(fresh(&ana, &conn).await.check_valid_password(NEW_PASSWORD));
+    assert!(TwoFactor::find_by_user(&ana.uuid, &conn).await.is_empty());
+    assert!(code_grant(&back, &ip(), &conn).await.unwrap().into_inner()["KeykeeperRecoverySession"].is_string());
+    let finished = SENDS_EMAIL.scope(true, lost_second_step(&lost_back, &mut cleo, &mut laptop, &ip(), &conn)).await;
+    assert!(finished.unwrap().is_some());
+    assert!(TwoFactor::find_by_user(&cleo.uuid, &conn).await.is_empty());
+}
+
+crate::on_each_database!(rule_while_saving, 3, a_rule_that_comes_while_saving);
+
+/// A recovery session's 15 minutes run out while the finish's notice goes
+/// out: the finish goes by the time it's saved, and is refused, with nothing
+/// saved. Before, it went by the time it started.
+async fn a_session_that_ends_while_finishing(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let ana = account("ana@example.test", Some(&signer), &conn).await;
+    let (request, session, challenge) = released(&ana, RequestSecondStep::NoTwoStep, &conn).await;
+    let data = finish_data(&signer, &ana.uuid, &request.uuid, &challenge, 1);
+    let (other, id) = (pool.clone(), request.uuid.clone());
+    // Its end, now: by the time the finish is saved, it's over.
+    let ends = elsewhere(move || {
+        let (pool, id) = (other.clone(), id.clone());
+        async move {
+            let conn = pool.get().await.unwrap();
+            let now = Utc::now().naive_utc();
+            conn.run(move |conn| {
+                use crate::db::keykeeper_schema::keykeeper_recovery_sessions as sessions;
+                diesel::update(sessions::table.filter(sessions::request_uuid.eq(id)))
+                    .set(sessions::expires_at.eq(now))
+                    .execute(conn)
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    });
+    let mut before = rows_but_the_clock(&conn).await;
+    before.remove("keykeeper_recovery_sessions");
+    let finished = ELSEWHERE.scope(ends, finish_with(&session, &data, &ip(), &conn)).await;
+    assert_eq!(refused(finished).0, 401);
+    let mut after = rows_but_the_clock(&conn).await;
+    after.remove("keykeeper_recovery_sessions");
+    assert_eq!(after, before, "nothing saved");
+    assert!(fresh(&ana, &conn).await.check_valid_password(PASSWORD));
+}
+
+crate::on_each_database!(session_ends_while_finishing, 2, a_session_that_ends_while_finishing);
+
+/// A finish that skips the second step holds what decides two-step login's
+/// rule while it's saved: an admin turning the rule on at that moment waits
+/// for it, and turning it on comes after the finish, whole. Before, on
+/// PostgreSQL, the rule was saved while the finish that had checked it
+/// before went on.
+async fn a_finish_holds_off_a_rule_change(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let ana = account("ana@example.test", Some(&signer), &conn).await;
+    authenticator(&ana, &conn).await;
+    let acme = admin_of(&ana, "Acme", &conn).await;
+    let (request, session, challenge) = released(&ana, RequestSecondStep::NotCounted, &conn).await;
+    let data = finish_data(&signer, &ana.uuid, &request.uuid, &challenge, 1);
+
+    let finishing = pool.get().await.unwrap();
+    let (there, go) =
+        finishing.pause_at(|sql| sql.starts_with("UPDATE") && sql.contains("keykeeper_recovery_requests"), false).await;
+    // Its answer is a sign-in, which may meet the rule by then: what was
+    // saved is what counts here.
+    let finished = tokio::spawn(async move { drop(finish_with(&session, &data, &ip(), &finishing).await) });
+    reached(there).await;
+    let (other, org) = (pool.get().await.unwrap(), acme.uuid.clone());
+    let turned = tokio::spawn(async move { OrgAdminTwoStep::set(&org, TwoStepScope::Admins, &other).await });
+    tokio::time::sleep(ANOTHER_SAVE).await;
+    let waited = !turned.is_finished();
+    go.send(()).unwrap();
+    finished.await.unwrap();
+    turned.await.unwrap().unwrap();
+    assert!(waited, "the rule's change waited for the finish");
+    assert!(fresh(&ana, &conn).await.check_valid_password(NEW_PASSWORD), "the finish was saved");
+    assert!(TwoFactor::find_by_user(&ana.uuid, &conn).await.is_empty());
+    assert_eq!(OrgAdminTwoStep::scope(&acme.uuid, &conn).await.unwrap(), TwoStepScope::Admins);
+}
+
+crate::on_each_database!(finish_holds_off_rule, 3, a_finish_holds_off_a_rule_change);
+
+/// The server stops sending email with three requests going: Ana's recovery
+/// code waiting with "I lost my second step too", Ben's the same and
+/// released, and Cleo's, which passed her authenticator app. Before any job
+/// runs, Ana's isn't released and Ben's doesn't finish, as the job decides,
+/// and Cleo's is released; every one of them hears that email stopped. Then
+/// the job cancels Ana's and Ben's and leaves Cleo's. Before, a route went
+/// on with what the job would cancel.
+async fn email_stopping_before_the_job(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let device = DeviceId::from("new".to_owned());
+    let (proof, ..) = code(0);
+    let back = |id, email| GrantFields {
+        request_id: Some(id),
+        request_token: Some("token"),
+        ..fields(&device, email, &proof)
+    };
+
+    let ana = account("ana@example.test", Some(&signer), &conn).await;
+    authenticator(&ana, &conn).await;
+    let mut anas = waiting(&ana, RequestKind::Code, None, &conn).await;
+    anas.set_second_step(RequestSecondStep::LostToo);
+    anas.token_hash = Some(sso_hash("token"));
+    (anas.device_uuid, anas.device_type) = (Some(device.clone()), Some(10));
+    save_whole(&anas, &conn).await;
+    end_wait(&anas.uuid, &conn).await;
+
+    let ben = account("ben@example.test", Some(&signer), &conn).await;
+    authenticator(&ben, &conn).await;
+    let (bens, session, challenge) = SENDS_EMAIL.scope(true, released(&ben, RequestSecondStep::LostToo, &conn)).await;
+    let data = finish_data(&signer, &ben.uuid, &bens.uuid, &challenge, 1);
+
+    let cleo = account("cleo@example.test", Some(&signer), &conn).await;
+    authenticator(&cleo, &conn).await;
+    let mut cleos = waiting(&cleo, RequestKind::Code, None, &conn).await;
+    cleos.set_second_step(RequestSecondStep::Authenticator);
+    cleos.token_hash = Some(sso_hash("token"));
+    (cleos.device_uuid, cleos.device_type) = (Some(device.clone()), Some(10));
+    save_whole(&cleos, &conn).await;
+    end_wait(&cleos.uuid, &conn).await;
+    for user in [&ana, &ben, &cleo] {
+        AccountRecovery::server_sent_email(&user.uuid, true, &conn).await.unwrap();
+    }
+
+    // Email stopped (this test's server sends none), and the job hasn't run.
+    assert_eq!(message(code_grant(&back(anas.uuid.as_str(), "ana@example.test"), &ip(), &conn).await), EMAIL_STOPPED);
+    assert_eq!(state(&anas, &conn).await, Some(RequestState::Waiting));
+    assert_eq!(message(finish_with(&session, &data, &ip(), &conn).await), EMAIL_STOPPED);
+    assert!(fresh(&ben, &conn).await.check_valid_password(PASSWORD));
+    let cleos_now =
+        code_grant(&back(cleos.uuid.as_str(), "cleo@example.test"), &ip(), &conn).await.unwrap().into_inner();
+    assert!(cleos_now["KeykeeperRecoverySession"].is_string(), "{cleos_now}");
+    for user in [&ana, &ben, &cleo] {
+        let mut profile = json!({});
+        crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &user.uuid, &conn).await;
+        assert_eq!(profile["keykeeperEmailStopped"], true, "{}", user.email);
+    }
+
+    clock::run(Utc::now().naive_utc(), &conn).await;
+    for (request, canceled) in [(&anas, true), (&bens, true), (&cleos, false)] {
+        let now = RecoveryRequest::find(&request.uuid, &conn).await.unwrap().unwrap();
+        let by_job = now.canceled_by.as_deref() == Some(CANCELED_BY_NO_EMAIL);
+        assert_eq!(by_job, canceled, "{:?}", now.state());
+    }
+    assert_eq!(state(&cleos, &conn).await, Some(RequestState::Released));
+}
+
+crate::on_each_database!(email_stops_before_the_job, 1, email_stopping_before_the_job);
+
+/// What turning email off does to a recovery code's request rests on why it
+/// skipped the second step, as it was kept, not on the methods the account
+/// has by then: Dana's account had no method that counts, and she has added
+/// an authenticator app since, so hers goes on; Eli chose "I lost my second
+/// step too", and has removed his since, so his stops. The routes and the
+/// job agree. Before, the job went by the methods there were when it ran.
+async fn what_email_stopping_does_rests_on_the_request(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let device = DeviceId::from("new".to_owned());
+    let (proof, ..) = code(0);
+    let mut requests = Vec::new();
+    for (email, second_step) in
+        [("dana@example.test", RequestSecondStep::NotCounted), ("eli@example.test", RequestSecondStep::LostToo)]
+    {
+        let user = account(email, Some(&signer), &conn).await;
+        if second_step == RequestSecondStep::NotCounted {
+            authenticator(&user, &conn).await;
+        }
+        let mut request = waiting(&user, RequestKind::Code, None, &conn).await;
+        request.set_second_step(second_step);
+        request.token_hash = Some(sso_hash("token"));
+        (request.device_uuid, request.device_type) = (Some(device.clone()), Some(10));
+        save_whole(&request, &conn).await;
+        end_wait(&request.uuid, &conn).await;
+        requests.push((user, request));
+    }
+    let back = |id, email| GrantFields {
+        request_id: Some(id),
+        request_token: Some("token"),
+        ..fields(&device, email, &proof)
+    };
+    let (dana, danas) = &requests[0];
+    let (eli, elis) = &requests[1];
+    assert!(!TwoFactor::find_by_user(&dana.uuid, &conn).await.is_empty(), "added since");
+    assert!(TwoFactor::find_by_user(&eli.uuid, &conn).await.is_empty(), "removed since");
+    assert_eq!(message(code_grant(&back(elis.uuid.as_str(), eli.email.as_str()), &ip(), &conn).await), EMAIL_STOPPED);
+
+    clock::run(Utc::now().naive_utc(), &conn).await;
+    assert_eq!(state(danas, &conn).await, Some(RequestState::Waiting));
+    let elis_now = RecoveryRequest::find(&elis.uuid, &conn).await.unwrap().unwrap();
+    assert_eq!(elis_now.canceled_by.as_deref(), Some(CANCELED_BY_NO_EMAIL));
+    let danas_now =
+        code_grant(&back(danas.uuid.as_str(), dana.email.as_str()), &ip(), &conn).await.unwrap().into_inner();
+    assert!(danas_now["KeykeeperRecoverySession"].is_string(), "{danas_now}");
+}
+
+crate::on_each_database!(email_stopping_rests_on_the_request, 1, what_email_stopping_does_rests_on_the_request);

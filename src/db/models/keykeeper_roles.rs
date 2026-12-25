@@ -374,9 +374,10 @@ pub async fn try_find(member_id: &MembershipId, conn: &DbConn) -> ApiResult<Opti
 }
 
 /// `find`, in a transaction the caller holds, which holds the membership's
-/// row (account recovery's recheck, keykeeper_stale_saves): a role that
-/// doesn't parse is none.
-pub(super) fn read(
+/// row (account recovery's recheck, keykeeper_stale_saves; two-step login's
+/// rule, read again as a recovery finishes): a role that doesn't parse is
+/// none.
+pub(crate) fn read(
     member_id: &MembershipId,
     conn: &mut crate::db::DbConnInner,
 ) -> QueryResult<Option<CustomPermissions>> {

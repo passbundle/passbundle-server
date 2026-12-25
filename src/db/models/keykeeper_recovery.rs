@@ -580,10 +580,16 @@ pub(super) const OPEN_STATES: [&str; 4] = [
 pub enum RequestSecondStep {
     /// The account has no two-step login.
     NoTwoStep,
-    /// None that counts was passed: the account's only methods don't count
-    /// here, "I lost my second step too", or, while the request asks for its
-    /// second step, none yet.
+    /// None that counts was passed, because the account has none that counts
+    /// here, or, while the request asks for its second step, none yet.
     NotCounted,
+    /// None was passed because the person chose "I lost my second step too"
+    /// with one that counts on the account (L-k). It waits and ends as
+    /// `NotCounted` does, but rests on email (R5), which an account with no
+    /// method that counts doesn't, so the reason is kept apart: a method
+    /// added or removed later doesn't change what turning email off does to
+    /// it (`RecoveryRequest::needs_email`).
+    LostToo,
     /// An authenticator app's code (provider 0).
     Authenticator,
     /// A security key or passkey (provider 7).
@@ -595,15 +601,23 @@ impl RequestSecondStep {
         match self {
             Self::NoTwoStep => "none",
             Self::NotCounted => "not-counted",
+            Self::LostToo => "lost-too",
             Self::Authenticator => "authenticator",
             Self::SecurityKey => "security-key",
         }
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        [Self::NoTwoStep, Self::NotCounted, Self::Authenticator, Self::SecurityKey]
+        [Self::NoTwoStep, Self::NotCounted, Self::LostToo, Self::Authenticator, Self::SecurityKey]
             .into_iter()
             .find(|step| step.as_str() == text)
+    }
+
+    /// Whether no second step that counts was passed, on an account with
+    /// two-step login: the request waits at least 7 days, and ends with
+    /// two-step login off.
+    pub const fn none_counted(self) -> bool {
+        matches!(self, Self::NotCounted | Self::LostToo)
     }
 }
 
@@ -627,11 +641,15 @@ impl RequestSecondStep {
 /// - Turning Strict, or its passkey tick, off: 7 days.
 pub fn path_hours(kind: RequestKind, second_step: RequestSecondStep, taken: TakenWaits) -> i32 {
     match (kind, second_step) {
-        (RequestKind::Code, RequestSecondStep::NotCounted) => taken.code.max(taken.second_step).max(FLOOR_HOURS),
+        (RequestKind::Code, RequestSecondStep::NotCounted | RequestSecondStep::LostToo) => {
+            taken.code.max(taken.second_step).max(FLOOR_HOURS)
+        }
         (RequestKind::Code | RequestKind::PinReset, _) => taken.code,
         (RequestKind::Helper, RequestSecondStep::NoTwoStep | RequestSecondStep::SecurityKey) => taken.helper,
         (RequestKind::Helper, RequestSecondStep::Authenticator) => taken.helper.max(FLOOR_HOURS),
-        (RequestKind::Helper, RequestSecondStep::NotCounted) => taken.second_step.max(FLOOR_HOURS),
+        (RequestKind::Helper, RequestSecondStep::NotCounted | RequestSecondStep::LostToo) => {
+            taken.second_step.max(FLOOR_HOURS)
+        }
         (RequestKind::SecondStep, _) => taken.second_step,
         (RequestKind::Delete, _) => DELETE_WAIT_HOURS,
         (RequestKind::StrictOff | RequestKind::PasskeyOnlyOff, _) => STRICT_OFF_WAIT_HOURS,
