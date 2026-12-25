@@ -3323,6 +3323,71 @@ async fn a_tick_and_the_last_keys_removal_at_once(pool: DbPool) {
 
 crate::on_each_database!(tick_and_last_key, 3, a_tick_and_the_last_keys_removal_at_once);
 
+/// Strict's tick for only a passkey or security key, from one of Ana's
+/// sessions, and a sign-in with her two-step recovery code at the same
+/// moment, each held at its write while the other runs. The code turns
+/// every method off, the tick deletes the code: either the code goes first
+/// and the tick, finding no key, is refused, or the tick goes first and the
+/// code is refused. Never the tick on with no key. Before, the sign-in
+/// checked the code it had read and then removed every method, unlocked.
+async fn a_tick_and_a_two_step_recovery_code_at_once(pool: DbPool) {
+    use crate::api::core::two_factor::webauthn::TestKey;
+    crate::auth::signing_key_for_tests();
+
+    for code_held in [true, false] {
+        let conn = pool.get().await.unwrap();
+        let mut ana = account(&format!("tick-code-{code_held}@example.test"), None, &conn).await;
+        let key = TestKey::new();
+        TwoFactor::new(ana.uuid.clone(), TwoFactorType::Webauthn, key.kept()).save(&conn).await.unwrap();
+        let code = "abcdefghijklmnopqrstuvwxyz234567".to_owned();
+        ana.save_recovery_code(Some(User::two_step_recovery_hash(&code)), false, &conn).await.unwrap();
+        let strict = |token: Option<String>| {
+            let data = json!({ "masterPasswordHash": PASSWORD, "passkeyOnly": true, "twoFactorToken": token });
+            Json(serde_json::from_value::<settings::StrictData>(data).unwrap())
+        };
+        let laptop = signed_in(&ana, "laptop", &conn).await;
+        let method = crate::api::core::keykeeper_device_approval::SignInMethod::master_password();
+        let (_, asked) = refused(settings::put_strict(strict(None), laptop, method, pool.get().await.unwrap()).await);
+        let tick = strict(Some(key.touch(&asked["TwoFactorProviders2"]["7"])));
+        let laptop = signed_in(&ana, "laptop", &conn).await;
+
+        let (held, other) = (pool.get().await.unwrap(), pool.get().await.unwrap());
+        let take = |conn: DbConn, user: UserId, code: String| async move {
+            AccountRecovery::take_two_step_recovery_code(&user, code, &conn).await.unwrap()
+        };
+        let (taken, ticked) = if code_held {
+            let (there, go) = held.pause_at(|sql| sql.starts_with("DELETE FROM twofactor "), false).await;
+            let taking = tokio::spawn(take(held, ana.uuid.clone(), code.clone()));
+            reached(there).await;
+            let ticking = tokio::spawn(put_strict_from(tick, laptop, other));
+            tokio::time::sleep(ANOTHER_SAVE).await;
+            go.send(()).unwrap();
+            (taking.await.unwrap(), ticking.await.unwrap())
+        } else {
+            let (there, go) =
+                held.pause_at(|sql| sql.starts_with("INSERT") && sql.contains("strict_passkey_only"), false).await;
+            let ticking = tokio::spawn(put_strict_from(tick, laptop, held));
+            reached(there).await;
+            let taking = tokio::spawn(take(other, ana.uuid.clone(), code.clone()));
+            tokio::time::sleep(ANOTHER_SAVE).await;
+            go.send(()).unwrap();
+            (taking.await.unwrap(), ticking.await.unwrap())
+        };
+
+        let what = format!("code held: {code_held}, taken {taken}, ticked {ticked:?}");
+        let has_key = TwoFactor::find_by_user_and_type(&ana.uuid, TwoFactorType::Webauthn, &conn).await.is_some();
+        let tick_on = Strict::of(&ana.uuid, &conn).await.unwrap().passkey_only;
+        assert!(has_key || !tick_on, "the tick with no key: {what}");
+        if code_held {
+            assert!(taken && ticked.is_err() && !has_key && !tick_on, "{what}");
+        } else {
+            assert!(!taken && ticked.is_ok() && has_key && tick_on, "{what}");
+        }
+    }
+}
+
+crate::on_each_database!(tick_and_code, 3, a_tick_and_a_two_step_recovery_code_at_once);
+
 /// An organization of its own for `user`, with them an admin, whose two-step
 /// rule is off for now.
 async fn admin_of(user: &User, name: &str, conn: &DbConn) -> Organization {

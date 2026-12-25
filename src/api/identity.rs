@@ -1298,7 +1298,17 @@ async fn twofactor_auth(
             // non-breaking space at either end included, is refused: this
             // used to trim every kind of white space first.
             let recovery_code = User::two_step_recovery_canonical(twofactor_code);
-            if !recovery_code.is_some_and(|code| user.check_valid_recovery_code(&code)) {
+            // Keykeeper: checked again, and every method, the code, and the
+            // remembered devices removed, in one transaction under the
+            // account's lock, which a tick for only a passkey or security key
+            // takes too (keykeeper_recovery_steps).
+            let taken = match recovery_code {
+                Some(code) if user.check_valid_recovery_code(&code) => {
+                    crate::db::models::AccountRecovery::take_two_step_recovery_code(&user.uuid, code, conn).await?
+                }
+                _ => false,
+            };
+            if !taken {
                 err!(
                     "Two-step token is invalid. Try again.",
                     ErrorEvent {
@@ -1307,12 +1317,8 @@ async fn twofactor_auth(
                 )
             }
 
-            // Remove all twofactors from the user
-            TwoFactor::delete_all_by_user(&user.uuid, conn).await?;
-
             // No device may keep skipping 2FA once every second factor is gone.
             // `device` is cleared in memory too, since saving it later would restore its token.
-            Device::clear_twofactor_remember_by_user(&user.uuid, conn).await?;
             device.delete_twofactor_remember();
 
             enforce_2fa_policy(user, &user.uuid, device.atype, &ip.ip, conn).await?;

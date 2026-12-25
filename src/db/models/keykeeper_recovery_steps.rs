@@ -1695,6 +1695,31 @@ impl AccountRecovery {
         .await
     }
 
+    /// The two-step recovery code taken at sign-in (`canonical`, its typed
+    /// form made canonical): checked again under the account's lock against
+    /// the code stored then, and refused while Strict's tick for only a
+    /// passkey or security key is on (ticking it deletes the code). Taken, it
+    /// turns two-step login off in the same transaction: every method, the
+    /// code, and the remembered devices. So a tick saved at the same moment and
+    /// this never both go through, and the tick is never on with no key.
+    pub async fn take_two_step_recovery_code(user: &UserId, canonical: String, conn: &DbConn) -> ApiResult<bool> {
+        let owner = user.clone();
+        RecoveryRequest::account_locked(user, conn, move |conn| {
+            let kept: Option<String> =
+                users::table.filter(users::uuid.eq(&owner)).select(users::totp_recover).first(conn)?;
+            let right = kept.is_some_and(|kept| ct_eq(super::User::two_step_recovery_hash(&canonical), kept));
+            if !right || Strict::read(&owner, conn)?.passkey_only {
+                return Ok(false);
+            }
+            turn_two_step_off(&owner, conn)?;
+            diesel::update(devices::table.filter(devices::user_uuid.eq(&owner)))
+                .set(devices::twofactor_remember.eq(None::<String>))
+                .execute(conn)?;
+            Ok(true)
+        })
+        .await
+    }
+
     /// `turn_strict_on`'s writes, in the caller's transaction, which holds the
     /// locks of the account's open requests and of the account.
     pub fn turn_strict_on_locked(
