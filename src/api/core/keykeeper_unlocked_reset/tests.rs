@@ -165,7 +165,7 @@ async fn a_new_password_after_the_wait(pool: DbPool) {
     authenticator(&ana, &conn).await;
     let phone = session(&ana, "phone", &conn).await.device;
     let mut row = AccountRecovery::find(&ana.uuid, &conn).await.unwrap().unwrap();
-    row.must_change_password = true;
+    (row.must_change_password, row.password_given) = (true, true);
     row.save(&conn).await.unwrap();
     let other = waiting(&ana, RequestKind::Code, None, &conn).await;
 
@@ -208,7 +208,7 @@ async fn a_new_password_after_the_wait(pool: DbPool) {
     assert!(!TwoFactor::find_by_user(&ana.uuid, &conn).await.is_empty(), "two-step login stays on (M6)");
     assert!(RecoveryCode::find(&ana.uuid, &conn).await.unwrap().is_some(), "the recovery code stays");
     let row = AccountRecovery::find(&ana.uuid, &conn).await.unwrap().unwrap();
-    assert!(!row.must_change_password && row.signing_key == Some(signer.public_key()));
+    assert!(!row.must_change_password && !row.password_given && row.signing_key == Some(signer.public_key()));
     let done = RecoveryRequest::find(&request.uuid, &conn).await.unwrap().unwrap();
     assert_eq!((done.state(), done.new_password), (Some(RequestState::Done), None), "its values are gone");
     assert!(done.not_me_open, "a signed-in device may answer it with This wasn't me");

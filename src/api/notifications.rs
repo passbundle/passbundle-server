@@ -163,6 +163,16 @@ async fn websockets_hub<'r>(
         Ok(false) => err_code!("Invalid token", 401),
         Err(e) => return Err(e.with_msg(crate::auth::NOT_NOW).with_code(503)),
     }
+    // Keykeeper: nor for someone whose organization gave them their master
+    // password, until they've chosen their own (keykeeper_given_password).
+    match crate::db::models::keykeeper_recovery::AccountRecovery::password_is_given(&claims.sub, &conn).await {
+        Ok(false) => {}
+        Ok(true) => err_code!(
+            crate::api::core::keykeeper_given_password::CHOOSE_FIRST,
+            crate::api::core::keykeeper_given_password::REFUSED.code
+        ),
+        Err(e) => return Err(e.with_msg(crate::auth::NOT_NOW).with_code(503)),
+    }
 
     let (mut rx, guard) = {
         let users = Arc::clone(&WS_USERS);

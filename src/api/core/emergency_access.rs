@@ -1163,7 +1163,7 @@ mod keykeeper_tests {
     use super::*;
     use crate::{
         auth::ClientIp,
-        db::models::{Device, DeviceId, MembershipStatus},
+        db::models::{Device, DeviceId, MembershipStatus, keykeeper_recovery::AccountRecovery},
     };
 
     /// An account with this master password hash. The server's own rounds on
@@ -1515,6 +1515,13 @@ mod keykeeper_tests {
         let quiet =
             contact(&grantor, &friend, EmergencyAccessStatus::Confirmed, EmergencyAccessType::View, &conn).await;
 
+        // With a master password their organization gave the grantor: the
+        // executor's own replaces it, so nobody is asked to choose another
+        // (DESIGN.md, "Someone recovered chooses their own").
+        let mut row = AccountRecovery::new(&grantor.uuid);
+        (row.must_change_password, row.password_given) = (true, true);
+        row.save(&conn).await.unwrap();
+
         password_emergency_access(
             approved.uuid.clone(),
             new_password(&grantor.email, 600_000),
@@ -1525,6 +1532,8 @@ mod keykeeper_tests {
         .await
         .unwrap();
 
+        let row = AccountRecovery::find(&grantor.uuid, &conn).await.unwrap().unwrap();
+        assert_eq!((row.must_change_password, row.password_given), (false, false));
         for id in [&approved.uuid, &asking.uuid, &quiet.uuid] {
             let now = EmergencyAccess::find_by_uuid_and_grantor_uuid(id, &grantor.uuid, &conn).await.unwrap();
             assert_eq!(now.status, EmergencyAccessStatus::Confirmed as i32, "{id}");

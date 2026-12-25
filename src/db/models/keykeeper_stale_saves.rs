@@ -321,7 +321,8 @@ impl User {
     /// is `RECOVERY_CHANGED`. With a new master password (`cancel`), it's a
     /// new master key, so every legacy contact who asked for access, or was
     /// approved, goes back to confirmed in the same transaction, as
-    /// `save_new_master_key` does.
+    /// `save_new_master_key` does, and the account is marked as having a
+    /// master password it was given (`AccountRecovery::password_was_given`).
     pub async fn save_recovered(
         &mut self,
         read: &Credentials,
@@ -350,7 +351,15 @@ impl User {
             if cancel.is_some() {
                 EmergencyAccess::back_to_confirmed(&user.uuid, user.updated_at, conn)?;
             }
-            cancel_requests(user, cancel, conn)
+            let canceled = cancel_requests(user, cancel, conn)?;
+            // Somebody else set this one and knows it, so the person chooses
+            // their own before their vault opens (keykeeper_given_password).
+            // After what a new master password clears, and again at each
+            // recovery.
+            if cancel.is_some() {
+                AccountRecovery::password_was_given(&user.uuid, conn)?;
+            }
+            Ok(canceled)
         })
         .await
     }

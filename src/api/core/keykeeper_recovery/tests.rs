@@ -1627,7 +1627,7 @@ async fn a_refused_change_cancels_nothing(pool: DbPool) {
     let conn = pool.get().await.unwrap();
     let ana = account("ana@example.test", None, &conn).await;
     let mut row = AccountRecovery::new(&ana.uuid);
-    row.must_change_password = true;
+    (row.must_change_password, row.password_given) = (true, true);
     row.save(&conn).await.unwrap();
     let going = waiting(&ana, RequestKind::Code, None, &conn).await;
     let mut stale = fresh(&ana, &conn).await;
@@ -1638,7 +1638,11 @@ async fn a_refused_change_cancels_nothing(pool: DbPool) {
     stale.set_password(NEW_PASSWORD, None, true, None, &conn).await.unwrap();
     assert!(stale.save_canceling(&read, Some(CANCELED_BY_PASSWORD_CHANGE), &conn).await.is_err());
     assert_eq!(state(&going, &conn).await, Some(RequestState::Waiting));
-    let must = async || AccountRecovery::find(&ana.uuid, &conn).await.unwrap().unwrap().must_change_password;
+    let must = async || {
+        let row = AccountRecovery::find(&ana.uuid, &conn).await.unwrap().unwrap();
+        assert_eq!(row.must_change_password, row.password_given, "both or neither");
+        row.must_change_password
+    };
     assert!(must().await);
 
     let mut now = fresh(&ana, &conn).await;
@@ -1685,7 +1689,7 @@ async fn registering_the_signing_key(pool: DbPool) {
     assert_eq!(save(&laptop, &key, &challenge().await).await, Ok(false), "the same key again replaces nothing");
     assert_eq!(save(&laptop, &second.public_key(), &challenge().await).await, Ok(true));
     let mut profile = json!({});
-    crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &ana.uuid, &conn).await;
+    crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &ana.uuid, &conn).await.unwrap();
     assert_eq!(profile["keykeeperSigningKey"], second.public_key());
     assert_eq!(
         (&profile["keykeeperMustChangePassword"], &profile["keykeeperStrict"], &profile["keykeeperRecoveryCode"]),
@@ -2106,7 +2110,7 @@ async fn what_the_clock_ends(pool: DbPool) {
     assert_eq!(state(&lost, &conn).await, Some(RequestState::Canceled), "this server sends no email");
     assert_eq!(state(&with_code, &conn).await, Some(RequestState::Waiting), "a recovery code still works");
     let mut profile = json!({});
-    crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &ana.uuid, &conn).await;
+    crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &ana.uuid, &conn).await.unwrap();
     assert_eq!(profile["keykeeperEmailStopped"], true);
 
     // The job has run all along.
@@ -3154,13 +3158,13 @@ async fn email_stopped_with_a_wait_going(pool: DbPool) {
     AccountRecovery::server_sent_email(&ana.uuid, true, &conn).await.unwrap();
     clock::run(Utc::now().naive_utc(), &conn).await;
     let mut profile = json!({});
-    crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &ana.uuid, &conn).await;
+    crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &ana.uuid, &conn).await.unwrap();
     assert_eq!(profile["keykeeperEmailStopped"], true);
     assert_eq!(state(&request, &conn).await, Some(RequestState::Waiting));
     let ben = account("ben@example.test", None, &conn).await;
     AccountRecovery::server_sent_email(&ben.uuid, true, &conn).await.unwrap();
     let mut profile = json!({});
-    crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &ben.uuid, &conn).await;
+    crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &ben.uuid, &conn).await.unwrap();
     assert_eq!(profile["keykeeperEmailStopped"], false, "nothing going, nothing to say");
 }
 
@@ -3744,7 +3748,7 @@ async fn email_stopping_before_the_job(pool: DbPool) {
     assert!(cleos_now["KeykeeperRecoverySession"].is_string(), "{cleos_now}");
     for user in [&ana, &ben, &cleo] {
         let mut profile = json!({});
-        crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &user.uuid, &conn).await;
+        crate::db::models::keykeeper_recovery::put_in_profile(&mut profile, &user.uuid, &conn).await.unwrap();
         assert_eq!(profile["keykeeperEmailStopped"], true, "{}", user.email);
     }
 

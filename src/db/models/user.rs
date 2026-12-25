@@ -370,7 +370,7 @@ impl User {
         }
     }
 
-    pub async fn to_json(&self, conn: &DbConn) -> Value {
+    pub async fn to_json(&self, conn: &DbConn) -> crate::api::ApiResult<Value> {
         let mut orgs_json = Vec::new();
         for c in Membership::find_confirmed_by_user(&self.uuid, conn).await {
             orgs_json.push(c.to_json(conn).await);
@@ -422,14 +422,14 @@ impl User {
         // Keykeeper: what the person's plans give, where PLANS_ENFORCED is
         // set. With it off this adds `keykeeperPlan` and changes nothing
         // (DESIGN.md, "Plans and billing").
-        super::put_in_profile(&mut profile, &self.uuid, conn).await;
+        super::put_in_profile(&mut profile, &self.uuid, conn).await?;
         // Keykeeper: whether they ask again before a passkey sign-in,
         // `{"mode", "encryptedSites"}`, their chosen sites encrypted with
         // their account's key (keykeeper_passkey_ask_again). Upstream's apps
         // ignore it.
         profile["keykeeperPasskeyAskAgain"] =
             crate::api::core::keykeeper_passkey_ask_again::own_setting(&self.uuid, conn).await.to_json();
-        profile
+        Ok(profile)
     }
 
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
