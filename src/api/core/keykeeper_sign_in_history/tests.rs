@@ -1595,11 +1595,18 @@ async fn an_outage_ends_no_session(pool: DbPool) {
             assert_eq!(refresh_answer(&endpoint, &token).await.0, 200, "{what}: once it's back");
         }
         // Upstream's lookups that stop the request instead: a server error,
-        // which ends no session either.
+        // which ends no session either. A refresh by single sign-on reads
+        // the memberships first for the two-step rule (`requirements_in`),
+        // whose failed read says to try again.
         for table in ["users_organizations", "twofactor"] {
-            let (status, body) = without_table(table, &conn, refresh_answer(&endpoint, &token)).await;
-            assert_eq!(status, 500, "{how}, {table}: {body}");
-            assert!(!body.contains("invalid_grant"), "{how}, {table}: {body}");
+            let answer = without_table(table, &conn, refresh_answer(&endpoint, &token)).await;
+            if how == "single sign-on" && table == "users_organizations" {
+                assert_not_now(&answer, &format!("{how}, {table}"));
+            } else {
+                let (status, body) = &answer;
+                assert_eq!(*status, 500, "{how}, {table}: {body}");
+                assert!(!body.contains("invalid_grant"), "{how}, {table}: {body}");
+            }
             assert_eq!(refresh_answer(&endpoint, &token).await.0, 200, "{how}, {table}: once it's back");
         }
         // The session is found, and noting its use fails: nothing is half done.
