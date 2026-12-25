@@ -10,7 +10,7 @@ use crate::{
     api::{
         ApiResult, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType,
         core::{CipherSyncData, CipherSyncType, accept_org_invite, log_event, two_factor},
-        identity::not_now,
+        identity::try_again,
     },
     auth::{
         AdminHeaders, ClientIp, Headers, ManagerHeaders, ManagerHeadersLoose, OrgMemberHeaders, OwnerHeaders,
@@ -2816,13 +2816,7 @@ pub(super) async fn set_policy(
     ip: &std::net::IpAddr,
     conn: &DbConn,
 ) -> ApiResult<OrgPolicy> {
-    save_policy(org_id, pol_type_enum, data, act_user_id, device_type, ip, conn).await.map_err(|err| {
-        if err.is_database() {
-            not_now(err)
-        } else {
-            err
-        }
-    })
+    save_policy(org_id, pol_type_enum, data, act_user_id, device_type, ip, conn).await.map_err(try_again)
 }
 
 async fn save_policy(

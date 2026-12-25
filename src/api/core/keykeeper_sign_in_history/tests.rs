@@ -19,8 +19,8 @@ use super::{
     super::keykeeper_recovery::{
         apply_strict_policies, clock,
         tests::{
-            PASSWORD, Signer, account, authenticator, ip, member_of, message, refused, sent, signed_in as session,
-            state, waiting,
+            PASSWORD, Signer, account, authenticator, code, ip, member_of, message, refused, sent,
+            signed_in as session, state, waiting,
         },
     },
     super::keykeeper_two_step::{
@@ -2001,6 +2001,103 @@ async fn an_unread_policy_lets_nobody_in(pool: DbPool) {
 }
 
 crate::on_each_database!(outage_lets_nobody_in, 1, an_unread_policy_lets_nobody_in);
+
+/// While accounts can't be looked up, no way of signing in says that what was
+/// typed is wrong, or gives the settings of an email nobody has: it's "try
+/// again later", the same whether the address has an account or not, and
+/// nothing is written down about it. Then each gets their own answer.
+async fn an_outage_is_no_wrong_password(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let endpoint = token_endpoint(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let mut ana = account("ana@example.test", Some(&signer), &conn).await;
+    ana.save_new_api_key(false, &conn).await.unwrap();
+    let key = ana.api_key.clone().unwrap();
+    let mut nobody = User::new("nobody@example.test", None);
+    nobody.uuid = UserId::from(crate::util::get_uuid());
+    let (proof, ..) = code(0);
+    let proof = proof.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D");
+    let from = std::cell::Cell::new(0);
+    let post = async |path: &str, kind: ContentType, body: String| {
+        from.set(from.get() + 1);
+        let address = format!("198.51.100.{}:443", from.get());
+        let request = endpoint.post(path.to_owned()).header(kind).body(body).remote(address.parse().unwrap());
+        let answer = request.dispatch().await;
+        (answer.status().code, answer.into_string().await.unwrap_or_default())
+    };
+    let answers = async |user: &User| {
+        let email = user.email.replace('@', "%40");
+        let device = "device_identifier=tablet&device_name=firefox&device_type=10";
+        let token = "/identity/connect/token";
+        from.set(from.get() + 1);
+        [
+            ("a password", password_answer(&endpoint, user, &format!("198.51.100.{}", from.get())).await),
+            (
+                "an API key",
+                post(
+                    token,
+                    ContentType::Form,
+                    format!(
+                        "grant_type=client_credentials&client_id=user.{}&client_secret={key}&scope=api&{device}",
+                        user.uuid
+                    ),
+                )
+                .await,
+            ),
+            (
+                "a recovery code",
+                post(
+                    token,
+                    ContentType::Form,
+                    format!(
+                        "grant_type=keykeeper_recovery_code&client_id=web&username={email}&keykeeperRecoveryProof={proof}&{device}"
+                    ),
+                )
+                .await,
+            ),
+            (
+                "the settings a password is worked out with",
+                post("/identity/accounts/prelogin", ContentType::JSON, json!({ "email": user.email }).to_string()).await,
+            ),
+        ]
+    };
+
+    let before = conn.every_row().await;
+    let (hers, nobodys) = without_table("users", &conn, async { (answers(&ana).await, answers(&nobody).await) }).await;
+    let mut wrong = Vec::new();
+    for ((what, hers), (_, nobodys)) in hers.iter().zip(&nobodys) {
+        if hers.0 != 503 || !hers.1.contains("Try again in a moment.") {
+            wrong.push(format!("{what}: {hers:?}"));
+        }
+        if hers != nobodys {
+            wrong.push(format!("{what}, for an address nobody has: {nobodys:?}"));
+        }
+    }
+    // Nor is an approval that can't be looked up a failed sign-in.
+    let approved = async || {
+        let form = format!(
+            "grant_type=password&username=ana%40example.test&password=code&authrequest={}&scope=api%20offline_access&client_id=web&device_identifier=tablet&device_name=firefox&device_type=10",
+            nobody.uuid
+        );
+        post("/identity/connect/token", ContentType::Form, form).await
+    };
+    let unread = without_table("auth_requests", &conn, approved()).await;
+    if unread.0 != 503 {
+        wrong.push(format!("a device's approval: {unread:?}"));
+    }
+    let after = conn.every_row().await;
+    wrong.extend(before.iter().filter(|(t, rows)| after[*t] != **rows).map(|(t, _)| format!("{t} changed")));
+    assert_eq!(wrong, Vec::<String>::new());
+
+    assert!(approved().await.1.contains("Auth request not found"));
+    let (hers, nobodys) = (answers(&ana).await, answers(&nobody).await);
+    assert!(hers[0].1.0 == 200 && hers[1].1.0 == 200 && hers[3].1.0 == 200, "{hers:?}");
+    assert!(nobodys[0].1.1.contains("Username or password is incorrect"), "{nobodys:?}");
+    assert_eq!(nobodys.map(|(_, answer)| answer.0), [400, 400, 400, 200]);
+}
+
+crate::on_each_database!(outage_is_no_wrong_password, 2, an_outage_is_no_wrong_password);
 
 /// A session that's really over is over, in the one answer it always was,
 /// whatever the reason, so it tells a stranger nothing: a token that isn't

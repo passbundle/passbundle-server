@@ -340,9 +340,10 @@ pub async fn code_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn) 
 }
 
 /// The account whose recovery code this proof is, or the one answer for
-/// everything else, after the same reads and the same comparison.
+/// everything else, after the same reads and the same comparison. An account
+/// that can't be looked up is an error, whoever's it is, not a wrong code.
 async fn account_of_code(username: &str, proof: &str, conn: &DbConn) -> ApiResult<User> {
-    let user = User::find_by_mail(username, conn).await;
+    let user = User::try_find_by_mail(username, conn).await?;
     let nobody = UserId::from(get_uuid());
     let id = user.as_ref().map_or(&nobody, |user| &user.uuid);
     let strict = Strict::of(id, conn).await?;
@@ -521,7 +522,7 @@ async fn go_on_with_code(
     conn: &DbConn,
 ) -> JsonResult {
     let request = own_request(id, token, RequestKind::Code, asking, conn).await?;
-    let Some(user) = User::find_by_uuid(&request.user_uuid, conn).await.filter(|user| user.enabled) else {
+    let Some(user) = User::try_find_by_uuid(&request.user_uuid, conn).await?.filter(|user| user.enabled) else {
         err!(ENDED)
     };
     match request.state() {
@@ -684,7 +685,7 @@ async fn finish_second_step(
 
     crate::api::core::forget_reload_keys(&user.uuid);
     log_user_event(EventType::UserRecovered2fa, &user.uuid, device.atype, &ip.ip, conn).await;
-    let Some(saved) = User::find_by_uuid(&user.uuid, conn).await else {
+    let Some(saved) = User::try_find_by_uuid(&user.uuid, conn).await? else {
         err!(ENDED)
     };
     *user = saved;
@@ -846,7 +847,7 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
         keykeeper_hybrid::public_key(public).map_err(crate::Error::new_msg)?;
         helpers::check_32(commitment.into())?;
         ratelimit::check_limit_recovery_account(username, &ip.ip)?;
-        let user = User::find_by_mail(username, conn).await;
+        let user = User::try_find_by_mail(username, conn).await?;
         let nobody = UserId::from(sso_hash(&username.to_lowercase()));
         let user_id = user.as_ref().map_or(nobody, |u| u.uuid.clone());
         ratelimit::check_limit_recovery_email(&user_id, &ip.ip)?;
@@ -876,7 +877,7 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
         ratelimit::check_limit_recovery_call(RecoveryCall::Step, id)?;
         let Some(code) = entered else {
             ratelimit::check_limit_recovery_email(&step.user, &ip.ip)?;
-            let user = User::find_by_uuid(&step.user, conn).await;
+            let user = User::try_find_by_uuid(&step.user, conn).await?;
             let code = helper_email_code(user.as_ref());
             let email = Email::new(&code, now);
             let until = email.until;
@@ -888,7 +889,7 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
     } else {
         own_request(id, token, RequestKind::Helper, &asking, conn).await?
     };
-    let Some(user) = User::find_by_uuid(&request.user_uuid, conn).await.filter(|u| u.enabled) else {
+    let Some(user) = User::try_find_by_uuid(&request.user_uuid, conn).await?.filter(|u| u.enabled) else {
         err!(ENDED)
     };
     if Strict::of(&user.uuid, conn).await?.on {

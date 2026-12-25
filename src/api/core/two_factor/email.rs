@@ -71,7 +71,9 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
         // Keykeeper: this checks a master password too, so the account's own
         // limits apply here as at login (DESIGN.md, "Login limits").
         crate::ratelimit::check_limit_login_account(email, &client_headers.ip.ip)?;
-        let Some(user) = User::find_by_mail(email, &conn).await else {
+        // Keykeeper: an account that can't be looked up isn't a wrong password.
+        let found = User::try_find_by_mail(email, &conn).await.map_err(crate::api::identity::try_again)?;
+        let Some(user) = found else {
             err!(
                 "Username or password is incorrect. Try again",
                 format!("IP: {}. Username: {}.", client_headers.ip.ip, email.escape_debug())
