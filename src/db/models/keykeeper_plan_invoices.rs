@@ -260,6 +260,9 @@ impl PlanInvoice {
             "month": self.month,
             "seatDays": self.seat_days,
             "freeDays": self.free_days,
+            // Keykeeper: why its first days weren't billed: `paid` for days
+            // the operator recorded as paid by hand. Null for a month with none.
+            "freeWhy": self.free_why,
             "endedDays": self.ended_days,
             "daysInMonth": self.days_in_month,
             "prorated": crate::api::core::keykeeper_msp_seats::hundredths_value(self.prorated),

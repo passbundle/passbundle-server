@@ -1356,6 +1356,7 @@ mod tests {
             description(&october),
             "Business, October 2026: 69 seat-days over the month's 31 days (its first 10 days free), 2.23 seats at $2.00 a seat"
         );
+        assert_eq!(october.to_json()["freeWhy"], "trial");
 
         // Its payment failed as the invoice was made, and was paid two days
         // later: in grace meanwhile, and in effect throughout.
@@ -1374,6 +1375,7 @@ mod tests {
             (november.seat_days, november.free_days, november.ended_days, november.prorated, november.amount_cents),
             (90, 0, 0, 300, 600)
         );
+        assert_eq!(november.to_json()["freeWhy"], serde_json::Value::Null);
 
         // The card removed on December's 5th: the plan ends then, and the
         // days after aren't billed.
