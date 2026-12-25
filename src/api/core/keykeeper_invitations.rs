@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     CONFIG,
-    api::{ApiResult, JsonResult},
+    api::{ApiResult, JsonResult, identity::try_again},
     auth::{ClientIp, InviteJwtClaims, decode_invite},
     db::{
         DbConn,
@@ -37,18 +37,20 @@ struct AboutData {
 
 /// What this server signed the link's token for. Only for someone who has the
 /// link, and only while its invitation waits: one that ended or was canceled
-/// gets one refusal, whichever it was.
+/// gets one refusal, whichever it was. While the database can't say, it's
+/// "try again later" (503), which the page doesn't take for an invitation
+/// that ended.
 #[post("/keykeeper/invitations/about", data = "<data>")]
 async fn about(data: Json<AboutData>, ip: ClientIp, conn: DbConn) -> JsonResult {
     crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
     let Ok(claims) = decode_invite(&data.token) else {
         err!(NOT_WAITING)
     };
-    Ok(Json(what_it_is(&claims, &conn).await?))
+    Ok(Json(what_it_is(&claims, &conn).await.map_err(try_again)?))
 }
 
 async fn what_it_is(claims: &InviteJwtClaims, conn: &DbConn) -> ApiResult<Value> {
-    let Some(user) = User::find_by_uuid(&claims.sub, conn).await.filter(|user| user.email == claims.email) else {
+    let Some(user) = User::try_find_by_uuid(&claims.sub, conn).await?.filter(|user| user.email == claims.email) else {
         err!(NOT_WAITING)
     };
     let has_account = !user.password_hash.is_empty();
@@ -70,12 +72,15 @@ async fn what_it_is(claims: &InviteJwtClaims, conn: &DbConn) -> ApiResult<Value>
             "object": "keykeeperInvitation",
         }));
     }
-    if live_invitation(claims, conn).await.is_err() {
+    if let Err(err) = live_invitation(claims, conn).await {
+        if err.is_database() {
+            return Err(err);
+        }
         err!(NOT_WAITING)
     }
     let (Some(member), Some(org)) = (
-        Membership::find_by_uuid_and_org(&claims.member_id, &claims.org_id, conn).await,
-        Organization::find_by_uuid(&claims.org_id, conn).await,
+        Membership::try_find_by_uuid_and_org(&claims.member_id, &claims.org_id, conn).await?,
+        Organization::try_find_by_uuid(&claims.org_id, conn).await?,
     ) else {
         err!(NOT_WAITING)
     };
@@ -191,6 +196,45 @@ mod tests {
         member.delete(&conn).await.unwrap();
         assert_eq!(refusal(ask(link, &pool).await), NOT_WAITING);
     }
+
+    /// An invitation the database can't look up hasn't ended: the page would
+    /// tell someone to ask for a new one. It's "try again later", from the
+    /// first read to the last, for the operator's too, and the same link works
+    /// once the database can say.
+    async fn an_invitation_that_cant_be_read_hasnt_ended(pool: DbPool) {
+        signing_key_for_tests();
+        let conn = pool.get().await.unwrap();
+        let theo = invited("theo-about@example.test", &conn).await;
+        let org = Organization::new("Harbor Print Co".to_owned(), "maria@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let mut member = Membership::new(theo.uuid.clone(), org.uuid.clone(), None);
+        member.status = MembershipStatus::Invited as i32;
+        member.save(&conn).await.unwrap();
+        let link = token(&theo, &org.uuid, &member.uuid, 120);
+        let operators = token(&theo, FAKE_ADMIN_UUID, FAKE_ADMIN_UUID, 120);
+        assert_eq!(ask(link.clone(), &pool).await.unwrap().0["from"], "Harbor Print Co");
+
+        for (table, link) in [
+            ("users", &link),
+            ("users", &operators),
+            ("users_organizations", &link),
+            ("organizations", &link),
+            ("org_policies", &link),
+        ] {
+            let rename = async |from: &str, to: &str| {
+                let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+                conn.run(move |conn| diesel::RunQueryDsl::execute(diesel::sql_query(sql), conn)).await.unwrap();
+            };
+            rename(table, "away").await;
+            let answer = ask(link.clone(), &pool).await.unwrap_err();
+            rename("away", table).await;
+            assert_eq!(answer.status_code(), 503, "{table}: {}", answer.message());
+            assert_ne!(answer.message(), NOT_WAITING, "{table}");
+            assert_eq!(ask(link.clone(), &pool).await.unwrap().0["email"], "theo-about@example.test", "{table}");
+        }
+    }
+
+    crate::on_each_database!(unreadable_invitation, 2, an_invitation_that_cant_be_read_hasnt_ended);
 
     /// Used, the operator's invitation says the account is there; ended,
     /// canceled, edited, or for another account, it says only that.

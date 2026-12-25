@@ -5,7 +5,7 @@
    <tr style="margin: 0; font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; box-sizing: border-box; font-size: 16px; color: #333; line-height: 25px; -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: none;">
       <td class="content-block" style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; box-sizing: border-box; font-size: 16px; color: #333; line-height: 25px; margin: 0; -webkit-font-smoothing: antialiased; padding: 0 0 10px; -webkit-text-size-adjust: none; text-align: center;" valign="top" align="center">
          {{#if link}}{{email}} {{#if approve}}asked to join{{else}}joined{{/if}} <b>{{org_name}}</b> with your invite link.{{else}}{{#if install}}{{email}} {{#if approve}}asked to join{{else}}joined{{/if}} <b>{{org_name}}</b> with {{#if provider}}your IT provider's{{else}}your{{/if}} install command.{{else}}{{email}} accepted your invitation and joined <b>{{org_name}}</b>.{{/if}}{{/if}}
-         {{#if approve}}They get access once an admin approves them.{{else}}They get access without anyone confirming them.{{/if}}
+         {{#if approve}}They get access once an admin approves them.{{else}}They get access once an owner or admin has PassBundle open in a browser. Nobody has to confirm them.{{/if}}
       </td>
    </tr>
    <tr style="margin: 0; font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; box-sizing: border-box; font-size: 16px; color: #333; line-height: 25px; -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: none;">

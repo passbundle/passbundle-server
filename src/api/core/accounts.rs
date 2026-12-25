@@ -343,15 +343,16 @@ pub(super) const INVITATION_CANCELED: &str = "This invitation was canceled. Ask 
 /// its account. One the organization canceled or revoked makes no account.
 /// The operator's invitation from the admin page has no membership: the
 /// account it keeps the address for is its row, with no password yet, and
-/// deleting that cancels it.
+/// deleting that cancels it. One the database can't look up isn't canceled:
+/// that's its error.
 pub(super) async fn live_invitation(claims: &crate::auth::InviteJwtClaims, conn: &DbConn) -> EmptyResult {
     if claims.is_the_operators() {
-        match User::find_by_uuid(&claims.sub, conn).await {
+        match User::try_find_by_uuid(&claims.sub, conn).await? {
             Some(user) if user.email == claims.email && user.password_hash.is_empty() => return Ok(()),
             _ => err!(INVITATION_CANCELED),
         }
     }
-    match Membership::find_by_uuid_and_org(&claims.member_id, &claims.org_id, conn).await {
+    match Membership::try_find_by_uuid_and_org(&claims.member_id, &claims.org_id, conn).await? {
         Some(member)
             if member.user_uuid == claims.sub
                 && member.status == crate::db::models::MembershipStatus::Invited as i32 => {}
@@ -395,6 +396,9 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         data.keykeeper_recovery_code_wrap.as_deref(),
         data.keykeeper_strict,
     )?;
+
+    // Keykeeper: the organization's invitation this is made with, if any.
+    let mut invitation = None;
 
     // First, validate the provided verification tokens
     let mut email_verified = match (
@@ -446,7 +450,10 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
                 err!("Claim org_user_id does not match organization_user_id")
             }
             // Keykeeper: and never one its organization canceled.
-            live_invitation(&claims, &conn).await?;
+            live_invitation(&claims, &conn).await.map_err(crate::api::identity::try_again)?;
+            if !claims.is_the_operators() {
+                invitation = Some(claims.member_id);
+            }
 
             true
         }
@@ -591,7 +598,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             let writes = super::keykeeper_recovery::SignUpWrites::of(&user, recovery)?;
             super::keykeeper_family_link::sign_up(&user, read, family, writes, &conn).await?;
         }
-        None => super::keykeeper_recovery::sign_up(&mut user, read, recovery, &conn).await?,
+        None => super::keykeeper_recovery::sign_up(&mut user, read, recovery, invitation, &conn).await?,
     }
 
     // accept any open emergency access invitations
@@ -2849,6 +2856,16 @@ mod tests {
             if canceled {
                 member.delete(&conn).await.unwrap();
             }
+            // While the database can't say whether it's still there, it isn't
+            // canceled: "try again later", with nothing made.
+            let rename = async |sql: &'static str| {
+                conn.run(move |conn| diesel::RunQueryDsl::execute(diesel::sql_query(sql), conn)).await.unwrap();
+            };
+            rename("ALTER TABLE users_organizations RENAME TO away").await;
+            let answer = register(invited_sign_up(email, &token), pool.get().await.unwrap()).await;
+            assert_eq!(answer.unwrap_err().status_code(), 503, "{email}");
+            assert!(!signed_up(email, &conn).await, "{email}");
+            rename("ALTER TABLE away RENAME TO users_organizations").await;
             let answer = register(invited_sign_up(email, &token), pool.get().await.unwrap()).await;
             if canceled {
                 assert_eq!(refusal(answer), INVITATION_CANCELED);
@@ -2856,6 +2873,8 @@ mod tests {
                 answer.unwrap();
             }
             assert_eq!(signed_up(email, &conn).await, !canceled, "{email}");
+            // Which invitation it was made from is kept with it.
+            assert_eq!(crate::db::models::SignUpInvitation::is(&claims.member_id, &conn).await, !canceled, "{email}");
         }
 
         // The operator's invitation from the admin page, which has no
