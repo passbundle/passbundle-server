@@ -704,8 +704,7 @@ impl Stripe {
         }
         for dispute in &payments.undecided {
             warn!(
-                "Stripe's customer {customer} disputed a payment (dispute {}), still undecided. Answer it in Stripe's dashboard; the plan stays in effect until it's decided.",
-                dispute
+                "Stripe's customer {customer} disputed a payment (dispute {dispute}), still undecided. Answer it in Stripe's dashboard; the plan stays in effect until it's decided."
             );
         }
         for invoice in invoices.iter().filter(|invoice| invoice.key().is_some()) {
