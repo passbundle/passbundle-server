@@ -130,7 +130,8 @@ async fn server(pool: &DbPool) -> Client {
     Client::untracked(server).await.unwrap()
 }
 
-/// A device ID as long as a real one: PostgreSQL pads a shorter one.
+/// Device IDs as long as real ones: PostgreSQL pads a shorter one.
+const LAPTOP: &str = "3d5e7a90-6c14-4f2b-8b71-c0a94e6d2f58";
 const PHONE: &str = "8a1f6c1e-2b7d-4c53-9d0e-5f3a7b2c9e14";
 
 /// An address nobody else calls from.
@@ -169,7 +170,7 @@ fn sign_in_form(user: &User, password: &str, device: &str, app: App, more: &str)
 }
 
 async fn signs_in(server: &Client, user: &User, password: &str, app: App) -> (u16, Value) {
-    token(server, sign_in_form(user, password, "laptop", app, "")).await
+    token(server, sign_in_form(user, password, LAPTOP, app, "")).await
 }
 
 /// The access token of a sign-in that went through.
@@ -358,11 +359,11 @@ async fn an_app_that_doesnt_ask(pool: DbPool) {
     let (_, asked_for) = signs_in(&server, &mia, GIVEN, App::Asks).await;
     assert_eq!(asked_for["TwoFactorProviders"], json!(["0"]));
     let second = format!("&twoFactorProvider=0&twoFactorToken={}", totp());
-    let (status, _) = token(&server, sign_in_form(&mia, GIVEN, "laptop", App::Doesnt, &second)).await;
+    let (status, _) = token(&server, sign_in_form(&mia, GIVEN, LAPTOP, App::Doesnt, &second)).await;
     assert_eq!(status, 400);
-    let none = Device::find_by_uuid_and_user(&DeviceId::from("laptop".to_owned()), &mia.uuid, &conn).await;
+    let none = Device::find_by_uuid_and_user(&DeviceId::from(LAPTOP.to_owned()), &mia.uuid, &conn).await;
     assert!(none.is_none(), "no device signed in");
-    let session = access(&token(&server, sign_in_form(&mia, GIVEN, "laptop", App::Asks, &second)).await);
+    let session = access(&token(&server, sign_in_form(&mia, GIVEN, LAPTOP, App::Asks, &second)).await);
 
     let key = format!(
         "grant_type=client_credentials&client_id=user.{}&client_secret={}&scope=api&device_identifier=script&device_name=cli&device_type=8",
@@ -605,7 +606,7 @@ async fn what_was_signed_in_before(pool: DbPool) {
         );
         request.approved = Some(true);
         request.enc_key = Some("2.the user key".to_owned());
-        request.response_device_id = Some(DeviceId::from("laptop".to_owned()));
+        request.response_device_id = Some(DeviceId::from(LAPTOP.to_owned()));
         request.response_date = Some(Utc::now().naive_utc());
         request.save(&conn).await.unwrap();
         request.uuid
@@ -665,7 +666,7 @@ async fn a_mark_that_cant_be_read(pool: DbPool) {
     let (status, _) = chooses(&server, &session, mia, GIVEN, NEW_PASSWORD, Kdf::Theirs).await;
     answers.push(("choosing her own".to_owned(), status));
     // Each on its own, too, wherever the guard before it could read it.
-    let headers = super::super::keykeeper_recovery::tests::signed_in(mia, "laptop", &conn).await;
+    let headers = super::super::keykeeper_recovery::tests::signed_in(mia, LAPTOP, &conn).await;
     answers.push(("the sync itself".to_owned(), super::sync(&headers, &conn).await.unwrap_err().status_code()));
     let new = super::check_new(mia, NEW_PASSWORD, None, &conn).await;
     answers.push(("the check of a new one".to_owned(), new.unwrap_err().status_code()));
@@ -815,7 +816,7 @@ async fn nobody_is_locked_out(pool: DbPool) {
     assert_eq!((status, &info["qualifying"]), (200, &json!(false)), "{info}");
     authenticator(mia, &conn).await;
     let second = format!("&twoFactorProvider=0&twoFactorToken={}", totp());
-    let session = access(&token(&server, sign_in_form(mia, GIVEN, "laptop", App::Asks, &second)).await);
+    let session = access(&token(&server, sign_in_form(mia, GIVEN, LAPTOP, App::Asks, &second)).await);
     assert_eq!(asked(&server, Method::Get, "/api/ciphers", Some(&session), None).await.0, REFUSED.code);
 
     // Removed before she chose: her account is hers, and still held back.
