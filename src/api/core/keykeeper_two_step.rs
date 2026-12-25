@@ -575,25 +575,6 @@ pub async fn last_method_stays(user_id: &UserId, conn: &DbConn) -> ApiResult<Str
     ))
 }
 
-/// What someone a rule covers is told when they reset their own two-step
-/// login with "Recover account": the two-step recovery code does it for them,
-/// keeping the old method until the new one is set up.
-pub async fn own_reset_refused(user_id: &UserId, conn: &DbConn) -> ApiResult<Option<String>> {
-    let names = requirer_names(&requirements(user_id, conn).await?);
-    if names.is_empty() {
-        return Ok(None);
-    }
-    let verb = if names.len() == 1 {
-        "requires"
-    } else {
-        "require"
-    };
-    Ok(Some(format!(
-        "{} {verb} two-step login, so you can't reset your own. Sign out, then use your two-step recovery code when you sign in: it sets up a new method, and the old one works until that's done.",
-        names_phrase(&names)
-    )))
-}
-
 /// Who can get someone a rule covers in, when the new-device check refuses
 /// them (no device can approve, and no code by email for them): only people
 /// who really can, for this person. Someone who can reset their two-step

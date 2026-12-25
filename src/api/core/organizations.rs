@@ -34,7 +34,10 @@ use crate::{
     util::{NumberOrString, convert_json_key_lcase_first},
 };
 
-use super::accounts::{AuthenticationData, UnlockData};
+use super::{
+    accounts::{AuthenticationData, UnlockData},
+    keykeeper_device_approval::SignInMethod,
+};
 
 /// Upstream's answers to a change that would leave an organization without a
 /// confirmed owner.
@@ -3941,17 +3944,19 @@ async fn put_recover_account(
     org_id: OrganizationId,
     member_id: MembershipId,
     headers: AdminHeaders,
+    signed_in: SignInMethod,
     data: Json<OrganizationUserRecoverAccountRequest>,
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
-    recover_account(org_id, member_id, headers, data.into_inner(), conn, nt).await
+    recover_account(org_id, member_id, headers, signed_in, data.into_inner(), conn, nt).await
 }
 
 async fn recover_account(
     org_id: OrganizationId,
     member_id: MembershipId,
     headers: AdminHeaders,
+    signed_in: SignInMethod,
     req: OrganizationUserRecoverAccountRequest,
     conn: DbConn,
     nt: Notify<'_>,
@@ -3967,23 +3972,26 @@ async fn recover_account(
         err!("User to reset isn't member of required organization")
     };
 
+    // Keykeeper: nobody recovers their own account here, its master password
+    // or its two-step login, whatever the request says and whoever they are
+    // there (an owner, an admin, a custom role, an MSP's person in a
+    // client): anyone at their open vault could otherwise set a new master
+    // password without the one they have. Refused before anything else is
+    // read or changed, saying where they go instead (DESIGN.md, "Nobody
+    // recovers their own account").
+    if member.user_uuid == headers.user.uuid {
+        err!(
+            super::keykeeper_way_back::own_recovery_refused(&headers.user, signed_in.proved_who_they_are(), &conn)
+                .await?
+        )
+    }
+
     let Some(mut user) = User::find_by_uuid(&member.user_uuid, &conn).await else {
         err!("User not found")
     };
     // Keykeeper: saved only if the account is still as this read it
     // (keykeeper_stale_saves).
     let read = Credentials::of(&user);
-
-    // Keykeeper: someone a two-step rule covers doesn't reset their own
-    // two-step login here, which would leave them without a method that
-    // counts; their two-step recovery code does it, keeping the old method
-    // until a new one is set up. The rest of their own recovery stays.
-    if req.reset_two_factor
-        && member.user_uuid == headers.user.uuid
-        && let Some(why) = super::keykeeper_two_step::own_reset_refused(&headers.user.uuid, &conn).await?
-    {
-        err!(why)
-    }
 
     check_reset_password_applicable_and_permissions(&org_id, &member_id, &headers, &conn).await?;
 
