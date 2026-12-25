@@ -731,6 +731,17 @@ table! {
 }
 
 table! {
+    plan_reminder_sends (plan_uuid, notice, about, user_uuid) {
+        plan_uuid -> Text,
+        notice -> Text,
+        about -> Timestamp,
+        user_uuid -> Text,
+        claimed_at -> Timestamp,
+        sent_at -> Nullable<Timestamp>,
+    }
+}
+
+table! {
     plans (uuid) {
         uuid -> Text,
         user_uuid -> Nullable<Text>,
@@ -804,6 +815,7 @@ table! {
         sent_at -> Nullable<Timestamp>,
         own_free_seat_days -> BigInt,
         ended_days -> Integer,
+        free_why -> Nullable<Text>,
     }
 }
 
@@ -842,6 +854,7 @@ table! {
 // statement, with the plans in a subquery (keykeeper_plan_clock.rs,
 // forget_gone).
 allow_tables_to_appear_in_same_query!(plans, plan_notices);
+allow_tables_to_appear_in_same_query!(plans, plan_reminder_sends);
 allow_tables_to_appear_in_same_query!(msp_own_company, msp_clients);
 
 table! {

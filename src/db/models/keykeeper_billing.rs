@@ -8,6 +8,7 @@ use chrono::NaiveDateTime;
 use diesel::prelude::*;
 
 use crate::{
+    CONFIG,
     api::ApiResult,
     db::{
         DbConn, DbConnInner,
@@ -18,7 +19,7 @@ use crate::{
 };
 
 use super::{
-    Billed, MspId, OrganizationId, Plan, PlanName, PlanOwner, SetBy, Standing, UserId,
+    Billed, FreeWhy, MspId, OrganizationId, Plan, PlanName, PlanOwner, SetBy, Standing, UserId,
     keykeeper_plans::{find_row, writing_plan},
 };
 
@@ -323,14 +324,25 @@ fn write_answer(
                 answer.billed.as_str().to_owned(),
                 answer.subscription.clone(),
             ),
-            (None, Some(row)) if provider_set(row) => (
-                answer.map_or_else(|| row.plan.clone(), |answer| answer.plan.as_str().to_owned()),
-                Standing::None,
-                None,
-                false,
-                answer.map_or_else(|| row.billed.clone(), |answer| answer.billed.as_str().to_owned()),
-                answer.and_then(|answer| answer.subscription.clone()),
-            ),
+            // Keykeeper: the plan ends when it was last in effect, which for
+            // a plan with nothing on file any more (a card removed from a plan
+            // billed by the day) is the moment that's first seen. A later read
+            // finds the same end, so the 30 days after it stay where they are.
+            (None, Some(row)) if provider_set(row) => {
+                let ended = row.last_in_effect(at, CONFIG.plan_grace_days());
+                (
+                    answer.map_or_else(|| row.plan.clone(), |answer| answer.plan.as_str().to_owned()),
+                    if ended.is_some() {
+                        Standing::Until
+                    } else {
+                        Standing::None
+                    },
+                    ended,
+                    false,
+                    answer.map_or_else(|| row.billed.clone(), |answer| answer.billed.as_str().to_owned()),
+                    answer.and_then(|answer| answer.subscription.clone()),
+                )
+            }
             (None, Some(row)) => {
                 diesel::update(plans::table.filter(plans::uuid.eq(&row.uuid)))
                     .set((
@@ -370,7 +382,23 @@ fn write_answer(
                 .execute(conn)?;
             return Ok(true);
         };
-        let changed = row.plan != plan
+        // Keykeeper: a plan the operator recorded as paid through a date (paid
+        // by hand, before billing by the day) that billing by the day takes
+        // over keeps that date as free time, so the month job never bills a
+        // day that was paid for already: not in the month it takes over, nor
+        // in the month before, which the job invoices until it has.
+        let paid_by_hand = paid
+            .filter(|answer| answer.billed == Billed::ByTheDay)
+            .and(row.until)
+            .filter(|_| row.set_by == SetBy::Operator.as_str() && row.standing() == Standing::Until)
+            .filter(|paid_through| row.free_until.is_none_or(|free_until| free_until < *paid_through));
+        if let Some(paid_through) = paid_by_hand {
+            diesel::update(plans::table.filter(plans::uuid.eq(&row.uuid)))
+                .set((plans::free_until.eq(Some(paid_through)), plans::free_why.eq(Some(FreeWhy::Paid.as_str()))))
+                .execute(conn)?;
+        }
+        let changed = paid_by_hand.is_some()
+            || row.plan != plan
             || row.standing() != standing
             || row.until != until
             || row.renews != renews
@@ -480,7 +508,7 @@ mod tests {
     use super::*;
     use crate::db::{
         DbPool,
-        models::{FreeWhy, Organization, PlanWrite, User},
+        models::{FreeWhy, Organization, PlanState, PlanWrite, Terms, User},
     };
 
     fn noon() -> NaiveDateTime {
@@ -557,15 +585,132 @@ mod tests {
         let row = Plan::find(&ana, &conn).await.unwrap().unwrap();
         assert_eq!((row.checked_at, row.updated_at), (Some(later), noon()));
 
-        // Canceled, then over: the provider's plan ends when it says so.
+        // Canceled, then over: the provider's plan ends when it says so, and
+        // a later word that it's over keeps that end.
         assert!(write(&ana, Some(&paid(PlanName::Premium, year, false)), later, &conn).await);
         assert!(write(&ana, None, later, &conn).await);
         let row = Plan::find(&ana, &conn).await.unwrap().unwrap();
         assert_eq!(
             (row.plan.as_str(), row.standing(), row.until, row.renews),
-            ("premium", Standing::None, None, false)
+            ("premium", Standing::Until, Some(later), false)
         );
         assert_eq!(row.provider_subscription, None);
+        assert!(!write(&ana, None, later + TimeDelta::days(9), &conn).await);
+        assert_eq!(Plan::find(&ana, &conn).await.unwrap().unwrap().until, Some(later));
+    }
+
+    async fn business(conn: &DbConn) -> PlanOwner {
+        let acme = Organization::new("Acme".to_owned(), "billing@example.test", None, None);
+        acme.save(conn).await.unwrap();
+        PlanOwner::Organization(acme.uuid)
+    }
+
+    fn by_the_day() -> ProviderAnswer {
+        ProviderAnswer::new(PlanName::Business, Standing::Open, None, true, Billed::ByTheDay, None).unwrap()
+    }
+
+    fn nothing_on_file() -> ProviderAnswer {
+        ProviderAnswer::new(PlanName::Business, Standing::None, None, false, Billed::ByTheDay, None).unwrap()
+    }
+
+    /// A card removed from a plan billed by the day ends it when that's first
+    /// seen, and a later read keeps that end, so its members open its shared
+    /// items for the 30 days after it. Before, the end was left empty, and the
+    /// 30 days counted from the trial's end, long past: they lost them at once.
+    #[rocket::async_test]
+    async fn a_card_removed_ends_a_plan_billed_by_the_day_when_its_first_seen() {
+        let conn = DbPool::for_test().await;
+        let acme = business(&conn).await;
+        let trial = PlanWrite {
+            plan: PlanName::Business,
+            free_until: Some(noon() - TimeDelta::days(90)),
+            free_why: Some(FreeWhy::Trial),
+            standing: Standing::None,
+            until: None,
+            renews: false,
+            billed: Billed::ByHand,
+        };
+        Plan::set(&acme, trial, SetBy::Server, &conn).await.unwrap();
+        assert!(write(&acme, Some(&by_the_day()), noon() - TimeDelta::days(60), &conn).await);
+
+        let removed = noon();
+        assert!(write(&acme, Some(&nothing_on_file()), removed, &conn).await);
+        assert!(!write(&acme, Some(&nothing_on_file()), removed + TimeDelta::days(4), &conn).await);
+        let row = Plan::find(&acme, &conn).await.unwrap().unwrap();
+        assert_eq!(
+            (row.standing(), row.until, row.renews, row.billed.as_str()),
+            (Standing::Until, Some(removed), false, "by_the_day")
+        );
+        let terms = Terms {
+            grace_days: 7,
+            owners_only_days: 30,
+            ..Terms::from_config()
+        };
+        assert_eq!(row.state_at(removed + TimeDelta::hours(1), 7), PlanState::Ended);
+        assert_eq!(row.ends_at(7), Some(removed));
+        assert_eq!(
+            super::super::keykeeper_plans::owners_only_from(&row, PlanState::Ended, &terms),
+            Some(removed + TimeDelta::days(30))
+        );
+
+        // A card put on file again: the plan billed by the day again.
+        assert!(write(&acme, Some(&by_the_day()), removed + TimeDelta::days(5), &conn).await);
+        let row = Plan::find(&acme, &conn).await.unwrap().unwrap();
+        assert_eq!((row.standing(), row.until), (Standing::Open, None));
+    }
+
+    /// A plan the operator recorded as paid through a date, paid by hand,
+    /// that billing by the day takes over keeps that date as free time, so the
+    /// month job never bills a day that was paid already: a date ahead, and a
+    /// date past, whose month the job still invoices. A later free time
+    /// stays, and a yearly plan's payment changes no free time.
+    #[rocket::async_test]
+    async fn days_paid_by_hand_stay_unbilled_once_billing_by_the_day_takes_over() {
+        let conn = DbPool::for_test().await;
+        let paid_by_hand = |until: NaiveDateTime| PlanWrite {
+            plan: PlanName::Business,
+            free_until: None,
+            free_why: None,
+            standing: Standing::Until,
+            until: Some(until),
+            renews: false,
+            billed: Billed::ByHand,
+        };
+        for paid_through in [noon() + TimeDelta::days(10), noon() - TimeDelta::days(5)] {
+            let acme = business(&conn).await;
+            Plan::set(&acme, paid_by_hand(paid_through), SetBy::Operator, &conn).await.unwrap();
+            assert!(write(&acme, Some(&by_the_day()), noon(), &conn).await);
+            let row = Plan::find(&acme, &conn).await.unwrap().unwrap();
+            assert_eq!(
+                (row.set_by.as_str(), row.standing(), row.billed.as_str()),
+                ("provider", Standing::Open, "by_the_day")
+            );
+            assert_eq!((row.free_until, row.free_why()), (Some(paid_through), Some(FreeWhy::Paid)));
+            // Read again: nothing moves.
+            assert!(!write(&acme, Some(&by_the_day()), noon() + TimeDelta::hours(1), &conn).await);
+            assert_eq!(Plan::find(&acme, &conn).await.unwrap().unwrap().free_until, Some(paid_through));
+        }
+
+        // Free time later than the paid date stays as it was.
+        let offered = business(&conn).await;
+        let offer = PlanWrite {
+            free_until: Some(noon() + TimeDelta::days(60)),
+            free_why: Some(FreeWhy::Offer),
+            ..paid_by_hand(noon() + TimeDelta::days(10))
+        };
+        Plan::set(&offered, offer, SetBy::Operator, &conn).await.unwrap();
+        assert!(write(&offered, Some(&by_the_day()), noon(), &conn).await);
+        assert_eq!(Plan::find(&offered, &conn).await.unwrap().unwrap().free_until, Some(noon() + TimeDelta::days(60)));
+
+        // A yearly payment over a plan paid by hand: no free time from it.
+        let ana = person(&conn).await;
+        let premium_by_hand = PlanWrite {
+            plan: PlanName::Premium,
+            ..paid_by_hand(noon() + TimeDelta::days(10))
+        };
+        Plan::set(&ana, premium_by_hand, SetBy::Operator, &conn).await.unwrap();
+        assert!(write(&ana, Some(&paid(PlanName::Premium, noon() + TimeDelta::days(365), true)), noon(), &conn).await);
+        assert_eq!(Plan::find(&ana, &conn).await.unwrap().unwrap().free_until, None);
     }
 
     /// A provider's answer waits for a write in progress elsewhere (the
