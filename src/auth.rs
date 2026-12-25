@@ -928,6 +928,19 @@ impl<'r> FromRequest<'r> for Headers {
             }
         }
 
+        // Keykeeper: someone whose organization gave them their master password
+        // chooses their own before anything else (keykeeper_given_password).
+        match crate::api::core::keykeeper_given_password::refuses(request, &user.uuid, &conn).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Outcome::Error((
+                    crate::api::core::keykeeper_given_password::REFUSED,
+                    crate::api::core::keykeeper_given_password::CHOOSE_FIRST,
+                ));
+            }
+            Err(e) => return not_now(&e),
+        }
+
         // Keykeeper: an API key's token doesn't do admin work for someone
         // two-step login for admins covers (keykeeper_two_step::api_key_refused).
         if crate::api::core::keykeeper_two_step::admin_route(request) {

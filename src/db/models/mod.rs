@@ -210,8 +210,12 @@ pub use self::user::{Invitation, KeyId, SsoUser, User, UserId, UserKdfType, User
 /// Keykeeper: what our own features put in an account's profile, which the
 /// sync and `/accounts/profile` both carry (`User::to_json`): what its plans
 /// give (keykeeper_plans), and what getting back in needs at each unlock
-/// (keykeeper_recovery).
-pub async fn put_in_profile(profile: &mut serde_json::Value, user: &UserId, conn: &crate::db::DbConn) {
+/// (keykeeper_recovery). An error where the database can't say the last.
+pub async fn put_in_profile(
+    profile: &mut serde_json::Value,
+    user: &UserId,
+    conn: &crate::db::DbConn,
+) -> crate::api::EmptyResult {
     keykeeper_plans::put_in_profile(profile, user, conn).await;
-    keykeeper_recovery::put_in_profile(profile, user, conn).await;
+    keykeeper_recovery::put_in_profile(profile, user, conn).await
 }

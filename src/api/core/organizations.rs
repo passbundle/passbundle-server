@@ -4030,9 +4030,10 @@ async fn recover_account(
 
     // Sending email first ensure working email configuration and the resulting user notification.
     // Also this might add some protection against security flaws and misuse
-    if let Err(e) = mail::send_admin_account_recovery(
-        &user.email,
-        user.display_name(),
+    // Keykeeper: who did it, and what to do now (keykeeper_given_password).
+    if let Err(e) = super::keykeeper_given_password::tell(
+        &user,
+        &headers.user,
         &org.name,
         req.reset_master_password,
         req.reset_two_factor,

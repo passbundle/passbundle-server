@@ -342,7 +342,7 @@ async fn invite_user(data: Json<InviteData>, _token: AdminToken, conn: DbConn) -
     generate_invite(&user, &conn).await.map_err(|e| e.with_code(Status::InternalServerError.code))?;
     user.create(&conn).await.map_err(|e| e.with_code(Status::InternalServerError.code))?;
 
-    Ok(Json(user.to_json(&conn).await))
+    Ok(Json(user.to_json(&conn).await?))
 }
 
 #[post("/test/smtp", format = "application/json", data = "<data>")]
@@ -363,11 +363,11 @@ fn logout(cookies: &CookieJar<'_>) -> Redirect {
 }
 
 #[get("/users")]
-async fn get_users_json(_token: AdminToken, conn: DbConn) -> Json<Value> {
+async fn get_users_json(_token: AdminToken, conn: DbConn) -> JsonResult {
     let users = User::get_all(&conn).await;
     let mut users_json = Vec::with_capacity(users.len());
     for (u, _) in users {
-        let mut usr = u.to_json(&conn).await;
+        let mut usr = u.to_json(&conn).await?;
         usr["userEnabled"] = json!(u.enabled);
         usr["createdAt"] = json!(format_naive_datetime_local(&u.created_at, DT_FMT));
         usr["lastActive"] = match u.last_active(&conn).await {
@@ -377,7 +377,7 @@ async fn get_users_json(_token: AdminToken, conn: DbConn) -> Json<Value> {
         users_json.push(usr);
     }
 
-    Json(Value::Array(users_json))
+    Ok(Json(Value::Array(users_json)))
 }
 
 #[get("/users/overview")]
@@ -385,7 +385,7 @@ async fn users_overview(_token: AdminToken, conn: DbConn) -> ApiResult<Html<Stri
     let users = User::get_all(&conn).await;
     let mut users_json = Vec::with_capacity(users.len());
     for (u, sso_u) in users {
-        let mut usr = u.to_json(&conn).await;
+        let mut usr = u.to_json(&conn).await?;
         usr["cipher_count"] = json!(Cipher::count_owned_by_user(&u.uuid, &conn).await);
         usr["attachment_count"] = json!(Attachment::count_by_user(&u.uuid, &conn).await);
         usr["attachment_size"] = json!(get_display_size(Attachment::size_by_user(&u.uuid, &conn).await));
@@ -568,7 +568,7 @@ async fn remove_plan(kind: &str, id: &str, token: AdminToken, conn: DbConn, nt: 
 #[get("/users/by-mail/<mail>")]
 async fn get_user_by_mail_json(mail: &str, _token: AdminToken, conn: DbConn) -> JsonResult {
     if let Some(u) = User::find_by_mail(mail, &conn).await {
-        let mut usr = u.to_json(&conn).await;
+        let mut usr = u.to_json(&conn).await?;
         usr["userEnabled"] = json!(u.enabled);
         usr["createdAt"] = json!(format_naive_datetime_local(&u.created_at, DT_FMT));
         Ok(Json(usr))
@@ -580,7 +580,7 @@ async fn get_user_by_mail_json(mail: &str, _token: AdminToken, conn: DbConn) -> 
 #[get("/users/<user_id>")]
 async fn get_user_json(user_id: UserId, _token: AdminToken, conn: DbConn) -> JsonResult {
     let u = get_user_or_404(&user_id, &conn).await?;
-    let mut usr = u.to_json(&conn).await;
+    let mut usr = u.to_json(&conn).await?;
     usr["userEnabled"] = json!(u.enabled);
     usr["createdAt"] = json!(format_naive_datetime_local(&u.created_at, DT_FMT));
     Ok(Json(usr))
