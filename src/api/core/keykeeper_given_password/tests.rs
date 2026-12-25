@@ -27,6 +27,7 @@ use crate::{
             User,
             keykeeper_recovery::{AccountRecovery, CANCELED_BY_PASSWORD_CHANGE},
         },
+        schema::users,
     },
     keykeeper_hybrid::stand_in,
 };
@@ -319,6 +320,34 @@ async fn from_given_to_her_own(pool: DbPool) {
 }
 
 crate::on_each_database!(given_then_own, 6, from_given_to_her_own);
+
+/// The server raised its own rounds since she was given it, so signing in
+/// hashes it again. It's still the one she was given.
+async fn hashed_again_at_a_sign_in(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let acme = Acme::set_up(&conn).await;
+    let (mia, server) = (&acme.mia, server(&pool).await);
+    acme.recovers(Some(GIVEN), &conn).await;
+    let (id, fewer) = (mia.uuid.clone(), CONFIG.password_iterations() - 1);
+    let hash = crate::crypto::hash_password(GIVEN.as_bytes(), &now(mia, &conn).await.salt, fewer.cast_unsigned());
+    conn.run(move |conn| {
+        diesel::update(users::table.filter(users::uuid.eq(id)))
+            .set((users::password_hash.eq(hash), users::password_iterations.eq(fewer)))
+            .execute(conn)
+    })
+    .await
+    .unwrap();
+
+    let session = access(&signs_in(&server, mia, GIVEN, App::Asks).await);
+    assert_eq!(now(mia, &conn).await.password_iterations, CONFIG.password_iterations());
+    assert_eq!(marks(mia, &conn).await, HELD);
+    assert_eq!(asked(&server, Method::Get, "/api/ciphers", Some(&session), None).await.0, REFUSED.code);
+    assert_eq!(chooses(&server, &session, mia, GIVEN, GIVEN, Kdf::Theirs).await.0, 400);
+    assert_eq!(chooses(&server, &session, mia, GIVEN, NEW_PASSWORD, Kdf::Theirs).await.0, 200);
+    assert_eq!(marks(mia, &conn).await, FREE);
+}
+
+crate::on_each_database!(hashed_again, 6, hashed_again_at_a_sign_in);
 
 /// An app that doesn't ask for a new master password signs nobody in with one
 /// they were given: it's told to use the web vault, in words it shows as they

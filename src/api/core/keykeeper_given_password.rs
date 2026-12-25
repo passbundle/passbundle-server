@@ -30,7 +30,7 @@ use rocket::{
 };
 use serde_json::{Value, json};
 
-use super::accounts::KDFData;
+use super::{accounts::KDFData, ciphers::user_decryption};
 use crate::{
     CONFIG,
     api::{ApiResult, EmptyResult, identity::try_again},
@@ -146,20 +146,7 @@ pub async fn sync(headers: &Headers, conn: &DbConn) -> ApiResult<Option<Json<Val
         "ciphers": [],
         "domains": null,
         "sends": [],
-        "userDecryption": {
-            "masterPasswordUnlock": {
-                "kdf": {
-                    "kdfType": user.client_kdf_type,
-                    "iterations": user.client_kdf_iter,
-                    "memory": user.client_kdf_memory,
-                    "parallelism": user.client_kdf_parallelism
-                },
-                "masterKeyEncryptedUserKey": user.akey,
-                "masterKeyWrappedUserKey": user.akey,
-                "salt": user.email
-            },
-            "userKeyId": user.key_id,
-        },
+        "userDecryption": user_decryption(user),
         "object": "sync"
     }))))
 }
