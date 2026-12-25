@@ -510,6 +510,7 @@ async fn accept_org_invite_as(
         None => member.add_signed_in(signed_in.as_ref(), conn).await?,
     }
     watch.settle(conn).await?;
+    keykeeper_joining::tell_who_lets_in(&member, conn).await;
 
     if CONFIG.mail_enabled() && notify_inviter {
         let Some(org) = Organization::find_by_uuid(&member.org_uuid, conn).await else {

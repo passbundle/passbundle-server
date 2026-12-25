@@ -322,6 +322,7 @@ pub(super) async fn add_msp_membership(
     if let Some(custom) = &grant.custom {
         keykeeper_roles::set(&member.uuid, Some(custom), conn).await?;
     }
+    super::keykeeper_joining::tell_who_lets_in(&member, conn).await;
     Ok(true)
 }
 

@@ -532,6 +532,7 @@ pub async fn sign_up(
     // As upstream's sign-up after taking an invitation (accounts.rs).
     super::keykeeper_two_step::accepted_without_them(accepted, conn).await?;
     give_link_folder(&link, &org.uuid, &user.uuid, conn).await?;
+    super::keykeeper_joining::tell_who_lets_in(&member, conn).await;
     tell_owners(user, &org, automatic, conn).await;
     Ok(())
 }
@@ -620,6 +621,7 @@ async fn join_family(
     }
     .insert(conn)
     .await?;
+    super::keykeeper_joining::tell_who_lets_in(&member, conn).await;
     Ok(Joined::New)
 }
 
