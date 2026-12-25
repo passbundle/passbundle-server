@@ -1086,3 +1086,38 @@ async fn a_takeover_gives_the_contact_s_device_a_token(pool: DbPool) {
 }
 
 crate::on_each_database!(takeover_token, 4, a_takeover_gives_the_contact_s_device_a_token);
+
+/// A takeover marks the grantor as having to set up two-step login, in its
+/// transaction: Nora, the only owner of Pine Dental, which requires it of its
+/// admins, then signs in on a device that isn't her contact's, which is let
+/// in as for someone no rule covers (here, a server without email, so it goes
+/// through), to set it up.
+async fn a_takeover_marks_the_grantor(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let nora = account("nora@example.test", None, &conn).await;
+    let pine = Organization::new("Pine Dental".to_owned(), "billing@example.test", None, None);
+    pine.save(&conn).await.unwrap();
+    member_of(&nora, &pine, MembershipType::Owner, &conn).await;
+    OrgAdminTwoStep::set(&pine.uuid, TwoStepScope::Admins, &conn).await.unwrap();
+    authenticator(&nora, &conn).await;
+    signed_in(&nora, "nora-phone", &conn).await;
+    let otto = account("otto@example.test", None, &conn).await;
+    let access = approved_contact(&nora, &otto, &conn).await;
+    assert!(!SetupMark::stands(&nora.uuid, &conn).await.unwrap());
+
+    let nora_now = User::find_by_uuid(&nora.uuid, &conn).await.unwrap();
+    password_emergency_access(
+        access.uuid.clone(),
+        takeover_body(&nora_now, "taken"),
+        signed_in(&otto, "otto-laptop", &conn).await,
+        SignInMethod::master_password(),
+        pool.get().await.unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(SetupMark::stands(&nora.uuid, &conn).await.unwrap(), "the takeover marks her");
+    setup_session(&with_password(&server, &nora, "taken", "nora-desk", None).await, "another device, by the mark");
+}
+
+crate::on_each_database!(takeover_marks, 4, a_takeover_marks_the_grantor);

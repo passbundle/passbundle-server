@@ -416,6 +416,9 @@ pub enum SetupCause {
     Removed,
     /// A recovery ended with two-step login off.
     Recovery,
+    /// A legacy contact took over their account, which turns two-step login
+    /// off.
+    Takeover,
     /// A sign-in that passed the new-device check was answered with a session
     /// to set it up.
     SetUpAnswer,
@@ -428,6 +431,7 @@ impl SetupCause {
             Self::Rule => "rule",
             Self::Removed => "removed",
             Self::Recovery => "recovery",
+            Self::Takeover => "takeover",
             Self::SetUpAnswer => "set-up answer",
         }
     }

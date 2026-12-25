@@ -18,7 +18,8 @@ use crate::{
         models::{
             AuthRequest, Cipher, ContactColumn, ContactRead, Credentials, Device, EMERGENCY_ACCESS_TIMEOUT_RANGE,
             EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, EmergencyAccessType, Invitation,
-            KnownDeviceToken, Membership, MembershipType, MspStaff, OrgPolicy, SignedIn, TwoFactor, User, UserId,
+            KnownDeviceToken, Membership, MembershipType, MspStaff, OrgPolicy, SetupCause, SetupMark, SignedIn,
+            TwoFactor, User, UserId,
         },
     },
     mail,
@@ -828,8 +829,12 @@ pub(super) fn taken_over_in(
     contact_device: &Device,
     conn: &mut crate::db::DbConnInner,
 ) -> diesel::QueryResult<String> {
+    let now = Utc::now().naive_utc();
     TwoFactor::delete_all_by_user_in(&grantor.uuid, conn)?;
-    KnownDeviceToken::issue_for_takeover_in(&grantor.uuid, contact_device, Utc::now().naive_utc(), conn)
+    // Where a rule covers the grantor, they have to set two-step login up
+    // again (SetupMark).
+    SetupMark::set_in(&grantor.uuid, SetupCause::Takeover, now, conn)?;
+    KnownDeviceToken::issue_for_takeover_in(&grantor.uuid, contact_device, now, conn)
 }
 
 #[derive(Deserialize)]
