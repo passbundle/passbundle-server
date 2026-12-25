@@ -337,6 +337,11 @@ panic = "abort"
 [profile.dev.package.argon2]
 opt-level = 3
 
+# The same for ring, which checks passwords (PBKDF2, 600,000 rounds or more). A
+# check takes seconds in a build without it
+[profile.dev.package.ring]
+opt-level = 3
+
 # Linting config
 # https://doc.rust-lang.org/rustc/lints/groups.html
 [workspace.lints.rust]
