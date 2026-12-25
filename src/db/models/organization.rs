@@ -1386,7 +1386,7 @@ mod tests {
             assert_eq!(json["type"], client_type, "{}", member.uuid);
             assert_eq!(member.atype, MembershipType::User as i32);
             // All three are regular members, so it's the server's exemption.
-            assert_eq!(exempt_from_member_policies(member, &conn).await, from_msp, "{}", member.uuid);
+            assert_eq!(exempt_from_member_policies(member, &conn).await.unwrap(), from_msp, "{}", member.uuid);
         }
     }
 }

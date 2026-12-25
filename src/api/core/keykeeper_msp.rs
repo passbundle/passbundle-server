@@ -833,7 +833,7 @@ async fn create_client(msp_id: MspId, headers: Headers, data: Json<CreateClientD
         None,
         &conn,
     )
-    .await
+    .await?
     {
         err!(
             "You may not create an organization. You belong to an organization which has a policy that prohibits you from being a member of any other organization."
@@ -1461,7 +1461,7 @@ async fn pending_confirmations(msp_id: MspId, headers: Headers, conn: DbConn) ->
                 "fromMsp": from_msp,
                 "autoConfirm": crate::db::models::confirms_automatically(auto_confirm, &member, &conn).await
                     && !keykeeper_two_step::must_accept_first(&member, &conn).await?,
-                "needsTwoStep": crate::db::models::OrgPolicy::waits_for_two_step(&member, &conn).await,
+                "needsTwoStep": crate::db::models::OrgPolicy::waits_for_two_step(&member, &conn).await?,
             });
             super::keykeeper_joining::extend(
                 &mut entry,

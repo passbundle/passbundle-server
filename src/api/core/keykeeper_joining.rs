@@ -372,7 +372,7 @@ pub(super) async fn pending_for_caller(headers: Headers, conn: DbConn) -> JsonRe
                 "fromMsp": from_msp,
                 "autoConfirm": confirms_automatically(joining.auto_confirm, &member, &conn).await
                     && !super::keykeeper_two_step::must_accept_first(&member, &conn).await?,
-                "needsTwoStep": OrgPolicy::waits_for_two_step(&member, &conn).await,
+                "needsTwoStep": OrgPolicy::waits_for_two_step(&member, &conn).await?,
             });
             extend(&mut entry, vouching(&caller.org_uuid, &member, &user.email, from_msp, &conn).await);
             // Keykeeper: someone who joined a family with its invite link is
@@ -394,7 +394,7 @@ pub(super) async fn pending_for_caller(headers: Headers, conn: DbConn) -> JsonRe
 async fn two_step_needed(headers: Headers, conn: DbConn) -> JsonResult {
     let mut waiting = Vec::new();
     for member in Membership::find_accepted_and_confirmed_by_user(&headers.user.uuid, &conn).await {
-        if member.status != MembershipStatus::Accepted as i32 || !OrgPolicy::waits_for_two_step(&member, &conn).await {
+        if member.status != MembershipStatus::Accepted as i32 || !OrgPolicy::waits_for_two_step(&member, &conn).await? {
             continue;
         }
         if let Some(org) = Organization::find_by_uuid(&member.org_uuid, &conn).await {

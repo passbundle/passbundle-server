@@ -1413,13 +1413,13 @@ fn nudge_for<'a>(methods: impl IntoIterator<Item = (i32, &'a str)>) -> Option<Nu
 /// Whether an organization is waiting for this person to turn on two-step
 /// login before it confirms them (upstream's Require two-step login), which
 /// has its own notice ("Joining").
-async fn upstream_waits(user_id: &UserId, conn: &DbConn) -> bool {
+async fn upstream_waits(user_id: &UserId, conn: &DbConn) -> ApiResult<bool> {
     for member in Membership::find_accepted_and_confirmed_by_user(user_id, conn).await {
-        if member.status == MembershipStatus::Accepted as i32 && OrgPolicy::waits_for_two_step(&member, conn).await {
-            return true;
+        if member.status == MembershipStatus::Accepted as i32 && OrgPolicy::waits_for_two_step(&member, conn).await? {
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Which nudge this person sees, if any: to set up two-step login when they
@@ -1434,7 +1434,7 @@ async fn nudge_of(user_id: &UserId, conn: &DbConn) -> ApiResult<Option<Nudge>> {
         return Ok(None);
     };
     if !requirements(user_id, conn).await?.is_empty()
-        || upstream_waits(user_id, conn).await
+        || upstream_waits(user_id, conn).await?
         || TwoStepNudgeDismissal::hidden(user_id, conn).await
     {
         return Ok(None);

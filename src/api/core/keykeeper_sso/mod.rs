@@ -676,11 +676,15 @@ async fn rotate_api_keys(org_id: OrganizationId, headers: Headers, conn: DbConn)
     if !policy_on(&org_id, OrgPolicyType::RequireSso, &conn).await? {
         err!("Turn on the Require single sign-on policy first.")
     }
-    let mut replaced = 0;
+    // Whom it covers is settled before any key is replaced.
+    let mut covered = Vec::new();
     for m in Membership::find_by_org(&org_id, &conn).await {
-        if m.status < MembershipStatus::Accepted as i32 || exempt_from_requirement(&m.user_uuid, &m, &conn).await? {
-            continue;
+        if m.status >= MembershipStatus::Accepted as i32 && !exempt_from_requirement(&m.user_uuid, &m, &conn).await? {
+            covered.push(m);
         }
+    }
+    let mut replaced = 0;
+    for m in covered {
         if let Some(mut user) = User::find_by_uuid(&m.user_uuid, &conn).await
             && user.api_key.is_some()
         {

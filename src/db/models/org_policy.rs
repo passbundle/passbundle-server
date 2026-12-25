@@ -236,6 +236,27 @@ impl OrgPolicy {
         holding
     }
 
+    /// Keykeeper: `in_force`, but a plan that can't be read is an error, for
+    /// what applying a policy that doesn't hold would take for good.
+    async fn try_in_force_on(
+        enforced: bool,
+        policies: Vec<Self>,
+        at: NaiveDateTime,
+        conn: &DbConn,
+    ) -> ApiResult<Vec<Self>> {
+        if !enforced {
+            return Ok(policies);
+        }
+        let mut holding = Vec::with_capacity(policies.len());
+        for policy in policies {
+            let whose = super::PlanOwner::Organization(policy.org_uuid.clone());
+            if super::plan_at(&whose, None, at, conn).await?.company_features() {
+                holding.push(policy);
+            }
+        }
+        Ok(holding)
+    }
+
     /// Keykeeper: an organization's policies that hold (`in_force`), for the
     /// apps of someone joining it to apply.
     pub async fn find_in_force_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> ApiResult<Vec<Self>> {
@@ -417,8 +438,11 @@ impl OrgPolicy {
         policy_type: OrgPolicyType,
         conn: &DbConn,
     ) -> ApiResult<Vec<Self>> {
-        // Keykeeper: only those that hold (`in_force`).
-        Ok(Self::in_force(Self::confirmed_by_user_and_active(user_uuid, policy_type, conn).await?, conn).await)
+        // Keykeeper: only those that hold (`in_force`), and a plan that can't
+        // be read is an error: a family's Strict policy, which doesn't hold,
+        // would take its members' recovery codes.
+        let policies = Self::confirmed_by_user_and_active(user_uuid, policy_type, conn).await?;
+        Self::try_in_force_on(CONFIG.plans_enforced(), policies, Utc::now().naive_utc(), conn).await
     }
 
     async fn confirmed_by_user_and_active(
@@ -451,22 +475,12 @@ impl OrgPolicy {
         policy_type: OrgPolicyType,
         exclude_org_uuid: Option<&OrganizationId>,
         conn: &DbConn,
-    ) -> bool {
-        // Keykeeper: a policy that can't be read applies, so nothing it
-        // forbids goes through for want of it.
-        let policies = match OrgPolicy::find_accepted_and_confirmed_by_user_and_active_policy(
-            user_uuid,
-            policy_type,
-            conn,
-        )
-        .await
-        {
-            Ok(policies) => policies,
-            Err(e) => {
-                error!("{e:#?}");
-                return true;
-            }
-        };
+    ) -> ApiResult<bool> {
+        // Keykeeper: a policy that can't be read, or whether it covers this
+        // member, is an error, so nothing it forbids goes through for want of
+        // it, and nobody is told that it applies.
+        let policies =
+            OrgPolicy::find_accepted_and_confirmed_by_user_and_active_policy(user_uuid, policy_type, conn).await?;
         for policy in policies {
             // Check if we need to skip this organization.
             if exclude_org_uuid.is_some() && *exclude_org_uuid.unwrap() == policy.org_uuid {
@@ -475,33 +489,34 @@ impl OrgPolicy {
 
             // Keykeeper: owners, admins, and MSP staff are exempt.
             if let Some(user) = Membership::find_confirmed_by_user_and_org(user_uuid, &policy.org_uuid, conn).await
-                && !exempt_from_member_policies(&user, conn).await
+                && !exempt_from_member_policies(&user, conn).await?
             {
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     /// Keykeeper: whether a member can't be confirmed until they turn on
     /// two-step login (the check below): their organization requires it, it
     /// applies to them, they have none, and the server won't turn on email
     /// codes for them. See DESIGN.md, "Joining".
-    pub async fn waits_for_two_step(m: &Membership, conn: &DbConn) -> bool {
-        !CONFIG.email_2fa_auto_fallback()
-            && !exempt_from_two_step_policy(m, conn).await
-            && Self::find_in_force(&m.org_uuid, OrgPolicyType::TwoFactorAuthentication, conn)
-                .await
+    pub async fn waits_for_two_step(m: &Membership, conn: &DbConn) -> ApiResult<bool> {
+        Ok(!CONFIG.email_2fa_auto_fallback()
+            && !exempt_from_two_step_policy(m, conn).await?
+            && Self::try_find_in_force(&m.org_uuid, OrgPolicyType::TwoFactorAuthentication, conn)
+                .await?
                 .is_some_and(|p| p.enabled)
-            && TwoFactor::find_by_user(&m.user_uuid, conn).await.is_empty()
+            && TwoFactor::find_by_user(&m.user_uuid, conn).await.is_empty())
     }
 
     pub async fn check_user_allowed(m: &Membership, action: &str, conn: &DbConn) -> EmptyResult {
         // Keykeeper: owners and admins are exempt from two-step login, as
         // upstream, but an MSP's staff aren't (exempt_from_two_step_policy).
+        // A rule that can't be read lets nobody past.
         if m.status > (MembershipStatus::Invited as i32)
-            && !exempt_from_two_step_policy(m, conn).await
-            && let Some(p) = Self::find_in_force(&m.org_uuid, OrgPolicyType::TwoFactorAuthentication, conn).await
+            && !exempt_from_two_step_policy(m, conn).await?
+            && let Some(p) = Self::try_find_in_force(&m.org_uuid, OrgPolicyType::TwoFactorAuthentication, conn).await?
             && p.enabled
             && TwoFactor::find_by_user(&m.user_uuid, conn).await.is_empty()
         {
@@ -512,16 +527,16 @@ impl OrgPolicy {
             }
         }
         // Keykeeper: owners, admins, and MSP staff are exempt from the rest.
-        if m.status > (MembershipStatus::Invited as i32) && !exempt_from_member_policies(m, conn).await {
+        if m.status > (MembershipStatus::Invited as i32) && !exempt_from_member_policies(m, conn).await? {
             // Check if the user is part of another Organization with SingleOrg activated
-            if Self::is_applicable_to_user(&m.user_uuid, OrgPolicyType::SingleOrg, Some(&m.org_uuid), conn).await {
+            if Self::is_applicable_to_user(&m.user_uuid, OrgPolicyType::SingleOrg, Some(&m.org_uuid), conn).await? {
                 err!(format!(
                     "Cannot {} because another organization policy forbids it (membership {})",
                     action, m.uuid
                 ));
             }
 
-            if let Some(p) = Self::find_in_force(&m.org_uuid, OrgPolicyType::SingleOrg, conn).await
+            if let Some(p) = Self::try_find_in_force(&m.org_uuid, OrgPolicyType::SingleOrg, conn).await?
                 && p.enabled
                 && Membership::count_accepted_and_confirmed_by_user(&m.user_uuid, &m.org_uuid, conn).await > 0
             {
@@ -576,7 +591,10 @@ impl OrgPolicy {
         for policy in policies {
             // Keykeeper: owners, admins, and MSP staff are exempt.
             if let Some(user) = Membership::find_confirmed_by_user_and_org(user_uuid, &policy.org_uuid, conn).await
-                && !exempt_from_member_policies(&user, conn).await
+                && !exempt_from_member_policies(&user, conn).await.unwrap_or_else(|e| {
+                    error!("{e:#?}");
+                    false
+                })
             {
                 match serde_json::from_str::<SendOptionsPolicyData>(&policy.data) {
                     Ok(opts) => {
@@ -681,5 +699,16 @@ mod tests {
                 assert!(answer.is_err_and(|e| e.is_database()), "{table}");
             }
         }
+
+        // And the one Strict goes by, which takes recovery codes for good.
+        let holding = async |enforced| {
+            let policies = both().await;
+            let holding = OrgPolicy::try_in_force_on(enforced, policies, now, &conn).await;
+            holding.map(|held| held.into_iter().map(|p| p.org_uuid).collect::<Vec<_>>())
+        };
+        assert_eq!(holding(true).await.unwrap(), vec![business.uuid.clone()]);
+        assert_eq!(holding(false).await.unwrap().len(), 2);
+        conn.run(|conn| diesel::sql_query("ALTER TABLE plans RENAME TO away").execute(conn)).await.unwrap();
+        assert!(holding(true).await.is_err_and(|e| e.is_database()));
     }
 }

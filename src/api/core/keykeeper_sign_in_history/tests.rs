@@ -17,16 +17,17 @@ use rocket::{
 use super::{
     super::keykeeper_device_approval::{approval_can_sign_in, approved_sign_in_rules},
     super::keykeeper_recovery::{
-        clock,
+        apply_strict_policies, clock,
         tests::{
-            PASSWORD, account, authenticator, ip, member_of, message, refused, sent, signed_in as session, state,
-            waiting,
+            PASSWORD, Signer, account, authenticator, ip, member_of, message, refused, sent, signed_in as session,
+            state, waiting,
         },
     },
     super::keykeeper_two_step::{
         API_KEY_REFUSED, must_accept_first, require_accepted_to_confirm, require_accepted_to_promote,
         restore_waits_for_them, set_org_scope,
     },
+    super::organizations::{PolicyData, set_policy},
     *,
 };
 use crate::{
@@ -41,8 +42,8 @@ use crate::{
             Organization, OrganizationId, RevokedUntilAccepted, SsoConfig, SsoLink, TwoStepScope, UnacceptedMembership,
             UserId,
             keykeeper_recovery::{
-                AccountRecovery, CANCELED_BY_NOT_ME, RecoveryRequest, RecoverySession, RequestKind, RequestState,
-                StateChange, StateChanged,
+                AccountRecovery, CANCELED_BY_NOT_ME, RecoveryCode, RecoveryRequest, RecoverySession, RequestKind,
+                RequestState, StateChange, StateChanged, Strict,
             },
             keykeeper_recovery_sign_ins::{DeviceProof, DeviceSession},
             keykeeper_recovery_steps::DeviceOut,
@@ -1836,6 +1837,170 @@ async fn an_unread_rule_lets_nobody_past(pool: DbPool) {
 }
 
 crate::on_each_database!(outage_lets_nobody_past, 2, an_unread_rule_lets_nobody_past);
+
+/// A policy isn't saved while the database can't say who came from an MSP,
+/// whom most policies leave alone: the answer is "try again later", and
+/// nobody is changed. Strict forced on takes the recovery code of each member
+/// it covers for good, and requiring two-step login or a single organization
+/// revokes them. The same change goes through once it can be told.
+async fn an_unread_member_is_changed_by_no_policy(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let northwind = Msp::new("Northwind IT".to_owned());
+    northwind.insert(&conn).await.unwrap();
+    let elsewhere = Organization::new("Contoso".to_owned(), "billing@example.test", None, None);
+    elsewhere.save(&conn).await.unwrap();
+    let person = async |name: String| {
+        let user = account(&format!("{name}@example.test"), Some(&signer), &conn).await;
+        member_of(&user, &elsewhere, MembershipType::User, &conn).await;
+        user
+    };
+    let place = async |user: &User, org: &Organization, atype, from_msp| {
+        let place = member_of(user, org, atype, &conn).await;
+        if from_msp {
+            MspMembership::new(place.uuid, northwind.uuid.clone()).insert(&conn).await.unwrap();
+        }
+    };
+    let is_strict = async |user: &User| Strict::of(&user.uuid, &conn).await.unwrap().on;
+    let has_code = async |user: &User| RecoveryCode::find(&user.uuid, &conn).await.unwrap().is_some();
+    let mut wrong = Vec::new();
+    let mut check = |right: bool, what: String| {
+        if !right {
+            wrong.push(what);
+        }
+    };
+
+    for (name, policy, covers_msp) in [
+        ("strict", OrgPolicyType::Strict, false),
+        ("two-step", OrgPolicyType::TwoFactorAuthentication, true),
+        ("one-organization", OrgPolicyType::SingleOrg, false),
+    ] {
+        let org = Organization::new(name.to_owned(), "billing@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let olive = person(format!("{name}-olive")).await;
+        place(&olive, &org, MembershipType::Owner, false).await;
+        // Before the MSP's people, so what covers him is known first.
+        let ben = person(format!("{name}-ben")).await;
+        place(&ben, &org, MembershipType::User, false).await;
+        let tess = person(format!("{name}-tess")).await;
+        place(&tess, &org, MembershipType::User, true).await;
+        let tom = person(format!("{name}-tom")).await;
+        place(&tom, &org, MembershipType::Admin, true).await;
+        let save = async || {
+            let data = PolicyData {
+                enabled: true,
+                data: (policy == OrgPolicyType::Strict).then(|| json!({ "strict": "on" })),
+            };
+            set_policy(&org.uuid, policy, data, &olive.uuid, 9, &ip().ip, &conn).await.map(|_| ())
+        };
+
+        let before = conn.every_row().await;
+        let answer = without_table("msp_memberships", &conn, save()).await;
+        let after = conn.every_row().await;
+        for (table, rows) in &before {
+            check(after[table] == *rows, format!("{name}: {table} changed"));
+        }
+        let said = answer.as_ref().map_err(|e| (e.status_code(), e.message().to_owned()));
+        let not_now = (503, "The server can't do this just now. Try again in a moment.".to_owned());
+        check(said == Err(not_now), format!("{name}: {said:?}"));
+        for user in [&tess, &tom] {
+            check(has_code(user).await && !is_strict(user).await, format!("{name}: {} is set to Strict", user.email));
+        }
+
+        // Once it's back.
+        save().await.unwrap();
+        let strict = policy == OrgPolicyType::Strict;
+        for (user, covered) in [(&olive, false), (&ben, true), (&tess, covers_msp), (&tom, covers_msp)] {
+            let member = Membership::find_by_user_and_org(&user.uuid, &org.uuid, &conn).await.unwrap();
+            let confirmed = member.status == MembershipStatus::Confirmed as i32;
+            check(confirmed == (strict || !covered), format!("{name}, once it's back: {}'s place", user.email));
+            let kept = has_code(user).await && !is_strict(user).await;
+            check(kept == !(strict && covered), format!("{name}, once it's back: {}'s recovery code", user.email));
+        }
+        if !strict {
+            continue;
+        }
+
+        // Someone who joins after it was saved is the job's to change: not
+        // while it can't be told, and then once, with one email.
+        let zoe = person(format!("{name}-zoe")).await;
+        place(&zoe, &org, MembershipType::User, false).await;
+        let max = person(format!("{name}-max")).await;
+        place(&max, &org, MembershipType::User, true).await;
+        without_table("msp_memberships", &conn, apply_strict_policies(&conn)).await;
+        for user in [&zoe, &max] {
+            check(has_code(user).await && !is_strict(user).await, format!("the job: {} is set to Strict", user.email));
+        }
+        for _ in 0..2 {
+            apply_strict_policies(&conn).await;
+        }
+        check(is_strict(&zoe).await && !has_code(&zoe).await, "the job, once it's back: zoe isn't".to_owned());
+        check(has_code(&max).await && !is_strict(&max).await, "the job, once it's back: max is".to_owned());
+        for (user, times) in [(&olive, 0), (&ben, 1), (&zoe, 1), (&tess, 0), (&tom, 0), (&max, 0)] {
+            let told = sent(&user.email).iter().filter(|notice| notice.starts_with("StrictOn")).count();
+            check(told == times, format!("{} is told {told} times", user.email));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+crate::on_each_database!(outage_changes_nobody, 1, an_unread_member_is_changed_by_no_policy);
+
+/// Joining an organization, being confirmed or restored in one, and what its
+/// policies forbid: while a policy, or whether it covers someone, can't be
+/// read, each is refused for now, neither let past nor told that it applies.
+async fn an_unread_policy_lets_nobody_in(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    acme.save(&conn).await.unwrap();
+    for policy in [OrgPolicyType::TwoFactorAuthentication, OrgPolicyType::SingleOrg] {
+        OrgPolicy::new(acme.uuid.clone(), policy, true, "null".to_owned()).save(&conn).await.unwrap();
+    }
+    let northwind = Msp::new("Northwind IT".to_owned());
+    northwind.insert(&conn).await.unwrap();
+    let ben = account("ben@example.test", None, &conn).await;
+    let ben = member_of(&ben, &acme, MembershipType::User, &conn).await;
+    let tom = account("tom@example.test", None, &conn).await;
+    let tom = member_of(&tom, &acme, MembershipType::Admin, &conn).await;
+    MspMembership::new(tom.uuid.clone(), northwind.uuid).insert(&conn).await.unwrap();
+
+    let answers = async |member: &Membership| {
+        [
+            ("joining", OrgPolicy::check_user_allowed(member, "join", &conn).await),
+            ("waiting for two-step login", OrgPolicy::waits_for_two_step(member, &conn).await.map(|_| ())),
+        ]
+    };
+    let forbids =
+        async || OrgPolicy::is_applicable_to_user(&ben.user_uuid, OrgPolicyType::SingleOrg, None, &conn).await;
+    let mut wrong = Vec::new();
+    // Whether an admin came from an MSP decides whether two-step login is
+    // required of them; a member's own role does that by itself.
+    for (name, member, table) in
+        [("ben", &ben, "org_policies"), ("tom", &tom, "org_policies"), ("tom", &tom, "msp_memberships")]
+    {
+        for (what, answer) in without_table(table, &conn, answers(member)).await {
+            if !answer.as_ref().is_err_and(|e| e.is_database()) {
+                wrong.push(format!("{what}, {name} without {table}: {answer:?}"));
+            }
+        }
+    }
+    for table in ["org_policies", "msp_memberships"] {
+        let answer = without_table(table, &conn, forbids()).await;
+        if !answer.as_ref().is_err_and(|e| e.is_database()) {
+            wrong.push(format!("what a single organization forbids without {table}: {answer:?}"));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    // Once they're back, both are told to turn two-step login on.
+    for member in [&ben, &tom] {
+        assert!(OrgPolicy::waits_for_two_step(member, &conn).await.unwrap());
+        let refused = OrgPolicy::check_user_allowed(member, "join", &conn).await.unwrap_err();
+        assert!(!refused.is_database() && refused.message().contains("2FA is required"), "{refused:?}");
+    }
+    assert!(forbids().await.unwrap());
+}
+
+crate::on_each_database!(outage_lets_nobody_in, 1, an_unread_policy_lets_nobody_in);
 
 /// A session that's really over is over, in the one answer it always was,
 /// whatever the reason, so it tells a stranger nothing: a token that isn't

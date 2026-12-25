@@ -883,18 +883,21 @@ impl MspClient {
 /// Upstream exempts owners and admins. An MSP's staff are exempt too, whatever
 /// their role in the client, since they work in every client and a technician
 /// with a custom role is a regular member there. See DESIGN.md, "How an MSP
-/// reaches its clients".
-pub async fn exempt_from_member_policies(member: &Membership, conn: &DbConn) -> bool {
-    member.atype >= MembershipType::Admin || MspMembership::find_by_membership(&member.uuid, conn).await.is_some()
+/// reaches its clients". A membership whose origin can't be read is an error:
+/// said to be covered, one of an MSP's people would have what a policy takes
+/// away, such as their recovery code, taken for good.
+pub async fn exempt_from_member_policies(member: &Membership, conn: &DbConn) -> Result<bool, crate::error::Error> {
+    Ok(member.atype >= MembershipType::Admin || MspMembership::try_is_msp_membership(&member.uuid, conn).await?)
 }
 
 /// Whether a client's "Require two-step login" policy skips this membership.
 /// Upstream exempts owners and admins; an MSP's staff aren't exempt, whatever
 /// their role, since they reach the client's items: they can't be confirmed
 /// into a client that requires it until they've set it up. See DESIGN.md,
-/// "MSP staff and two-step login".
-pub async fn exempt_from_two_step_policy(member: &Membership, conn: &DbConn) -> bool {
-    member.atype >= MembershipType::Admin && MspMembership::find_by_membership(&member.uuid, conn).await.is_none()
+/// "MSP staff and two-step login". One whose origin can't be read is an error
+/// here too, never exempt.
+pub async fn exempt_from_two_step_policy(member: &Membership, conn: &DbConn) -> Result<bool, crate::error::Error> {
+    Ok(member.atype >= MembershipType::Admin && !MspMembership::try_is_msp_membership(&member.uuid, conn).await?)
 }
 
 impl MspMembership {

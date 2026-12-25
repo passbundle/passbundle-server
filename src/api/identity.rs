@@ -188,8 +188,8 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
     })
 }
 
-/// Keykeeper: what a refresh or a sign-in says while the database can't be
-/// asked, or can't write, whoever asks.
+/// Keykeeper: what a refresh, a sign-in, or a policy change says while the
+/// database can't be asked, or can't write, whoever asks.
 const TRY_AGAIN: &str = "The server can't do this just now. Try again in a moment.";
 
 /// Keykeeper: a refresh or a sign-in the database is the reason for not
@@ -199,8 +199,9 @@ const TRY_AGAIN: &str = "The server can't do this just now. Try again in a momen
 /// organizations' items off the device. The refresh token is as good as it
 /// was, since a refresh never replaces it (AuthTokens::new keeps the session's
 /// own). A sign-in whose organizations' rules can't be read is neither let in
-/// past them nor told they apply.
-fn not_now(err: crate::error::Error) -> crate::error::Error {
+/// past them nor told they apply. Nor is a policy saved while the database
+/// can't say who it covers (`set_policy`).
+pub(super) fn not_now(err: crate::error::Error) -> crate::error::Error {
     err.with_msg(TRY_AGAIN).with_code(Status::ServiceUnavailable.code)
 }
 

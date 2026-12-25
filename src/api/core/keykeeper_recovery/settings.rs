@@ -32,8 +32,8 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Membership, OrgPolicy, OrgPolicyType, Organization, SignedIn, StrictPolicyData, StrictRule, TwoFactorType,
-            User, UserId, exempt_from_member_policies,
+            Membership, OrgPolicy, OrgPolicyType, Organization, OrganizationId, SignedIn, StrictPolicyData, StrictRule,
+            TwoFactorType, UnacceptedMembership, User, UserId, exempt_from_member_policies,
             keykeeper_recovery::{
                 AccountRecovery, CANCELED_BY_POLICY, RecoveryCode, RecoveryRequest, RequestKind, RequestState,
                 StateChange, StateChanged, Strict, Wait, WaitChange, WaitHours, Waits, canceled_by_device,
@@ -82,16 +82,16 @@ pub enum StrictPolicy {
 
 /// The Strict policy that covers someone: of an organization that confirmed
 /// them, and not its owners, admins, or an MSP's people, as its other member
-/// policies. On wins over off, since it only takes ways back away.
+/// policies. On wins over off, since it only takes ways back away. Whether it
+/// covers them that can't be read is an error, never that it does: Strict on
+/// takes their recovery code for good.
 pub async fn policy_of(user: &UserId, conn: &DbConn) -> ApiResult<StrictPolicy> {
     let mut covered_by = StrictPolicy::MembersChoose;
     for policy in OrgPolicy::find_confirmed_by_user_and_active_policy(user, OrgPolicyType::Strict, conn).await? {
         let Some(member) = Membership::find_confirmed_by_user_and_org(user, &policy.org_uuid, conn).await else {
             continue;
         };
-        if exempt_from_member_policies(&member, conn).await
-            || crate::db::models::UnacceptedMembership::is(&member.uuid, conn).await?
-        {
+        if !covers(&member, conn).await? {
             continue;
         }
         let Ok(data) = serde_json::from_str::<StrictPolicyData>(&policy.data) else {
@@ -105,6 +105,21 @@ pub async fn policy_of(user: &UserId, conn: &DbConn) -> ApiResult<StrictPolicy> 
         }
     }
     Ok(covered_by)
+}
+
+/// Whether its organization's Strict policy covers a confirmed member.
+async fn covers(member: &Membership, conn: &DbConn) -> ApiResult<bool> {
+    Ok(!exempt_from_member_policies(member, conn).await? && !UnacceptedMembership::is(&member.uuid, conn).await?)
+}
+
+/// Whether it can be told who an organization's Strict policy covers, asked
+/// before one is saved: if not, the change is refused, with nothing saved and
+/// nobody's account changed.
+pub(in crate::api::core) async fn check_strict_reach(org: &OrganizationId, conn: &DbConn) -> EmptyResult {
+    for member in Membership::find_confirmed_by_org(org, conn).await? {
+        covers(&member, conn).await?;
+    }
+    Ok(())
 }
 
 /// The organization whose policy turns someone's Strict off, for a request it
@@ -128,7 +143,9 @@ pub(in crate::api::core) fn check_strict_policy(policy: &PolicyData) -> EmptyRes
 
 /// Applies every organization's Strict policy to its members: when one is
 /// saved, and from the scheduled job for whoever joined, left, or changed role
-/// since.
+/// since, and for whoever this couldn't be done for the last time. Each
+/// person's change is saved whole and then told to them, so one that fails
+/// leaves them as they were until the job's next run.
 pub async fn apply_strict_policies(conn: &DbConn) {
     if let Err(e) = apply_policies(Utc::now().naive_utc(), conn).await {
         error!("Error applying organizations' Strict policies: {e:#?}");
