@@ -669,7 +669,7 @@ pub async fn who_can_help(user_id: &UserId, conn: &DbConn) -> ApiResult<Option<S
 /// that gets it past the check (a device they used with two-step login has
 /// none), and whom to ask only when someone can really help (`who_can_help`).
 pub async fn refused_sentence(user_id: &UserId, device: &DeviceId, conn: &DbConn) -> ApiResult<String> {
-    let start = "Your organization requires two-step login, so this device needs approval from another device where you're signed in, and none is.";
+    let start = "Your organization requires two-step login, so this new device needs approval from a device where you're signed in, and none is.";
     let elsewhere = KnownDeviceToken::any_other_working(user_id, device, conn).await?;
     Ok(match (elsewhere, who_can_help(user_id, conn).await?) {
         (true, Some(who)) => format!("{start} Sign in on a device you've used before, or ask {who}."),

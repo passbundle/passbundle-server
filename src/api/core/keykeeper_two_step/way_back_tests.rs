@@ -32,7 +32,7 @@ const CODE: &str = "abcdefghijklmnopqrstuvwxyz234567";
 
 /// What the new-device check says first when it refuses someone a rule
 /// covers.
-const NOBODY: &str = "Your organization requires two-step login, so this device needs approval from another device where you're signed in, and none is.";
+const NOBODY: &str = "Your organization requires two-step login, so this new device needs approval from a device where you're signed in, and none is.";
 
 /// The token endpoint and the two-step setup endpoints, on this test's
 /// database.
