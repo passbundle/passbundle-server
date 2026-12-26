@@ -265,6 +265,16 @@ pub async fn send_single_org_removed_from_org(address: &str, org_name: &str) -> 
     send_email(address, &subject, body_html, body_text).await
 }
 
+/// Keykeeper: who an invitation comes from. Its email names a person, and
+/// nobody else: an organization's directory or provisioning isn't one, and
+/// its billing address didn't invite anyone.
+pub enum InvitedBy {
+    Person(String),
+    /// The organization's own API key, with its billing address.
+    Organization(String),
+    Provisioning,
+}
+
 // Keykeeper: expire_hours is the organization's invitation lifetime, which the
 // email states. See DESIGN.md, "Joining". With member_health (the
 // organization has "Members' own passwords" on), it also says its admins will
@@ -275,10 +285,15 @@ pub async fn send_invite(
     org_id: OrganizationId,
     member_id: MembershipId,
     org_name: &str,
-    invited_by_email: Option<String>,
+    invited_by: InvitedBy,
     expire_hours: i64,
     member_health: bool,
 ) -> EmptyResult {
+    let (named, invited_by_email) = match invited_by {
+        InvitedBy::Person(email) => (Some(email.clone()), Some(email)),
+        InvitedBy::Organization(email) => (None, Some(email)),
+        InvitedBy::Provisioning => (None, None),
+    };
     let claims = generate_invite_claims(
         user.uuid.clone(),
         user.email.clone(),
@@ -322,7 +337,7 @@ pub async fn send_invite(
     // `url.Url` would place the anchor `#` after the query parameters
     let url = format!("{}/#/accept-organization/?{query_string}", CONFIG.domain());
     let (subject, body_html, body_text) =
-        invite_text(&url, org_name, expire_hours, member_health, user.private_key.is_some())?;
+        invite_text(&url, org_name, named.as_deref(), expire_hours, member_health, user.private_key.is_some())?;
 
     send_email(&user.email, &subject, body_html, body_text).await
 }
@@ -331,6 +346,7 @@ pub async fn send_invite(
 fn invite_text(
     url: &str,
     org_name: &str,
+    invited_by: Option<&str>,
     expire_hours: i64,
     member_health: bool,
     has_account: bool,
@@ -341,6 +357,7 @@ fn invite_text(
             "url": url,
             "img_src": CONFIG._smtp_img_src(),
             "org_name": org_name,
+            "invited_by": invited_by,
             "expires_in": lifetime_words(expire_hours),
             "member_health": member_health,
             "has_account": has_account,
@@ -2169,7 +2186,7 @@ mod tests {
     #[test]
     fn an_invitation_says_when_admins_will_see_how_many_of_the_persons_passwords_are_weak() {
         let url = "https://vault.example.test/#/accept-organization/?token=t";
-        let (subject, html, text) = invite_text(url, "Harbor Dental", 120, true, false).unwrap();
+        let (subject, html, text) = invite_text(url, "Harbor Dental", None, 120, true, false).unwrap();
         assert_eq!(subject, "Join Harbor Dental");
         assert!(text.contains(SEEN), "{text}");
         assert!(html.contains(SEEN), "{html}");
@@ -2179,7 +2196,7 @@ mod tests {
         assert!(text.contains("This invitation works for 5 days."), "{text}");
 
         // With the setting off, the invitation says nothing of it.
-        let (_, html, text) = invite_text(url, "Harbor Dental", 120, false, false).unwrap();
+        let (_, html, text) = invite_text(url, "Harbor Dental", None, 120, false, false).unwrap();
         for body in [&html, &text] {
             assert!(!body.contains("Admins at"), "{body}");
             assert!(!body.contains("weak, reused, or exposed"), "{body}");
@@ -2195,11 +2212,23 @@ mod tests {
         const SIGN_IN: &str = "You already have an account here, so sign in to join.";
         let url = "https://vault.example.test/#/accept-organization/?token=t";
         for has_account in [true, false] {
-            let (_, html, text) = invite_text(url, "Harbor Dental", 120, false, has_account).unwrap();
+            let (_, html, text) = invite_text(url, "Harbor Dental", None, 120, false, has_account).unwrap();
             for body in [&html, &text] {
                 assert_eq!(body.matches(SIGN_IN).count(), usize::from(has_account), "{body}");
             }
         }
+    }
+
+    /// Whoever invited them is named by their address. An invitation nobody in
+    /// particular sent (provisioning, a directory) names nobody.
+    #[test]
+    fn an_invitation_says_who_sent_it() {
+        let url = "https://vault.example.test/#/accept-organization/?token=t";
+        let (_, html, text) = invite_text(url, "Harbor Dental", Some("maria@harbor.test"), 120, false, false).unwrap();
+        assert!(text.contains("maria@harbor.test invited you to join the *Harbor Dental* organization."), "{text}");
+        assert!(html.contains("maria@harbor.test invited you to join the <b"), "{html}");
+        let (_, _, text) = invite_text(url, "Harbor Dental", None, 120, false, false).unwrap();
+        assert!(!text.contains("invited you to join"), "{text}");
     }
 
     /// An organization's name is written as it is in the plain text, which
@@ -2207,7 +2236,7 @@ mod tests {
     #[test]
     fn an_invitations_plain_text_has_the_organizations_name_as_it_is() {
         let url = "https://vault.example.test/#/accept-organization/?token=t";
-        let (subject, html, text) = invite_text(url, "Harbor & Sons", 120, false, false).unwrap();
+        let (subject, html, text) = invite_text(url, "Harbor & Sons", None, 120, false, false).unwrap();
         assert_eq!(subject, "Join Harbor & Sons");
         assert!(text.contains("to join the *Harbor & Sons* organization."), "{text}");
         assert!(html.contains("Harbor &amp; Sons"), "{html}");
