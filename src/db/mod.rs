@@ -601,13 +601,20 @@ impl DbConn {
     /// "INSERT ON org_joining".
     #[cfg(test)]
     pub async fn make_writes_fail(&self, event: &str) {
+        self.make_writes_fail_when(event, "1 = 1").await;
+    }
+
+    /// Keykeeper: `make_writes_fail`, for the rows `when` is true of, like
+    /// "OLD.enabled".
+    #[cfg(test)]
+    pub async fn make_writes_fail_when(&self, event: &str, when: &str) {
         let make = if self.is_sqlite().await {
-            format!("CREATE TRIGGER forced BEFORE {event} BEGIN SELECT RAISE(ABORT, 'forced'); END")
+            format!("CREATE TRIGGER forced BEFORE {event} WHEN {when} BEGIN SELECT RAISE(ABORT, 'forced'); END")
         } else {
             format!(
                 "CREATE OR REPLACE FUNCTION forced() RETURNS trigger LANGUAGE plpgsql AS \
                  $$ BEGIN RAISE EXCEPTION 'forced'; END $$; \
-                 CREATE TRIGGER forced BEFORE {event} FOR EACH ROW EXECUTE FUNCTION forced()"
+                 CREATE TRIGGER forced BEFORE {event} FOR EACH ROW WHEN ({when}) EXECUTE FUNCTION forced()"
             )
         };
         self.run(move |conn| conn.batch_execute(&make)).await.expect("the write fails");

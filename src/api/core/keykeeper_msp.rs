@@ -816,7 +816,7 @@ async fn invite_client_owner(org: &Organization, email: &str, headers: &Headers,
             org.uuid.clone(),
             owner.uuid.clone(),
             &org.name,
-            Some(headers.user.email.clone()),
+            mail::InvitedBy::Person(headers.user.email.clone()),
             invite_hours(&org.uuid, conn).await,
             OrgMemberHealth::enabled(&org.uuid, conn).await?,
         )

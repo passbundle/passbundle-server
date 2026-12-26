@@ -403,7 +403,7 @@ async fn email_test(pool: DbPool) {
                 OrgAdminTwoStep::set(&org.uuid, TwoStepScope::Admins, &db).await.unwrap();
                 member_of(&ana, &org, MembershipType::Admin, &db).await;
                 TwoFactor::new(ana.uuid.clone(), TwoFactorType::Duo, "{}".into()).save(&db).await.unwrap();
-                let cant = "Acme Dental requires two-step login for your role";
+                let cant = "Acme Dental requires two-step login";
                 says(duo.enter(&duo.emailed(), &db).await, cant);
                 authenticator(&ana, &db).await;
                 says(
@@ -518,10 +518,7 @@ async fn steps_test(pool: DbPool) {
                         let wrap = text(&V["handOff"], "wrap");
                         ask.help(&ben, 1, Help::Approve(Some(wrap.into())), &db).await.unwrap();
                         end_wait(&ask.id, &db).await;
-                        says(
-                            helper_grant(&ask.fields(), &ip(), &db).await,
-                            "Acme Dental requires two-step login for your role",
-                        );
+                        says(helper_grant(&ask.fields(), &ip(), &db).await, "Acme Dental requires two-step login");
                     }
                     RecoveryRequest::change_state(
                         &ask.id,

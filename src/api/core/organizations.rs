@@ -1512,7 +1512,7 @@ async fn send_invite(
                 org_id.clone(),
                 new_member.uuid.clone(),
                 &org_name,
-                Some(headers.user.email.clone()),
+                mail::InvitedBy::Person(headers.user.email.clone()),
                 // Keykeeper: the organization's invitation lifetime, and
                 // whether its admins see members' own passwords' numbers.
                 invite_hours(&org_id, &conn).await,
@@ -1685,7 +1685,7 @@ async fn reinvite_member_impl(
             org_id.clone(),
             member.uuid,
             &org_name,
-            Some(invited_by_email.to_owned()),
+            mail::InvitedBy::Person(invited_by_email.to_owned()),
             hours,
             member_health,
         )
@@ -2699,7 +2699,7 @@ async fn list_policies(org_id: OrganizationId, headers: AdminHeaders, conn: DbCo
 }
 
 #[get("/organizations/<org_id>/policies/token?<token>")]
-async fn list_policies_token(org_id: OrganizationId, token: &str, conn: DbConn) -> JsonResult {
+pub(super) async fn list_policies_token(org_id: OrganizationId, token: &str, conn: DbConn) -> JsonResult {
     let invite = decode_invite(token)?;
 
     if invite.org_id != org_id {
@@ -2710,6 +2710,10 @@ async fn list_policies_token(org_id: OrganizationId, token: &str, conn: DbConn) 
     if org_id.as_ref() == FAKE_ADMIN_UUID {
         return Ok(Json(json!({})));
     }
+
+    // Keykeeper: only while the invitation waits. One that was canceled,
+    // revoked, or used learns nothing of the organization.
+    super::keykeeper_invitations::refuse_unless_waiting(&invite, &conn).await?;
 
     // TODO: We receive the invite token as ?token=<>, validate it contains the org id
     // Keykeeper: only those that hold, for the invited person's app to apply.
@@ -4026,9 +4030,10 @@ async fn recover_account(
 
     // Sending email first ensure working email configuration and the resulting user notification.
     // Also this might add some protection against security flaws and misuse
-    if let Err(e) = mail::send_admin_account_recovery(
-        &user.email,
-        user.display_name(),
+    // Keykeeper: who did it, and what to do now (keykeeper_given_password).
+    if let Err(e) = super::keykeeper_given_password::tell(
+        &user,
+        &headers.user,
         &org.name,
         req.reset_master_password,
         req.reset_two_factor,

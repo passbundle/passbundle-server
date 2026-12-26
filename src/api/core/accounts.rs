@@ -712,8 +712,10 @@ pub(super) async fn post_set_password(data: Json<SetPasswordData>, headers: Head
 }
 
 #[get("/accounts/profile")]
-async fn profile(headers: Headers, conn: DbConn) -> Json<Value> {
-    Json(headers.user.to_json(&conn).await)
+async fn profile(headers: Headers, conn: DbConn) -> JsonResult {
+    // Keykeeper: "try again" while the database can't say what the profile
+    // carries, "choose a new master password" above all (keykeeper_recovery::put_in_profile).
+    Ok(Json(headers.user.to_json(&conn).await.map_err(crate::api::identity::try_again)?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -742,7 +744,7 @@ pub(super) async fn post_profile(data: Json<ProfileData>, headers: Headers, conn
     user.name = data.name;
 
     user.save(&conn).await?;
-    Ok(Json(user.to_json(&conn).await))
+    Ok(Json(user.to_json(&conn).await.map_err(crate::api::identity::try_again)?))
 }
 
 #[derive(Deserialize)]
@@ -768,7 +770,7 @@ pub(super) async fn put_avatar(data: Json<AvatarData>, headers: Headers, conn: D
     user.avatar_color = data.avatar_color;
 
     user.save(&conn).await?;
-    Ok(Json(user.to_json(&conn).await))
+    Ok(Json(user.to_json(&conn).await.map_err(crate::api::identity::try_again)?))
 }
 
 #[get("/users/<user_id>/public-key")]
@@ -875,6 +877,8 @@ pub(super) async fn post_password(
         err!("Invalid password")
     }
 
+    // Keykeeper: for someone their organization gave this master password.
+    let mut new_kdf = None;
     let (new_master_password_hash, new_key) =
         if let (Some(unlock_data), Some(authentication_data)) = (data.unlock_data, data.authentication_data) {
             if authentication_data.kdf != unlock_data.kdf {
@@ -887,12 +891,16 @@ pub(super) async fn post_password(
                 err!("Invalid master password salt")
             }
 
+            new_kdf = Some(authentication_data.kdf);
             (authentication_data.master_password_authentication_hash, unlock_data.master_key_wrapped_user_key)
         } else if let (Some(new_master_password_hash), Some(new_key)) = (data.new_master_password_hash, data.key) {
             (new_master_password_hash, new_key)
         } else {
             err!("Invalid request!")
         };
+
+    // Keykeeper: their own, not the one they were given.
+    super::keykeeper_given_password::check_new(&user, &new_master_password_hash, new_kdf.as_ref(), &conn).await?;
 
     let mut user = user;
 
@@ -3301,7 +3309,7 @@ mod tests {
         ivy.keykeeper_kem_public_key = Some(stand_in::public_key("ivy"));
         ivy.keykeeper_kem_private_key = Some(stand_in::private_form("ivy"));
         ivy.create(&conn).await.unwrap();
-        let profile = profile(headers(&ivy.uuid, &conn).await, conn).await.into_inner();
+        let profile = profile(headers(&ivy.uuid, &conn).await, conn).await.unwrap().into_inner();
         assert_eq!(profile["keykeeperKemPublicKey"], stand_in::public_key("ivy"));
         assert_eq!(profile["keykeeperKemPrivateKey"], stand_in::private_form("ivy"));
     }

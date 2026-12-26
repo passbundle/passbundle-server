@@ -189,7 +189,7 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
                     org_id.clone(),
                     new_member.uuid.clone(),
                     &org_name,
-                    Some(org_email),
+                    mail::InvitedBy::Organization(org_email),
                     hours,
                     member_health,
                 )

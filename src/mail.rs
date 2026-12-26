@@ -265,6 +265,16 @@ pub async fn send_single_org_removed_from_org(address: &str, org_name: &str) -> 
     send_email(address, &subject, body_html, body_text).await
 }
 
+/// Keykeeper: who an invitation comes from. Its email names a person, and
+/// nobody else: an organization's directory or provisioning isn't one, and
+/// its billing address didn't invite anyone.
+pub enum InvitedBy {
+    Person(String),
+    /// The organization's own API key, with its billing address.
+    Organization(String),
+    Provisioning,
+}
+
 // Keykeeper: expire_hours is the organization's invitation lifetime, which the
 // email states. See DESIGN.md, "Joining". With member_health (the
 // organization has "Members' own passwords" on), it also says its admins will
@@ -275,10 +285,15 @@ pub async fn send_invite(
     org_id: OrganizationId,
     member_id: MembershipId,
     org_name: &str,
-    invited_by_email: Option<String>,
+    invited_by: InvitedBy,
     expire_hours: i64,
     member_health: bool,
 ) -> EmptyResult {
+    let (named, invited_by_email) = match invited_by {
+        InvitedBy::Person(email) => (Some(email.clone()), Some(email)),
+        InvitedBy::Organization(email) => (None, Some(email)),
+        InvitedBy::Provisioning => (None, None),
+    };
     let claims = generate_invite_claims(
         user.uuid.clone(),
         user.email.clone(),
@@ -322,7 +337,7 @@ pub async fn send_invite(
     // `url.Url` would place the anchor `#` after the query parameters
     let url = format!("{}/#/accept-organization/?{query_string}", CONFIG.domain());
     let (subject, body_html, body_text) =
-        invite_text(&url, org_name, expire_hours, member_health, user.private_key.is_some())?;
+        invite_text(&url, org_name, named.as_deref(), expire_hours, member_health, user.private_key.is_some())?;
 
     send_email(&user.email, &subject, body_html, body_text).await
 }
@@ -331,6 +346,7 @@ pub async fn send_invite(
 fn invite_text(
     url: &str,
     org_name: &str,
+    invited_by: Option<&str>,
     expire_hours: i64,
     member_health: bool,
     has_account: bool,
@@ -341,6 +357,7 @@ fn invite_text(
             "url": url,
             "img_src": CONFIG._smtp_img_src(),
             "org_name": org_name,
+            "invited_by": invited_by,
             "expires_in": lifetime_words(expire_hours),
             "member_health": member_health,
             "has_account": has_account,
@@ -832,6 +849,14 @@ fn new_device_check_text(
     get_text(template, data)
 }
 
+/// What an organization's account recovery did to two-step login.
+#[derive(Clone, Copy, Debug)]
+pub enum TwoStepAfter {
+    Kept,
+    Off,
+    ByEmail,
+}
+
 /// Keykeeper: the notices of getting back into an account and of deleting it
 /// by its emailed link, and a request's code by email (DESIGN.md, "Notices
 /// and Cancel", in the meta repo). Each says what happened, from which device
@@ -840,6 +865,15 @@ fn new_device_check_text(
 /// keykeeper_sign_in_history, and keykeeper_unlocked_reset).
 #[derive(Clone, Copy, Debug)]
 pub enum RecoveryNotice<'a> {
+    /// An organization's account recovery set a new master password
+    /// (keykeeper_given_password): who did it, for which organization, and
+    /// what to do now.
+    PasswordGiven {
+        by_name: &'a str,
+        by_email: &'a str,
+        org: &'a str,
+        two_step: TwoStepAfter,
+    },
     HelperCode {
         code: &'a str,
         device: &'a str,
@@ -1155,8 +1189,60 @@ fn cant_sign_in() -> String {
 const OTHER_DEVICES_CANCEL: &str = "Any of your signed-in devices can cancel it too.";
 const IF_NOT_YOU_CHANGE_PASSWORD: &str = "If this wasn't you, change your master password in the web vault now.";
 
+/// A name someone chose for themselves or their organization, where an email
+/// says it: None for one an email app could turn into a link, or that reads as
+/// an address, so it can't pass for ours. What it says instead is the caller's.
+fn plain_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    let dotted = name.split_whitespace().any(|word| word.trim_matches('.').contains('.'));
+    let odd =
+        name.is_empty() || dotted || name.contains(['/', '\\', '@', ':', '<', '>']) || name.contains(char::is_control);
+    (!odd).then_some(name)
+}
+
+/// The notice of an organization's account recovery that set a new master
+/// password.
+fn password_given_words(by_name: &str, by_email: &str, org: &str, two_step: TwoStepAfter) -> NoticeWords {
+    let who = plain_name(by_name).unwrap_or(by_email);
+    let introduced = if who == by_email {
+        who.to_owned()
+    } else {
+        format!("{who} ({by_email})")
+    };
+    let (org, sentence_start) = plain_name(org).map_or(("your organization", "Your organization"), |org| (org, org));
+    let mut words = NoticeWords::new(format!("{sentence_start} recovered your PassBundle account")).says(format!(
+        "{introduced} recovered your PassBundle account for {org} and set a new master password for it. You're signed out on every device."
+    ));
+    match two_step {
+        TwoStepAfter::Kept => {}
+        TwoStepAfter::Off => words = words.says("Two-step login was turned off for your account too."),
+        TwoStepAfter::ByEmail => {
+            words = words.says("Two-step login was reset too: your codes come to this address from now on.");
+        }
+    }
+    let mut words = words
+        .says(format!("{who} knows this master password, so it's only for getting back in:"))
+        .says(format!("1. Get the new master password from {who}, in person or on the phone."))
+        .says("2. Open the web vault in a browser and sign in with it.")
+        .says(format!(
+            "3. Choose your own master password when you're asked. Until you do, your vault stays closed on every device. After that, {who} no longer knows your master password."
+        ))
+        .then(format!("If you didn't expect this, ask {who} or another admin of {org} about it before you sign in."));
+    words.link = Some(NoticeLink {
+        label: "Open the web vault".to_owned(),
+        url: CONFIG.domain(),
+    });
+    words
+}
+
 fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
     match *notice {
+        RecoveryNotice::PasswordGiven {
+            by_name,
+            by_email,
+            org,
+            two_step,
+        } => password_given_words(by_name, by_email, org, two_step),
         RecoveryNotice::HelperAsked { message, device, ip, at } => {
             let words = NoticeWords::new("Someone asked for your help getting back into PassBundle").says(message);
             if device.is_some() {
@@ -2020,7 +2106,7 @@ mod tests {
     #[test]
     fn an_invitation_says_when_admins_will_see_how_many_of_the_persons_passwords_are_weak() {
         let url = "https://vault.example.test/#/accept-organization/?token=t";
-        let (subject, html, text) = invite_text(url, "Harbor Dental", 120, true, false).unwrap();
+        let (subject, html, text) = invite_text(url, "Harbor Dental", None, 120, true, false).unwrap();
         assert_eq!(subject, "Join Harbor Dental");
         assert!(text.contains(SEEN), "{text}");
         assert!(html.contains(SEEN), "{html}");
@@ -2030,7 +2116,7 @@ mod tests {
         assert!(text.contains("This invitation works for 5 days."), "{text}");
 
         // With the setting off, the invitation says nothing of it.
-        let (_, html, text) = invite_text(url, "Harbor Dental", 120, false, false).unwrap();
+        let (_, html, text) = invite_text(url, "Harbor Dental", None, 120, false, false).unwrap();
         for body in [&html, &text] {
             assert!(!body.contains("Admins at"), "{body}");
             assert!(!body.contains("weak, reused, or exposed"), "{body}");
@@ -2046,11 +2132,23 @@ mod tests {
         const SIGN_IN: &str = "You already have an account here, so sign in to join.";
         let url = "https://vault.example.test/#/accept-organization/?token=t";
         for has_account in [true, false] {
-            let (_, html, text) = invite_text(url, "Harbor Dental", 120, false, has_account).unwrap();
+            let (_, html, text) = invite_text(url, "Harbor Dental", None, 120, false, has_account).unwrap();
             for body in [&html, &text] {
                 assert_eq!(body.matches(SIGN_IN).count(), usize::from(has_account), "{body}");
             }
         }
+    }
+
+    /// Whoever invited them is named by their address. An invitation nobody in
+    /// particular sent (provisioning, a directory) names nobody.
+    #[test]
+    fn an_invitation_says_who_sent_it() {
+        let url = "https://vault.example.test/#/accept-organization/?token=t";
+        let (_, html, text) = invite_text(url, "Harbor Dental", Some("maria@harbor.test"), 120, false, false).unwrap();
+        assert!(text.contains("maria@harbor.test invited you to join the *Harbor Dental* organization."), "{text}");
+        assert!(html.contains("maria@harbor.test invited you to join the <b"), "{html}");
+        let (_, _, text) = invite_text(url, "Harbor Dental", None, 120, false, false).unwrap();
+        assert!(!text.contains("invited you to join"), "{text}");
     }
 
     /// An organization's name is written as it is in the plain text, which
@@ -2058,7 +2156,7 @@ mod tests {
     #[test]
     fn an_invitations_plain_text_has_the_organizations_name_as_it_is() {
         let url = "https://vault.example.test/#/accept-organization/?token=t";
-        let (subject, html, text) = invite_text(url, "Harbor & Sons", 120, false, false).unwrap();
+        let (subject, html, text) = invite_text(url, "Harbor & Sons", None, 120, false, false).unwrap();
         assert_eq!(subject, "Join Harbor & Sons");
         assert!(text.contains("to join the *Harbor & Sons* organization."), "{text}");
         assert!(html.contains("Harbor &amp; Sons"), "{html}");
@@ -2334,6 +2432,14 @@ mod tests {
             device,
         });
         notices.push(RecoveryNotice::DeleteLinkStrict);
+        for two_step in [TwoStepAfter::Kept, TwoStepAfter::Off, TwoStepAfter::ByEmail] {
+            notices.push(RecoveryNotice::PasswordGiven {
+                by_name: "Olivia Hart",
+                by_email: "olivia@acme.test",
+                org: "Acme Dental",
+                two_step,
+            });
+        }
         for kind in [RequestKind::StrictOff, RequestKind::PasskeyOnlyOff] {
             notices.push(RecoveryNotice::ByPolicy {
                 kind,
@@ -2403,12 +2509,53 @@ mod tests {
             "Acme Dental's policy turns off only a passkey or security key for your PassBundle account on ",
             "You can't cancel a policy, but you can leave Acme Dental before then.",
             "Your account is set to Strict, so it can't be deleted from an email link. Delete it in PassBundle's Settings, with your master password.",
+            // An organization's account recovery (keykeeper_given_password).
+            "Olivia Hart (olivia@acme.test) recovered your PassBundle account for Acme Dental and set a new master password for it. You're signed out on every device.",
+            "Two-step login was turned off for your account too.",
+            "Two-step login was reset too: your codes come to this address from now on.",
+            "Olivia Hart knows this master password, so it's only for getting back in:",
+            "1. Get the new master password from Olivia Hart, in person or on the phone.",
+            "2. Open the web vault in a browser and sign in with it.",
+            "3. Choose your own master password when you're asked. Until you do, your vault stays closed on every device.",
+            "Open the web vault: ",
+            "ask Olivia Hart or another admin of Acme Dental about it before you sign in.",
         ] {
             assert!(all.contains(said), "no notice says {said:?}");
         }
         let turned_off =
             &texts[notices.iter().position(|n| matches!(n, RecoveryNotice::CodeTurnedOff { .. })).unwrap()];
         assert!(turned_off.contains("or with a helper, or not at all."), "{turned_off}");
+    }
+
+    /// A name that would become a link, or pass for ours, isn't said: the
+    /// address of who did it is, and "your organization".
+    #[test]
+    fn a_given_passwords_email_carries_no_link_in_a_name() {
+        for (name, plain) in [
+            ("Olivia Hart", true),
+            (" Dr. Ana M. Ortiz ", true),
+            ("Smith & Sons, Inc.", true),
+            ("O'Neil Dental", true),
+            ("", false),
+            ("evil.example", false),
+            ("Acme sign in at evil.example/a now", false),
+            ("https://evil.example", false),
+            ("security@passbundle.com", false),
+            ("Acme\nSign in here", false),
+            ("<a href=x>Acme</a>", false),
+        ] {
+            assert_eq!(plain_name(name), plain.then_some(name.trim()), "{name:?}");
+        }
+        let words =
+            password_given_words("evil.example", "olivia@acme.test", "https://evil.example", TwoStepAfter::Kept);
+        let said = format!("{} {} {}", words.subject, words.paragraphs.join(" "), words.after.join(" "));
+        assert!(!said.contains("evil"), "{said}");
+        assert!(
+            said.starts_with(
+                "Your organization recovered your PassBundle account olivia@acme.test recovered your PassBundle account for your organization and set"
+            ),
+            "{said}"
+        );
     }
 
     /// A delete an organization's only owner asked for: every email about it

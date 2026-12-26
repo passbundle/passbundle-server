@@ -37,6 +37,10 @@ use super::{
     sends::SIZE_525_MB,
 };
 
+/// Keykeeper: what someone who saves an item is told when it was saved
+/// somewhere else after their app last read it.
+pub const CHANGED_ELSEWHERE: &str = "This item was changed somewhere else while you had it open, so nothing was saved. Copy anything you typed, close it, and open it again.";
+
 pub fn routes() -> Vec<Route> {
     // Note that many routes have an `admin` variant; this seems to be
     // because the stored procedure that upstream Bitwarden uses to determine
@@ -127,7 +131,12 @@ struct SyncData {
 
 #[get("/sync?<data..>")]
 async fn sync(data: SyncData, headers: Headers, client_version: Option<ClientVersion>, conn: DbConn) -> JsonResult {
-    let user_json = headers.user.to_json(&conn).await;
+    // Keykeeper: nothing of the vault for someone whose organization gave them
+    // their master password, until they've chosen their own.
+    if let Some(held_back) = api::core::keykeeper_given_password::sync(&headers, &conn).await? {
+        return Ok(held_back);
+    }
+    let user_json = headers.user.to_json(&conn).await.map_err(api::identity::try_again)?;
 
     // Get all ciphers which are visible by the user
     let mut ciphers = Cipher::find_by_user_visible(&headers.user.uuid, &conn).await;
@@ -180,27 +189,6 @@ async fn sync(data: SyncData, headers: Headers, client_version: Option<ClientVer
         api::core::get_eq_domains(&headers, true).into_inner()
     };
 
-    // This is very similar to the userDecryptionOptions sent in connect/token,
-    // but as of 2025-12-19 they're both using different casing conventions.
-    let has_master_password = !headers.user.password_hash.is_empty();
-    let master_password_unlock = if has_master_password {
-        json!({
-            "kdf": {
-                "kdfType": headers.user.client_kdf_type,
-                "iterations": headers.user.client_kdf_iter,
-                "memory": headers.user.client_kdf_memory,
-                "parallelism": headers.user.client_kdf_parallelism
-            },
-            // This field is named inconsistently and will be removed and replaced by the "wrapped" variant in the apps.
-            // https://github.com/bitwarden/android/blob/release/2025.12-rc41/network/src/main/kotlin/com/bitwarden/network/model/MasterPasswordUnlockDataJson.kt#L22-L26
-            "masterKeyEncryptedUserKey": headers.user.akey,
-            "masterKeyWrappedUserKey": headers.user.akey,
-            "salt": headers.user.email
-        })
-    } else {
-        Value::Null
-    };
-
     Ok(Json(json!({
         "profile": user_json,
         "folders": folders_json,
@@ -210,12 +198,39 @@ async fn sync(data: SyncData, headers: Headers, client_version: Option<ClientVer
         "ciphers": ciphers_json,
         "domains": domains_json,
         "sends": sends_json,
-        "userDecryption": {
-            "masterPasswordUnlock": master_password_unlock,
-            "userKeyId": headers.user.key_id,
-        },
+        "userDecryption": user_decryption(&headers.user),
         "object": "sync"
     })))
+}
+
+/// How the person's own key is unlocked, as the sync says it. Keykeeper: by
+/// itself, so the sync of someone who has to choose their own master password
+/// first says the same (keykeeper_given_password).
+pub fn user_decryption(user: &User) -> Value {
+    // This is very similar to the userDecryptionOptions sent in connect/token,
+    // but as of 2025-12-19 they're both using different casing conventions.
+    let has_master_password = !user.password_hash.is_empty();
+    let master_password_unlock = if has_master_password {
+        json!({
+            "kdf": {
+                "kdfType": user.client_kdf_type,
+                "iterations": user.client_kdf_iter,
+                "memory": user.client_kdf_memory,
+                "parallelism": user.client_kdf_parallelism
+            },
+            // This field is named inconsistently and will be removed and replaced by the "wrapped" variant in the apps.
+            // https://github.com/bitwarden/android/blob/release/2025.12-rc41/network/src/main/kotlin/com/bitwarden/network/model/MasterPasswordUnlockDataJson.kt#L22-L26
+            "masterKeyEncryptedUserKey": user.akey,
+            "masterKeyWrappedUserKey": user.akey,
+            "salt": user.email
+        })
+    } else {
+        Value::Null
+    };
+    json!({
+        "masterPasswordUnlock": master_password_unlock,
+        "userKeyId": user.key_id,
+    })
 }
 
 #[get("/ciphers")]
@@ -477,7 +492,12 @@ async fn check_cipher_data(
             // ISO 8601 format
             Err(err) => warn!("Error parsing LastKnownRevisionDate '{}': {err}", dt.escape_debug()),
             Ok(dt) if cipher.updated_at.signed_duration_since(dt).num_seconds() > 1 => {
-                err!("The client copy of this cipher is out of date. Resync the client and try again.")
+                // Keykeeper: what someone who pressed Save can do about it. The
+                // apps show it as it is. A key change has nothing typed to keep.
+                if matches!(save, ItemSave::Rotation) {
+                    err!("The client copy of this cipher is out of date. Resync the client and try again.")
+                }
+                err!(CHANGED_ELSEWHERE)
             }
             Ok(_) => (),
         }
