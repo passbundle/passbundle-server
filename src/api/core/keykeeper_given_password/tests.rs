@@ -485,6 +485,70 @@ async fn every_route(pool: DbPool) {
 
 crate::on_each_database!(all_routes, 6, every_route);
 
+/// `every_route`'s check for another reason of the hold (keykeeper_hold's
+/// tests, the two-step hold): every route the server has, asked with
+/// `access`, answers `REFUSED`, but for those `let_through` names, and those
+/// that take no sign-in at all, which answer as they answer anyone. `ids`
+/// fill the routes' own parameters.
+pub(crate) async fn held_on_every_route(
+    server: &Client,
+    access: &str,
+    ids: &[(&str, String)],
+    let_through: &[(Method, &str)],
+) {
+    let mut wrong = Vec::new();
+    let (mut refused, mut passed) = (0, Vec::new());
+    for route in server.rocket().routes() {
+        let method = route.method;
+        let path = route.uri.path().to_owned();
+        let name = format!("{method} {path}");
+        let mut address = path.clone();
+        for (param, value) in ids {
+            address = address.replace(param, value);
+        }
+        while let (Some(from), Some(to)) = (address.find('<'), address.find('>')) {
+            address.replace_range(from..=to, stand_in_for(&address[from + 1..to]));
+        }
+        if let Some(query) = query_of(&name) {
+            address = format!("{address}?{query}");
+        }
+        let format = route.format.as_ref().map(ToString::to_string);
+        let ask = async |access: Option<&str>| {
+            let mut request = server.req(method, address.clone()).remote(self::address());
+            for (name, value) in
+                [("Authorization", access.map(|access| format!("Bearer {access}"))), ("Content-Type", format.clone())]
+            {
+                if let Some(value) = value {
+                    request.add_header(Header::new(name, value));
+                }
+            }
+            if path.starts_with("/notifications/") {
+                LIVE.iter().for_each(|(name, value)| request.add_header(Header::new(*name, *value)));
+            }
+            let answer = request.dispatch().await;
+            (answer.status().code, answer.into_string().await.unwrap_or_default())
+        };
+        let (status, body) = ask(Some(access)).await;
+        if let_through.iter().any(|(m, p)| *m == method && path == format!("/api{p}")) {
+            assert_ne!(status, REFUSED.code, "{name}");
+            passed.push(name);
+        } else if TAKES_NO_SIGN_IN.contains(&name.as_str()) {
+            let nobody = (name == TAKES_ITS_OWN_TOKEN).then_some("a.b.c");
+            let (nobodys, theirs) = ask(nobody).await;
+            if status != nobodys || (body != theirs && !NEVER_THE_SAME.contains(&name.as_str())) {
+                wrong.push(format!("{name}: {status} held, {nobodys} for anyone"));
+            }
+        } else if status == REFUSED.code {
+            refused += 1;
+        } else {
+            wrong.push(format!("{name} ({address}): {status} {}", body.chars().take(160).collect::<String>()));
+        }
+    }
+    assert!(wrong.is_empty(), "{} answered:\n{}", wrong.len(), wrong.join("\n"));
+    assert_eq!(passed.len(), let_through.len(), "{passed:?}");
+    assert!(refused > 300, "only {refused} routes were refused");
+}
+
 /// A value a route's parameter takes.
 fn stand_in_for(param: &str) -> &'static str {
     match param {

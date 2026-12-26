@@ -65,6 +65,8 @@ mod user;
 
 pub use self::archive::Archive;
 pub use self::attachment::{Attachment, AttachmentId};
+#[cfg(test)]
+pub use self::auth_request::AUTH_REQUEST_LIFETIME;
 pub use self::auth_request::{AuthRequest, AuthRequestId, MAX_PENDING_AUTH_REQUESTS};
 pub use self::cipher::{Cipher, CipherId, RepromptType};
 pub use self::collection::{Collection, CollectionCipher, CollectionId, CollectionUser};

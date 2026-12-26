@@ -47,8 +47,8 @@ use crate::{
             AuthRequest, AuthRequestId, Device, DeviceId, EventType, Invitation, KnownDeviceToken,
             OIDCCodeResponseError, OrganizationApiKey, OrganizationId, SendId, SetupMark, SsoAuth, SsoUser, TwoFactor,
             TwoFactorIncomplete, TwoFactorType, User, UserId,
-            keykeeper_recovery::RequestSecondStep,
-            keykeeper_recovery_sign_ins::{self, KeptSignIn},
+            keykeeper_recovery::{AccountRecovery, RequestSecondStep},
+            keykeeper_recovery_sign_ins::{self, GoesOn, KeptSignIn, SessionProof},
         },
     },
     error::MapResult,
@@ -358,7 +358,7 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
 
     let now = Utc::now().naive_utc();
     // Will trigger 2FA flow if needed
-    let (user, mut device, twofactor_token, sso_user) = match user_with_sso {
+    let (user, mut device, (twofactor_token, counted_method), sso_user) = match user_with_sso {
         None => {
             if !CONFIG.is_sso_signup_allowed(&user_infos.email) {
                 if CONFIG.signups_domains_whitelist().is_empty() {
@@ -400,7 +400,7 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
 
             let device = get_device_for_session(&data, conn, &user).await?;
 
-            (user, device, None, None)
+            (user, device, (None, false), None)
         }
         Some((user, _)) if !user.enabled => {
             err!(
@@ -422,7 +422,7 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
             if past.by_recovery_code {
                 err!("Sign in with your master password to use your two-step recovery code.")
             }
-            let twofactor_token = past.remember;
+            let past = (past.remember, past.counted_method);
 
             if user.private_key.is_none() {
                 // User was invited a stub was created
@@ -443,7 +443,7 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
                 info!("User {} email changed in SSO provider from {} to {}", user.uuid, user.email, user_infos.email);
             }
 
-            (user, device, twofactor_token, sso_user)
+            (user, device, past, sso_user)
         }
     };
 
@@ -456,8 +456,16 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
     // We passed 2FA get auth tokens
     let auth_tokens = sso::redeem(&device, &user, data.client_id, sso_user, sso_auth, user_infos, conn).await?;
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, Shown::second_step(second_step), conn, ip)
-        .await
+    authenticated_response(
+        &user,
+        &mut device,
+        auth_tokens,
+        twofactor_token,
+        Shown::single_sign_on(second_step, counted_method),
+        conn,
+        ip,
+    )
+    .await
 }
 
 /// Keykeeper: a sign-in with an organization's own single sign-on, once the
@@ -517,8 +525,16 @@ async fn keykeeper_sso_login(
     keykeeper_sso::finish_login(&login, &user, device.atype, &ip.ip, conn).await?;
     let second_step = counted_second_step(&user, &data, conn).await;
     let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Sso, data.client_id).with_sso_org(sso_org);
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, Shown::second_step(second_step), conn, ip)
-        .await
+    authenticated_response(
+        &user,
+        &mut device,
+        auth_tokens,
+        twofactor_token,
+        Shown::single_sign_on(second_step, past.counted_method),
+        conn,
+        ip,
+    )
+    .await
 }
 
 async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbConn, ip: &ClientIp) -> JsonResult {
@@ -560,6 +576,9 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     // Keykeeper: the device whose approval this sign-in comes with, if any:
     // signing that one out signs this one out too.
     let mut approved_by = None;
+    // Keykeeper: whether the master password was typed here and taken, for the
+    // session (SessionProof).
+    let mut proof = None;
     // If we get an auth request, we don't check the user's password, but the access code of the auth request
     if let Some(ref auth_request_id) = data.auth_request {
         let Some(auth_request) = AuthRequest::try_find_by_uuid_and_user(auth_request_id, &user.uuid, conn).await?
@@ -600,7 +619,9 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
             )
         }
         approved_by = auth_request.response_device_id;
-    } else if !user.check_valid_password(password) {
+    } else if user.check_valid_password(password) {
+        proof = Some(SessionProof::Password);
+    } else {
         err!(
             "Username or password is incorrect. Try again",
             format!("IP: {}. Username: {log_username}.", ip.ip),
@@ -713,12 +734,16 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
         None
     };
     let recovered = past_second_step.is_some();
-    let (twofactor_token, by_recovery_code) = if recovered {
-        (past_second_step, false)
+    let past = if recovered {
+        PastTwoStep {
+            remember: past_second_step,
+            by_recovery_code: false,
+            counted_method: false,
+        }
     } else {
-        let past = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
-        (past.remember, past.by_recovery_code)
+        twofactor_auth(&mut user, &data, &mut device, ip, conn).await?
     };
+    let (twofactor_token, by_recovery_code) = (past.remember, past.by_recovery_code);
 
     // Keykeeper: the organizations' rules for a sign-in with a device's
     // approval, which proves no password: the hook for any rule that must
@@ -826,6 +851,8 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     let shown = Shown {
         second_step: counted_second_step(&user, &data, conn).await,
         approved_by,
+        proof,
+        counted_method: past.counted_method,
     };
     let auth_tokens = auth::AuthTokens::new(&device, &user, method, data.client_id);
 
@@ -858,7 +885,7 @@ async fn authenticated_response(
     ip: &ClientIp,
 ) -> JsonResult {
     // Keykeeper: the sign-in history keeps each sign-in that gets a session,
-    // in the transaction that saves the session (Device::save_signed_in), and
+    // in the transaction that saves the session (Device::save_signed_in_with), and
     // tells the person of a new device itself, with a "This wasn't me" link
     // (keykeeper_sign_in_history::signing_in). Upstream's email goes only when
     // that one couldn't.
@@ -866,6 +893,7 @@ async fn authenticated_response(
     // Keykeeper: a sign-in finishes, so "has to set up two-step login" ends
     // (SetupMark).
     SetupMark::end(&user.uuid, conn).await?;
+    let (proof, counted_method) = (shown.proof, shown.counted_method);
     let told = keykeeper_sign_in_history::signing_in(user, device, method, shown, &ip.ip, conn).await;
     if !told.by_email && CONFIG.mail_enabled() && told.fresh {
         let now = Utc::now().naive_utc();
@@ -883,7 +911,15 @@ async fn authenticated_response(
         }
     }
 
-    signed_in_answer(user, device, &auth_tokens, twofactor_token, told.kept, conn, ip).await
+    // Keykeeper: someone still held back to setting up two-step login, whose
+    // method was saved and nothing more, as when the server stopped there. This
+    // sign-in showed it, so the hold ends, and every session it wasn't shown in,
+    // before this one is saved. For anyone else it's one read.
+    if counted_method {
+        keykeeper_two_step::end_hold_with_method(user, GoesOn::SignIn(device.uuid.clone()), conn).await?;
+    }
+
+    signed_in_answer(user, device, &auth_tokens, twofactor_token, (proof, told.kept), conn, ip).await
 }
 
 /// Keykeeper: the sign-in a finished recovery ends in (DESIGN.md,
@@ -937,27 +973,36 @@ pub async fn recovered_sign_in(
     keykeeper_two_step::check_sign_in(user, None, device.atype, false, Some(&device_token), conn).await?;
     SetupMark::end(&user.uuid, conn).await?;
     let auth_tokens = auth::AuthTokens::new(device, user, AuthMethod::Password, client_id);
-    let answer = signed_in_answer(user, device, &auth_tokens, Some(device_token), None, conn, ip).await?;
+    let answer = signed_in_answer(
+        user,
+        device,
+        &auth_tokens,
+        Some(device_token),
+        (Some(SessionProof::Password), None),
+        conn,
+        ip,
+    )
+    .await?;
     log_user_event(EventType::UserLoggedIn, &user.uuid, device.atype, &ip.ip, conn).await;
     Ok(answer)
 }
 
 /// Keykeeper: the rest of `authenticated_response`, which a finished recovery
-/// answers with too (`recovered_sign_in`).
+/// answers with too (`recovered_sign_in`): with what the session is kept as
+/// proven by, and what the history keeps of it.
 async fn signed_in_answer(
     user: &User,
     device: &mut Device,
     auth_tokens: &auth::AuthTokens,
     twofactor_token: Option<String>,
-    kept: Option<KeptSignIn>,
+    (proof, kept): (Option<SessionProof>, Option<KeptSignIn>),
     conn: &DbConn,
     ip: &ClientIp,
 ) -> JsonResult {
     // Keykeeper: whether they were given this master password, before anything
     // is saved, so a database that can't say signs nobody in. Until they've
     // chosen their own, the device isn't told of changes to the vault either.
-    let password_given =
-        crate::db::models::keykeeper_recovery::AccountRecovery::password_is_given(&user.uuid, conn).await?;
+    let password_given = AccountRecovery::password_is_given(&user.uuid, conn).await?;
 
     // register push device
     if !device.is_new() && !password_given {
@@ -966,8 +1011,8 @@ async fn signed_in_answer(
 
     // Save to update `device.updated_at` to track usage and toggle new status
     // Keykeeper: the session, with the sign-in's row in the history
-    // (Device::save_signed_in): both or neither.
-    device.save_signed_in(user, kept, conn).await?;
+    // (Device::save_signed_in_with): both or neither.
+    device.save_signed_in_with(user, proof, kept, conn).await?;
 
     let master_password_policy = identity_master_password_policy(user, conn).await;
 
@@ -1288,6 +1333,9 @@ struct PastTwoStep {
     /// was taken: the sign-in gets a session to set up a new method, whose
     /// save takes the old ones (keykeeper_two_step::check_sign_in).
     by_recovery_code: bool,
+    /// The person showed a method that two-step login rules count
+    /// (keykeeper_two_step, `counts`), just now.
+    counted_method: bool,
 }
 
 async fn twofactor_auth(
@@ -1305,6 +1353,7 @@ async fn twofactor_auth(
         return Ok(PastTwoStep {
             remember: None,
             by_recovery_code: false,
+            counted_method: false,
         });
     }
 
@@ -1348,7 +1397,9 @@ async fn twofactor_auth(
         err_json!(json_err_twofactor(&twofactor_ids, user, data, conn).await?, "2FA token not provided")
     };
 
+    let has_counted = twofactors.iter().any(keykeeper_two_step::counts);
     let selected_twofactor = twofactors.into_iter().find(|tf| tf.atype == selected_id && tf.enabled);
+    let counted_method = selected_twofactor.as_ref().is_some_and(keykeeper_two_step::counts);
 
     let selected_data = selected_data(selected_twofactor);
 
@@ -1372,11 +1423,16 @@ async fn twofactor_auth(
             email::validate_email_code_str(&user.uuid, twofactor_code, &selected_data?, &ip.ip, conn).await?;
         }
         Some(TwoFactorType::Remember) => {
+            // Keykeeper: someone held back to setting up two-step login, whose
+            // method that counts is there already, shows it once, whatever was
+            // remembered before it: that ends the hold (`authenticated_response`).
+            let shows_it = has_counted && AccountRecovery::holds(&user.uuid, conn).await?.1;
             match device.twofactor_remember {
                 // When a 2FA Remember token is used, check and validate this JWT token, if it is valid, just continue
                 // If it is invalid we need to trigger the 2FA Login prompt
                 Some(ref token)
                     if !CONFIG.disable_2fa_remember()
+                        && !shows_it
                         && (crypto::ct_eq(token, twofactor_code)
                             && auth::decode_2fa_remember(twofactor_code)
                                 .is_ok_and(|t| t.sub == device.uuid && t.user_uuid == user.uuid)) => {}
@@ -1417,6 +1473,7 @@ async fn twofactor_auth(
                 return Ok(PastTwoStep {
                     remember: None,
                     by_recovery_code: true,
+                    counted_method: false,
                 });
             }
             // Keykeeper: checked again, and every method, the code, and the
@@ -1425,10 +1482,7 @@ async fn twofactor_auth(
             // takes too (keykeeper_recovery_steps).
             let taken = match recovery_code {
                 Some(code) if user.check_valid_recovery_code(&code) => {
-                    crate::db::models::keykeeper_recovery::AccountRecovery::take_two_step_recovery_code(
-                        &user.uuid, code, conn,
-                    )
-                    .await?
+                    AccountRecovery::take_two_step_recovery_code(&user.uuid, code, conn).await?
                 }
                 _ => false,
             };
@@ -1491,6 +1545,7 @@ async fn twofactor_auth(
     Ok(PastTwoStep {
         remember: two_factor,
         by_recovery_code: false,
+        counted_method,
     })
 }
 

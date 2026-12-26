@@ -1536,6 +1536,10 @@ pub struct AccountRecovery {
     /// somebody else knows it: the server holds the vault back until the
     /// person has chosen their own (keykeeper_given_password).
     pub password_given: bool,
+    /// A two-step rule came to cover the account while it had no method that
+    /// counts: its sessions that stayed are held back to setting one up
+    /// (keykeeper_hold, `Hold::SetUpTwoStep`).
+    pub two_step_held: bool,
 }
 
 /// Writes only these columns of the account's own row, made if it has none,
@@ -1573,6 +1577,7 @@ impl AccountRecovery {
             helper_list: None,
             helper_list_counter: 0,
             password_given: false,
+            two_step_held: false,
         }
     }
 
@@ -1634,6 +1639,43 @@ impl AccountRecovery {
     /// transaction, until they have (`password_was_changed`).
     pub(super) fn password_was_given(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
         write_account_columns!(conn, user, must_change_password = true, password_given = true)
+    }
+
+    /// Whether the account's master password is one an organization's account
+    /// recovery set (`password_was_given`), and whether its sessions are held
+    /// back to setting up two-step login (`two_step_held_in`): one read, for
+    /// every signed-in request. A database that can't say is an error, never a
+    /// no.
+    pub async fn holds(user: &UserId, conn: &DbConn) -> ApiResult<(bool, bool)> {
+        let user = user.clone();
+        conn.run(move |conn| {
+            keykeeper_account_recovery::table
+                .filter(keykeeper_account_recovery::user_uuid.eq(user))
+                .select((keykeeper_account_recovery::password_given, keykeeper_account_recovery::two_step_held))
+                .first::<(bool, bool)>(conn)
+                .optional()
+        })
+        .await
+        .map_res("Error reading whether the account is held back")
+        .map(|held| held.unwrap_or((false, false)))
+    }
+
+    /// A two-step rule came to cover the account while it has no method that
+    /// counts, in the caller's transaction: its sessions that stay are held
+    /// back to setting one up, until it has (`finish_two_step_hold`) or no rule
+    /// covers it (`end_two_step_hold`).
+    pub(crate) fn two_step_held_in(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+        write_account_columns!(conn, user, two_step_held = true)
+    }
+
+    /// Nothing is held back for two-step login any more, in the caller's
+    /// transaction (`finish_two_step_hold`, `end_two_step_hold`, and wherever
+    /// every session ends). An account with no row has nothing to clear.
+    pub(crate) fn two_step_hold_ends_in(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::update(keykeeper_account_recovery::table.filter(keykeeper_account_recovery::user_uuid.eq(user)))
+            .set(keykeeper_account_recovery::two_step_held.eq(false))
+            .execute(conn)
+            .map(drop)
     }
 
     /// Whether the account's master password is one an organization's account

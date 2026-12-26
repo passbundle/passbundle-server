@@ -30,7 +30,9 @@
 // the other apps send the person there. A session goes on refreshing only
 // while its person still meets the rule (may_refresh). When a change brings
 // someone under the rule without a method that counts, or takes their last
-// one, every session of theirs ends at once (Watch). An API key doesn't sign
+// one, the web vaults they signed in to are held back to setting one up
+// (keykeeper_hold), and every other session of theirs ends at once (Watch).
+// An API key doesn't sign
 // in someone who doesn't meet it (check_api_key), and for someone it covers,
 // an API key's token isn't taken where admins act (api_key_refused).
 //
@@ -44,10 +46,11 @@
 
 use std::net::IpAddr;
 
+use chrono::Utc;
 use num_traits::FromPrimitive;
 use rocket::{
     Request, Route,
-    http::Status,
+    http::{Method, Status},
     request::{FromRequest, Outcome},
     serde::json::Json,
 };
@@ -70,7 +73,10 @@ use crate::{
             Msp, MspClient, MspId, MspMembership, MspRole, MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy,
             OrgPolicyType, Organization, OrganizationId, RecoverySetup, RevokedUntilAccepted, SetupCause, SetupMark,
             TwoFactor, TwoFactorType, TwoStepNudgeDismissal, TwoStepScope, TwoStepSetupSession, UnacceptedMembership,
-            User, UserId, keykeeper_roles, qualifying_two_step,
+            User, UserId,
+            keykeeper_recovery::AccountRecovery,
+            keykeeper_recovery_sign_ins::{GoesOn, finish_two_step_hold, hold_for_two_step},
+            keykeeper_roles, qualifying_two_step,
         },
     },
     error::MapResult,
@@ -489,7 +495,13 @@ pub async fn unmet(user_id: &UserId, sso_orgs: &[OrganizationId], conn: &DbConn)
     if has_qualifying(user_id, conn).await {
         return Ok(Vec::new());
     }
-    Ok(requirements(user_id, conn).await?.into_iter().filter(|r| !r.met_by_sso(sso_orgs)).collect())
+    Ok(not_met_by_sso(requirements(user_id, conn).await?, sso_orgs))
+}
+
+/// Of what requires two-step login of someone, what these organizations'
+/// single sign-on doesn't meet.
+fn not_met_by_sso(requirements: Vec<Requirement>, sso_orgs: &[OrganizationId]) -> Vec<Requirement> {
+    requirements.into_iter().filter(|r| !r.met_by_sso(sso_orgs)).collect()
 }
 
 /// Whether a sign-in's second step can't be an email code: the person's role
@@ -842,6 +854,20 @@ async fn counted_sso_orgs(
     })
 }
 
+/// What requires two-step login of this person that this session doesn't meet
+/// (`unmet`): one that `sso_org`'s single sign-on started, by its token
+/// (`kk_sso_org`), counts for that organization while its single sign-on still
+/// signs this account in (`counted_sso_orgs`, which the hold goes by too). What
+/// a refresh goes by.
+pub async fn unmet_in_session(
+    user_id: &UserId,
+    sso_org: Option<&OrganizationId>,
+    conn: &DbConn,
+) -> ApiResult<Vec<Requirement>> {
+    let sso_orgs = counted_sso_orgs(user_id, sso_org, conn).await?;
+    unmet(user_id, &sso_orgs, conn).await
+}
+
 /// Whether a session may refresh: its person still meets the rule (or has no
 /// master password yet; see check_sign_in). A session single sign-on started
 /// counts for that one organization (the session's `kk_sso_org`, set only when
@@ -852,8 +878,13 @@ pub async fn may_refresh(user: &User, sso_org: Option<&OrganizationId>, conn: &D
     if user.password_hash.is_empty() {
         return Ok(true);
     }
-    let sso_orgs = counted_sso_orgs(&user.uuid, sso_org, conn).await?;
-    Ok(unmet(&user.uuid, &sso_orgs, conn).await?.is_empty())
+    if unmet_in_session(&user.uuid, sso_org, conn).await?.is_empty() {
+        return Ok(true);
+    }
+    // A web vault session held back to setting it up goes on, held back
+    // (hold_sessions): every session that couldn't set it up ended then, and
+    // its refresh token with it.
+    Ok(AccountRecovery::holds(&user.uuid, conn).await?.1)
 }
 
 /// What a refresh says when the rule ends a session.
@@ -938,8 +969,7 @@ const TURN_OFF_REFUSED: &str = "Set up two-step login for your own account befor
 /// setting, an MSP's for its staff, or its default for clients): otherwise a
 /// session that never had a second step could turn it off for good.
 pub async fn require_caller_meets(user: &User, session: &SessionFacts, conn: &DbConn) -> EmptyResult {
-    let sso_orgs = counted_sso_orgs(&user.uuid, session.sso_org.as_ref(), conn).await?;
-    if !unmet(&user.uuid, &sso_orgs, conn).await?.is_empty() {
+    if !unmet_in_session(&user.uuid, session.sso_org.as_ref(), conn).await?.is_empty() {
         err!(TURN_OFF_REFUSED)
     }
     Ok(())
@@ -990,40 +1020,51 @@ impl Watch {
     /// promotion, a new membership or staff role, a setting turned on) forgets
     /// every device remembered for two-step login, since one may have been
     /// remembered with an email code. Someone it covers who now has no method
-    /// that counts (newly covered, or their last one went) is signed out
-    /// everywhere at once (end_sessions), and sets one up at their next sign-in.
+    /// that counts is dealt with at once, by why. Where the rule came to cover
+    /// them, they're held back to setting one up (hold_sessions): the web vault
+    /// they have open goes straight to set-up, and every other session ends.
+    /// Where their last one went, also at the same moment, they're signed out
+    /// everywhere (end_sessions), and set one up at their next sign-in.
     pub async fn settle(self, conn: &DbConn) -> EmptyResult {
+        self.settled(false, conn).await
+    }
+
+    /// `settle`, after an admin reset their two-step login: someone a rule
+    /// covers is signed out everywhere, whatever they had before, or set up
+    /// while the reset was under way, and nothing is held back any more.
+    pub async fn settle_reset(self, conn: &DbConn) -> EmptyResult {
+        self.settled(true, conn).await
+    }
+
+    async fn settled(self, reset: bool, conn: &DbConn) -> EmptyResult {
         for (user_id, before) in self.0 {
             let now = Standing::of(&user_id, conn).await?;
             let newly = now.requirements.iter().any(|r| !before.requirements.contains(r));
             if newly {
                 Device::clear_twofactor_remember_by_user(&user_id, conn).await?;
             }
-            if !now.qualifying && !now.requirements.is_empty() && (newly || before.qualifying) {
-                let cause = if before.qualifying {
-                    SetupCause::Removed
-                } else {
-                    SetupCause::Rule
-                };
-                end_sessions(&user_id, Some(cause), &requirer_names(&now.requirements), conn).await?;
+            if now.qualifying || now.requirements.is_empty() {
+                continue;
+            }
+            let required_by = requirer_names(&now.requirements);
+            if before.qualifying || reset {
+                end_sessions(&user_id, &required_by, conn).await?;
+            } else if newly {
+                hold_sessions(&user_id, &required_by, conn).await?;
             }
         }
         Ok(())
     }
 }
 
-/// Signs someone out everywhere now: a new security stamp ends every access
-/// token, refresh token, and setup session (User::reset_security_stamp), and
-/// the apps hear it at once where they listen, with who requires two-step
-/// login (`required_by`) for the sign-in page to say (DESIGN.md, "Signed out
-/// by the server"). An account without a master password yet is left alone,
-/// as at sign-in (check_sign_in).
-async fn end_sessions(
-    user_id: &UserId,
-    cause: Option<SetupCause>,
-    required_by: &[String],
-    conn: &DbConn,
-) -> EmptyResult {
+/// Signs someone out everywhere now, whose last method that counts went
+/// (`SetupCause::Removed`): a new security stamp ends every access token,
+/// refresh token, and setup session (User::reset_security_stamp), the web
+/// vault's too, held back or not, and the apps hear it at once where they
+/// listen, with who requires two-step login (`required_by`) for the sign-in
+/// page to say (DESIGN.md, "Signed out by the server"). An account without a
+/// master password yet is left alone, as at sign-in (check_sign_in).
+async fn end_sessions(user_id: &UserId, required_by: &[String], conn: &DbConn) -> EmptyResult {
     let Some(mut user) = User::find_by_uuid(user_id, conn).await else {
         return Ok(());
     };
@@ -1032,10 +1073,97 @@ async fn end_sessions(
     }
     // The new stamp by itself, which nothing refuses (keykeeper_stale_saves),
     // and the mark that they have to set it up (SetupMark).
-    user.end_sessions_marked(cause, conn).await?;
+    user.end_sessions_marked(Some(SetupCause::Removed), conn).await?;
     WS_USERS.send_logout_to_set_up_two_step(&user, required_by, conn).await;
     Ok(())
 }
+
+/// Holds someone a two-step rule came to cover (`SetupCause::Rule`) back to
+/// setting one up, now (DESIGN.md, "Straight to set-up"): their web vault
+/// sessions that signed in themselves stay, held back to set-up
+/// (keykeeper_hold), and every other session ends at once, without a new
+/// security stamp (DeviceSession, `hold_for_two_step`). The devices that went
+/// hear why, with who requires it, for the sign-in page; the web vaults kept
+/// sync and go to set-up; then every one of their open connections closes. An
+/// account without a master password yet is left alone, as at sign-in
+/// (check_sign_in).
+async fn hold_sessions(user_id: &UserId, required_by: &[String], conn: &DbConn) -> EmptyResult {
+    let Some(mut user) = User::find_by_uuid(user_id, conn).await else {
+        return Ok(());
+    };
+    if user.password_hash.is_empty() {
+        return Ok(());
+    }
+    user.updated_at = Utc::now().naive_utc();
+    let held = hold_for_two_step(user_id, user.updated_at, conn).await?;
+    super::forget_reload_keys(user_id);
+    WS_USERS.send_two_step_hold(&user, &held, required_by);
+    Ok(())
+}
+
+/// Who requires two-step login of a session of someone held back to setting it
+/// up (keykeeper_hold, `of`): of those that cover them, the ones this session's
+/// single sign-on doesn't meet, by the same test as a refresh
+/// (`unmet_in_session`). A method that counts doesn't change it: the hold ends
+/// with the sessions nobody showed it in (`end_hold_with_method`), and until
+/// then they stay held back. No names when its single sign-on meets them all,
+/// and None when no rule covers the person any more.
+pub async fn held_in_session(
+    user_id: &UserId,
+    sso_org: Option<&OrganizationId>,
+    conn: &DbConn,
+) -> ApiResult<Option<Vec<String>>> {
+    let required = requirements(user_id, conn).await?;
+    if required.is_empty() {
+        return Ok(None);
+    }
+    let sso_orgs = counted_sso_orgs(user_id, sso_org, conn).await?;
+    Ok(Some(requirer_names(&not_met_by_sso(required, &sso_orgs))))
+}
+
+/// Someone held back to setting up two-step login has a method that counts:
+/// only `goes_on`, where it was just set up or shown, goes on into the vault.
+/// Every other session of theirs ends with the hold (`finish_two_step_hold`),
+/// and its open connections close. For someone who isn't held back it's one
+/// read, and nothing changes.
+pub async fn end_hold_with_method(user: &User, goes_on: GoesOn, conn: &DbConn) -> EmptyResult {
+    if !AccountRecovery::holds(&user.uuid, conn).await?.1 {
+        return Ok(());
+    }
+    if let Some(ended) = finish_two_step_hold(&user.uuid, goes_on, conn).await? {
+        super::forget_reload_keys(&user.uuid);
+        WS_USERS.send_two_step_set_up(user, &ended);
+    }
+    Ok(())
+}
+
+/// What a request held back to setting up two-step login is told, naming who
+/// requires it: "Harbor Print Co. requires two-step login. Set it up before
+/// you go on."
+pub fn set_up_first(names: &[String]) -> String {
+    format!("{} Set it up before you go on.", required_sentence(names))
+}
+
+/// What a session held back to setting up two-step login may still do, under
+/// `/api`: read who's signed in and the organizations' rules, and set up a
+/// method, as the setup session does (SetupHeaders). Everything else is
+/// refused, and so is anything added later, until it's named here.
+pub const SET_UP_FIRST_LETS_THROUGH: &[(Method, &str)] = &[
+    (Method::Get, "/accounts/profile"),
+    (Method::Get, "/accounts/revision-date"),
+    (Method::Get, "/sync"),
+    (Method::Get, "/keykeeper/two-step-setup"),
+    (Method::Post, "/two-factor/get-authenticator"),
+    (Method::Post, "/two-factor/authenticator"),
+    (Method::Put, "/two-factor/authenticator"),
+    (Method::Post, "/two-factor/get-webauthn"),
+    (Method::Post, "/two-factor/get-webauthn-challenge"),
+    (Method::Post, "/two-factor/webauthn"),
+    (Method::Put, "/two-factor/webauthn"),
+    (Method::Post, "/two-factor/get-duo"),
+    (Method::Post, "/two-factor/duo"),
+    (Method::Put, "/two-factor/duo"),
+];
 
 /// An API key (the CLI's client_credentials) skips two-step login, so it
 /// doesn't sign in someone the rule covers who has no method that counts. Once
@@ -1063,6 +1191,9 @@ pub struct SetupHeaders {
     pub ip: ClientIp,
     /// The setup session, when it's one (None for a signed-in session).
     pub session: Option<TwoStepSetupSession>,
+    /// The signed-in session, when it's one, or none, for a setup session:
+    /// what goes on once it's set up (`finish_setup`).
+    pub goes_on: GoesOn,
 }
 
 #[rocket::async_trait]
@@ -1076,12 +1207,23 @@ impl<'r> FromRequest<'r> for SetupHeaders {
         // A login token (a JWT) is a signed-in session, checked as upstream
         // checks it. A setup session's token is 43 base64url characters.
         if token.contains('.') {
-            return request.guard::<Headers>().await.map(|h| Self {
-                user: h.user,
-                device_type: h.device.atype,
-                ip: h.ip,
-                session: None,
-            });
+            return match request.guard::<Headers>().await {
+                Outcome::Success(h) => {
+                    // The same token, which `Headers` checked: it names its
+                    // session.
+                    let named = decode_login(token).ok().and_then(|claims| claims.keykeeper_session);
+                    let goes_on = named.map_or(GoesOn::Nothing, |hash| GoesOn::Session(h.device.uuid.clone(), hash));
+                    Outcome::Success(Self {
+                        user: h.user,
+                        device_type: h.device.atype,
+                        ip: h.ip,
+                        session: None,
+                        goes_on,
+                    })
+                }
+                Outcome::Error(e) => Outcome::Error(e),
+                Outcome::Forward(f) => Outcome::Forward(f),
+            };
         }
         let Outcome::Success(conn) = request.guard::<DbConn>().await else {
             return Outcome::Error((Status::ServiceUnavailable, "Error getting DB"));
@@ -1098,6 +1240,7 @@ impl<'r> FromRequest<'r> for SetupHeaders {
                 device_type: session.device_type,
                 ip,
                 session: Some(session),
+                goes_on: GoesOn::Nothing,
             }),
             _ => Outcome::Error((Status::Unauthorized, "This setup session expired. Sign in again.")),
         }
@@ -1106,13 +1249,16 @@ impl<'r> FromRequest<'r> for SetupHeaders {
 
 /// After a method was set up. For someone the rule covers, devices
 /// remembered for two-step login are forgotten: they may have been remembered
-/// with an email code, so each proves the new method once. A setup session
-/// ends here, once the method counts, and the answer carries a new two-step
-/// recovery code (any earlier one stops working). The server keeps only its
-/// hash, so this answer is the only time it's shown: later, the person can
-/// only make another (two_factor, `get_recover`).
+/// with an email code, so each proves the new method once. For someone held
+/// back to setting it up, the hold ends with every session of theirs but this
+/// one (`end_hold_with_method`). A setup session ends here, once the method
+/// counts, and the answer carries a new two-step recovery code (any earlier one
+/// stops working). The server keeps only its hash, so this answer is the only
+/// time it's shown: later, the person can only make another (two_factor,
+/// `get_recover`).
 pub async fn finish_setup(
     session: Option<&TwoStepSetupSession>,
+    goes_on: GoesOn,
     user: &mut User,
     answer: &mut Value,
     conn: &DbConn,
@@ -1120,10 +1266,20 @@ pub async fn finish_setup(
     if !requirements(&user.uuid, conn).await?.is_empty() {
         Device::clear_twofactor_remember_by_user(&user.uuid, conn).await?;
     }
+    let counts = has_qualifying(&user.uuid, conn).await;
+    if counts {
+        end_hold_with_method(user, goes_on, conn).await?;
+    }
     if session.is_none() {
+        // A web vault held back to setting it up (hold_sessions) goes on into
+        // the vault once a method counts. Its first method's answer carries
+        // the new two-step recovery code, as upstream's does.
+        if counts {
+            SetupMark::end(&user.uuid, conn).await?;
+        }
         return Ok(());
     }
-    if !has_qualifying(&user.uuid, conn).await {
+    if !counts {
         err!("That doesn't count for the two-step login your organization requires. Choose another method.")
     }
     TwoStepSetupSession::end_for_user(&user.uuid, conn).await?;
@@ -1148,7 +1304,7 @@ async fn recovery_setup_started(user: &User, conn: &DbConn) {
     if !CONFIG.mail_enabled() || !crate::ratelimit::recovery_setup_email_due(&user.uuid) {
         return;
     }
-    if let Err(e) = crate::mail::send_two_step_recovery_started(&user.email, &chrono::Utc::now().naive_utc()).await {
+    if let Err(e) = crate::mail::send_two_step_recovery_started(&user.email, &Utc::now().naive_utc()).await {
         error!("Error sending the email that the two-step recovery code was used: {e:#?}");
     }
 }
@@ -1191,7 +1347,7 @@ pub async fn finish_recovery_setup(
     }
     if CONFIG.mail_enabled()
         && let Err(e) =
-            crate::mail::send_recover_twofactor(&user.email, &ip.ip.to_string(), &chrono::Utc::now().naive_utc()).await
+            crate::mail::send_recover_twofactor(&user.email, &ip.ip.to_string(), &Utc::now().naive_utc()).await
     {
         error!("Error sending two-step login recovered email: {e:#?}");
     }
@@ -1209,9 +1365,12 @@ pub async fn finish_recovery_setup(
 async fn setup_info(headers: SetupHeaders, conn: DbConn) -> JsonResult {
     // A setup session the two-step recovery code started sets up a new method
     // whatever the old ones are: it names everyone who requires it, and the
-    // old methods don't count for it.
+    // old methods don't count for it. A session held back is told who requires
+    // it also once there's a method that counts, until its hold ends
+    // (`end_hold_with_method`).
     let recovery = headers.session.as_ref().is_some_and(TwoStepSetupSession::is_recovery);
-    let required = if recovery {
+    let held = headers.session.is_none() && AccountRecovery::holds(&headers.user.uuid, &conn).await?.1;
+    let required = if recovery || held {
         requirements(&headers.user.uuid, &conn).await?
     } else {
         unmet(&headers.user.uuid, &[], &conn).await?

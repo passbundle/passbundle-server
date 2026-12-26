@@ -50,7 +50,8 @@ use crate::{
 };
 
 use super::{
-    Device, DeviceId, SessionsEnded, SignedIn, TwoFactorType, User, UserId, check_signed_in,
+    Device, DeviceId, SessionsEnded, SetupCause, SetupMark, SignedIn, TwoFactor, TwoFactorType, User, UserId,
+    check_signed_in,
     keykeeper_recovery::{
         AccountRecovery, CANCELED_BY_NOT_ME, RecoveryRequest, RequestKind, RequestSecondStep, RequestState,
     },
@@ -557,9 +558,22 @@ impl Device {
     /// meanwhile. A device that never finished a sign-in has no row until
     /// now. None is kept in the history for the sign-in a finished recovery
     /// ends in, which the finish kept itself; its session is kept here as any
-    /// other.
+    /// other. `proof` is what the person showed to start it, as the server
+    /// just took it.
+    pub async fn save_signed_in_with(
+        &mut self,
+        user: &User,
+        proof: Option<SessionProof>,
+        kept: Option<KeptSignIn>,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        self.save_session(user, kept, SessionKind::SignIn, proof, conn).await.map(drop)
+    }
+
+    /// The same, for a test that doesn't look at what the person showed.
+    #[cfg(test)]
     pub async fn save_signed_in(&mut self, user: &User, kept: Option<KeptSignIn>, conn: &DbConn) -> EmptyResult {
-        self.save_session(user, kept, SessionKind::SignIn, conn).await.map(drop)
+        self.save_signed_in_with(user, None, kept, conn).await
     }
 
     /// The same for an API key's sign-in, whose session is the device's API
@@ -571,7 +585,7 @@ impl Device {
         kept: Option<KeptSignIn>,
         conn: &DbConn,
     ) -> ApiResult<String> {
-        self.save_session(user, kept, SessionKind::ApiKey, conn).await
+        self.save_session(user, kept, SessionKind::ApiKey, None, conn).await
     }
 
     async fn save_session(
@@ -579,6 +593,7 @@ impl Device {
         user: &User,
         kept: Option<KeptSignIn>,
         kind: SessionKind,
+        proof: Option<SessionProof>,
         conn: &DbConn,
     ) -> ApiResult<String> {
         let first = self.is_new();
@@ -615,7 +630,7 @@ impl Device {
                             return Err(NotFound);
                         }
                         let hash = match kind {
-                            SessionKind::SignIn => DeviceSession::start(device, approved_by, conn)?,
+                            SessionKind::SignIn => DeviceSession::start(device, approved_by, proof, conn)?,
                             SessionKind::ApiKey => DeviceSession::start_api_key(device, conn)?,
                         };
                         if let Some(kept) = kept {
@@ -669,6 +684,41 @@ impl SessionKind {
     }
 }
 
+/// What the person showed to start a sign-in's session, kept with it from the
+/// moment the server took it, never read from what a sign-in sends or worked
+/// out later. None for a session with a device's approval alone, and for one
+/// from before it was kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionProof {
+    /// The master password, typed there, or just chosen there at the end of a
+    /// recovery.
+    Password,
+    /// The organization's single sign-on, or the server's.
+    SingleSignOn,
+}
+
+impl SessionProof {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::SingleSignOn => "single-sign-on",
+        }
+    }
+
+    /// Whether a web vault session stays, held back, when a two-step rule
+    /// comes to cover its person: one they proved who they are in themselves.
+    /// A master password typed there does, also where another device then
+    /// approved it as new. Anything else that a device approved doesn't, nor
+    /// does one that doesn't say what was shown.
+    fn stays(kept: Option<&str>, approved_by: Option<&DeviceId>) -> bool {
+        match kept {
+            Some(proof) if proof == Self::Password.as_str() => true,
+            Some(proof) if proof == Self::SingleSignOn.as_str() => approved_by.is_none(),
+            _ => false,
+        }
+    }
+}
+
 /// A device's sessions, from the sign-in that started each: a sign-in's, whose
 /// hash is the SHA-256 of the refresh token it was given, one for each sign-in
 /// up to `SIGN_IN_SESSIONS_PER_DEVICE`, and an API key's, whose hash is a
@@ -685,9 +735,14 @@ impl DeviceSession {
     /// The session `device`'s sign-in starts, in the caller's transaction,
     /// beside the sign-in sessions it has: past `SIGN_IN_SESSIONS_PER_DEVICE`,
     /// the one that started first ends. Gives back its hash.
-    fn start(device: &Device, approved_by: Option<&DeviceId>, conn: &mut DbConnInner) -> QueryResult<String> {
+    fn start(
+        device: &Device,
+        approved_by: Option<&DeviceId>,
+        proof: Option<SessionProof>,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<String> {
         let hash = sso_hash(&device.refresh_token);
-        Self::keep_in(device, &hash, SessionKind::SignIn, approved_by, conn)?;
+        Self::keep_in(device, &hash, SessionKind::SignIn, approved_by, proof, conn)?;
         Self::keep_newest(&device.user_uuid, &device.uuid, &hash, conn)?;
         Ok(hash)
     }
@@ -726,7 +781,7 @@ impl DeviceSession {
             return Ok(hash.clone());
         }
         let hash = sso_hash(&sso_random());
-        Self::keep_in(device, &hash, SessionKind::ApiKey, None, conn)?;
+        Self::keep_in(device, &hash, SessionKind::ApiKey, None, None, conn)?;
         Ok(hash)
     }
 
@@ -735,6 +790,7 @@ impl DeviceSession {
         hash: &str,
         kind: SessionKind,
         approved_by: Option<&DeviceId>,
+        proof: Option<SessionProof>,
         conn: &mut DbConnInner,
     ) -> QueryResult<()> {
         let (user, id) = (&device.user_uuid, &device.uuid);
@@ -760,6 +816,7 @@ impl DeviceSession {
                 keykeeper_device_sessions::kind.eq(kind.as_str()),
                 keykeeper_device_sessions::approved_by.eq(approved_by),
                 keykeeper_device_sessions::started_at.eq(device.updated_at),
+                keykeeper_device_sessions::proof.eq(proof.map(SessionProof::as_str)),
             ))
             .execute(conn)
             .map(drop)
@@ -771,7 +828,7 @@ impl DeviceSession {
         let (user, id, at) = (device.user_uuid.clone(), device.uuid.clone(), device.updated_at);
         let mut kept = Device::new(id, user, device.name.clone(), device.atype);
         (kept.refresh_token, kept.updated_at) = (device.refresh_token.clone(), at);
-        conn.run(move |conn| Self::start(&kept, None, conn).map(drop)).await.unwrap();
+        conn.run(move |conn| Self::start(&kept, None, None, conn).map(drop)).await.unwrap();
     }
 
     /// The account's session rows, or one device's.
@@ -1026,6 +1083,207 @@ pub async fn end_sign_in_sessions(user: &UserId, conn: &DbConn) -> EmptyResult {
     .map_res("Error ending the account's sessions")
 }
 
+/// The web vault's device types, the browsers: where two-step login can be set
+/// up without signing in again (DESIGN.md, "Straight to set-up").
+const fn web_vault(atype: i32) -> bool {
+    matches!(atype, 9..=14 | 17 | 18 | 26)
+}
+
+/// What holding an account back to set up two-step login kept and ended
+/// (`hold_for_two_step`), and what finishing that did (`finish_two_step_hold`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HeldSessions {
+    /// Web vault devices whose own sign-in session stays, held back.
+    pub kept: Vec<DeviceId>,
+    /// Devices that went, every session with them.
+    pub ended: Vec<DeviceId>,
+    /// Whether one that went hears of a sign-out by push. Read before they
+    /// went, and sent only once it's saved.
+    pub phones: bool,
+}
+
+/// A two-step rule came to cover the account while it has no method that
+/// counts, in one transaction under the account's lock: it's marked to set one
+/// up (`SetupMark`) and held back to doing so
+/// (`AccountRecovery::two_step_held_in`). A web vault device keeps the sign-in
+/// sessions the person proved who they are in, with the master password or
+/// single sign-on (`SessionProof::stays`), held back by keykeeper_hold until a
+/// method that counts is set up. Every other session ends at once, the device
+/// with it (`end_device_but`): the extension's, the apps', the command line's,
+/// an API key's, and any with another device's approval alone. There's no
+/// new security stamp: what ends is the device sessions their tokens name, so
+/// a token taken before is refused for requests, refreshes, and the live
+/// connection alike. Gives back the devices kept and those that went.
+pub async fn hold_for_two_step(user: &UserId, now: NaiveDateTime, conn: &DbConn) -> ApiResult<HeldSessions> {
+    let user = user.clone();
+    conn.run(move |conn| {
+        write_locked(
+            conn,
+            |conn| super::keykeeper_stale_saves::lock_account(&user, conn),
+            |conn| {
+                SetupMark::set_in(&user, SetupCause::Rule, now, conn)?;
+                AccountRecovery::two_step_held_in(&user, conn)?;
+                // The account changed, so a kept web vault's next sync is a
+                // whole one, which says it's held back.
+                diesel::update(users::table.filter(users::uuid.eq(&user)))
+                    .set(users::updated_at.eq(now))
+                    .execute(conn)?;
+                let devices: Vec<(DeviceId, i32)> = devices::table
+                    .filter(devices::user_uuid.eq(&user))
+                    .select((devices::uuid, devices::atype))
+                    .order(devices::uuid)
+                    .load(conn)?;
+                let sessions: Vec<(DeviceId, String, Option<DeviceId>, Option<String>)> =
+                    keykeeper_device_sessions::table
+                        .filter(keykeeper_device_sessions::user_uuid.eq(&user))
+                        .filter(keykeeper_device_sessions::kind.eq(SessionKind::SignIn.as_str()))
+                        .select((
+                            keykeeper_device_sessions::device_uuid,
+                            keykeeper_device_sessions::session_hash,
+                            keykeeper_device_sessions::approved_by,
+                            keykeeper_device_sessions::proof,
+                        ))
+                        .load(conn)?;
+                let mut kept: Vec<DeviceId> = Vec::new();
+                let mut staying: Vec<String> = Vec::new();
+                for (device, _) in devices.iter().filter(|(_, atype)| web_vault(*atype)) {
+                    let own = sessions
+                        .iter()
+                        .filter(|(id, _, by, proof)| id == device && SessionProof::stays(proof.as_deref(), by.as_ref()))
+                        .map(|(_, hash, ..)| hash.clone());
+                    let before = staying.len();
+                    staying.extend(own);
+                    if staying.len() > before {
+                        kept.push(device.clone());
+                    }
+                }
+                end_sessions_but(&user, kept, &staying, Unanswered::Go, conn)
+            },
+        )
+    })
+    .await
+    .map_res("Error holding the account back to set up two-step login")
+}
+
+/// Every session of the account ends but `staying`, by their hashes, in the
+/// caller's transaction, which holds the account's lock. The devices `kept`
+/// stay, with only those sessions; every other one goes (`end_device_but`),
+/// and its sign-in requests that are `unanswered` can stay.
+fn end_sessions_but(
+    user: &UserId,
+    kept: Vec<DeviceId>,
+    staying: &[String],
+    unanswered: Unanswered,
+    conn: &mut DbConnInner,
+) -> QueryResult<HeldSessions> {
+    // First, so a kept device never goes with one that approved the sessions
+    // it loses here.
+    diesel::delete(
+        keykeeper_device_sessions::table
+            .filter(keykeeper_device_sessions::user_uuid.eq(user))
+            .filter(keykeeper_device_sessions::device_uuid.eq_any(&kept))
+            .filter(keykeeper_device_sessions::session_hash.ne_all(staying)),
+    )
+    .execute(conn)?;
+    let devices: Vec<(DeviceId, Option<String>)> = devices::table
+        .filter(devices::user_uuid.eq(user))
+        .select((devices::uuid, devices::push_token))
+        .order(devices::uuid)
+        .load(conn)?;
+    let mut held = HeldSessions {
+        kept,
+        ..HeldSessions::default()
+    };
+    for (device, _) in &devices {
+        if held.kept.contains(device) || held.ended.contains(device) {
+            continue;
+        }
+        for gone in end_device_but(user, device, staying, unanswered, conn)? {
+            if !held.ended.contains(&gone) {
+                held.ended.push(gone);
+            }
+        }
+    }
+    held.phones = devices.iter().any(|(device, push)| push.is_some() && held.ended.contains(device));
+    Ok(held)
+}
+
+/// What goes on when someone held back to setting up two-step login has a
+/// method that counts (`finish_two_step_hold`).
+#[derive(Clone, Debug)]
+pub enum GoesOn {
+    /// The signed-in session it was set up in: its device, and its hash.
+    Session(DeviceId, String),
+    /// A sign-in on this device that showed it, whose session is saved next.
+    SignIn(DeviceId),
+    /// None: it was set up before a sign-in finished, in a setup session.
+    Nothing,
+}
+
+/// Ends the hold (`hold_for_two_step`) of someone who has a method that counts
+/// now, and every session of the account but the one that goes on, in one
+/// transaction under the account's lock: the web vaults held back, single
+/// sign-on's, and any saved while the hold came on. Nobody showed the method
+/// there, so each signs in with it. A sign-in another device asked for that
+/// nobody has answered yet still waits (`Unanswered::Stay`): it's approved
+/// from the session that goes on, and shows the method before it signs in.
+/// None for an account that isn't held back, or has no such method, and
+/// nothing changes. Where no rule covers it any more, the hold ends and every
+/// session goes on, as in `end_two_step_hold`.
+pub async fn finish_two_step_hold(user: &UserId, goes_on: GoesOn, conn: &DbConn) -> ApiResult<Option<HeldSessions>> {
+    use crate::api::core::keykeeper_two_step::{counts, requirements_in};
+    let user = user.clone();
+    conn.run(move |conn| {
+        write_locked(
+            conn,
+            |conn| super::keykeeper_stale_saves::lock_account(&user, conn),
+            |conn| {
+                let held = AccountRecovery::read(&user, conn)?.is_some_and(|row| row.two_step_held);
+                let methods = twofactor::table.filter(twofactor::user_uuid.eq(&user)).load::<TwoFactor>(conn)?;
+                if !held || !methods.iter().any(counts) {
+                    return Ok(None);
+                }
+                AccountRecovery::two_step_hold_ends_in(&user, conn)?;
+                if requirements_in(&user, conn)?.is_empty() {
+                    return Ok(None);
+                }
+                let (kept, staying) = match goes_on {
+                    GoesOn::Session(device, hash) => (vec![device], vec![hash]),
+                    GoesOn::SignIn(device) => (vec![device], Vec::new()),
+                    GoesOn::Nothing => (Vec::new(), Vec::new()),
+                };
+                end_sessions_but(&user, kept, &staying, Unanswered::Stay, conn).map(Some)
+            },
+        )
+    })
+    .await
+    .map_res("Error ending the two-step hold")
+}
+
+/// Ends the hold (`hold_for_two_step`) once no rule covers the account any
+/// more: its sessions go on, since nothing asks for a second step then. That's
+/// read here, under the account's lock, so a rule that comes to cover it at
+/// that moment isn't undone: it's seen here, or holds the account back after
+/// this. A method that counts ends it in `finish_two_step_hold` only.
+pub async fn end_two_step_hold(user: &UserId, conn: &DbConn) -> EmptyResult {
+    use crate::api::core::keykeeper_two_step::requirements_in;
+    let user = user.clone();
+    conn.run(move |conn| {
+        write_locked(
+            conn,
+            |conn| super::keykeeper_stale_saves::lock_account(&user, conn),
+            |conn| {
+                if requirements_in(&user, conn)?.is_empty() {
+                    AccountRecovery::two_step_hold_ends_in(&user, conn)?;
+                }
+                Ok(())
+            },
+        )
+    })
+    .await
+    .map_res("Error ending the two-step hold")
+}
+
 /// Every session of the account's devices ends, in the caller's transaction:
 /// no access token is taken until a device signs in again.
 pub fn end_device_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
@@ -1108,6 +1366,31 @@ pub(super) fn open_not_me_answer(request: &str, conn: &mut DbConnInner) -> Query
 /// that goes approved, keeps that one: only the sessions from the approval
 /// end there. Gives back the devices that went.
 pub(super) fn end_device(user: &UserId, device: &DeviceId, conn: &mut DbConnInner) -> QueryResult<Vec<DeviceId>> {
+    end_device_but(user, device, &[], Unanswered::Go, conn)
+}
+
+/// A device's own sign-in requests that nobody has answered yet, when it goes.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Unanswered {
+    /// They go with it.
+    Go,
+    /// They stay as they are, for the rest of their 15 minutes: whoever was
+    /// told to set up two-step login and then approve the sign-in again still
+    /// can, and it's asked for the new method like any other
+    /// (`finish_two_step_hold`).
+    Stay,
+}
+
+/// The same, but for the sessions `staying`, by their hashes: they stay when a
+/// device that approved them goes, and still say which one it was. And its
+/// requests that are `unanswered` can stay.
+fn end_device_but(
+    user: &UserId,
+    device: &DeviceId,
+    staying: &[String],
+    unanswered: Unanswered,
+    conn: &mut DbConnInner,
+) -> QueryResult<Vec<DeviceId>> {
     // The account's sign-in sessions, with the device each came from the
     // approval of.
     let sessions = keykeeper_device_sessions::table
@@ -1119,6 +1402,8 @@ pub(super) fn end_device(user: &UserId, device: &DeviceId, conn: &mut DbConnInne
             keykeeper_device_sessions::approved_by,
         ))
         .load::<(DeviceId, String, Option<DeviceId>)>(conn)?;
+    let sessions: Vec<_> =
+        sessions.into_iter().map(|(id, hash, by)| (id, by.filter(|_| !staying.contains(&hash)), hash)).collect();
     // The account has signed in before, whatever goes: signing out its last
     // device mustn't make its next sign-in look like its first, which skips
     // the new-device check (keykeeper_new_device, `has_signed_in`).
@@ -1129,11 +1414,11 @@ pub(super) fn end_device(user: &UserId, device: &DeviceId, conn: &mut DbConnInne
         // A device goes once every sign-in session it has came from the
         // approval of one that goes.
         let mut more: Vec<DeviceId> = Vec::new();
-        for (id, _, by) in &sessions {
+        for (id, by, _) in &sessions {
             if from_ending(by, &ending)
                 && !ending.contains(id)
                 && !more.contains(id)
-                && sessions.iter().all(|(other, _, by)| other != id || from_ending(by, &ending))
+                && sessions.iter().all(|(other, by, _)| other != id || from_ending(by, &ending))
             {
                 more.push(id.clone());
             }
@@ -1145,7 +1430,7 @@ pub(super) fn end_device(user: &UserId, device: &DeviceId, conn: &mut DbConnInne
     }
     // On a device that stays, the sessions that came from an approval of one
     // that goes end.
-    for (id, hash, by) in &sessions {
+    for (id, by, hash) in &sessions {
         if !ending.contains(id) && from_ending(by, &ending) {
             diesel::delete(
                 keykeeper_device_sessions::table
@@ -1173,10 +1458,14 @@ pub(super) fn end_device(user: &UserId, device: &DeviceId, conn: &mut DbConnInne
             new_device_checks::device_uuid.eq(device).or(new_device_checks::approved_by.eq(device.to_string())),
         ))
         .execute(conn)?;
-        diesel::delete(auth_requests::table.filter(auth_requests::user_uuid.eq(user)).filter(
+        let its_requests = auth_requests::table.filter(auth_requests::user_uuid.eq(user)).filter(
             auth_requests::request_device_identifier.eq(device).or(auth_requests::response_device_id.eq(Some(device))),
-        ))
-        .execute(conn)?;
+        );
+        if unanswered == Unanswered::Stay {
+            diesel::delete(its_requests.filter(auth_requests::approved.is_not_null())).execute(conn)?;
+        } else {
+            diesel::delete(its_requests).execute(conn)?;
+        }
         diesel::delete(
             keykeeper_device_proofs::table
                 .filter(keykeeper_device_proofs::user_uuid.eq(user))

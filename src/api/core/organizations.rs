@@ -4123,7 +4123,11 @@ async fn recover_account(
     } else {
         Ok(())
     };
-    let settled = watch.settle(&conn).await;
+    let settled = if req.reset_two_factor {
+        watch.settle_reset(&conn).await
+    } else {
+        watch.settle(&conn).await
+    };
     if new_master_key {
         super::keykeeper_recovery::password_changed(&user, &requests.canceled, &conn).await;
     } else {

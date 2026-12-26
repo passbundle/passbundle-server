@@ -33,6 +33,7 @@ use crate::{
 
 use super::{
     folders::FolderData,
+    keykeeper_two_step::SessionFacts,
     keykeeper_whole_saves::{ArchiveChange, Import, PreparedItem, save_items},
     sends::SIZE_525_MB,
 };
@@ -130,10 +131,16 @@ struct SyncData {
 }
 
 #[get("/sync?<data..>")]
-async fn sync(data: SyncData, headers: Headers, client_version: Option<ClientVersion>, conn: DbConn) -> JsonResult {
-    // Keykeeper: nothing of the vault for someone whose organization gave them
-    // their master password, until they've chosen their own.
-    if let Some(held_back) = api::core::keykeeper_given_password::sync(&headers, &conn).await? {
+async fn sync(
+    data: SyncData,
+    headers: Headers,
+    session: SessionFacts,
+    client_version: Option<ClientVersion>,
+    conn: DbConn,
+) -> JsonResult {
+    // Keykeeper: nothing of the vault for a session held back until its person
+    // does one thing first (keykeeper_hold).
+    if let Some(held_back) = api::core::keykeeper_hold::sync(&headers, session.sso_org.as_ref(), &conn).await? {
         return Ok(held_back);
     }
     let user_json = headers.user.to_json(&conn).await.map_err(api::identity::try_again)?;

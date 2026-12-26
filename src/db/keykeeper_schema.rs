@@ -1019,6 +1019,7 @@ table! {
         kind -> Text,
         approved_by -> Nullable<Text>,
         started_at -> Timestamp,
+        proof -> Nullable<Text>,
     }
 }
 
@@ -1053,6 +1054,7 @@ table! {
         helper_list -> Nullable<Text>,
         helper_list_counter -> BigInt,
         password_given -> Bool,
+        two_step_held -> Bool,
     }
 }
 

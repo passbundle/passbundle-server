@@ -683,7 +683,11 @@ pub(super) fn finish_data(signer: &Signer, user: &UserId, request: &str, challen
 }
 
 /// A released request with a recovery session, and its token and challenge.
-async fn released(user: &User, second_step: RequestSecondStep, conn: &DbConn) -> (RecoveryRequest, String, String) {
+pub(super) async fn released(
+    user: &User,
+    second_step: RequestSecondStep,
+    conn: &DbConn,
+) -> (RecoveryRequest, String, String) {
     let device = Device::new(DeviceId::from("new".to_owned()), user.uuid.clone(), "firefox".to_owned(), 10);
     let now = Utc::now().naive_utc();
     let asked =

@@ -123,7 +123,16 @@ fn code_for(key: &str) -> String {
 /// Sets up a new authenticator app in `session`: what saving it answered,
 /// or what refused the session before that.
 pub(in crate::api::core) async fn new_authenticator(server: &Client, session: &str) -> (u16, Value) {
-    let (status, got) = setup(server, session, "get-authenticator", json!({ "masterPasswordHash": PASSWORD })).await;
+    new_authenticator_with(server, session, PASSWORD).await
+}
+
+/// `new_authenticator`, for someone whose master password is `password`.
+pub(in crate::api::core) async fn new_authenticator_with(
+    server: &Client,
+    session: &str,
+    password: &str,
+) -> (u16, Value) {
+    let (status, got) = setup(server, session, "get-authenticator", json!({ "masterPasswordHash": password })).await;
     if status != 200 {
         return (status, got);
     }
@@ -187,13 +196,18 @@ crate::on_each_database!(takes_nothing, 4, the_code_takes_nothing_until_a_new_me
 
 /// Saving a method that counts in that session takes every old one, the old
 /// code, the remembered devices, and every other session, at once, and
-/// answers with a new code; the old one is refused from then on.
+/// answers with a new code; the old one is refused from then on. No session is
+/// left to hold back to setting one up either (keykeeper_hold).
 async fn saving_takes_everything_at_once(pool: DbPool) {
     let server = server(&pool).await;
     let conn = pool.get().await.unwrap();
     let (ana, _) = ana(&conn).await;
     TwoFactor::new(ana.uuid.clone(), TwoFactorType::Email, "{}".to_owned()).save(&conn).await.unwrap();
     let (_, code_before, stamp_before, _) = as_it_is(&ana, &conn).await;
+    let mut row =
+        AccountRecovery::find(&ana.uuid, &conn).await.unwrap().unwrap_or_else(|| AccountRecovery::new(&ana.uuid));
+    row.two_step_held = true;
+    row.save(&conn).await.unwrap();
 
     let session = setup_session(&with_code(&server, &ana, PASSWORD, CODE, "browser", 10).await, "the code");
     let (status, saved) = new_authenticator(&server, &session).await;
@@ -209,6 +223,7 @@ async fn saving_takes_everything_at_once(pool: DbPool) {
     assert_ne!(stamp, stamp_before, "every other session ended");
     assert!(remembered.iter().all(Option::is_none));
     assert!(TwoStepSetupSession::find(&session, &conn).await.is_none(), "the session ended");
+    assert!(!AccountRecovery::holds(&ana.uuid, &conn).await.unwrap().1, "nothing is held back");
 
     let (status, body) = with_code(&server, &ana, PASSWORD, CODE, "browser", 10).await;
     assert_eq!(status, 400, "{body}");
@@ -491,22 +506,23 @@ async fn the_mark_lets_a_new_device_in(pool: DbPool) {
 crate::on_each_database!(mark_lets_in, 4, the_mark_lets_a_new_device_in);
 
 /// The rule that comes to cover someone with no method that counts signs her
-/// out with why: her open web vault hears who requires two-step login, for the
+/// extension out with why: it hears who requires two-step login, for the
 /// sign-in page to say, and then nothing more. Harbor Print Co.'s name ends
-/// with a period of its own.
+/// with a period of its own. The web vault she signed in to stays
+/// (keykeeper_hold, `her_apps_hear_it`).
 async fn the_rule_s_sign_out_says_who_requires_it(pool: DbPool) {
     let conn = pool.get().await.unwrap();
     let olga = account("olga@example.test", None, &conn).await;
     let harbor = Organization::new("Harbor Print Co.".to_owned(), "billing@example.test", None, None);
     harbor.save(&conn).await.unwrap();
     member_of(&olga, &harbor, MembershipType::Owner, &conn).await;
-    let mut vault = crate::api::WS_USERS.open_for_test(&olga.uuid);
+    let mut extension = crate::api::WS_USERS.open_for_test(&olga.uuid);
 
     let watch = super::Watch::user(&olga.uuid, &conn).await.unwrap();
     OrgAdminTwoStep::set(&harbor.uuid, TwoStepScope::Admins, &conn).await.unwrap();
     watch.settle(&conn).await.unwrap();
 
-    let heard = tokio::time::timeout(std::time::Duration::from_secs(5), vault.recv()).await.unwrap().expect("told");
+    let heard = tokio::time::timeout(std::time::Duration::from_secs(5), extension.recv()).await.unwrap().expect("told");
     let (kind, payload) = crate::api::notifications::WebSocketUsers::read_for_test(&heard);
     assert_eq!(kind, 11, "a sign-out");
     let field =
@@ -521,7 +537,7 @@ async fn the_rule_s_sign_out_says_who_requires_it(pool: DbPool) {
         .collect();
     assert_eq!(names, ["Harbor Print Co."]);
     assert!(field("Reason").is_none(), "upstream's field stays out: its values skip the sign-out");
-    assert!(vault.recv().await.is_none(), "then the connection closes");
+    assert!(extension.recv().await.is_none(), "then the connection closes");
 }
 
 crate::on_each_database!(sign_out_says_who, 4, the_rule_s_sign_out_says_who_requires_it);
