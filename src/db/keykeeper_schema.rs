@@ -1019,6 +1019,7 @@ table! {
         kind -> Text,
         approved_by -> Nullable<Text>,
         started_at -> Timestamp,
+        proof -> Nullable<Text>,
     }
 }
 

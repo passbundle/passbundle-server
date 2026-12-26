@@ -48,7 +48,7 @@ use crate::{
             OIDCCodeResponseError, OrganizationApiKey, OrganizationId, SendId, SetupMark, SsoAuth, SsoUser, TwoFactor,
             TwoFactorIncomplete, TwoFactorType, User, UserId,
             keykeeper_recovery::RequestSecondStep,
-            keykeeper_recovery_sign_ins::{self, KeptSignIn},
+            keykeeper_recovery_sign_ins::{self, KeptSignIn, SessionProof},
         },
     },
     error::MapResult,
@@ -456,8 +456,16 @@ async fn sso_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbCon
     // We passed 2FA get auth tokens
     let auth_tokens = sso::redeem(&device, &user, data.client_id, sso_user, sso_auth, user_infos, conn).await?;
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, Shown::second_step(second_step), conn, ip)
-        .await
+    authenticated_response(
+        &user,
+        &mut device,
+        auth_tokens,
+        twofactor_token,
+        Shown::single_sign_on(second_step),
+        conn,
+        ip,
+    )
+    .await
 }
 
 /// Keykeeper: a sign-in with an organization's own single sign-on, once the
@@ -517,8 +525,16 @@ async fn keykeeper_sso_login(
     keykeeper_sso::finish_login(&login, &user, device.atype, &ip.ip, conn).await?;
     let second_step = counted_second_step(&user, &data, conn).await;
     let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Sso, data.client_id).with_sso_org(sso_org);
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, Shown::second_step(second_step), conn, ip)
-        .await
+    authenticated_response(
+        &user,
+        &mut device,
+        auth_tokens,
+        twofactor_token,
+        Shown::single_sign_on(second_step),
+        conn,
+        ip,
+    )
+    .await
 }
 
 async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbConn, ip: &ClientIp) -> JsonResult {
@@ -560,6 +576,9 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     // Keykeeper: the device whose approval this sign-in comes with, if any:
     // signing that one out signs this one out too.
     let mut approved_by = None;
+    // Keykeeper: whether the master password was typed here and taken, for the
+    // session (SessionProof).
+    let mut proof = None;
     // If we get an auth request, we don't check the user's password, but the access code of the auth request
     if let Some(ref auth_request_id) = data.auth_request {
         let Some(auth_request) = AuthRequest::try_find_by_uuid_and_user(auth_request_id, &user.uuid, conn).await?
@@ -600,7 +619,9 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
             )
         }
         approved_by = auth_request.response_device_id;
-    } else if !user.check_valid_password(password) {
+    } else if user.check_valid_password(password) {
+        proof = Some(SessionProof::Password);
+    } else {
         err!(
             "Username or password is incorrect. Try again",
             format!("IP: {}. Username: {log_username}.", ip.ip),
@@ -823,6 +844,7 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     let shown = Shown {
         second_step: counted_second_step(&user, &data, conn).await,
         approved_by,
+        proof,
     };
     let auth_tokens = auth::AuthTokens::new(&device, &user, method, data.client_id);
 
@@ -855,7 +877,7 @@ async fn authenticated_response(
     ip: &ClientIp,
 ) -> JsonResult {
     // Keykeeper: the sign-in history keeps each sign-in that gets a session,
-    // in the transaction that saves the session (Device::save_signed_in), and
+    // in the transaction that saves the session (Device::save_signed_in_with), and
     // tells the person of a new device itself, with a "This wasn't me" link
     // (keykeeper_sign_in_history::signing_in). Upstream's email goes only when
     // that one couldn't.
@@ -863,6 +885,7 @@ async fn authenticated_response(
     // Keykeeper: a sign-in finishes, so "has to set up two-step login" ends
     // (SetupMark).
     SetupMark::end(&user.uuid, conn).await?;
+    let proof = shown.proof;
     let told = keykeeper_sign_in_history::signing_in(user, device, method, shown, &ip.ip, conn).await;
     if !told.by_email && CONFIG.mail_enabled() && told.fresh {
         let now = Utc::now().naive_utc();
@@ -880,7 +903,7 @@ async fn authenticated_response(
         }
     }
 
-    signed_in_answer(user, device, &auth_tokens, twofactor_token, told.kept, conn, ip).await
+    signed_in_answer(user, device, &auth_tokens, twofactor_token, (proof, told.kept), conn, ip).await
 }
 
 /// Keykeeper: the sign-in a finished recovery ends in (DESIGN.md,
@@ -917,19 +940,29 @@ pub async fn recovered_sign_in(
     SetupMark::end(&user.uuid, conn).await?;
     let device_token = KnownDeviceToken::issue(&user.uuid, &device.uuid, Utc::now().naive_utc(), conn).await;
     let auth_tokens = auth::AuthTokens::new(device, user, AuthMethod::Password, client_id);
-    let answer = signed_in_answer(user, device, &auth_tokens, Some(device_token), None, conn, ip).await?;
+    let answer = signed_in_answer(
+        user,
+        device,
+        &auth_tokens,
+        Some(device_token),
+        (Some(SessionProof::Password), None),
+        conn,
+        ip,
+    )
+    .await?;
     log_user_event(EventType::UserLoggedIn, &user.uuid, device.atype, &ip.ip, conn).await;
     Ok(answer)
 }
 
 /// Keykeeper: the rest of `authenticated_response`, which a finished recovery
-/// answers with too (`recovered_sign_in`).
+/// answers with too (`recovered_sign_in`): with what the session is kept as
+/// proven by, and what the history keeps of it.
 async fn signed_in_answer(
     user: &User,
     device: &mut Device,
     auth_tokens: &auth::AuthTokens,
     twofactor_token: Option<String>,
-    kept: Option<KeptSignIn>,
+    (proof, kept): (Option<SessionProof>, Option<KeptSignIn>),
     conn: &DbConn,
     ip: &ClientIp,
 ) -> JsonResult {
@@ -946,8 +979,8 @@ async fn signed_in_answer(
 
     // Save to update `device.updated_at` to track usage and toggle new status
     // Keykeeper: the session, with the sign-in's row in the history
-    // (Device::save_signed_in): both or neither.
-    device.save_signed_in(user, kept, conn).await?;
+    // (Device::save_signed_in_with): both or neither.
+    device.save_signed_in_with(user, proof, kept, conn).await?;
 
     let master_password_policy = identity_master_password_policy(user, conn).await;
 

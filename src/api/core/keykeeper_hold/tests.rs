@@ -27,12 +27,15 @@ use crate::{
     auth::{AuthMethod, AuthTokens},
     db::{
         DbConn, DbPool,
-        keykeeper_schema::two_step_setup_marks,
+        keykeeper_schema::{keykeeper_device_sessions, two_step_setup_marks},
         models::{
             AuthRequest, Device, DeviceId, KnownDeviceToken, Membership, MembershipType, Msp, MspRole, MspStaff,
             NewDeviceCheck, OrgAdminTwoStep, Organization, SetupCause, SetupMark, SsoConfig, SsoLink, TwoStepScope,
-            User, keykeeper_recovery::AccountRecovery, keykeeper_recovery_sign_ins::hold_for_two_step,
+            User,
+            keykeeper_recovery::AccountRecovery,
+            keykeeper_recovery_sign_ins::{SessionProof, hold_for_two_step},
         },
+        schema::users,
     },
 };
 
@@ -96,7 +99,13 @@ fn address() -> std::net::SocketAddr {
 
 /// What the token endpoint answers to a form.
 async fn token(server: &Client, form: String) -> (u16, Value) {
-    let request = server.post("/identity/connect/token").header(ContentType::Form).body(form).remote(address());
+    token_from(server, form, address()).await
+}
+
+/// The same, from this address: a device's approval lets in only the one that
+/// asked for it.
+async fn token_from(server: &Client, form: String, from: std::net::SocketAddr) -> (u16, Value) {
+    let request = server.post("/identity/connect/token").header(ContentType::Form).body(form).remote(from);
     let answer = request.dispatch().await;
     let status = answer.status().code;
     (status, answer.into_json().await.unwrap_or_default())
@@ -120,6 +129,7 @@ struct Session {
 }
 
 impl Session {
+    #[track_caller]
     fn of(answer: &(u16, Value)) -> Self {
         assert_eq!(answer.0, 200, "{}", answer.1);
         Self {
@@ -140,6 +150,27 @@ async fn signed_in_on(server: &Client, user: &User, device: &str, device_type: u
     Session::of(&token(server, password_form(user, PASSWORD, device, device_type, &known)).await)
 }
 
+/// A web vault on a computer of Nora's that `device` approved the sign-in of,
+/// so she typed no master password there, with `more`.
+async fn approved_by(server: &Client, nora: &User, device: &str, more: &str, conn: &DbConn) -> Session {
+    let from = address();
+    let mut request = AuthRequest::new(
+        nora.uuid.clone(),
+        DeviceId::from(APPROVED.to_owned()),
+        10,
+        from.ip().to_string(),
+        "the-access-code".to_owned(),
+        "a public key".to_owned(),
+    );
+    (request.approved, request.enc_key) = (Some(true), Some("2.the user key".to_owned()));
+    (request.response_device_id, request.response_date) =
+        (Some(DeviceId::from(device.to_owned())), Some(Utc::now().naive_utc()));
+    request.save(conn).await.unwrap();
+    let more = format!("&authRequest={}{more}", request.uuid);
+    let form = password_form(nora, "the-access-code", APPROVED, 10, &more);
+    Session::of(&token_from(server, form, from).await)
+}
+
 /// Every kind of session Nora can have before the rule: the web vault she
 /// signed in to with her master password, the extension, the Mac app, a web
 /// vault another device approved, and an API key's.
@@ -149,25 +180,18 @@ async fn every_kind(server: &Client, nora: &User, conn: &DbConn) -> Vec<(&'stati
     {
         sessions.push((name, signed_in_on(server, nora, device, device_type, conn).await));
     }
-    let mut request = AuthRequest::new(
-        nora.uuid.clone(),
-        DeviceId::from(APPROVED.to_owned()),
-        10,
-        address().ip().to_string(),
-        "the-access-code".to_owned(),
-        "a public key".to_owned(),
-    );
-    request.approved = Some(true);
-    request.enc_key = Some("2.the user key".to_owned());
-    request.response_device_id = Some(DeviceId::from(LAPTOP.to_owned()));
-    request.response_date = Some(Utc::now().naive_utc());
-    request.save(conn).await.unwrap();
-    let approved = password_form(nora, "the-access-code", APPROVED, 10, &format!("&authRequest={}", request.uuid));
-    sessions.push(("web vault another device approved", Session::of(&token(server, approved).await)));
+    sessions.push(("web vault another device approved", approved_by(server, nora, LAPTOP, "", conn).await));
+    let user = nora.uuid.clone();
+    conn.run(move |conn| {
+        diesel::update(users::table.filter(users::uuid.eq(user)))
+            .set(users::api_key.eq("an-api-key-of-hers"))
+            .execute(conn)
+    })
+    .await
+    .unwrap();
     let key = format!(
-        "grant_type=client_credentials&client_id=user.{}&client_secret={}&scope=api&device_identifier=script-cli-0000-0000-000000000000&device_name=cli&device_type=25",
-        nora.uuid,
-        nora.api_key.clone().unwrap()
+        "grant_type=client_credentials&client_id=user.{}&client_secret=an-api-key-of-hers&scope=api&device_identifier=6d0b3e82-4f19-4c7a-a5d2-93e7c1f08b46&device_name=cli&device_type=25",
+        nora.uuid
     );
     sessions.push(("API key", Session::of(&token(server, key).await)));
     sessions
@@ -260,15 +284,7 @@ async fn the_web_vault_goes_straight_to_set_up(pool: DbPool) {
     }
 
     // She sets up an authenticator app in the web vault she has open.
-    let password = json!({ "masterPasswordHash": PASSWORD });
-    let (status, started) =
-        asked(&server, Method::Post, "/api/two-factor/get-authenticator", &web.access, Some(password)).await;
-    assert_eq!(status, 200, "{started}");
-    let key = started["key"].as_str().unwrap().to_owned();
-    let body = json!({ "key": key, "token": code(&key), "masterPasswordHash": PASSWORD });
-    let (status, turned_on) =
-        asked(&server, Method::Put, "/api/two-factor/authenticator", &web.access, Some(body)).await;
-    assert_eq!(status, 200, "{turned_on}");
+    let (turned_on, _) = sets_up(&server, &web.access).await;
     assert!(turned_on["keykeeperRecoveryCode"].is_string(), "{turned_on}");
     assert_eq!(asked(&server, Method::Get, "/api/ciphers", &web.access, None).await.0, 200, "on into her vault");
     assert_eq!(AccountRecovery::holds(&harbor.nora.uuid, &conn).await.unwrap(), (false, false));
@@ -276,6 +292,24 @@ async fn the_web_vault_goes_straight_to_set_up(pool: DbPool) {
 }
 
 crate::on_each_database!(straight_to_set_up, 6, the_web_vault_goes_straight_to_set_up);
+
+/// Sets up an authenticator app with this access token, or a setup session's:
+/// what turning it on answered, and the app's key.
+async fn sets_up(server: &Client, access: &str) -> (Value, String) {
+    let password = json!({ "masterPasswordHash": PASSWORD });
+    let (status, started) =
+        asked(server, Method::Post, "/api/two-factor/get-authenticator", access, Some(password)).await;
+    assert_eq!(status, 200, "{started}");
+    let key = started["authenticator"]["key"].as_str().unwrap().to_owned();
+    let body = json!({
+        "key": key,
+        "token": code(&key),
+        "userVerificationToken": started["userVerificationToken"],
+    });
+    let (status, turned_on) = asked(server, Method::Post, "/api/two-factor/authenticator", access, Some(body)).await;
+    assert_eq!(status, 200, "{turned_on}");
+    (turned_on, key)
+}
 
 /// An authenticator key's code now.
 fn code(key: &str) -> String {
@@ -293,7 +327,8 @@ async fn the_hold_is_never_a_dead_end(pool: DbPool) {
 
     // Past 7 days.
     let harbor = Harbor::set_up(&conn).await;
-    let web = Session::of(&token(&server, password_form(&harbor.nora, PASSWORD, LAPTOP, 10, "")).await);
+    let first = token(&server, password_form(&harbor.nora, PASSWORD, LAPTOP, 10, "")).await;
+    let web = Session::of(&first);
     harbor.requires_it(&conn).await;
     let (user, long_ago) = (harbor.nora.uuid.clone(), Utc::now().naive_utc() - TimeDelta::days(8));
     conn.run(move |conn| {
@@ -309,8 +344,11 @@ async fn the_hold_is_never_a_dead_end(pool: DbPool) {
         asked(&server, Method::Post, "/api/two-factor/get-authenticator", &web.access, Some(password)).await;
     assert_eq!(status, 200, "after 7 days: {started}");
 
-    // Closed halfway, and signed in to again: set-up.
-    let (status, again) = token(&server, password_form(&harbor.nora, PASSWORD, LAPTOP, 10, "")).await;
+    // Closed halfway, and signed in to again in the same browser, which the
+    // server knows by the token it was given: set-up.
+    let known = first.1["TwoFactorToken"].as_str().unwrap_or_else(|| panic!("{}", first.1));
+    let known = format!("&twoFactorProvider=5&twoFactorToken={known}");
+    let (status, again) = token(&server, password_form(&harbor.nora, PASSWORD, LAPTOP, 10, &known)).await;
     assert_eq!(status, 400, "{again}");
     assert!(again["KeykeeperTwoStepSetup"].is_string(), "{again}");
 
@@ -370,12 +408,7 @@ async fn set_up_first_then_the_password(pool: DbPool) {
     let (_, sync) = asked(&server, Method::Get, "/api/sync", &web.access, None).await;
     assert_eq!(sync["keykeeperHeld"], "setUpTwoStep");
 
-    let password = json!({ "masterPasswordHash": PASSWORD });
-    let (_, started) =
-        asked(&server, Method::Post, "/api/two-factor/get-authenticator", &web.access, Some(password)).await;
-    let key = started["key"].as_str().unwrap().to_owned();
-    let body = json!({ "key": key, "token": code(&key), "masterPasswordHash": PASSWORD });
-    assert_eq!(asked(&server, Method::Put, "/api/two-factor/authenticator", &web.access, Some(body)).await.0, 200);
+    sets_up(&server, &web.access).await;
 
     let (status, answer) = asked(&server, Method::Get, "/api/ciphers", &web.access, None).await;
     assert_eq!((status, answer["message"].as_str()), (REFUSED.code, Some(CHOOSE_FIRST)), "then the password");
@@ -524,7 +557,7 @@ async fn single_sign_on(org: &Organization, user: &User, device: &str, conn: &Db
     let mut device = Device::new(DeviceId::from(device.to_owned()), user.uuid.clone(), "firefox".to_owned(), 10);
     let tokens =
         AuthTokens::new(&device, user, AuthMethod::Sso, Some("web".to_owned())).with_sso_org(Some(org.uuid.clone()));
-    device.save_signed_in(user, None, conn).await.unwrap();
+    device.save_signed_in_with(user, Some(SessionProof::SingleSignOn), None, conn).await.unwrap();
     Session {
         access: tokens.access_token(),
         refresh: Some(format!("grant_type=refresh_token&client_id=web&refresh_token={}", tokens.refresh_token())),
@@ -578,14 +611,14 @@ async fn a_single_sign_on_that_counts_isn_t_held(pool: DbPool) {
     OrgAdminTwoStep::set(&acme.uuid, TwoStepScope::Off, &conn).await.unwrap();
     assert_eq!(is_held(&server, &single, "without Acme Dental's rule").await, None);
 
-    // Harbor Print Co. turns its single sign-on off with the session open: a
-    // refresh and the hold decide the same.
+    // Harbor Print Co.'s single sign-on is off with the session open: it no
+    // longer counts, for the hold as for a refresh, which ends the session.
+    // (Turning it off in Settings ends it at once, keykeeper_sso.)
     let mut config = SsoConfig::find(&harbor.org.uuid, &conn).await.unwrap();
     config.enabled = false;
     config.save(&conn).await.unwrap();
     assert_eq!(is_held(&server, &single, "its single sign-on off").await, Some(json!(WORDS)));
-    let single = Session::of(&token(&server, single.refresh.unwrap()).await);
-    assert_eq!(is_held(&server, &single, "and refreshed").await, Some(json!(WORDS)));
+    assert_eq!(token(&server, single.refresh.unwrap()).await, (400, json!({ "error": "invalid_grant" })));
     let unmet = unmet_in_session(&harbor.nora.uuid, Some(&harbor.org.uuid), &conn).await.unwrap();
     assert_eq!(unmet.len(), 1, "as a refresh decides");
 }
@@ -620,3 +653,84 @@ async fn owners_and_msp_staff_are_held(pool: DbPool) {
 }
 
 crate::on_each_database!(owners_and_staff, 6, owners_and_msp_staff_are_held);
+
+/// What Nora's session on `device` is kept with: what she showed to start it,
+/// and which device approved it.
+async fn session_row(user: &User, device: &str, conn: &DbConn) -> Option<(Option<String>, Option<DeviceId>)> {
+    let (user, device) = (user.uuid.clone(), DeviceId::from(device.to_owned()));
+    conn.run(move |conn| {
+        keykeeper_device_sessions::table
+            .filter(keykeeper_device_sessions::user_uuid.eq(user))
+            .filter(keykeeper_device_sessions::device_uuid.eq(device))
+            .select((keykeeper_device_sessions::proof, keykeeper_device_sessions::approved_by))
+            .first(conn)
+            .optional()
+    })
+    .await
+    .unwrap()
+}
+
+/// Nora has the extension, then types her master password in the web vault on
+/// a new computer, which the extension approves. She proved who she is there,
+/// so when the rule comes it stays, held back, though the extension that
+/// approved it goes; and it still says which one did. A web vault let in by an
+/// approval alone ends, and so does one that doesn't say what was shown, as
+/// from before it was kept, or that says something the server doesn't know.
+/// What a sign-in sends about it changes nothing.
+async fn a_password_typed_there_stays_held(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let harbor = Harbor::set_up(&conn).await;
+    let server = server(&pool).await;
+    let nora = &harbor.nora;
+    let extension = signed_in_on(&server, nora, EXTENSION, 2, &conn).await;
+
+    let typed = password_form(nora, PASSWORD, NEW, 10, "");
+    let (status, waiting) = token(&server, typed.clone()).await;
+    let check = &waiting["KeykeeperNewDeviceCheck"];
+    assert_eq!(status, 400, "{waiting}");
+    let approve = format!("/api/keykeeper/new-device-checks/{}/approve", check["id"].as_str().unwrap());
+    let number = json!({ "number": check["number"] });
+    let (status, answer) = asked(&server, Method::Post, &approve, &extension.access, Some(number)).await;
+    assert_eq!(status, 200, "{answer}");
+    let token_of_check = check["token"].as_str().unwrap();
+    let typed = Session::of(&token(&server, format!("{typed}&newDeviceOtp={token_of_check}")).await);
+
+    let approved = approved_by(&server, nora, EXTENSION, "&proof=password", &conn).await;
+
+    let mut unknown = Vec::new();
+    for (device, says) in [(DESKTOP, None), (PHONE, Some("something else"))] {
+        let session = signed_in_on(&server, nora, device, 10, &conn).await;
+        assert_eq!(session_row(nora, device, &conn).await, Some((Some("password".to_owned()), None)));
+        let (user, id) = (nora.uuid.clone(), DeviceId::from(device.to_owned()));
+        conn.run(move |conn| {
+            diesel::update(
+                keykeeper_device_sessions::table
+                    .filter(keykeeper_device_sessions::user_uuid.eq(user))
+                    .filter(keykeeper_device_sessions::device_uuid.eq(id)),
+            )
+            .set(keykeeper_device_sessions::proof.eq(says))
+            .execute(conn)
+        })
+        .await
+        .unwrap();
+        unknown.push((says, session));
+    }
+    let by_extension = Some(DeviceId::from(EXTENSION.to_owned()));
+    let kept = Some((Some("password".to_owned()), by_extension.clone()));
+    assert_eq!(session_row(nora, NEW, &conn).await, kept, "typed there, then approved");
+    assert_eq!(session_row(nora, APPROVED, &conn).await, Some((None, by_extension)), "approved, whatever it sent");
+
+    harbor.requires_it(&conn).await;
+    assert_eq!(is_held(&server, &typed, "typed there, then approved").await, Some(json!(WORDS)));
+    assert_eq!(session_row(nora, NEW, &conn).await, kept, "it still says which device approved it");
+    let ended = [("the extension", &extension), ("approved alone", &approved)];
+    let unknown = unknown.iter().map(|(says, session)| (says.unwrap_or("nothing kept"), session));
+    for (name, session) in ended.into_iter().chain(unknown) {
+        let (status, answer) = asked(&server, Method::Get, "/api/sync", &session.access, None).await;
+        assert_eq!(status, 401, "{name}: {answer}");
+        let (status, answer) = token(&server, session.refresh.clone().unwrap()).await;
+        assert_ne!(status, 200, "{name}: {answer}");
+    }
+}
+
+crate::on_each_database!(typed_there, 6, a_password_typed_there_stays_held);

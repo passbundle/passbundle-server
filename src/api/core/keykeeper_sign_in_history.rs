@@ -30,8 +30,8 @@ use crate::{
             Device, DeviceId, User, UserId,
             keykeeper_recovery::{RequestKind, RequestSecondStep},
             keykeeper_recovery_sign_ins::{
-                DeviceSession, KeptSignIn, NotMeLink, NotMeToken, RecoveredNotMe, SIGN_IN_HISTORY_DAYS, SignInHow,
-                SignInRecord, not_me_for_recovery,
+                DeviceSession, KeptSignIn, NotMeLink, NotMeToken, RecoveredNotMe, SIGN_IN_HISTORY_DAYS, SessionProof,
+                SignInHow, SignInRecord, not_me_for_recovery,
             },
             keykeeper_recovery_steps::Ended,
         },
@@ -59,18 +59,29 @@ const SESSIONS_ENDED_SINCE: &str = "Every device was signed out after this recov
 
 /// What a sign-in showed besides how it got in: the second step it passed,
 /// where it's one that counts, and for one with another device's approval,
-/// the device that approved it.
+/// the device that approved it. And what its session is kept as proven by.
 #[derive(Default)]
 pub struct Shown {
     pub second_step: Option<RequestSecondStep>,
     pub approved_by: Option<DeviceId>,
+    pub proof: Option<SessionProof>,
 }
 
 impl Shown {
+    #[cfg(test)]
     pub const fn second_step(second_step: Option<RequestSecondStep>) -> Self {
         Self {
             second_step,
             approved_by: None,
+            proof: None,
+        }
+    }
+
+    pub const fn single_sign_on(second_step: Option<RequestSecondStep>) -> Self {
+        Self {
+            second_step,
+            approved_by: None,
+            proof: Some(SessionProof::SingleSignOn),
         }
     }
 }
@@ -78,7 +89,7 @@ impl Shown {
 /// What a sign-in on `device`, by `method`, from `ip`, leaves behind.
 pub struct Told {
     /// What the history keeps of it, to be saved with its session
-    /// (`Device::save_signed_in`). None for an organization's API key, which
+    /// (`Device::save_signed_in_with`). None for an organization's API key, which
     /// signs nobody in.
     pub kept: Option<KeptSignIn>,
     /// Whether the new-sign-in email went, so upstream's isn't sent as well.
