@@ -90,6 +90,8 @@ pub(super) use crate::db::models::keykeeper_recovery::STRICT_REFUSED;
 const NO_CODE_UNDER_STRICT: &str = "This account is set to Strict, so it has no recovery code.";
 const NOT_A_CODE: &str = "That isn't a recovery code this server can keep. Update the app, then try again.";
 const CANCELED: &str = "This was canceled from one of your devices or your email.";
+const TWO_STEP_RESET: &str =
+    "An admin reset your two-step login, so this isn't needed any more. Sign in with your master password.";
 const ENDED: &str = "This request has ended. Start again.";
 const SECOND_STEP_TOO_OFTEN: &str = "Too many wrong second steps. Try again tomorrow.";
 pub(super) const NO_EMAIL: &str = "This server can't send email, so these ways back aren't available here. Use your recovery code, or ask whoever runs this server to set up email.";

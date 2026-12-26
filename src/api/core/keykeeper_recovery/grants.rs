@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::{
     CANCELED, EMAIL_STOPPED, ENDED, NO_EMAIL, NO_SIGNING_KEY, NOT_RIGHT, SECOND_STEP_TOO_OFTEN, STRICT_REFUSED,
-    lets_skip, notices, second_steps, sends_email,
+    TWO_STEP_RESET, lets_skip, notices, second_steps, sends_email,
 };
 use crate::{
     api::{
@@ -37,8 +37,8 @@ use crate::{
         models::{
             Device, DeviceId, EventType, KnownDeviceToken, TwoFactorType, User, UserId,
             keykeeper_recovery::{
-                AccountRecovery, CANCELED_BY_NO_EMAIL, MAX_SECOND_STEP_MISSES_PER_DAY, RecoveryAttempts, RecoveryCode,
-                RecoveryRequest, RequestKind, RequestSecondStep, RequestState, Strict,
+                AccountRecovery, CANCELED_BY_NO_EMAIL, CANCELED_BY_TWO_STEP_RESET, MAX_SECOND_STEP_MISSES_PER_DAY,
+                RecoveryAttempts, RecoveryCode, RecoveryRequest, RequestKind, RequestSecondStep, RequestState, Strict,
             },
             keykeeper_recovery_steps::{CodeEntered, CodeReleased, EmailAsked, Finished, Started},
             sso_hash, sso_random,
@@ -156,6 +156,7 @@ fn why_ended(request: &RecoveryRequest) -> &'static str {
     match (request.state(), request.canceled_by.as_deref()) {
         (Some(RequestState::Canceled), Some(crate::db::models::keykeeper_recovery_helpers::requests::DENIED)) => ENDED,
         (Some(RequestState::Canceled), Some(CANCELED_BY_NO_EMAIL)) => EMAIL_STOPPED,
+        (Some(RequestState::Canceled), Some(CANCELED_BY_TWO_STEP_RESET)) => TWO_STEP_RESET,
         (Some(RequestState::Canceled), _) => CANCELED,
         _ => ENDED,
     }

@@ -757,7 +757,7 @@ async fn a_reset_ends_a_lost_second_step(pool: DbPool) {
     assert!(told.last().unwrap().contains("TwoStepReset(\"Omar Haddad\")"), "{told:?}");
     authenticator(&ana, &conn).await;
     end_wait(&request.uuid, &conn).await;
-    assert!(why(finishes(&ana, &request, &token, &conn).await).contains("canceled"));
+    assert_eq!(why(finishes(&ana, &request, &token, &conn).await), TWO_STEP_RESET);
     let now = Utc::now().naive_utc();
     let finished = RecoveryRequest::finish_second_step(&ana.uuid, &request.uuid, now, &conn).await.unwrap();
     assert!(matches!(finished, Finished::Refused(_)));
