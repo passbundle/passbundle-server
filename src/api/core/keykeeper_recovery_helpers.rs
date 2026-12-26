@@ -254,7 +254,7 @@ fn not_helping_since_words(why: &str, person: &str) -> String {
 pub(crate) async fn canceled(change: &Removed, conn: &DbConn) {
     for request in &change.canceled {
         if let Some(user) = User::find_by_uuid(&request.user_uuid, conn).await {
-            notices::canceled(&user.email, std::slice::from_ref(request), CanceledBy::HelperChange, None).await;
+            notices::canceled(&user.email, std::slice::from_ref(request), CanceledBy::HelperChange, None, conn).await;
             notices::tell_devices(&user, conn).await;
         }
     }

@@ -20,6 +20,7 @@ use crate::{
         core::{
             keykeeper_device_approval::SignInMethod,
             keykeeper_new_device::describe_device,
+            keykeeper_two_step::{self, Skipping},
             organizations::PolicyData,
             two_factor::{
                 authenticator,
@@ -35,8 +36,9 @@ use crate::{
             Membership, OrgPolicy, OrgPolicyType, Organization, OrganizationId, SignedIn, StrictPolicyData, StrictRule,
             TwoFactorType, UnacceptedMembership, User, UserId, exempt_from_member_policies,
             keykeeper_recovery::{
-                AccountRecovery, CANCELED_BY_POLICY, RecoveryCode, RecoveryRequest, RequestKind, RequestState,
-                StateChange, StateChanged, Strict, Wait, WaitChange, WaitHours, Waits, canceled_by_device,
+                AccountRecovery, CANCELED_BY_POLICY, FLOOR_HOURS, RecoveryCode, RecoveryRequest, RequestKind,
+                RequestState, StateChange, StateChanged, Strict, Wait, WaitChange, WaitHours, Waits,
+                canceled_by_device,
             },
             keykeeper_recovery_sign_ins::DeviceProof,
             keykeeper_recovery_steps::{ADD_A_KEY_FIRST, NotMade, Started},
@@ -208,7 +210,7 @@ pub async fn cancel_for_policy(request: &RecoveryRequest, now: NaiveDateTime, co
     if let StateChanged::Changed(canceled) = RecoveryRequest::change_state(&request.uuid, cancel, now, conn).await?
         && let Some(user) = User::find_by_uuid(&canceled.user_uuid, conn).await
     {
-        notices::canceled(&user.email, std::slice::from_ref(&canceled), CanceledBy::Policy, None).await;
+        notices::canceled(&user.email, std::slice::from_ref(&canceled), CanceledBy::Policy, None, conn).await;
         notices::tell_devices(&user, conn).await;
     }
     Ok(())
@@ -236,9 +238,9 @@ async fn force_on(user: &User, org: &str, now: NaiveDateTime, conn: &DbConn) -> 
             device: &format!("{org}'s policy"),
         };
         notices::tell(user, &notice, conn).await;
-        notices::canceled(&user.email, &turned.after_release(), CanceledBy::Policy, None).await;
+        notices::canceled(&user.email, &turned.after_release(), CanceledBy::Policy, None, conn).await;
     } else {
-        notices::canceled(&user.email, &turned.canceled, CanceledBy::Policy, None).await;
+        notices::canceled(&user.email, &turned.canceled, CanceledBy::Policy, None, conn).await;
         notices::tell_devices(user, conn).await;
     }
     Ok(())
@@ -298,11 +300,18 @@ async fn settings_json(user: &User, conn: &DbConn) -> ApiResult<Value> {
         StrictPolicy::On(org) => ("on", Some(org)),
         StrictPolicy::Off(org) => ("off", Some(org)),
     };
+    // An organization's own owner waits at least 7 days for a lost second step
+    // while its rule covers them, whatever they set.
+    let mut second_step = wait_json(&waits.second_step, now);
+    second_step["atLeast"] = match keykeeper_two_step::skipping(&user.uuid, conn).await? {
+        own @ Skipping::OwnRules(_) => json!({ "hours": FLOOR_HOURS, "requiredBy": own.names() }),
+        _ => Value::Null,
+    };
     Ok(json!({
         "code": code.map(|code| json!({ "createdAt": format_date(&code.created_at) })),
         "waits": {
             "code": wait_json(&waits.code, now),
-            "secondStep": wait_json(&waits.second_step, now),
+            "secondStep": second_step,
             "helper": wait_json(&waits.helper, now),
         },
         "strict": {
@@ -418,7 +427,7 @@ async fn post_code(data: Json<CodeData>, headers: Headers, signed_in: SignInMeth
     let notice = RecoveryNotice::CodeMade {
         device: &device,
     };
-    notices::canceled(&user.email, &canceled, CanceledBy::NewCode, None).await;
+    notices::canceled(&user.email, &canceled, CanceledBy::NewCode, None, &conn).await;
     notices::tell(user, &notice, &conn).await;
     Ok(Json(settings_json(user, &conn).await?))
 }
@@ -438,7 +447,7 @@ async fn delete_code(data: Json<ConfirmData>, headers: Headers, signed_in: SignI
     let (by, now) = (canceled_by_device(&headers.device.uuid), Utc::now().naive_utc());
     if let Ok(done) = RecoveryCode::change(&SignedIn::of(user), None, &by, now, &conn).await? {
         let device = describe_device(headers.device.atype, &headers.device.name);
-        notices::canceled(&user.email, &done.canceled, CanceledBy::NewCode, None).await;
+        notices::canceled(&user.email, &done.canceled, CanceledBy::NewCode, None, &conn).await;
         if done.changed {
             let notice = RecoveryNotice::CodeTurnedOff {
                 device: &device,
@@ -513,9 +522,9 @@ pub(super) async fn put_strict(
         notices::tell(user, &notice, &conn).await;
         // Its notice says nothing of a vault key already handed over: what
         // was canceled after its release says so.
-        notices::canceled(&user.email, &turned.after_release(), CanceledBy::Device(&device), None).await;
+        notices::canceled(&user.email, &turned.after_release(), CanceledBy::Device(&device), None, &conn).await;
     } else if !turned.canceled.is_empty() {
-        notices::canceled(&user.email, &turned.canceled, CanceledBy::Device(&device), None).await;
+        notices::canceled(&user.email, &turned.canceled, CanceledBy::Device(&device), None, &conn).await;
         notices::tell_devices(user, &conn).await;
     }
     Ok(Json(settings_json(user, &conn).await?))

@@ -33,11 +33,11 @@ use crate::{
 use super::{
     Credentials, Device, DeviceId, SignedIn, User, UserId, answer, check_signed_in,
     keykeeper_recovery::{
-        AccountRecovery, CANCELED_BY_KEY_CHANGE, CANCELED_BY_PASSWORD_CHANGE, CANCELED_BY_SIGN_OUT, ChallengePurpose,
-        MAX_SECOND_STEP_MISSES_PER_DAY, MAX_SECOND_STEP_MISSES_PER_REQUEST, OPEN_STATES, RecoveryAttempts,
-        RecoveryChallenge, RecoveryCode, RecoveryRequest, RecoverySession, RequestKind, RequestSecondStep,
-        RequestState, StateChange, StateChanged, Strict, WaitChange, WaitHours, Waits, canceled_by_device,
-        lock_request,
+        AccountRecovery, CANCELED_BY_KEY_CHANGE, CANCELED_BY_PASSWORD_CHANGE, CANCELED_BY_SIGN_OUT,
+        CANCELED_BY_TWO_STEP_RESET, ChallengePurpose, MAX_SECOND_STEP_MISSES_PER_DAY,
+        MAX_SECOND_STEP_MISSES_PER_REQUEST, OPEN_STATES, RecoveryAttempts, RecoveryChallenge, RecoveryCode,
+        RecoveryRequest, RecoverySession, RequestKind, RequestSecondStep, RequestState, StateChange, StateChanged,
+        Strict, WaitChange, WaitHours, Waits, canceled_by_device, lock_request,
     },
     keykeeper_recovery_helpers::{Entry, FamilyPlans, Halves, HelperRequest, List, Removed, refuse},
     keykeeper_recovery_sign_ins::{NotMeToken, SignInRecord, end_device, end_not_me_links, open_not_me_answer},
@@ -125,6 +125,46 @@ pub(super) fn cancel_open(
         }
     }
     Ok(canceled)
+}
+
+/// What a new master password, or a reset of two-step login, did to the
+/// account's open requests (`User::save_recovered`).
+#[derive(Debug, Default)]
+pub struct RequestsAfter {
+    pub canceled: Vec<RecoveryRequest>,
+    /// Those that went on, as they were before: they no longer end with
+    /// two-step login off.
+    pub kept: Vec<RecoveryRequest>,
+}
+
+/// An organization's admin or owner reset the account's two-step login, in
+/// the caller's transaction, which holds the locks of the account's requests.
+/// A lost second step's request is canceled: it isn't needed, and finished
+/// later it would turn off what they've set up since. One with the recovery
+/// code or a helper goes on to its new master password on the date it had,
+/// and only leaves two-step login alone (`RequestSecondStep::Reset`). One
+/// still asking for its second step settles that itself, by what the account
+/// has then.
+pub(super) fn two_step_was_reset(
+    user: &UserId,
+    now: NaiveDateTime,
+    conn: &mut DbConnInner,
+) -> QueryResult<RequestsAfter> {
+    let lost = |request: &RecoveryRequest| request.kind() == Some(RequestKind::SecondStep);
+    let canceled = cancel_open(user, CANCELED_BY_TWO_STEP_RESET, lost, now, conn)?;
+    let mut kept = Vec::new();
+    for request in open_requests(user, conn)? {
+        if request.ends_two_step() && request.state() != Some(RequestState::SecondStep) {
+            let mut after = request.clone();
+            after.set_second_step(RequestSecondStep::Reset);
+            after.write(conn)?;
+            kept.push(request);
+        }
+    }
+    Ok(RequestsAfter {
+        canceled,
+        kept,
+    })
 }
 
 /// On PostgreSQL, locks the row that says when the job last ran, so two
@@ -349,6 +389,14 @@ fn turn_two_step_off(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
 /// days), never earlier than the caller's time.
 fn under_the_lock(at: NaiveDateTime) -> NaiveDateTime {
     at.max(chrono::Utc::now().naive_utc())
+}
+
+/// What two-step login's rule asks of a wait that starts now, for someone who
+/// lost their second step: refused, or at least 7 days for an organization's
+/// own owner (keykeeper_recovery, `rule_at_start_in`), read under the step's
+/// locks. The least hours it waits: none where no rule covers them.
+fn floor_by_the_rule(request: &RecoveryRequest, conn: &mut DbConnInner) -> QueryResult<i32> {
+    crate::api::core::keykeeper_recovery::rule_at_start_in(request, conn)?.map_err(refuse)
 }
 
 /// Refuses, rolling back the step, a request that skips a second step a
@@ -791,7 +839,11 @@ impl RecoveryRequest {
                 return Ok(Started::TooMany);
             }
         }
-        let taken = Waits::read(&self.user_uuid, conn)?.taken(now);
+        // Two-step login's rule, read again under these locks for a lost second
+        // step (R2): refused, or at least 7 days, which the request keeps as
+        // its wait, so nothing set later changes it.
+        let mut taken = Waits::read(&self.user_uuid, conn)?.taken(now);
+        taken.second_step = taken.second_step.max(floor_by_the_rule(&self, conn)?);
         self.cancel_token_hash = Some(cancel_token_hash);
         self.email_code_hash = None;
         self.email_code_expires_at = None;

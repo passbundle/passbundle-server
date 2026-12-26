@@ -219,7 +219,7 @@ async fn without_helpers(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
             && canceled.started_at.is_some()
             && let Some(user) = User::find_by_uuid(&canceled.user_uuid, conn).await
         {
-            notices::canceled(&user.email, &[canceled], crate::mail::CanceledBy::HelpersOff, None).await;
+            notices::canceled(&user.email, &[canceled], crate::mail::CanceledBy::HelpersOff, None, conn).await;
             notices::tell_devices(&user, conn).await;
         }
     }
@@ -242,6 +242,7 @@ async fn without_email(now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
             && canceled.started_at.is_some()
             && let Some(user) = User::find_by_uuid(&canceled.user_uuid, conn).await
         {
+            super::owners::canceled(&canceled, &canceled.user_uuid, conn).await;
             notices::tell_devices(&user, conn).await;
         }
     }

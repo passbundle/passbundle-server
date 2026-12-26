@@ -291,7 +291,7 @@ async fn told_not_me(user: &UserId, device: &str, ended: &Ended, new_password_se
     crate::api::core::forget_reload_keys(user);
     let must_change = asks_for_a_new_one(user, new_password_set, conn).await;
     if let Some(user) = User::find_by_uuid(user, conn).await {
-        notices::canceled(&user.email, &ended.canceled, CanceledBy::NotMe, None).await;
+        notices::canceled(&user.email, &ended.canceled, CanceledBy::NotMe, None, conn).await;
         let notice = RecoveryNotice::NotMe {
             device,
         };

@@ -102,6 +102,8 @@ pub enum Requirement {
         org: OrganizationId,
         name: String,
         owner: bool,
+        /// They're confirmed there, not only accepted.
+        confirmed: bool,
         /// The membership came through an MSP.
         through_msp: bool,
     },
@@ -300,6 +302,7 @@ pub fn requirements_in(user_id: &UserId, conn: &mut DbConnInner) -> QueryResult<
             .unwrap_or_default();
         out.push(Requirement::Organization {
             owner: member.atype == MembershipType::Owner as i32,
+            confirmed: member.status == MembershipStatus::Confirmed as i32,
             through_msp,
             org: member.org_uuid,
             name,
@@ -367,10 +370,74 @@ pub fn lock_rules_in(user_id: &UserId, conn: &mut DbConnInner) -> QueryResult<()
     Ok(())
 }
 
-/// Who requires two-step login of this person, read in the caller's
-/// transaction (`requirements_in`), each named once.
-pub fn required_by_in(user_id: &UserId, conn: &mut DbConnInner) -> QueryResult<Vec<String>> {
-    Ok(requirer_names(&requirements_in(user_id, conn)?))
+/// What two-step login's rules say of a way back that skips this person's
+/// second step (R2; DESIGN.md, "People a two-step rule covers").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Skipping {
+    /// No rule covers them.
+    NoRule,
+    /// Only the rules of these organizations cover them, and they're an owner
+    /// of each: the standard way back, with at least 7 days.
+    OwnRules(Vec<(OrganizationId, String)>),
+    /// Refused: who requires it, each named once.
+    Refused(Vec<String>),
+}
+
+impl Skipping {
+    /// Who requires two-step login of them, each named once.
+    pub fn names(&self) -> Vec<String> {
+        match self {
+            Self::NoRule => Vec::new(),
+            Self::OwnRules(orgs) => {
+                let mut names: Vec<String> = Vec::new();
+                for (_, name) in orgs {
+                    if !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+                names
+            }
+            Self::Refused(names) => names.clone(),
+        }
+    }
+}
+
+/// `Skipping` for this person, read in the caller's transaction, from the
+/// rules and roles as they are now. "Their own" is a confirmed owner's place
+/// that didn't come through an MSP. Never for anyone on an MSP's staff, who
+/// reach every client, whether or not the MSP requires it of them.
+pub fn skipping_in(user_id: &UserId, conn: &mut DbConnInner) -> QueryResult<Skipping> {
+    use crate::db::keykeeper_schema::msp_staff;
+    use diesel::prelude::*;
+
+    let requirements = requirements_in(user_id, conn)?;
+    if requirements.is_empty() {
+        return Ok(Skipping::NoRule);
+    }
+    let on_a_staff = msp_staff::table.filter(msp_staff::user_uuid.eq(user_id)).count().get_result::<i64>(conn)? > 0;
+    let own: Option<Vec<(OrganizationId, String)>> = requirements
+        .iter()
+        .map(|requirement| match requirement {
+            Requirement::Organization {
+                org,
+                name,
+                owner: true,
+                confirmed: true,
+                through_msp: false,
+            } => Some((org.clone(), name.clone())),
+            _ => None,
+        })
+        .collect();
+    Ok(match own {
+        Some(orgs) if !on_a_staff => Skipping::OwnRules(orgs),
+        _ => Skipping::Refused(requirer_names(&requirements)),
+    })
+}
+
+/// `skipping_in`, on its own.
+pub async fn skipping(user_id: &UserId, conn: &DbConn) -> ApiResult<Skipping> {
+    let user_id = user_id.clone();
+    conn.run(move |conn| skipping_in(&user_id, conn)).await.map_res("Error reading two-step login's rules")
 }
 
 /// Whether someone has set up a method that counts and this server can use.
@@ -454,8 +521,8 @@ fn requirer_names(unmet: &[Requirement]) -> Vec<String> {
     names
 }
 
-/// Who requires two-step login of this person, each named once (R2: the ways
-/// back that end without the second step are refused for them).
+/// Who requires two-step login of this person, each named once, for the
+/// email about a reset.
 pub async fn required_by(user_id: &UserId, conn: &DbConn) -> ApiResult<Vec<String>> {
     Ok(requirer_names(&requirements(user_id, conn).await?))
 }
@@ -593,6 +660,18 @@ pub async fn last_method_stays(user_id: &UserId, kept: LastMethod, conn: &DbConn
     Ok(format!("{} {verb} two-step login, so this can't be turned off yet. {then}", names_phrase(&names)))
 }
 
+/// Whether an organization's "Recover account" works for this member, given a
+/// server that sends email: they're enrolled in account recovery there, it's
+/// on, and they're on no MSP's staff.
+pub async fn can_be_recovered(member: &Membership, conn: &DbConn) -> ApiResult<bool> {
+    Ok(member.reset_password_key.is_some()
+        && !MspStaff::is_staff_anywhere(&member.user_uuid, conn).await
+        && super::keykeeper_plan_limits::company_features_on(&member.org_uuid, conn).await?
+        && OrgPolicy::find_by_org_and_type(&member.org_uuid, OrgPolicyType::ResetPassword, conn)
+            .await
+            .is_some_and(|p| p.enabled))
+}
+
 /// Who can get someone a rule covers in, when the new-device check refuses
 /// them (no device can approve, and no code by email for them): only people
 /// who really can, for this person. Someone who can reset their two-step
@@ -622,13 +701,7 @@ pub async fn who_can_help(user_id: &UserId, conn: &DbConn) -> ApiResult<Option<S
                 let owner = others.iter().any(|m| m.atype == MembershipType::Owner as i32);
                 let admin = others.iter().any(|m| m.atype == MembershipType::Admin as i32);
                 let they_run_it = member.atype == MembershipType::Owner as i32;
-                let recovers = CONFIG.mail_enabled()
-                    && member.reset_password_key.is_some()
-                    && !MspStaff::is_staff_anywhere(user_id, conn).await
-                    && super::keykeeper_plan_limits::company_features_on(&org, conn).await?
-                    && OrgPolicy::find_by_org_and_type(&org, OrgPolicyType::ResetPassword, conn)
-                        .await
-                        .is_some_and(|p| p.enabled);
+                let recovers = CONFIG.mail_enabled() && can_be_recovered(&member, conn).await?;
                 if recovers && (owner || (admin && !they_run_it)) {
                     let who = if they_run_it || !admin {
                         "an owner"
@@ -1054,6 +1127,8 @@ pub async fn finish_setup(
         err!("That doesn't count for the two-step login your organization requires. Choose another method.")
     }
     TwoStepSetupSession::end_for_user(&user.uuid, conn).await?;
+    // They've set it up, so they don't have to any more.
+    SetupMark::end(&user.uuid, conn).await?;
     // None with Strict's tick for only a passkey or security key.
     if super::keykeeper_recovery::passkey_only(&user.uuid, conn).await? {
         return Ok(());
@@ -1881,7 +1956,7 @@ async fn dismiss_nudge(headers: Headers, conn: DbConn) -> JsonResult {
 }
 
 #[cfg(test)]
-mod way_back_tests;
+pub(super) mod way_back_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1892,6 +1967,7 @@ mod tests {
             org: OrganizationId::from(id.to_owned()),
             name: id.to_owned(),
             owner,
+            confirmed: true,
             through_msp,
         }
     }

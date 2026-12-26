@@ -590,12 +590,12 @@ async fn save(request: &RecoveryRequest, now: NaiveDateTime, conn: &DbConn) -> A
             let ip = request.ip.parse::<IpAddr>().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
             let device_type = request.device_type.unwrap_or_default();
             log_user_event(EventType::UserChangedPassword, &user.uuid, device_type, &ip, conn).await;
-            notices::canceled(&user.email, &canceled, CanceledBy::PasswordChange, None).await;
+            notices::canceled(&user.email, &canceled, CanceledBy::PasswordChange, None, conn).await;
             WS_USERS.send_logout(&user, None, conn).await;
             Ok(true)
         }
         ResetSaved::Canceled(request) => {
-            notices::canceled(&user.email, std::slice::from_ref(&request), CanceledBy::SignOut, None).await;
+            notices::canceled(&user.email, std::slice::from_ref(&request), CanceledBy::SignOut, None, conn).await;
             notices::tell_devices(&user, conn).await;
             Ok(false)
         }

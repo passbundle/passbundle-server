@@ -36,7 +36,7 @@ const NOBODY: &str = "Your organization requires two-step login, so this new dev
 
 /// The token endpoint and the two-step setup endpoints, on this test's
 /// database.
-async fn server(pool: &DbPool) -> Client {
+pub(in crate::api::core) async fn server(pool: &DbPool) -> Client {
     crate::auth::signing_key_for_tests();
     Client::tracked(
         rocket::build()
@@ -96,7 +96,7 @@ async fn with_code(
 }
 
 /// The setup session a sign-in got, or a panic saying what it got instead.
-fn setup_session((status, body): &(u16, Value), what: &str) -> String {
+pub(in crate::api::core) fn setup_session((status, body): &(u16, Value), what: &str) -> String {
     assert_eq!(*status, 400, "{what}: {body}");
     body["KeykeeperTwoStepSetup"].as_str().unwrap_or_else(|| panic!("{what}: no setup session: {body}")).to_owned()
 }
@@ -122,7 +122,7 @@ fn code_for(key: &str) -> String {
 
 /// Sets up a new authenticator app in `session`: what saving it answered,
 /// or what refused the session before that.
-async fn new_authenticator(server: &Client, session: &str) -> (u16, Value) {
+pub(in crate::api::core) async fn new_authenticator(server: &Client, session: &str) -> (u16, Value) {
     let (status, got) = setup(server, session, "get-authenticator", json!({ "masterPasswordHash": PASSWORD })).await;
     if status != 200 {
         return (status, got);
@@ -323,7 +323,12 @@ async fn no_older_route_takes_the_code() {
 
 /// A sign-in with the master password from `device`, with two-step login's
 /// remembered token when there's one: the status and the body.
-async fn with_device_token(server: &Client, user: &User, device: &str, token: Option<&str>) -> (u16, Value) {
+pub(in crate::api::core) async fn with_device_token(
+    server: &Client,
+    user: &User,
+    device: &str,
+    token: Option<&str>,
+) -> (u16, Value) {
     let remembered = token.map(|t| format!("&twoFactorProvider=5&twoFactorToken={t}")).unwrap_or_default();
     let form = format!(
         "grant_type=password&username={}&password={}&scope=api%20offline_access&client_id=web&device_identifier={device}&device_name=firefox&device_type=10{remembered}",
@@ -368,7 +373,7 @@ async fn a_set_up_answer_carries_the_device_token(pool: DbPool) {
 crate::on_each_database!(device_token, 4, a_set_up_answer_carries_the_device_token);
 
 /// When the mark was set, if it's there at all, whether it stands or not.
-async fn marked_at(user: &User, conn: &DbConn) -> Option<chrono::NaiveDateTime> {
+pub(in crate::api::core) async fn marked_at(user: &User, conn: &DbConn) -> Option<chrono::NaiveDateTime> {
     use crate::db::keykeeper_schema::two_step_setup_marks;
     use diesel::prelude::*;
     let user = user.uuid.clone();
@@ -988,7 +993,7 @@ async fn approved_contact(grantor: &User, contact: &User, conn: &DbConn) -> Emer
 }
 
 /// The account's methods' types.
-async fn methods_of(user: &User, conn: &DbConn) -> Vec<i32> {
+pub(in crate::api::core) async fn methods_of(user: &User, conn: &DbConn) -> Vec<i32> {
     TwoFactor::find_by_user(&user.uuid, conn).await.into_iter().map(|t| t.atype).collect()
 }
 
@@ -1266,7 +1271,7 @@ const MIAS_LAPTOP: &str = "3d5e7a90-6c14-4f2b-8b71-c0a94e6d2f58";
 const MIAS_PHONE: &str = "8a1f6c1e-2b7d-4c53-9d0e-5f3a7b2c9e14";
 
 /// The whole server, as it starts (main.rs, `with_routes`), on this database.
-async fn whole_server(pool: &DbPool) -> Client {
+pub(in crate::api::core) async fn whole_server(pool: &DbPool) -> Client {
     crate::auth::signing_key_for_tests();
     let server = crate::with_routes(rocket::build(), "")
         .manage(pool.clone())
@@ -1277,7 +1282,7 @@ async fn whole_server(pool: &DbPool) -> Client {
 
 /// A sign-in with `password`, from the web vault, which asks for a new master
 /// password, or from an app that doesn't; with `more` (a second step).
-async fn app_signs_in(
+pub(in crate::api::core) async fn app_signs_in(
     server: &Client,
     user: &User,
     password: &str,
@@ -1308,7 +1313,7 @@ fn code_at(key: &str, offset: i64) -> String {
 }
 
 /// A request with a session's access token: the status and the body.
-async fn with_session(
+pub(in crate::api::core) async fn with_session(
     server: &Client,
     method: rocket::http::Method,
     path: &str,

@@ -149,6 +149,13 @@ pub enum EventType {
     // are ours. See keykeeper_sso.
     KeykeeperSsoSignedIn = 1590,
     KeykeeperSsoRefused = 1591,
+    // An organization's own owner, whom its rule requires two-step login of,
+    // is getting past a lost second step (keykeeper_recovery, `owners`): the
+    // wait started, was canceled, and finished. The device that asked is in
+    // keykeeper_detail.
+    KeykeeperOwnerLostSecondStepStarted = 1592,
+    KeykeeperOwnerLostSecondStepCanceled = 1593,
+    KeykeeperOwnerLostSecondStepFinished = 1594,
 
     // Organization
     OrganizationUpdated = 1600,

@@ -28,8 +28,8 @@ use crate::{
             keykeeper_recovery::{
                 AccountRecovery, CANCELED_BY_EMAIL_CHANGE, CANCELED_BY_EMAIL_LINK, CANCELED_BY_KEY_CHANGE,
                 CANCELED_BY_NO_EMAIL, CANCELED_BY_NOT_ME, CANCELED_BY_PASSWORD_CHANGE, CANCELED_BY_POLICY,
-                CANCELED_BY_SIGN_OUT, ENDED_ONLY_OWNER, POLICY_CANCEL_REFUSED, RecoveryRequest, RequestKind,
-                RequestState, StateChange, StateChanged, Waits, email_stopped_for,
+                CANCELED_BY_SIGN_OUT, CANCELED_BY_TWO_STEP_RESET, ENDED_ONLY_OWNER, POLICY_CANCEL_REFUSED,
+                RecoveryRequest, RequestKind, RequestState, StateChange, StateChanged, Waits, email_stopped_for,
             },
             keykeeper_recovery_steps::DeviceOut,
             sso_hash, sso_random,
@@ -118,6 +118,7 @@ pub async fn started(user: &User, request: &RecoveryRequest, cancel_token: &str,
         ends_two_step: request.ends_two_step(),
     };
     tell(user, &notice, conn).await;
+    super::owners::started(user, request, conn).await;
     #[cfg(test)]
     super::tests::while_starting(user, conn).await;
 }
@@ -163,8 +164,28 @@ pub async fn finished(
 }
 
 /// Requests were canceled: an email to `address` for each whose notices had
-/// gone out, since one that never started its wait told nobody.
-pub async fn canceled(address: &str, requests: &[RecoveryRequest], by: CanceledBy<'_>, sign_out_token: Option<&str>) {
+/// gone out, and the event in the logs that keep it (`owners`).
+pub async fn canceled(
+    address: &str,
+    requests: &[RecoveryRequest],
+    by: CanceledBy<'_>,
+    sign_out_token: Option<&str>,
+    conn: &DbConn,
+) {
+    tell_canceled(address, requests, by, sign_out_token).await;
+    for request in requests {
+        super::owners::canceled(request, &request.user_uuid, conn).await;
+    }
+}
+
+/// `canceled`'s emails alone: none for one that never started its wait, which
+/// told nobody.
+pub async fn tell_canceled(
+    address: &str,
+    requests: &[RecoveryRequest],
+    by: CanceledBy<'_>,
+    sign_out_token: Option<&str>,
+) {
     for request in requests {
         let (Some(kind), Some(_)) = (request.kind(), request.started_at) else {
             continue;
@@ -225,6 +246,7 @@ pub(in crate::api::core) async fn canceled_by_json(request: &RecoveryRequest, co
         CANCELED_BY_NOT_ME,
         CANCELED_BY_NO_EMAIL,
         CANCELED_BY_POLICY,
+        CANCELED_BY_TWO_STEP_RESET,
     ]
     .contains(&by);
     if cause {
@@ -348,7 +370,7 @@ async fn cancel(id: &str, headers: Headers, conn: DbConn) -> JsonResult {
     let device = describe_device(headers.device.atype, &headers.device.name);
     // The link that signs this device out, if the Cancel kept one.
     let sign_out = request.cancel_token_hash.is_some().then_some(token.as_str());
-    canceled(&user.email, std::slice::from_ref(&request), CanceledBy::Device(&device), sign_out).await;
+    canceled(&user.email, std::slice::from_ref(&request), CanceledBy::Device(&device), sign_out, &conn).await;
     tell_devices(user, &conn).await;
     Ok(Json(after_cancel(&request)))
 }
@@ -403,7 +425,7 @@ pub(super) async fn cancel_by_email(data: Json<LinkData>, ip: ClientIp, conn: Db
         StateChanged::Refused(_) | StateChanged::Strict(_) | StateChanged::Gone => err_code!(LINK_DOESNT_WORK, 404),
     };
     if let Some(user) = User::find_by_uuid(&request.user_uuid, &conn).await {
-        canceled(&user.email, std::slice::from_ref(&request), CanceledBy::EmailLink, None).await;
+        canceled(&user.email, std::slice::from_ref(&request), CanceledBy::EmailLink, None, &conn).await;
         tell_devices(&user, &conn).await;
     }
     Ok(Json(after_cancel(&request)))
@@ -445,7 +467,7 @@ pub(super) async fn sign_out_by_email(data: Json<LinkData>, ip: ClientIp, conn: 
         DeviceOut::LinkUsed => err_code!(LINK_DOESNT_WORK, 404),
     };
     crate::api::core::forget_reload_keys(&user.uuid);
-    canceled(&user.email, &ended.canceled, CanceledBy::SignOut, None).await;
+    canceled(&user.email, &ended.canceled, CanceledBy::SignOut, None, &conn).await;
     tell_devices(&user, &conn).await;
     // Then the open connections of the devices signed out close, once
     // they've heard it: nothing more reaches them.
