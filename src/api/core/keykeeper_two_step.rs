@@ -468,17 +468,18 @@ pub fn cannot_be_skipped(names: &[String]) -> String {
         "require"
     };
     let names = names_phrase(names);
-    format!("{names} {verb} two-step login for your role, so it can't be skipped. Ask an admin of {names} for help.")
+    format!("{names} {verb} two-step login, so it can't be skipped. Ask an admin of {names} for help.")
 }
 
-/// "Acme Dental requires two-step login for your role." and the like.
+/// "Acme Dental requires two-step login." and the like. Not "for your role":
+/// the rule can be everyone's.
 fn required_sentence(names: &[String]) -> String {
     let verb = if names.len() == 1 {
         "requires"
     } else {
         "require"
     };
-    format!("{} {verb} two-step login for your role.", names_phrase(names))
+    format!("{} {verb} two-step login.", names_phrase(names))
 }
 
 /// Whether the rule lets this sign-in through, once the password (or single
@@ -861,7 +862,7 @@ pub async fn finish_setup(
         return Ok(());
     }
     if !has_qualifying(&user.uuid, conn).await {
-        err!("That doesn't count for two-step login for your role. Choose another method.")
+        err!("That doesn't count for the two-step login your organization requires. Choose another method.")
     }
     TwoStepSetupSession::end_for_user(&user.uuid, conn).await?;
     // None with Strict's tick for only a passkey or security key.
@@ -1763,17 +1764,14 @@ mod tests {
 
     #[test]
     fn the_sentence_names_who_requires_it() {
-        assert_eq!(
-            required_sentence(&["Acme Dental".to_owned()]),
-            "Acme Dental requires two-step login for your role."
-        );
+        assert_eq!(required_sentence(&["Acme Dental".to_owned()]), "Acme Dental requires two-step login.");
         assert_eq!(
             required_sentence(&["Acme Dental".to_owned(), "Contoso IT".to_owned()]),
-            "Acme Dental and Contoso IT require two-step login for your role."
+            "Acme Dental and Contoso IT require two-step login."
         );
         assert_eq!(
             required_sentence(&["A".to_owned(), "B".to_owned(), "C".to_owned()]),
-            "A, B, and C require two-step login for your role."
+            "A, B, and C require two-step login."
         );
     }
 
@@ -1783,12 +1781,12 @@ mod tests {
         assert_eq!(
             approval_refused(&["Acme Dental".to_owned()]),
             format!(
-                "Acme Dental requires two-step login for your role. Until you set it up, an approval can't sign that device in. Set up an authenticator app, a security key or passkey, or Duo in the web vault at {domain} (Settings, Security, Two-step login), then approve again."
+                "Acme Dental requires two-step login. Until you set it up, an approval can't sign that device in. Set up an authenticator app, a security key or passkey, or Duo in the web vault at {domain} (Settings, Security, Two-step login), then approve again."
             )
         );
         assert!(
             approval_refused(&["Acme Dental".to_owned(), "Contoso IT".to_owned()])
-                .starts_with("Acme Dental and Contoso IT require two-step login for your role. Until you set it up,")
+                .starts_with("Acme Dental and Contoso IT require two-step login. Until you set it up,")
         );
     }
 

@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     CONFIG,
-    api::{ApiResult, JsonResult, identity::try_again},
+    api::{ApiResult, EmptyResult, JsonResult, identity::try_again},
     auth::{ClientIp, InviteJwtClaims, decode_invite},
     db::{
         DbConn,
@@ -47,6 +47,12 @@ async fn about(data: Json<AboutData>, ip: ClientIp, conn: DbConn) -> JsonResult 
         err!(NOT_WAITING)
     };
     Ok(Json(what_it_is(&claims, &conn).await.map_err(try_again)?))
+}
+
+/// The same, for what else an invitation gives before anyone signs in: an
+/// organization's policies (organizations.rs, `list_policies_token`).
+pub async fn refuse_unless_waiting(claims: &InviteJwtClaims, conn: &DbConn) -> EmptyResult {
+    what_it_is(claims, conn).await.map(drop).map_err(try_again)
 }
 
 async fn what_it_is(claims: &InviteJwtClaims, conn: &DbConn) -> ApiResult<Value> {
@@ -107,13 +113,16 @@ async fn what_it_is(claims: &InviteJwtClaims, conn: &DbConn) -> ApiResult<Value>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::organizations::list_policies_token, *};
     use crate::{
         api::admin::FAKE_ADMIN_UUID,
         auth::{encode_jwt, generate_invite_claims, signing_key_for_tests},
         db::{
             DbPool,
-            models::{Credentials, FAMILY_PRESET, MembershipId, MembershipStatus, OrgSetup, OrganizationId, UserId},
+            models::{
+                Credentials, FAMILY_PRESET, MembershipId, MembershipStatus, OrgPolicy, OrgPolicyType, OrgSetup,
+                OrganizationId, UserId,
+            },
         },
     };
 
@@ -235,6 +244,55 @@ mod tests {
     }
 
     crate::on_each_database!(unreadable_invitation, 2, an_invitation_that_cant_be_read_hasnt_ended);
+
+    /// An organization's policies go to someone with its invitation only while
+    /// it waits: not once they've joined, are out again, or it was canceled,
+    /// nor by a link for another address. While the database can't say, it's
+    /// "try again later".
+    async fn an_organizations_policies_go_with_an_invitation_that_waits(pool: DbPool) {
+        signing_key_for_tests();
+        let conn = pool.get().await.unwrap();
+        let theo = invited("theo-policies@example.test", &conn).await;
+        let org = Organization::new("Harbor Print Co".to_owned(), "maria@example.test", None, None);
+        org.save(&conn).await.unwrap();
+        let rule = r#"{"minLength":16}"#.to_owned();
+        OrgPolicy::new(org.uuid.clone(), OrgPolicyType::MasterPassword, true, rule).save(&conn).await.unwrap();
+        let mut member = Membership::new(theo.uuid.clone(), org.uuid.clone(), None);
+        member.status = MembershipStatus::Invited as i32;
+        member.save(&conn).await.unwrap();
+        let link = token(&theo, &org.uuid, &member.uuid, 120);
+        let policies = async |link: &str| list_policies_token(org.uuid.clone(), link, pool.get().await.unwrap()).await;
+
+        let said = policies(&link).await.unwrap().0;
+        assert_eq!((said["data"].as_array().unwrap().len(), &said["data"][0]["data"]["minLength"]), (1, &json!(16)));
+
+        let rename = async |from: &str, to: &str| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            conn.run(move |conn| diesel::RunQueryDsl::execute(diesel::sql_query(sql), conn)).await.unwrap();
+        };
+        for table in ["users", "users_organizations", "organizations"] {
+            rename(table, "away").await;
+            let answer = policies(&link).await.unwrap_err();
+            rename("away", table).await;
+            assert_eq!(answer.status_code(), 503, "{table}: {}", answer.message());
+        }
+
+        let mut elsewhere = User::find_by_uuid(&theo.uuid, &conn).await.unwrap();
+        elsewhere.email = "theo-before@example.test".to_owned();
+        assert_eq!(refusal(policies(&token(&elsewhere, &org.uuid, &member.uuid, 120)).await), NOT_WAITING);
+        for status in [MembershipStatus::Accepted, MembershipStatus::Confirmed, MembershipStatus::Revoked] {
+            member.status = status as i32;
+            member.save(&conn).await.unwrap();
+            assert_eq!(refusal(policies(&link).await), NOT_WAITING, "{}", member.status);
+        }
+        member.status = MembershipStatus::Invited as i32;
+        member.save(&conn).await.unwrap();
+        assert!(policies(&link).await.is_ok());
+        member.delete(&conn).await.unwrap();
+        assert_eq!(refusal(policies(&link).await), NOT_WAITING);
+    }
+
+    crate::on_each_database!(policies, 2, an_organizations_policies_go_with_an_invitation_that_waits);
 
     /// Used, the operator's invitation says the account is there; ended,
     /// canceled, edited, or for another account, it says only that.

@@ -518,7 +518,7 @@ mod tests {
         // are refused, with who requires it and what to do, as a plain 400.
         OrgAdminTwoStep::set(&org.uuid, TwoStepScope::Admins, &conn).await.unwrap();
         let said = format!(
-            "Contoso requires two-step login for your role. Until you set it up, an approval can't sign that device in. Set up an authenticator app, a security key or passkey, or Duo in the web vault at {} (Settings, Security, Two-step login), then approve again.",
+            "Contoso requires two-step login. Until you set it up, an approval can't sign that device in. Set up an authenticator app, a security key or passkey, or Duo in the web vault at {} (Settings, Security, Two-step login), then approve again.",
             CONFIG.domain()
         );
         for user in [&admin, &owner, &by_email] {
