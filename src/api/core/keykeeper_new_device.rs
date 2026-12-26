@@ -155,7 +155,7 @@ pub async fn check_sign_in(s: SignIn<'_>, conn: &DbConn) -> ApiResult<Option<Str
         {
             if !approvers && covered {
                 err!(
-                    "Your organization requires two-step login for your role, so this new device needs approval from a device where you're signed in, and none is. Sign in on a device you've used before.",
+                    "Your organization requires two-step login, so this new device needs approval from a device where you're signed in, and none is. Sign in on a device you've used before.",
                     format!(
                         "New-device check: no device can approve for {}, and email codes don't count",
                         s.user.email
