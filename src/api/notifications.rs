@@ -15,7 +15,10 @@ use crate::{
     auth::{ClientIp, WsAccessTokenHeader},
     db::{
         DbConn,
-        models::{AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, PushId, Send as DbSend, User, UserId},
+        models::{
+            AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, PushId, Send as DbSend, User, UserId,
+            keykeeper_recovery_sign_ins::HeldSessions,
+        },
     },
 };
 
@@ -500,18 +503,53 @@ impl WebSocketUsers {
         self.send_logout_saying(user, acting_device, Vec::new(), conn).await;
     }
 
-    /// Keykeeper: `send_logout` for someone a two-step rule now covers who has
-    /// no method that counts, with why for the apps that listen: the web vault
-    /// and the extension keep it for the sign-in page, which names who
-    /// requires it (DESIGN.md, "Signed out by the server"). Their own fields,
-    /// not upstream's `Reason`, whose values make a client skip the sign-out;
-    /// a client that doesn't know them signs out as for any other.
-    pub async fn send_logout_to_set_up_two_step(&self, user: &User, required_by: &[String], conn: &DbConn) {
-        let why = vec![
-            ("KeykeeperReason".into(), "setUpTwoStep".into()),
-            ("KeykeeperRequiredBy".into(), Value::Array(required_by.iter().map(|n| n.as_str().into()).collect())),
-        ];
-        self.send_logout_saying(user, None, why, conn).await;
+    /// Keykeeper: a two-step rule held the account back (keykeeper_two_step,
+    /// `hold_sessions`). The devices that went hear why, with who requires it,
+    /// for the sign-in page that the web vault and the extension show (DESIGN.md,
+    /// "Signed out by the server"): fields of ours, not upstream's `Reason`,
+    /// whose values make a client skip the sign-out; a client that doesn't know
+    /// them signs out as for any other. The web vaults kept sync, which the
+    /// server answers held back, and go to set-up. Then each one's open
+    /// connection closes: a held session's isn't taken again until set-up is
+    /// done.
+    pub async fn send_two_step_hold(&self, user: &User, held: &HeldSessions, required_by: &[String], conn: &DbConn) {
+        if *NOTIFICATIONS_DISABLED {
+            return;
+        }
+        if CONFIG.enable_websocket() {
+            let said = |why: Vec<(Value, Value)>, ut| {
+                let mut payload = vec![
+                    ("UserId".into(), user.uuid.to_string().into()),
+                    ("Date".into(), serialize_date(Utc::now().naive_utc())),
+                ];
+                payload.extend(why);
+                create_update(payload, ut, None)
+            };
+            let why = vec![
+                ("KeykeeperReason".into(), "setUpTwoStep".into()),
+                ("KeykeeperRequiredBy".into(), Value::Array(required_by.iter().map(|n| n.as_str().into()).collect())),
+            ];
+            self.send_update_to(&user.uuid, &held.ended, &said(why, UpdateType::LogOut)).await;
+            self.send_update_to(&user.uuid, &held.kept, &said(Vec::new(), UpdateType::SyncVault)).await;
+            self.close_devices(&user.uuid, &held.ended);
+            self.close_devices(&user.uuid, &held.kept);
+        }
+        if CONFIG.push_enabled() {
+            push_logout(user, None, conn).await;
+        }
+    }
+
+    /// Sends `data` to these devices' open connections only.
+    async fn send_update_to(&self, user_id: &UserId, devices: &[DeviceId], data: &[u8]) {
+        if let Some(user) = self.map.get(user_id.as_ref()).map(|v| v.clone()) {
+            for (_, device, sender) in &user {
+                if devices.contains(device)
+                    && let Err(e) = sender.send(Message::binary(data)).await
+                {
+                    error!("Error sending WS update {e}");
+                }
+            }
+        }
     }
 
     async fn send_logout_saying(

@@ -152,4 +152,4 @@ pub async fn tell(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

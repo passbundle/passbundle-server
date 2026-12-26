@@ -1053,6 +1053,7 @@ table! {
         helper_list -> Nullable<Text>,
         helper_list_counter -> BigInt,
         password_given -> Bool,
+        two_step_held -> Bool,
     }
 }
 

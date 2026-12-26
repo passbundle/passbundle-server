@@ -928,14 +928,15 @@ impl<'r> FromRequest<'r> for Headers {
             }
         }
 
-        // Keykeeper: someone held back does the one thing first: someone whose
+        // Keykeeper: someone held back does the one thing first: someone a
+        // two-step rule came to cover sets it up, and someone whose
         // organization gave them their master password chooses their own
         // (keykeeper_hold).
         match crate::api::core::keykeeper_hold::refuses(request, &user.uuid, &conn).await {
             Ok(None) => {}
             Ok(Some(hold)) => {
                 request.local_cache(|| crate::api::core::keykeeper_hold::HeldWords(hold.words()));
-                return Outcome::Error((crate::api::core::keykeeper_hold::REFUSED, hold.words()));
+                return Outcome::Error((crate::api::core::keykeeper_hold::REFUSED, "Held back"));
             }
             Err(e) => return not_now(&e),
         }

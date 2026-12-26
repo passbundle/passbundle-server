@@ -1,0 +1,388 @@
+//! Tests of the hold's second reason: a two-step rule that comes to cover
+//! someone who has no method that counts holds the web vault they signed in to
+//! back to setting one up, and ends every other session at once, without a new
+//! security stamp (DESIGN.md, "Straight to set-up").
+
+use std::sync::Arc;
+
+use chrono::{TimeDelta, Utc};
+use data_encoding::BASE32;
+use diesel::prelude::*;
+use rocket::{
+    http::{ContentType, Header, Method},
+    local::asynchronous::Client,
+};
+use serde_json::{Value, json};
+
+use super::{
+    super::{
+        keykeeper_given_password::{CHOOSE_FIRST, tests as given},
+        keykeeper_recovery::tests::{PASSWORD, account, ip, member_of},
+        keykeeper_two_step::{SET_UP_FIRST_LETS_THROUGH, Watch},
+    },
+    REFUSED,
+};
+use crate::{
+    api::{WS_ANONYMOUS_SUBSCRIPTIONS, WS_USERS},
+    db::{
+        DbConn, DbPool,
+        keykeeper_schema::two_step_setup_marks,
+        models::{
+            AuthRequest, DeviceId, Membership, MembershipType, OrgAdminTwoStep, Organization, TwoStepScope, User,
+            keykeeper_recovery::AccountRecovery,
+        },
+    },
+};
+
+/// What a held request is told.
+const WORDS: &str = "Harbor Print Co. requires two-step login. Set it up before you go on.";
+
+/// Devices, with IDs as long as real ones: PostgreSQL pads a shorter one.
+const LAPTOP: &str = "3d5e7a90-6c14-4f2b-8b71-c0a94e6d2f58";
+const EXTENSION: &str = "5b2e9c47-1d3a-4e8f-a6b0-7c9d2e1f4a35";
+const DESKTOP: &str = "9e4c1a6b-3f2d-4b7e-8c5a-1d0f6e2b9a73";
+const APPROVED: &str = "8a1f6c1e-2b7d-4c53-9d0e-5f3a7b2c9e14";
+
+/// Harbor Print Co., and Nora, one of its admins, who has no two-step login.
+struct Harbor {
+    org: Organization,
+    nora: User,
+    member: Membership,
+}
+
+impl Harbor {
+    async fn set_up(conn: &DbConn) -> Self {
+        crate::auth::signing_key_for_tests();
+        let org = Organization::new("Harbor Print Co.".to_owned(), "billing@example.test", None, None);
+        org.save(conn).await.unwrap();
+        let nora = account("nora@example.test", None, conn).await;
+        let member = member_of(&nora, &org, MembershipType::Admin, conn).await;
+        Self {
+            org,
+            nora,
+            member,
+        }
+    }
+
+    /// Two-step login for admins, turned on as Settings turns it on.
+    async fn requires_it(&self, conn: &DbConn) {
+        let watch = Watch::user(&self.nora.uuid, conn).await.unwrap();
+        OrgAdminTwoStep::set(&self.org.uuid, TwoStepScope::Admins, conn).await.unwrap();
+        watch.settle(conn).await.unwrap();
+    }
+
+    async fn nora(&self, conn: &DbConn) -> User {
+        User::find_by_uuid(&self.nora.uuid, conn).await.unwrap()
+    }
+}
+
+/// The whole server, as it starts (main.rs, `with_routes`), on this database.
+async fn server(pool: &DbPool) -> Client {
+    let server = crate::with_routes(rocket::build(), "")
+        .manage(pool.clone())
+        .manage(Arc::clone(&WS_USERS))
+        .manage(Arc::clone(&WS_ANONYMOUS_SUBSCRIPTIONS));
+    Client::untracked(server).await.unwrap()
+}
+
+/// An address nobody else calls from.
+fn address() -> std::net::SocketAddr {
+    (ip().ip, 443).into()
+}
+
+/// What the token endpoint answers to a form.
+async fn token(server: &Client, form: String) -> (u16, Value) {
+    let request = server.post("/identity/connect/token").header(ContentType::Form).body(form).remote(address());
+    let answer = request.dispatch().await;
+    let status = answer.status().code;
+    (status, answer.into_json().await.unwrap_or_default())
+}
+
+/// A password sign-in from a device of this type (10, the web vault in
+/// Firefox; 2, the extension; 7, the Mac app), with `more`.
+fn password_form(user: &User, password: &str, device: &str, device_type: u8, more: &str) -> String {
+    format!(
+        "grant_type=password&username={}&password={}&scope=api%20offline_access&client_id=web&device_identifier={device}&device_name=firefox&device_type={device_type}{more}",
+        user.email.replace('@', "%40"),
+        password.replace('=', "%3D"),
+    )
+}
+
+/// A session's tokens: its access token, and a refresh with its refresh
+/// token.
+struct Session {
+    access: String,
+    refresh: Option<String>,
+}
+
+impl Session {
+    fn of(answer: &(u16, Value)) -> Self {
+        assert_eq!(answer.0, 200, "{}", answer.1);
+        Self {
+            access: answer.1["access_token"].as_str().unwrap().to_owned(),
+            refresh: answer.1["refresh_token"]
+                .as_str()
+                .map(|r| format!("grant_type=refresh_token&client_id=web&refresh_token={r}")),
+        }
+    }
+}
+
+/// Every kind of session Nora can have before the rule: the web vault she
+/// signed in to with her master password, the extension, the Mac app, a web
+/// vault another device approved, and an API key's.
+async fn every_kind(server: &Client, nora: &User, conn: &DbConn) -> Vec<(&'static str, Session)> {
+    let mut sessions = Vec::new();
+    for (name, device, device_type) in [("web vault", LAPTOP, 10), ("extension", EXTENSION, 2), ("Mac app", DESKTOP, 7)]
+    {
+        sessions
+            .push((name, Session::of(&token(server, password_form(nora, PASSWORD, device, device_type, "")).await)));
+    }
+    let mut request = AuthRequest::new(
+        nora.uuid.clone(),
+        DeviceId::from(APPROVED.to_owned()),
+        10,
+        address().ip().to_string(),
+        "the access code".to_owned(),
+        "a public key".to_owned(),
+    );
+    request.approved = Some(true);
+    request.enc_key = Some("2.the user key".to_owned());
+    request.response_device_id = Some(DeviceId::from(LAPTOP.to_owned()));
+    request.response_date = Some(Utc::now().naive_utc());
+    request.save(conn).await.unwrap();
+    let approved = password_form(nora, "the access code", APPROVED, 10, &format!("&authRequest={}", request.uuid));
+    sessions.push(("web vault another device approved", Session::of(&token(server, approved).await)));
+    let key = format!(
+        "grant_type=client_credentials&client_id=user.{}&client_secret={}&scope=api&device_identifier=script-cli-0000-0000-000000000000&device_name=cli&device_type=25",
+        nora.uuid,
+        nora.api_key.clone().unwrap()
+    );
+    sessions.push(("API key", Session::of(&token(server, key).await)));
+    sessions
+}
+
+/// What asks for a live connection. Without them, no such route is found.
+const LIVE: [(&str, &str); 4] = [
+    ("Connection", "Upgrade"),
+    ("Upgrade", "websocket"),
+    ("Sec-WebSocket-Version", "13"),
+    ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+];
+
+/// A request with an access token, and what it answers: its status and body.
+async fn asked(server: &Client, method: Method, path: &str, access: &str, body: Option<Value>) -> (u16, Value) {
+    let mut request = server
+        .req(method, path.to_owned())
+        .remote(address())
+        .header(Header::new("Authorization", format!("Bearer {access}")));
+    if path.starts_with("/notifications/") {
+        LIVE.iter().for_each(|(name, value)| request.add_header(Header::new(*name, *value)));
+    }
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let answer = request.dispatch().await;
+    let status = answer.status().code;
+    let text = answer.into_string().await.unwrap_or_default();
+    (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+/// The rule comes to cover Nora, an admin with no method that counts, with a
+/// session of every kind open from before. Her web vault stays, held back:
+/// it reads who she is, her organizations' rules and an empty vault, sets up
+/// a method, and refreshes; anything else is refused with the words, and its
+/// live connection isn't taken. Every other session ended at once, with no new
+/// security stamp: its token from before is refused for requests, refreshes,
+/// and the live connection. Setting up a method in that web vault lets it on
+/// into her vault, with nothing ended or asked again.
+async fn the_web_vault_goes_straight_to_set_up(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let harbor = Harbor::set_up(&conn).await;
+    let server = server(&pool).await;
+    let sessions = every_kind(&server, &harbor.nora, &conn).await;
+    let stamp = harbor.nora(&conn).await.security_stamp;
+
+    harbor.requires_it(&conn).await;
+    assert_eq!(harbor.nora(&conn).await.security_stamp, stamp, "no new security stamp");
+    let [(_, web), ended @ ..] = &sessions[..] else {
+        unreachable!()
+    };
+
+    // Her web vault: held back.
+    let (status, sync) = asked(&server, Method::Get, "/api/sync", &web.access, None).await;
+    assert_eq!(status, 200, "{sync}");
+    assert_eq!(
+        (&sync["keykeeperHeld"], &sync["keykeeperTwoStepRequiredBy"]),
+        (&json!("setUpTwoStep"), &json!(["Harbor Print Co."]))
+    );
+    assert_eq!((&sync["ciphers"], &sync["collections"], &sync["folders"]), (&json!([]), &json!([]), &json!([])));
+    for path in ["/api/accounts/profile", "/api/keykeeper/two-step-setup"] {
+        assert_eq!(asked(&server, Method::Get, path, &web.access, None).await.0, 200, "{path}");
+    }
+    for path in
+        ["/api/ciphers", "/api/organizations/11111111-1111-4111-8111-111111111111/collections", "/notifications/hub"]
+    {
+        let (status, answer) = asked(&server, Method::Get, path, &web.access, None).await;
+        assert_eq!(status, REFUSED.code, "{path}: {answer}");
+        if !path.starts_with("/notifications/") {
+            assert_eq!(answer["message"], WORDS, "{path}");
+        }
+    }
+    let (status, refreshed) = token(&server, web.refresh.clone().unwrap()).await;
+    assert_eq!(status, 200, "a held web vault refreshes: {refreshed}");
+    let web = Session::of(&(status, refreshed));
+    assert_eq!(asked(&server, Method::Get, "/api/ciphers", &web.access, None).await.0, REFUSED.code, "and stays held");
+
+    // Every other session: ended.
+    for (name, session) in ended {
+        for path in ["/api/sync", "/api/accounts/profile", "/api/ciphers", "/notifications/hub"] {
+            assert_eq!(asked(&server, Method::Get, path, &session.access, None).await.0, 401, "{name}: {path}");
+        }
+        if let Some(refresh) = &session.refresh {
+            assert_eq!(token(&server, refresh.clone()).await, (400, json!({ "error": "invalid_grant" })), "{name}");
+        }
+    }
+
+    // She sets up an authenticator app in the web vault she has open.
+    let password = json!({ "masterPasswordHash": PASSWORD });
+    let (status, started) =
+        asked(&server, Method::Post, "/api/two-factor/get-authenticator", &web.access, Some(password)).await;
+    assert_eq!(status, 200, "{started}");
+    let key = started["key"].as_str().unwrap().to_owned();
+    let body = json!({ "key": key, "token": code(&key), "masterPasswordHash": PASSWORD });
+    let (status, turned_on) =
+        asked(&server, Method::Put, "/api/two-factor/authenticator", &web.access, Some(body)).await;
+    assert_eq!(status, 200, "{turned_on}");
+    assert!(turned_on["keykeeperRecoveryCode"].is_string(), "{turned_on}");
+    assert_eq!(asked(&server, Method::Get, "/api/ciphers", &web.access, None).await.0, 200, "on into her vault");
+    assert_eq!(AccountRecovery::holds(&harbor.nora.uuid, &conn).await.unwrap(), (false, false));
+    assert_eq!(harbor.nora(&conn).await.security_stamp, stamp);
+}
+
+crate::on_each_database!(straight_to_set_up, 6, the_web_vault_goes_straight_to_set_up);
+
+/// An authenticator key's code now.
+fn code(key: &str) -> String {
+    let at = u64::try_from(Utc::now().timestamp()).unwrap();
+    totp_lite::totp_custom::<totp_lite::Sha1>(30, 6, &BASE32.decode(key.to_uppercase().as_bytes()).unwrap(), at)
+}
+
+/// The hold never becomes a dead end. Past the mark's 7 days, the held web
+/// vault still sets it up. Closed halfway, a sign-in again leads back to
+/// set-up. And it goes, with its rule: turned off, Nora no longer an admin
+/// there, or the organization deleted.
+async fn the_hold_is_never_a_dead_end(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let server = server(&pool).await;
+
+    // Past 7 days.
+    let harbor = Harbor::set_up(&conn).await;
+    let web = Session::of(&token(&server, password_form(&harbor.nora, PASSWORD, LAPTOP, 10, "")).await);
+    harbor.requires_it(&conn).await;
+    let (user, long_ago) = (harbor.nora.uuid.clone(), Utc::now().naive_utc() - TimeDelta::days(8));
+    conn.run(move |conn| {
+        diesel::update(two_step_setup_marks::table.filter(two_step_setup_marks::user_uuid.eq(user)))
+            .set(two_step_setup_marks::set_at.eq(long_ago))
+            .execute(conn)
+    })
+    .await
+    .unwrap();
+    let web = Session::of(&token(&server, web.refresh.clone().unwrap()).await);
+    let password = json!({ "masterPasswordHash": PASSWORD });
+    let (status, started) =
+        asked(&server, Method::Post, "/api/two-factor/get-authenticator", &web.access, Some(password)).await;
+    assert_eq!(status, 200, "after 7 days: {started}");
+
+    // Closed halfway, and signed in to again: set-up.
+    let (status, again) = token(&server, password_form(&harbor.nora, PASSWORD, LAPTOP, 10, "")).await;
+    assert_eq!(status, 400, "{again}");
+    assert!(again["KeykeeperTwoStepSetup"].is_string(), "{again}");
+
+    // Each way the rule stops covering her ends the hold.
+    for (n, end) in ["the rule turned off", "no longer an admin", "the organization deleted"].into_iter().enumerate() {
+        let conn = pool.get().await.unwrap();
+        let mut harbor = Harbor::set_up_as(&conn, n).await;
+        let web = Session::of(&token(&server, password_form(&harbor.nora, PASSWORD, LAPTOP, 10, "")).await);
+        harbor.requires_it(&conn).await;
+        assert_eq!(asked(&server, Method::Get, "/api/ciphers", &web.access, None).await.0, REFUSED.code, "{end}");
+        match n {
+            0 => OrgAdminTwoStep::set(&harbor.org.uuid, TwoStepScope::Off, &conn).await.unwrap(),
+            1 => {
+                harbor.member.atype = MembershipType::User as i32;
+                harbor.member.save(&conn).await.unwrap();
+            }
+            _ => harbor.org.delete(&conn).await.unwrap(),
+        }
+        assert_eq!(asked(&server, Method::Get, "/api/ciphers", &web.access, None).await.0, 200, "{end}");
+        assert_eq!(AccountRecovery::holds(&harbor.nora.uuid, &conn).await.unwrap(), (false, false), "{end}");
+    }
+}
+
+crate::on_each_database!(never_a_dead_end, 6, the_hold_is_never_a_dead_end);
+
+impl Harbor {
+    /// Another Harbor Print Co., with another Nora, for the `n`th case.
+    async fn set_up_as(conn: &DbConn, n: usize) -> Self {
+        crate::auth::signing_key_for_tests();
+        let org = Organization::new("Harbor Print Co.".to_owned(), "billing@example.test", None, None);
+        org.save(conn).await.unwrap();
+        let nora = account(&format!("nora{n}@example.test"), None, conn).await;
+        let member = member_of(&nora, &org, MembershipType::Admin, conn).await;
+        Self {
+            org,
+            nora,
+            member,
+        }
+    }
+}
+
+/// With both marks, set-up comes first, then the master password: Nora's
+/// organization recovered her account and gave her one, and the rule came to
+/// cover her too.
+async fn set_up_first_then_the_password(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let harbor = Harbor::set_up(&conn).await;
+    let server = server(&pool).await;
+    let web = Session::of(&token(&server, password_form(&harbor.nora, PASSWORD, LAPTOP, 10, "")).await);
+    let mut row = AccountRecovery::new(&harbor.nora.uuid);
+    (row.must_change_password, row.password_given) = (true, true);
+    row.save(&conn).await.unwrap();
+    harbor.requires_it(&conn).await;
+
+    let (status, answer) = asked(&server, Method::Get, "/api/ciphers", &web.access, None).await;
+    assert_eq!((status, answer["message"].as_str()), (REFUSED.code, Some(WORDS)));
+    let (_, sync) = asked(&server, Method::Get, "/api/sync", &web.access, None).await;
+    assert_eq!(sync["keykeeperHeld"], "setUpTwoStep");
+
+    let password = json!({ "masterPasswordHash": PASSWORD });
+    let (_, started) =
+        asked(&server, Method::Post, "/api/two-factor/get-authenticator", &web.access, Some(password)).await;
+    let key = started["key"].as_str().unwrap().to_owned();
+    let body = json!({ "key": key, "token": code(&key), "masterPasswordHash": PASSWORD });
+    assert_eq!(asked(&server, Method::Put, "/api/two-factor/authenticator", &web.access, Some(body)).await.0, 200);
+
+    let (status, answer) = asked(&server, Method::Get, "/api/ciphers", &web.access, None).await;
+    assert_eq!((status, answer["message"].as_str()), (REFUSED.code, Some(CHOOSE_FIRST)), "then the password");
+}
+
+crate::on_each_database!(both_marks, 6, set_up_first_then_the_password);
+
+/// Every route the server has, asked by Nora's held web vault: each answers
+/// `REFUSED`, but for the few that setting up a method needs
+/// (`SET_UP_FIRST_LETS_THROUGH`), and those that take no sign-in at all, which
+/// answer her as they answer anyone. A route that's new is refused by itself.
+async fn every_route_is_held(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let harbor = Harbor::set_up(&conn).await;
+    let server = server(&pool).await;
+    let web = Session::of(&token(&server, password_form(&harbor.nora, PASSWORD, LAPTOP, 10, "")).await);
+    harbor.requires_it(&conn).await;
+    let ids = [
+        ("<org_id>", harbor.org.uuid.to_string()),
+        ("<member_id>", harbor.member.uuid.to_string()),
+        ("<user_id>", harbor.nora.uuid.to_string()),
+    ];
+    given::held_on_every_route(&server, &web.access, &ids, SET_UP_FIRST_LETS_THROUGH).await;
+}
+
+crate::on_each_database!(all_routes_held, 6, every_route_is_held);

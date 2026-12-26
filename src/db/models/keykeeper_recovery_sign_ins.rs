@@ -50,7 +50,7 @@ use crate::{
 };
 
 use super::{
-    Device, DeviceId, SessionsEnded, SignedIn, TwoFactorType, User, UserId, check_signed_in,
+    Device, DeviceId, SessionsEnded, SetupCause, SetupMark, SignedIn, TwoFactorType, User, UserId, check_signed_in,
     keykeeper_recovery::{
         AccountRecovery, CANCELED_BY_NOT_ME, RecoveryRequest, RequestKind, RequestSecondStep, RequestState,
     },
@@ -1024,6 +1024,111 @@ pub async fn end_sign_in_sessions(user: &UserId, conn: &DbConn) -> EmptyResult {
     .await
     .map(drop)
     .map_res("Error ending the account's sessions")
+}
+
+/// The web vault's device types, the browsers: where two-step login can be set
+/// up without signing in again (DESIGN.md, "Straight to set-up").
+const fn web_vault(atype: i32) -> bool {
+    matches!(atype, 9..=14 | 17 | 18 | 26)
+}
+
+/// What holding an account back to set up two-step login kept and ended
+/// (`hold_for_two_step`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HeldSessions {
+    /// Web vault devices whose own sign-in session stays, held back.
+    pub kept: Vec<DeviceId>,
+    /// Devices that went, every session with them.
+    pub ended: Vec<DeviceId>,
+}
+
+/// A two-step rule came to cover the account while it has no method that
+/// counts, in one transaction under the account's lock: it's marked to set one
+/// up (`SetupMark`, with `cause`) and held back to doing so
+/// (`AccountRecovery::two_step_held_in`). A web vault device keeps the sign-in
+/// session it signed in to itself, with the master password or single
+/// sign-on, held back by keykeeper_hold until a method that counts is set up.
+/// Every other session ends at once, the device with it (`end_device`): the
+/// extension's, the apps', the command line's, an API key's, and any that
+/// another device approved, as does any device that one approved. There's no
+/// new security stamp: what ends is the device sessions their tokens name, so
+/// a token taken before is refused for requests, refreshes, and the live
+/// connection alike. Gives back the devices kept and those that went.
+pub async fn hold_for_two_step(
+    user: &UserId,
+    cause: SetupCause,
+    now: NaiveDateTime,
+    conn: &DbConn,
+) -> ApiResult<HeldSessions> {
+    let user = user.clone();
+    conn.run(move |conn| {
+        write_locked(
+            conn,
+            |conn| super::keykeeper_stale_saves::lock_account(&user, conn),
+            |conn| {
+                SetupMark::set_in(&user, cause, now, conn)?;
+                AccountRecovery::two_step_held_in(&user, conn)?;
+                // The account changed, so a kept web vault's next sync is a
+                // whole one, which says it's held back.
+                diesel::update(users::table.filter(users::uuid.eq(&user)))
+                    .set(users::updated_at.eq(now))
+                    .execute(conn)?;
+                let devices: Vec<(DeviceId, i32)> = devices::table
+                    .filter(devices::user_uuid.eq(&user))
+                    .select((devices::uuid, devices::atype))
+                    .order(devices::uuid)
+                    .load(conn)?;
+                let sessions: Vec<(DeviceId, String, Option<DeviceId>)> = keykeeper_device_sessions::table
+                    .filter(keykeeper_device_sessions::user_uuid.eq(&user))
+                    .select((
+                        keykeeper_device_sessions::device_uuid,
+                        keykeeper_device_sessions::kind,
+                        keykeeper_device_sessions::approved_by,
+                    ))
+                    .load(conn)?;
+                let signed_in_itself = |device: &DeviceId| {
+                    sessions
+                        .iter()
+                        .any(|(id, kind, by)| id == device && kind == SessionKind::SignIn.as_str() && by.is_none())
+                };
+                let mut held = HeldSessions::default();
+                for (device, atype) in &devices {
+                    if web_vault(*atype) && signed_in_itself(device) {
+                        held.kept.push(device.clone());
+                    }
+                }
+                for (device, _) in &devices {
+                    if held.kept.contains(device) || held.ended.contains(device) {
+                        continue;
+                    }
+                    for gone in end_device(&user, device, conn)? {
+                        if !held.ended.contains(&gone) {
+                            held.ended.push(gone);
+                        }
+                    }
+                }
+                // One that went with a device that approved it isn't kept.
+                let ended = held.ended.clone();
+                held.kept.retain(|device| !ended.contains(device));
+                // A kept device keeps only the sign-in sessions it signed in to
+                // itself.
+                diesel::delete(
+                    keykeeper_device_sessions::table
+                        .filter(keykeeper_device_sessions::user_uuid.eq(&user))
+                        .filter(keykeeper_device_sessions::device_uuid.eq_any(&held.kept))
+                        .filter(
+                            keykeeper_device_sessions::kind
+                                .ne(SessionKind::SignIn.as_str())
+                                .or(keykeeper_device_sessions::approved_by.is_not_null()),
+                        ),
+                )
+                .execute(conn)?;
+                Ok(held)
+            },
+        )
+    })
+    .await
+    .map_res("Error holding the account back to set up two-step login")
 }
 
 /// Every session of the account's devices ends, in the caller's transaction:

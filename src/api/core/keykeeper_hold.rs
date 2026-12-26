@@ -1,16 +1,18 @@
 // Keykeeper: a signed-in session held back until its person does one thing
-// first, whatever app asks. One check, with its reasons: today, a master
-// password their organization gave them, which they choose their own in place
-// of first (keykeeper_given_password; DESIGN.md, "Someone recovered chooses
-// their own").
+// first, whatever app asks. One check, with its reasons, read at once: a two-step
+// rule that came to cover them while they had no method that counts, which
+// they set up first (keykeeper_two_step; DESIGN.md, "Straight to set-up"); and
+// a master password their organization gave them, which they choose their own
+// in place of (keykeeper_given_password; DESIGN.md, "Someone recovered chooses
+// their own"). With both, set-up comes first, then the password.
 //
 // - Every signed-in request passes `refuses` (auth.rs, `Headers`), which lets
 //   through only what the reason's one thing needs (its `let_through`).
 //   Anything new is refused by itself, with the reason's words and 423.
 // - The live connection, which takes its token outside `Headers`, asks `of`
 //   itself.
-// - The sync carries the profile and the organizations' policies, and nothing
-//   of the vault (`sync`).
+// - The sync carries the profile and the organizations' policies, why it's
+//   held back (`keykeeperHeld`), and nothing of the vault (`sync`).
 //
 // A database that can't say is "try again" (503), never a no.
 
@@ -21,7 +23,7 @@ use rocket::{
 };
 use serde_json::{Value, json};
 
-use super::{ciphers::user_decryption, keykeeper_given_password};
+use super::{ciphers::user_decryption, keykeeper_given_password, keykeeper_two_step};
 use crate::{
     api::{ApiResult, identity::try_again},
     auth::Headers,
@@ -32,32 +34,49 @@ use crate::{
 };
 
 /// Why a session is held back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hold {
+    /// A two-step rule of these organizations (or MSPs) came to cover them
+    /// while they had no method that counts: they set one up first.
+    SetUpTwoStep(Vec<String>),
     /// Their organization gave them their master password: they choose their
     /// own first.
     PasswordGiven,
 }
 
+/// What a refused request is told when nothing kept the reason's words: true
+/// whatever the reason.
+pub const NEUTRAL: &str = "Your account has one thing to finish first. Open the web vault to finish it.";
+
 impl Hold {
     /// What a request may still do, under `/api`.
-    fn let_through(self) -> &'static [(Method, &'static str)] {
+    fn let_through(&self) -> &'static [(Method, &'static str)] {
         match self {
+            Self::SetUpTwoStep(_) => keykeeper_two_step::SET_UP_FIRST_LETS_THROUGH,
             Self::PasswordGiven => keykeeper_given_password::LET_THROUGH,
         }
     }
 
-    /// What a refused request is told.
-    pub fn words(self) -> &'static str {
+    /// What a refused request is told, naming who requires two-step login.
+    pub fn words(&self) -> String {
         match self {
-            Self::PasswordGiven => keykeeper_given_password::CHOOSE_FIRST,
+            Self::SetUpTwoStep(names) => keykeeper_two_step::set_up_first(names),
+            Self::PasswordGiven => keykeeper_given_password::CHOOSE_FIRST.to_owned(),
+        }
+    }
+
+    /// The reason's name in the held-back sync (`keykeeperHeld`).
+    fn name(&self) -> &'static str {
+        match self {
+            Self::SetUpTwoStep(_) => "setUpTwoStep",
+            Self::PasswordGiven => "passwordGiven",
         }
     }
 
     /// Whether the route the request matched is one the reason lets through:
     /// the route Rocket matched, never the address as sent, which can be
     /// written many ways.
-    fn lets_through(self, request: &Request<'_>) -> bool {
+    fn lets_through(&self, request: &Request<'_>) -> bool {
         request.route().is_some_and(|route| {
             route.uri.base().ends_with("/api")
                 && self
@@ -72,9 +91,19 @@ impl Hold {
 /// (401 and 403).
 pub const REFUSED: Status = Status::Locked;
 
-/// Why the person's sessions are held back, if they are.
+/// Why the person's sessions are held back, if they are: one read of both
+/// marks. A two-step hold whose rule no longer covers them, or that they meet
+/// now (the rule turned off, they left, the organization was deleted, a method
+/// set up elsewhere), ends here, so it never becomes a dead end.
 pub async fn of(user: &UserId, conn: &DbConn) -> ApiResult<Option<Hold>> {
-    Ok(AccountRecovery::password_is_given(user, conn).await?.then_some(Hold::PasswordGiven))
+    let (given, two_step) = AccountRecovery::holds(user, conn).await?;
+    if two_step {
+        match keykeeper_two_step::still_held(user, conn).await? {
+            Some(names) => return Ok(Some(Hold::SetUpTwoStep(names))),
+            None => AccountRecovery::two_step_hold_ends(user, conn).await?,
+        }
+    }
+    Ok(given.then_some(Hold::PasswordGiven))
 }
 
 /// Why to refuse a signed-in request, if it is: its person is held back, and it
@@ -84,13 +113,13 @@ pub async fn refuses(request: &Request<'_>, user: &UserId, conn: &DbConn) -> Api
 }
 
 /// The words a refused request carries to the catcher (`held`).
-pub struct HeldWords(pub &'static str);
+pub struct HeldWords(pub String);
 
 /// The body of `REFUSED`, in upstream's error shape, so an app shows the
 /// words: the reason's, which `Headers` kept for the request.
 #[catch(423)]
 pub fn held(request: &Request<'_>) -> Json<Value> {
-    let words = request.local_cache(|| HeldWords(keykeeper_given_password::CHOOSE_FIRST)).0;
+    let words = request.local_cache(|| HeldWords(NEUTRAL.to_owned())).0.as_str();
     Json(json!({
         "message": words,
         "validationErrors": { "": [words] },
@@ -109,9 +138,13 @@ pub fn held(request: &Request<'_>) -> Json<Value> {
 /// always.
 pub async fn sync(headers: &Headers, conn: &DbConn) -> ApiResult<Option<Json<Value>>> {
     let user = &headers.user;
-    if of(&user.uuid, conn).await.map_err(try_again)?.is_none() {
+    let Some(hold) = of(&user.uuid, conn).await.map_err(try_again)? else {
         return Ok(None);
-    }
+    };
+    let required_by = match &hold {
+        Hold::SetUpTwoStep(names) => json!(names),
+        Hold::PasswordGiven => Value::Null,
+    };
     let policies = |found: Vec<OrgPolicy>| found.iter().map(OrgPolicy::to_json).collect::<Vec<Value>>();
     Ok(Some(Json(json!({
         "profile": user.to_json(conn).await.map_err(try_again)?,
@@ -123,6 +156,11 @@ pub async fn sync(headers: &Headers, conn: &DbConn) -> ApiResult<Option<Json<Val
         "domains": null,
         "sends": [],
         "userDecryption": user_decryption(user),
+        "keykeeperHeld": hold.name(),
+        "keykeeperTwoStepRequiredBy": required_by,
         "object": "sync"
     }))))
 }
+
+#[cfg(test)]
+mod tests;

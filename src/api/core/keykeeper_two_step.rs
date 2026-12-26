@@ -44,10 +44,11 @@
 
 use std::net::IpAddr;
 
+use chrono::Utc;
 use num_traits::FromPrimitive;
 use rocket::{
     Request, Route,
-    http::Status,
+    http::{Method, Status},
     request::{FromRequest, Outcome},
     serde::json::Json,
 };
@@ -70,7 +71,8 @@ use crate::{
             Msp, MspClient, MspId, MspMembership, MspRole, MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy,
             OrgPolicyType, Organization, OrganizationId, RecoverySetup, RevokedUntilAccepted, SetupCause, SetupMark,
             TwoFactor, TwoFactorType, TwoStepNudgeDismissal, TwoStepScope, TwoStepSetupSession, UnacceptedMembership,
-            User, UserId, keykeeper_roles, qualifying_two_step,
+            User, UserId, keykeeper_recovery::AccountRecovery, keykeeper_recovery_sign_ins::hold_for_two_step,
+            keykeeper_roles, qualifying_two_step,
         },
     },
     error::MapResult,
@@ -780,7 +782,13 @@ pub async fn may_refresh(user: &User, sso_org: Option<&OrganizationId>, conn: &D
         return Ok(true);
     }
     let sso_orgs = counted_sso_orgs(&user.uuid, sso_org, conn).await?;
-    Ok(unmet(&user.uuid, &sso_orgs, conn).await?.is_empty())
+    if unmet(&user.uuid, &sso_orgs, conn).await?.is_empty() {
+        return Ok(true);
+    }
+    // A web vault session held back to setting it up goes on, held back
+    // (hold_sessions): every session that couldn't set it up ended then, and
+    // its refresh token with it.
+    Ok(AccountRecovery::holds(&user.uuid, conn).await?.1)
 }
 
 /// What a refresh says when the rule ends a session.
@@ -917,8 +925,9 @@ impl Watch {
     /// promotion, a new membership or staff role, a setting turned on) forgets
     /// every device remembered for two-step login, since one may have been
     /// remembered with an email code. Someone it covers who now has no method
-    /// that counts (newly covered, or their last one went) is signed out
-    /// everywhere at once (end_sessions), and sets one up at their next sign-in.
+    /// that counts (newly covered, or their last one went) is held back to
+    /// setting one up at once (hold_sessions): the web vault they have open
+    /// goes straight to set-up, and every other session ends.
     pub async fn settle(self, conn: &DbConn) -> EmptyResult {
         for (user_id, before) in self.0 {
             let now = Standing::of(&user_id, conn).await?;
@@ -932,37 +941,72 @@ impl Watch {
                 } else {
                     SetupCause::Rule
                 };
-                end_sessions(&user_id, Some(cause), &requirer_names(&now.requirements), conn).await?;
+                hold_sessions(&user_id, cause, &requirer_names(&now.requirements), conn).await?;
             }
         }
         Ok(())
     }
 }
 
-/// Signs someone out everywhere now: a new security stamp ends every access
-/// token, refresh token, and setup session (User::reset_security_stamp), and
-/// the apps hear it at once where they listen, with who requires two-step
-/// login (`required_by`) for the sign-in page to say (DESIGN.md, "Signed out
-/// by the server"). An account without a master password yet is left alone,
-/// as at sign-in (check_sign_in).
-async fn end_sessions(
-    user_id: &UserId,
-    cause: Option<SetupCause>,
-    required_by: &[String],
-    conn: &DbConn,
-) -> EmptyResult {
-    let Some(mut user) = User::find_by_uuid(user_id, conn).await else {
+/// Holds someone back to setting up two-step login, now (DESIGN.md, "Straight
+/// to set-up"): their web vault sessions that signed in themselves stay, held
+/// back to set-up (keykeeper_hold), and every other session ends at once,
+/// without a new security stamp (DeviceSession, `hold_for_two_step`). The
+/// devices that went hear why, with who requires it, for the sign-in page;
+/// the web vaults kept sync and go to set-up; then every one of their open
+/// connections closes. An account without a master password yet is left
+/// alone, as at sign-in (check_sign_in).
+async fn hold_sessions(user_id: &UserId, cause: SetupCause, required_by: &[String], conn: &DbConn) -> EmptyResult {
+    let Some(user) = User::find_by_uuid(user_id, conn).await else {
         return Ok(());
     };
     if user.password_hash.is_empty() {
         return Ok(());
     }
-    // The new stamp by itself, which nothing refuses (keykeeper_stale_saves),
-    // and the mark that they have to set it up (SetupMark).
-    user.end_sessions_marked(cause, conn).await?;
-    WS_USERS.send_logout_to_set_up_two_step(&user, required_by, conn).await;
+    let held = hold_for_two_step(user_id, cause, Utc::now().naive_utc(), conn).await?;
+    super::forget_reload_keys(user_id);
+    WS_USERS.send_two_step_hold(&user, &held, required_by, conn).await;
     Ok(())
 }
+
+/// Whether someone's sessions are still held back to setting up two-step
+/// login (keykeeper_hold, `of`): a rule still covers them, and they have no
+/// method that counts. Who requires it, or None once that's over.
+pub async fn still_held(user_id: &UserId, conn: &DbConn) -> ApiResult<Option<Vec<String>>> {
+    let requirements = requirements(user_id, conn).await?;
+    if requirements.is_empty() || has_qualifying(user_id, conn).await {
+        return Ok(None);
+    }
+    Ok(Some(requirer_names(&requirements)))
+}
+
+/// What a request held back to setting up two-step login is told, naming who
+/// requires it: "Harbor Print Co. requires two-step login. Set it up before
+/// you go on."
+pub fn set_up_first(names: &[String]) -> String {
+    format!("{} Set it up before you go on.", required_sentence(names))
+}
+
+/// What a session held back to setting up two-step login may still do, under
+/// `/api`: read who's signed in and the organizations' rules, and set up a
+/// method, as the setup session does (SetupHeaders). Everything else is
+/// refused, and so is anything added later, until it's named here.
+pub const SET_UP_FIRST_LETS_THROUGH: &[(Method, &str)] = &[
+    (Method::Get, "/accounts/profile"),
+    (Method::Get, "/accounts/revision-date"),
+    (Method::Get, "/sync"),
+    (Method::Get, "/keykeeper/two-step-setup"),
+    (Method::Post, "/two-factor/get-authenticator"),
+    (Method::Post, "/two-factor/authenticator"),
+    (Method::Put, "/two-factor/authenticator"),
+    (Method::Post, "/two-factor/get-webauthn"),
+    (Method::Post, "/two-factor/get-webauthn-challenge"),
+    (Method::Post, "/two-factor/webauthn"),
+    (Method::Put, "/two-factor/webauthn"),
+    (Method::Post, "/two-factor/get-duo"),
+    (Method::Post, "/two-factor/duo"),
+    (Method::Put, "/two-factor/duo"),
+];
 
 /// An API key (the CLI's client_credentials) skips two-step login, so it
 /// doesn't sign in someone the rule covers who has no method that counts. Once
@@ -1048,6 +1092,13 @@ pub async fn finish_setup(
         Device::clear_twofactor_remember_by_user(&user.uuid, conn).await?;
     }
     if session.is_none() {
+        // A web vault held back to setting it up (hold_sessions) goes on into
+        // the vault once a method counts. Its first method's answer carries
+        // the new two-step recovery code, as upstream's does.
+        if has_qualifying(&user.uuid, conn).await {
+            AccountRecovery::two_step_hold_ends(&user.uuid, conn).await?;
+            SetupMark::end(&user.uuid, conn).await?;
+        }
         return Ok(());
     }
     if !has_qualifying(&user.uuid, conn).await {
@@ -1073,7 +1124,7 @@ async fn recovery_setup_started(user: &User, conn: &DbConn) {
     if !CONFIG.mail_enabled() || !crate::ratelimit::recovery_setup_email_due(&user.uuid) {
         return;
     }
-    if let Err(e) = crate::mail::send_two_step_recovery_started(&user.email, &chrono::Utc::now().naive_utc()).await {
+    if let Err(e) = crate::mail::send_two_step_recovery_started(&user.email, &Utc::now().naive_utc()).await {
         error!("Error sending the email that the two-step recovery code was used: {e:#?}");
     }
 }
@@ -1116,7 +1167,7 @@ pub async fn finish_recovery_setup(
     }
     if CONFIG.mail_enabled()
         && let Err(e) =
-            crate::mail::send_recover_twofactor(&user.email, &ip.ip.to_string(), &chrono::Utc::now().naive_utc()).await
+            crate::mail::send_recover_twofactor(&user.email, &ip.ip.to_string(), &Utc::now().naive_utc()).await
     {
         error!("Error sending two-step login recovered email: {e:#?}");
     }
