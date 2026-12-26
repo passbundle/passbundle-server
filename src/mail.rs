@@ -904,14 +904,9 @@ fn two_step_reset_words(by_name: &str, by_email: &str, org: &str, next: TwoStepN
         format!("{who} ({by_email})")
     };
     let (org, sentence_start) = plain_name(org).map_or(("your organization", "Your organization"), |org| (org, org));
-    // One period after a name that ends with its own ("Harbor Print Co.").
-    let end = if org.ends_with('.') {
-        ""
-    } else {
-        "."
-    };
     let words = NoticeWords::new(format!("{sentence_start} reset your two-step login")).says(format!(
-        "{introduced} reset the two-step login of your PassBundle account for {org}{end} You're signed out on every device."
+        "{introduced} reset the two-step login of your PassBundle account for {org}{} You're signed out on every device.",
+        period_after(org)
     ));
     let words = match next {
         TwoStepNext::SetUpWithin24Hours => words.says(
