@@ -37,6 +37,7 @@ use crate::{
         },
     },
     mail,
+    util::period_after,
 };
 
 pub fn routes() -> Vec<Route> {
@@ -576,10 +577,7 @@ async fn join(data: Json<JoinData>, headers: Headers, conn: DbConn) -> JsonResul
                 err!(format!("Accept your emailed invitation to {} instead.", org.name))
             }
             if CONFIG.mail_enabled() && headers.user.verified_at.is_none() {
-                err!(format!(
-                    "Verify your email address first, then join {}. Settings, then My account, sends the email.",
-                    org.name
-                ))
+                err!(verify_first_words(&org.name))
             }
             // Invited by the directory alone (provisioning), with no owner's
             // or admin's app vouching for the address: the command's domains
@@ -690,6 +688,29 @@ async fn tell_owners(user: &User, org: &Organization, invited_by: Option<String>
         .await
         {
             error!("Error sending the join email for {}: {e:#?}", org.name);
+        }
+    }
+}
+
+fn verify_first_words(org: &str) -> String {
+    format!(
+        "Verify your email address first, then join {org}{} Settings, then My account, sends the email.",
+        period_after(org)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An organization's name may end in a period of its own.
+    #[test]
+    fn a_refusal_that_ends_in_the_organizations_name_has_one_period() {
+        for (org, end) in [("Harbor Print Co.", "Harbor Print Co."), ("Acme Dental", "Acme Dental.")] {
+            assert_eq!(
+                verify_first_words(org),
+                format!("Verify your email address first, then join {end} Settings, then My account, sends the email.")
+            );
         }
     }
 }

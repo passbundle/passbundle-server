@@ -58,6 +58,23 @@ fn public(name: &str) -> &'static str {
     text(V["keys"].as_array().unwrap().iter().find(|k| k["name"] == name).unwrap(), "publicKey")
 }
 
+/// A notice that ends in a family's or a person's name has one period, also
+/// when the name ends in one.
+#[test]
+fn a_notice_that_ends_in_a_name_has_one_period() {
+    for (family, end) in [("Harbor Print Co.", "Harbor Print Co."), ("Acme Dental", "Acme Dental.")] {
+        assert_eq!(turned_off_words("Ana", family), format!("Ana turned off family helpers for {end}"));
+        assert_eq!(not_your_helper_words("Ana", family), format!("Ana is no longer your helper through {end}"));
+        assert_eq!(not_helping_words("Ana", family), format!("You no longer help Ana through {end}"));
+    }
+    for (person, end) in [("Sam Hill Jr.", "Sam Hill Jr."), ("Ana Lopez", "Ana Lopez.")] {
+        assert_eq!(
+            not_helping_since_words(&format!("{person} turned on Strict"), person),
+            format!("{person} turned on Strict, so you no longer help {end}")
+        );
+    }
+}
+
 /// Every route the server mounts, mounted as it mounts them: Rocket refuses to
 /// start when two take the same request at the same rank, which only shows
 /// when it starts (twice so far with the helpers' routes).
