@@ -460,9 +460,10 @@ impl SetupCause {
 /// (`SetupCause::lasts`), or until they finish a sign-in, the new-device check
 /// takes a code by email from them at once, though a rule covers them
 /// (keykeeper_new_device). An admin's reset always starts its 24 hours again,
-/// and while it stands no other cause makes the mark last longer. Otherwise a
-/// new cause sets it anew, and the same one again, while it stands, doesn't
-/// move it. See DESIGN.md, "Has to set up two-step login".
+/// and while it stands no other cause makes the mark last longer; a set-up
+/// answer never takes its place, even after it. Otherwise a new cause sets it
+/// anew, and the same one again, while it stands, doesn't move it. See
+/// DESIGN.md, "Has to set up two-step login".
 pub struct SetupMark;
 
 /// How long the mark stands, but for an admin's reset.
@@ -489,6 +490,13 @@ impl SetupMark {
                     .execute(conn)
                     .map(drop)
             }
+            // A set-up answer never takes a reset's place, standing or over:
+            // the row stays only while no sign-in has finished, so it's this
+            // reset's, and a known device's sign-in with the master password
+            // alone mustn't open the emailed code again. That device still
+            // gets in to set it up; a new reset, or a rule that newly covers
+            // them, sets the mark again.
+            Some((kept, _)) if kept == SetupCause::Reset.word() && cause == SetupCause::SetUpAnswer => Ok(()),
             // Nothing makes a standing reset's mark last longer.
             Some((kept, at)) if kept == SetupCause::Reset.word() && stands(&kept, at) => Ok(()),
             Some((kept, at)) if kept == cause.word() && stands(&kept, at) => Ok(()),

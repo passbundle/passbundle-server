@@ -407,8 +407,14 @@ async fn the_mark_stands_for_a_while(pool: DbPool) {
         assert_eq!(marked_at(&ben, &conn).await, reset, "{other:?} doesn't make a reset's mark last longer");
     }
     set(SetupCause::Reset, ago(30)).await;
-    assert!(marked_at(&ben, &conn).await > reset, "another reset starts its 24 hours again");
+    let reset = marked_at(&ben, &conn).await;
+    assert!(reset > Some(ago(50)), "another reset starts its 24 hours again");
     assert!(!SetupMark::stands(&ben.uuid, &conn).await.unwrap(), "24 hours, no more");
+    // A set-up answer, a known device's sign-in with the master password
+    // alone, never takes its place, even after its 24 hours.
+    set(SetupCause::SetUpAnswer, ago(2)).await;
+    assert_eq!(marked_at(&ben, &conn).await, reset, "a set-up answer after a reset's 24 hours");
+    assert!(!SetupMark::stands(&ben.uuid, &conn).await.unwrap(), "still over");
 
     // Every other cause: 7 days.
     set(SetupCause::Rule, ago(1)).await;
@@ -580,7 +586,9 @@ async fn a_reset_lets_in_for_24_hours(pool: DbPool) {
     };
 
     reset_hours_ago(23).await;
-    setup_session(&with_device_token(&server, &erin, "browser-one", None).await, "23 hours after the reset");
+    let first = with_device_token(&server, &erin, "browser-one", None).await;
+    setup_session(&first, "23 hours after the reset");
+    let known = first.1["TwoFactorToken"].as_str().expect("the device token").to_owned();
 
     reset_hours_ago(25).await;
     let (status, body) = with_device_token(&server, &erin, "browser-two", None).await;
@@ -593,6 +601,12 @@ async fn a_reset_lets_in_for_24_hours(pool: DbPool) {
         format!("{NOBODY} Sign in on a device you've used before, or ask an owner of Acme Dental for help."),
         "{body}"
     );
+    // That browser still gets in to set it up, and its set-up answer doesn't
+    // open the emailed code again for a new one.
+    setup_session(&with_device_token(&server, &erin, "browser-one", Some(&known)).await, "the browser she used");
+    let (status, body) = with_device_token(&server, &erin, "browser-two", None).await;
+    assert_eq!(status, 400, "a new device after the known one's set-up answer: {body}");
+    assert!(body["KeykeeperTwoStepSetup"].is_null(), "{body}");
 
     // Frank resets it again: in.
     SetupMark::set(&erin.uuid, SetupCause::Reset, &conn).await.unwrap();
