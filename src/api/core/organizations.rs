@@ -4051,7 +4051,8 @@ async fn recover_account(
     // email and the admin's answer: where a rule requires two-step login of
     // them, a code by email and setting it up again within 24 hours
     // ("Has to set up two-step login").
-    let next = if !super::keykeeper_two_step::requirements(&user.uuid, &conn).await?.is_empty() {
+    let required_by = super::keykeeper_two_step::required_by(&user.uuid, &conn).await?;
+    let next = if !required_by.is_empty() {
         mail::TwoStepNext::SetUpWithin24Hours
     } else if fallback_2fa_email {
         mail::TwoStepNext::CodesByEmail
@@ -4068,8 +4069,8 @@ async fn recover_account(
         &org.name,
         req.reset_master_password,
         req.reset_two_factor,
-        fallback_2fa_email,
         next,
+        &required_by,
     )
     .await
     {

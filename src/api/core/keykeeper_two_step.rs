@@ -521,6 +521,12 @@ fn requirer_names(unmet: &[Requirement]) -> Vec<String> {
     names
 }
 
+/// Who requires two-step login of this person, each named once, for the
+/// email about a reset.
+pub async fn required_by(user_id: &UserId, conn: &DbConn) -> ApiResult<Vec<String>> {
+    Ok(requirer_names(&requirements(user_id, conn).await?))
+}
+
 /// What someone a two-step rule covers is told where a way back would skip
 /// their second step (R2): only that, which is true for anyone. Where it's
 /// said before anything starts, `cannot_be_skipped_for` says what's left.

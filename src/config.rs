@@ -2287,6 +2287,7 @@ where
     hb.register_helper("to_json", Box::new(to_json));
     hb.register_helper("webver", Box::new(webver));
     hb.register_helper("vwver", Box::new(vwver));
+    hb.register_helper("period_after", Box::new(period_after));
 
     macro_rules! reg {
         ($name:expr) => {{
@@ -2446,6 +2447,9 @@ handlebars::handlebars_helper!(webver: | web_vault_version: String |
 handlebars::handlebars_helper!(vwver: | vw_version: String |
     semver::VersionReq::parse(&vw_version).expect("Invalid Vaultwarden version compare string").matches(&VW_VERSION)
 );
+
+// Keykeeper: the period after a name that ends a sentence (util::period_after).
+handlebars::handlebars_helper!(period_after: |text: str| crate::util::period_after(text));
 
 // Keykeeper: the defaults and checks that depend on DOMAIN.
 #[cfg(test)]

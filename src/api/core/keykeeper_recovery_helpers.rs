@@ -75,7 +75,7 @@ use crate::{
     },
     keykeeper_hybrid,
     mail::{CanceledBy, RecoveryNotice},
-    util::{format_date, is_valid_email},
+    util::{format_date, is_valid_email, period_after},
 };
 use data_encoding::BASE64;
 use rocket::{Route, serde::json::Json};
@@ -232,6 +232,23 @@ async fn tell_person(person: &UserId, message: &str, conn: &DbConn) {
     if let Some(user) = User::find_by_uuid(person, conn).await {
         tell(&user, message, conn).await;
     }
+}
+
+fn turned_off_words(member: &str, family: &str) -> String {
+    format!("{member} turned off family helpers for {family}{}", period_after(family))
+}
+
+fn not_your_helper_words(helper: &str, family: &str) -> String {
+    format!("{helper} is no longer your helper through {family}{}", period_after(family))
+}
+
+fn not_helping_words(person: &str, family: &str) -> String {
+    format!("You no longer help {person} through {family}{}", period_after(family))
+}
+
+/// `why` is what the person did, or what happened to their account.
+fn not_helping_since_words(why: &str, person: &str) -> String {
+    format!("{why}, so you no longer help {person}{}", period_after(person))
 }
 
 pub(crate) async fn canceled(change: &Removed, conn: &DbConn) {
@@ -729,7 +746,7 @@ async fn put_family_choice(
         let family_name =
             Organization::find_by_uuid(&org_id, &conn).await.map_or_else(|| "your family".into(), |o| o.name);
         let member_name = headers.user.display_name();
-        let message = format!("{member_name} turned off family helpers for {family_name}.");
+        let message = turned_off_words(member_name, &family_name);
         for member in Membership::find_by_org(&org_id, &conn).await {
             if member.status == MembershipStatus::Confirmed as i32
                 && member.atype == MembershipType::Owner as i32
@@ -798,16 +815,10 @@ pub(crate) async fn notify_family_ended(org: &OrganizationId, changed: &Removed,
             && told.insert((&entry.person_uuid, helper))
         {
             if let Some(owner) = User::find_by_uuid(helper, conn).await {
-                tell_person(
-                    &entry.person_uuid,
-                    &format!("{} is no longer your helper through {name}.", owner.display_name()),
-                    conn,
-                )
-                .await;
+                tell_person(&entry.person_uuid, &not_your_helper_words(owner.display_name(), &name), conn).await;
             }
             if let Some(person) = User::find_by_uuid(&entry.person_uuid, conn).await {
-                tell_person(helper, &format!("You no longer help {} through {name}.", person.display_name()), conn)
-                    .await;
+                tell_person(helper, &not_helping_words(person.display_name(), &name), conn).await;
             }
         }
     }
@@ -902,7 +913,7 @@ pub(crate) async fn before_account_deleted(user: &User, conn: &DbConn) -> EmptyR
     let changed = crate::db::models::keykeeper_recovery_helpers::remove_all_for_user(&user.uuid, true, conn).await?;
     let name = user.display_name();
     let to_helped = format!("{name}'s account was deleted, so {name} is no longer your helper.");
-    let to_helpers = format!("{name}'s account was deleted, so you no longer help {name}.");
+    let to_helpers = not_helping_since_words(&format!("{name}'s account was deleted"), name);
     notify_both_sides(&user.uuid, &to_helped, &to_helpers, &changed, conn).await;
     Ok(())
 }
@@ -914,7 +925,7 @@ pub(crate) async fn notify_msp_staff_joined(user_id: &UserId, changed: &Removed,
     let name =
         User::find_by_uuid(user_id, conn).await.map_or_else(|| "Someone".into(), |u| u.display_name().to_owned());
     let to_helped = format!("{name} joined an MSP's staff, so {name} is no longer your helper.");
-    let to_helpers = format!("{name} joined an MSP's staff, so you no longer help {name}.");
+    let to_helpers = not_helping_since_words(&format!("{name} joined an MSP's staff"), &name);
     notify_both_sides(user_id, &to_helped, &to_helpers, changed, conn).await;
 }
 
@@ -925,6 +936,6 @@ pub(crate) async fn notify_strict_turned_on(user_id: &UserId, changed: &Removed,
     let name =
         User::find_by_uuid(user_id, conn).await.map_or_else(|| "Someone".into(), |u| u.display_name().to_owned());
     let to_helped = format!("{name} turned on Strict, so {name} is no longer your helper.");
-    let to_helpers = format!("{name} turned on Strict, so you no longer help {name}.");
+    let to_helpers = not_helping_since_words(&format!("{name} turned on Strict"), &name);
     notify_both_sides(user_id, &to_helped, &to_helpers, changed, conn).await;
 }
