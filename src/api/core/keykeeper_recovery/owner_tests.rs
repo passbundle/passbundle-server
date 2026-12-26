@@ -1010,7 +1010,7 @@ async fn a_web_vault_held_back_ends_with_it(pool: DbPool) {
     let acme = requires_it("Acme Dental", &conn).await;
     let holds = async |user: &User, browser: &str| {
         let now = Utc::now().naive_utc();
-        let held = hold_for_two_step(&user.uuid, SetupCause::Rule, now, &conn).await.unwrap();
+        let held = hold_for_two_step(&user.uuid, now, &conn).await.unwrap();
         assert_eq!(held.kept, [DeviceId::from(browser.to_owned())], "{}", user.email);
     };
 

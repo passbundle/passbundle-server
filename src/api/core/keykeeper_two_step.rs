@@ -1020,38 +1020,74 @@ impl Watch {
     /// promotion, a new membership or staff role, a setting turned on) forgets
     /// every device remembered for two-step login, since one may have been
     /// remembered with an email code. Someone it covers who now has no method
-    /// that counts (newly covered, or their last one went) is held back to
-    /// setting one up at once (hold_sessions): the web vault they have open
-    /// goes straight to set-up, and every other session ends.
+    /// that counts is dealt with at once, by why. Where the rule came to cover
+    /// them, they're held back to setting one up (hold_sessions): the web vault
+    /// they have open goes straight to set-up, and every other session ends.
+    /// Where their last one went, also at the same moment, they're signed out
+    /// everywhere (end_sessions), and set one up at their next sign-in.
     pub async fn settle(self, conn: &DbConn) -> EmptyResult {
+        self.settled(false, conn).await
+    }
+
+    /// `settle`, after an admin reset their two-step login: they're signed out
+    /// everywhere, also where they had no method that counts yet and were held
+    /// back to setting one up, and nothing is held back any more.
+    pub async fn settle_reset(self, conn: &DbConn) -> EmptyResult {
+        self.settled(true, conn).await
+    }
+
+    async fn settled(self, reset: bool, conn: &DbConn) -> EmptyResult {
         for (user_id, before) in self.0 {
             let now = Standing::of(&user_id, conn).await?;
             let newly = now.requirements.iter().any(|r| !before.requirements.contains(r));
             if newly {
                 Device::clear_twofactor_remember_by_user(&user_id, conn).await?;
             }
-            if !now.qualifying && !now.requirements.is_empty() && (newly || before.qualifying) {
-                let cause = if before.qualifying {
-                    SetupCause::Removed
-                } else {
-                    SetupCause::Rule
-                };
-                hold_sessions(&user_id, cause, &requirer_names(&now.requirements), conn).await?;
+            if now.qualifying || now.requirements.is_empty() {
+                continue;
+            }
+            let required_by = requirer_names(&now.requirements);
+            if before.qualifying || (reset && AccountRecovery::holds(&user_id, conn).await?.1) {
+                end_sessions(&user_id, &required_by, conn).await?;
+            } else if newly {
+                hold_sessions(&user_id, &required_by, conn).await?;
             }
         }
         Ok(())
     }
 }
 
-/// Holds someone back to setting up two-step login, now (DESIGN.md, "Straight
-/// to set-up"): their web vault sessions that signed in themselves stay, held
-/// back to set-up (keykeeper_hold), and every other session ends at once,
-/// without a new security stamp (DeviceSession, `hold_for_two_step`). The
-/// devices that went hear why, with who requires it, for the sign-in page;
-/// the web vaults kept sync and go to set-up; then every one of their open
-/// connections closes. An account without a master password yet is left
-/// alone, as at sign-in (check_sign_in).
-async fn hold_sessions(user_id: &UserId, cause: SetupCause, required_by: &[String], conn: &DbConn) -> EmptyResult {
+/// Signs someone out everywhere now, whose last method that counts went
+/// (`SetupCause::Removed`): a new security stamp ends every access token,
+/// refresh token, and setup session (User::reset_security_stamp), the web
+/// vault's too, held back or not, and the apps hear it at once where they
+/// listen, with who requires two-step login (`required_by`) for the sign-in
+/// page to say (DESIGN.md, "Signed out by the server"). An account without a
+/// master password yet is left alone, as at sign-in (check_sign_in).
+async fn end_sessions(user_id: &UserId, required_by: &[String], conn: &DbConn) -> EmptyResult {
+    let Some(mut user) = User::find_by_uuid(user_id, conn).await else {
+        return Ok(());
+    };
+    if user.password_hash.is_empty() {
+        return Ok(());
+    }
+    // The new stamp by itself, which nothing refuses (keykeeper_stale_saves),
+    // and the mark that they have to set it up (SetupMark).
+    user.end_sessions_marked(Some(SetupCause::Removed), conn).await?;
+    WS_USERS.send_logout_to_set_up_two_step(&user, required_by, conn).await;
+    Ok(())
+}
+
+/// Holds someone a two-step rule came to cover (`SetupCause::Rule`) back to
+/// setting one up, now (DESIGN.md, "Straight to set-up"): their web vault
+/// sessions that signed in themselves stay, held back to set-up
+/// (keykeeper_hold), and every other session ends at once, without a new
+/// security stamp (DeviceSession, `hold_for_two_step`). The devices that went
+/// hear why, with who requires it, for the sign-in page; the web vaults kept
+/// sync and go to set-up; then every one of their open connections closes. An
+/// account without a master password yet is left alone, as at sign-in
+/// (check_sign_in).
+async fn hold_sessions(user_id: &UserId, required_by: &[String], conn: &DbConn) -> EmptyResult {
     let Some(mut user) = User::find_by_uuid(user_id, conn).await else {
         return Ok(());
     };
@@ -1059,7 +1095,7 @@ async fn hold_sessions(user_id: &UserId, cause: SetupCause, required_by: &[Strin
         return Ok(());
     }
     user.updated_at = Utc::now().naive_utc();
-    let held = hold_for_two_step(user_id, cause, user.updated_at, conn).await?;
+    let held = hold_for_two_step(user_id, user.updated_at, conn).await?;
     super::forget_reload_keys(user_id);
     WS_USERS.send_two_step_hold(&user, &held, required_by);
     Ok(())

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use super::{
     super::{
         keykeeper_given_password::{CHOOSE_FIRST, tests as given},
-        keykeeper_recovery::tests::{PASSWORD, account, ip, member_of},
+        keykeeper_recovery::tests::{PASSWORD, account, authenticator, ip, member_of},
         keykeeper_two_step::{SET_UP_FIRST_LETS_THROUGH, Watch, unmet_in_session},
     },
     REFUSED,
@@ -35,10 +35,12 @@ use crate::{
             keykeeper_recovery::AccountRecovery,
             keykeeper_recovery_sign_ins::{SessionProof, hold_for_two_step},
         },
-        schema::{devices, users},
+        schema::{auth_requests, devices, users},
     },
 };
 
+mod method_taken;
+mod waiting_request;
 mod who_goes_on;
 
 /// What a held request is told.
@@ -150,6 +152,23 @@ async fn signed_in_on(server: &Client, user: &User, device: &str, device_type: u
     let known = KnownDeviceToken::issue(&user.uuid, &id, Utc::now().naive_utc(), conn).await;
     let known = format!("&twoFactorProvider=5&twoFactorToken={known}");
     Session::of(&token(server, password_form(user, PASSWORD, device, device_type, &known)).await)
+}
+
+/// The account's `device` was remembered at an earlier two-step login: the
+/// token that says so.
+async fn remembered_on(user: &User, device: &str, conn: &DbConn) -> String {
+    let mut device = Device::find_by_uuid_and_user(&device.to_owned().into(), &user.uuid, conn).await.unwrap();
+    let token = device.refresh_twofactor_remember();
+    conn.run(move |conn| {
+        diesel::update(
+            devices::table.filter(devices::user_uuid.eq(device.user_uuid)).filter(devices::uuid.eq(device.uuid)),
+        )
+        .set(devices::twofactor_remember.eq(device.twofactor_remember))
+        .execute(conn)
+    })
+    .await
+    .unwrap();
+    token
 }
 
 /// A web vault on a computer of Nora's that `device` approved the sign-in of,
@@ -485,7 +504,7 @@ async fn a_phone_that_went_is_told(pool: DbPool) {
         phone.push_token.clone_from(&push);
         phone.save_signed_in(&nora, None, &conn).await.unwrap();
         let now = Utc::now().naive_utc();
-        let held = hold_for_two_step(&nora.uuid, SetupCause::Rule, now, &conn).await.unwrap();
+        let held = hold_for_two_step(&nora.uuid, now, &conn).await.unwrap();
         assert_eq!((held.kept.len(), held.ended.len(), held.phones), (0, 1, push.is_some()));
         assert!(!Device::check_user_has_push_device(&nora.uuid, &conn).await, "the phone's device is gone");
     }

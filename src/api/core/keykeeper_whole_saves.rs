@@ -717,8 +717,10 @@ impl KeyChange {
 /// to link). The web vault tabs' reload keys, which are only in memory, go
 /// once it's saved. When they ended is kept, so no device signed out by it
 /// approves a new device's sign-in until it signs in again
-/// (keykeeper_new_device, `can_approve`).
+/// (keykeeper_new_device, `can_approve`). None is left to hold back to setting
+/// up two-step login (keykeeper_hold) either: the next sign-in does that.
 pub(crate) fn end_sessions(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+    crate::db::models::keykeeper_recovery::AccountRecovery::two_step_hold_ends_in(user, conn)?;
     crate::db::models::SessionsEnded::record(user, Utc::now().naive_utc(), conn)?;
     diesel::delete(push_endpoints::table.filter(push_endpoints::user_uuid.eq(user))).execute(conn)?;
     let own_devices: Vec<DeviceId> =

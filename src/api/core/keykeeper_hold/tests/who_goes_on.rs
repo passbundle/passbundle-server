@@ -7,7 +7,7 @@ use super::*;
 
 /// Asked with an ended session's tokens: every request, the live connection,
 /// and a refresh refuse it.
-async fn is_over(server: &Client, session: &Session, what: &str) {
+pub(super) async fn is_over(server: &Client, session: &Session, what: &str) {
     for path in ["/api/sync", "/api/accounts/profile", "/api/ciphers", "/notifications/hub"] {
         assert_eq!(asked(server, Method::Get, path, &session.access, None).await.0, 401, "{what}: {path}");
     }
@@ -17,7 +17,7 @@ async fn is_over(server: &Client, session: &Session, what: &str) {
 
 /// A session that goes on: into the vault, the live connection, and past a
 /// refresh.
-async fn goes_on(server: &Client, session: &Session, what: &str) {
+pub(super) async fn goes_on(server: &Client, session: &Session, what: &str) {
     assert_eq!(is_held(server, session, what).await, None, "{what}");
     let refreshed = Session::of(&token(server, session.refresh.clone().unwrap()).await);
     assert_eq!(is_held(server, &refreshed, what).await, None, "{what}, refreshed");
@@ -25,7 +25,7 @@ async fn goes_on(server: &Client, session: &Session, what: &str) {
 
 /// An authenticator key's code in the next half minute, which the server takes
 /// too: it takes none twice.
-fn next_code(key: &str) -> String {
+pub(super) fn next_code(key: &str) -> String {
     code_at(key, u64::try_from(Utc::now().timestamp()).unwrap() + 30)
 }
 
@@ -140,17 +140,7 @@ async fn stopped_between_the_two_saves(pool: DbPool) {
         "its set-up page can say to sign in again: {info}"
     );
 
-    let mut laptop =
-        Device::find_by_uuid_and_user(&DeviceId::from(LAPTOP.to_owned()), &harbor.nora.uuid, &conn).await.unwrap();
-    let remembered = laptop.refresh_twofactor_remember();
-    let (user, kept) = (harbor.nora.uuid.clone(), laptop.twofactor_remember.clone());
-    conn.run(move |conn| {
-        diesel::update(devices::table.filter(devices::user_uuid.eq(user)).filter(devices::uuid.eq(laptop.uuid)))
-            .set(devices::twofactor_remember.eq(kept))
-            .execute(conn)
-    })
-    .await
-    .unwrap();
+    let remembered = remembered_on(&harbor.nora, LAPTOP, &conn).await;
     let more = format!("&twoFactorProvider=5&twoFactorToken={remembered}");
     let (status, answer) = token(&server, password_form(&harbor.nora, PASSWORD, LAPTOP, 10, &more)).await;
     assert_eq!((status, &answer["TwoFactorProviders"]), (400, &json!(["0"])), "it's asked for: {answer}");

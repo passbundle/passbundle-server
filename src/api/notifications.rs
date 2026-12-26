@@ -527,11 +527,21 @@ impl WebSocketUsers {
     /// sign-out sends, by what the save found (`HeldSessions::phones`), since
     /// their devices are gone.
     pub fn send_two_step_hold(&self, user: &User, held: &HeldSessions, required_by: &[String]) {
-        let why = vec![
+        self.send_sessions_ended(user, held, Self::set_up_two_step(required_by));
+    }
+
+    /// Keykeeper: `send_logout` for someone a two-step rule covers whose last
+    /// method that counts went, with why, as `send_two_step_hold` says it.
+    pub async fn send_logout_to_set_up_two_step(&self, user: &User, required_by: &[String], conn: &DbConn) {
+        self.send_logout_saying(user, None, Self::set_up_two_step(required_by), conn).await;
+    }
+
+    /// Why a two-step rule signed someone out, with who requires it.
+    fn set_up_two_step(required_by: &[String]) -> Vec<(Value, Value)> {
+        vec![
             ("KeykeeperReason".into(), "setUpTwoStep".into()),
             ("KeykeeperRequiredBy".into(), Value::Array(required_by.iter().map(|n| n.as_str().into()).collect())),
-        ];
-        self.send_sessions_ended(user, held, why);
+        ]
     }
 
     /// Keykeeper: someone held back set it up, and only the session they did it

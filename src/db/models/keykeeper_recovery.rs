@@ -1669,8 +1669,8 @@ impl AccountRecovery {
     }
 
     /// Nothing is held back for two-step login any more, in the caller's
-    /// transaction (`finish_two_step_hold`, `end_two_step_hold`). An account
-    /// with no row has nothing to clear.
+    /// transaction (`finish_two_step_hold`, `end_two_step_hold`, and wherever
+    /// every session ends). An account with no row has nothing to clear.
     pub(crate) fn two_step_hold_ends_in(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
         diesel::update(keykeeper_account_recovery::table.filter(keykeeper_account_recovery::user_uuid.eq(user)))
             .set(keykeeper_account_recovery::two_step_held.eq(false))
