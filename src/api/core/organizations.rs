@@ -4069,7 +4069,6 @@ async fn recover_account(
         &org.name,
         req.reset_master_password,
         req.reset_two_factor,
-        fallback_2fa_email,
         next,
         &required_by,
     )

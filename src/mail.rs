@@ -2662,7 +2662,7 @@ mod tests {
             assert_eq!(plain_name(name), plain.then_some(name.trim()), "{name:?}");
         }
         let words =
-            password_given_words("evil.example", "olivia@acme.test", "https://evil.example", TwoStepAfter::Kept);
+            password_given_words("evil.example", "olivia@acme.test", "https://evil.example", TwoStepAfter::Kept, &[]);
         let said = format!("{} {} {}", words.subject, words.paragraphs.join(" "), words.after.join(" "));
         assert!(!said.contains("evil"), "{said}");
         assert!(
