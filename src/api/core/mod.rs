@@ -17,6 +17,7 @@ mod keykeeper_everyone;
 mod keykeeper_family_link;
 mod keykeeper_folder_looks;
 pub mod keykeeper_given_password;
+pub mod keykeeper_hold;
 mod keykeeper_invitations;
 mod keykeeper_joining;
 mod keykeeper_member_health;
@@ -393,7 +394,7 @@ fn config() -> Json<Value> {
 }
 
 pub fn catchers() -> Vec<Catcher> {
-    catchers![api_not_found, keykeeper_given_password::choose_first]
+    catchers![api_not_found, keykeeper_hold::held]
 }
 
 #[catch(404)]

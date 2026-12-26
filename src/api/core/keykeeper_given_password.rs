@@ -6,12 +6,10 @@
 //! is marked (`AccountRecovery::password_was_given`), and this server holds
 //! the vault back, whatever app asks:
 //!
-//! - Every signed-in request passes `refuses` (auth.rs, `Headers`), which lets
-//!   through only what choosing a master password needs (`LET_THROUGH`).
-//!   Anything new is refused by itself. The live connection, which takes its
-//!   token outside `Headers`, asks `AccountRecovery::password_is_given` itself.
-//! - The sync carries the profile and the organizations' policies, and nothing
-//!   of the vault (`sync`).
+//! - Every signed-in request is held back (keykeeper_hold), letting through
+//!   only what choosing a master password needs (`LET_THROUGH`). Anything new
+//!   is refused by itself, with `CHOOSE_FIRST`. The live connection asks too,
+//!   and the sync carries nothing of the vault.
 //! - A sign-in is let in only from an app that says it asks for a new master
 //!   password (`check_sign_in`). Any other is told to use the web vault, which
 //!   is served with this server and so always asks.
@@ -23,21 +21,16 @@
 //! another recovery. A database that can't say is "try again" (503), never a
 //! no.
 
-use rocket::{
-    Request,
-    http::{Method, Status},
-    serde::json::Json,
-};
-use serde_json::{Value, json};
+use rocket::http::Method;
+use serde_json::json;
 
-use super::{accounts::KDFData, ciphers::user_decryption};
+use super::accounts::KDFData;
 use crate::{
     CONFIG,
-    api::{ApiResult, EmptyResult, identity::try_again},
-    auth::Headers,
+    api::{EmptyResult, identity::try_again},
     db::{
         DbConn,
-        models::{OrgPolicy, User, UserId, keykeeper_recovery::AccountRecovery},
+        models::{User, keykeeper_recovery::AccountRecovery},
     },
     mail::{self, RecoveryNotice, TwoStepAfter},
 };
@@ -45,51 +38,21 @@ use crate::{
 /// What a signed-in request may still do, under `/api`: read who's signed in
 /// and the organizations' rules for a master password, and set one. Everything
 /// else is refused, and so is anything added later, until it's named here.
-const LET_THROUGH: &[(Method, &str)] = &[
+pub(super) const LET_THROUGH: &[(Method, &str)] = &[
     (Method::Get, "/accounts/profile"),
     (Method::Get, "/accounts/revision-date"),
     (Method::Get, "/sync"),
     (Method::Post, "/accounts/password"),
 ];
 
-/// What a refused request is told. Its status (`REFUSED`) isn't one the apps
-/// sign out for (401 and 403).
+/// What a refused request is told, with the hold's status (keykeeper_hold,
+/// `REFUSED`), which isn't one the apps sign out for (401 and 403).
 pub const CHOOSE_FIRST: &str = "Your organization gave you a new master password. Choose your own before you go on.";
-pub const REFUSED: Status = Status::Locked;
 
-/// Whether the route the request matched is one of `LET_THROUGH`: the route
-/// Rocket matched, never the address as sent, which can be written many ways.
-fn lets_through(request: &Request<'_>) -> bool {
-    request.route().is_some_and(|route| {
-        route.uri.base().ends_with("/api")
-            && LET_THROUGH
-                .iter()
-                .any(|(method, path)| route.method == *method && route.uri.unmounted_origin.path() == *path)
-    })
-}
-
-/// Whether to refuse a signed-in request: its person has a master password
-/// they were given, and it isn't one of the few that choosing their own needs.
-pub async fn refuses(request: &Request<'_>, user: &UserId, conn: &DbConn) -> ApiResult<bool> {
-    Ok(AccountRecovery::password_is_given(user, conn).await? && !lets_through(request))
-}
-
-/// The body of `REFUSED`, in upstream's error shape, so an app shows the
-/// words.
-#[catch(423)]
-pub fn choose_first() -> Json<Value> {
-    Json(json!({
-        "message": CHOOSE_FIRST,
-        "validationErrors": { "": [CHOOSE_FIRST] },
-        "errorModel": { "message": CHOOSE_FIRST, "object": "error" },
-        "error": "",
-        "error_description": "",
-        "exceptionMessage": null,
-        "exceptionStackTrace": null,
-        "innerExceptionMessage": null,
-        "object": "error",
-    }))
-}
+// The hold and its sync, for this module's tests, which ask them by these
+// names as they did before the hold had a module of its own.
+#[cfg(test)]
+use super::keykeeper_hold::{REFUSED, sync};
 
 /// Whether a sign-in may go on, once its password, approval, or single sign-on
 /// checked out. An app says it asks for a new master password with
@@ -126,29 +89,6 @@ pub async fn check_api_key(user: &User, conn: &DbConn) -> EmptyResult {
         "Your organization gave you a new master password. An API key can't sign in until you've chosen your own: open {} in a browser and sign in with the one you were given.",
         CONFIG.domain()
     ))
-}
-
-/// The sync while the vault is held back: who's signed in and the
-/// organizations' policies, which the new master password has to meet. None
-/// when it isn't, and the sync goes on as always.
-pub async fn sync(headers: &Headers, conn: &DbConn) -> ApiResult<Option<Json<Value>>> {
-    let user = &headers.user;
-    if !AccountRecovery::password_is_given(&user.uuid, conn).await.map_err(try_again)? {
-        return Ok(None);
-    }
-    let policies = |found: Vec<OrgPolicy>| found.iter().map(OrgPolicy::to_json).collect::<Vec<Value>>();
-    Ok(Some(Json(json!({
-        "profile": user.to_json(conn).await.map_err(try_again)?,
-        "folders": [],
-        "collections": [],
-        "policies": policies(OrgPolicy::find_confirmed_by_user(&user.uuid, conn).await.map_err(try_again)?),
-        "policiesNew": policies(OrgPolicy::find_accepted_and_confirmed_by_user(&user.uuid, conn).await.map_err(try_again)?),
-        "ciphers": [],
-        "domains": null,
-        "sends": [],
-        "userDecryption": user_decryption(user),
-        "object": "sync"
-    }))))
 }
 
 /// Whether a new master password may replace one the person was given: not the
