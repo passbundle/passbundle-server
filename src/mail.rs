@@ -23,7 +23,7 @@ use crate::{
         keykeeper_recovery_sign_ins::SignInHow,
     },
     error::Error,
-    util::upcase_first,
+    util::{period_after, upcase_first},
 };
 
 fn sendmail_transport() -> AsyncSendmailTransport<Tokio1Executor> {
@@ -850,11 +850,14 @@ fn new_device_check_text(
 }
 
 /// What an organization's account recovery did to two-step login.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TwoStepAfter {
     Kept,
     Off,
     ByEmail,
+    /// Reset where a rule requires it of them: they set it up again first,
+    /// within 24 hours, then choose their own master password.
+    SetUpWithin24Hours,
 }
 
 /// Keykeeper: how someone whose organization reset only their two-step login
@@ -862,8 +865,9 @@ pub enum TwoStepAfter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TwoStepNext {
     /// A rule requires it of them: a code by email, then setting it up again,
-    /// within the 7 days that lets them in by email.
-    SetUpWithin7Days,
+    /// within the 24 hours that an admin's reset lets them in by email
+    /// (`SetupCause::lasts`).
+    SetUpWithin24Hours,
     /// No rule requires it: their master password, and their codes by email
     /// from now on.
     CodesByEmail,
@@ -876,9 +880,9 @@ pub enum TwoStepNext {
 /// their two-step login, as the admin who did it is told, about `name`.
 pub fn two_step_reset_next(name: &str, next: TwoStepNext) -> String {
     match next {
-        TwoStepNext::SetUpWithin7Days => {
+        TwoStepNext::SetUpWithin24Hours => {
             format!(
-                "{name} signs in with a code sent to their email, then sets up two-step login again. They have 7 days."
+                "{name} signs in with a code sent to their email, then sets up two-step login again. They have 24 hours."
             )
         }
         TwoStepNext::CodesByEmail => {
@@ -900,18 +904,13 @@ fn two_step_reset_words(by_name: &str, by_email: &str, org: &str, next: TwoStepN
         format!("{who} ({by_email})")
     };
     let (org, sentence_start) = plain_name(org).map_or(("your organization", "Your organization"), |org| (org, org));
-    // One period after a name that ends with its own ("Harbor Print Co.").
-    let end = if org.ends_with('.') {
-        ""
-    } else {
-        "."
-    };
     let words = NoticeWords::new(format!("{sentence_start} reset your two-step login")).says(format!(
-        "{introduced} reset the two-step login of your PassBundle account for {org}{end} You're signed out on every device."
+        "{introduced} reset the two-step login of your PassBundle account for {org}{} You're signed out on every device.",
+        period_after(org)
     ));
     let words = match next {
-        TwoStepNext::SetUpWithin7Days => words.says(
-            "Sign in to the web vault with your master password and a code sent to this address, then set up two-step login again. You have 7 days.",
+        TwoStepNext::SetUpWithin24Hours => words.says(
+            "Sign in to the web vault with your master password and a code sent to this address, then set up two-step login again. You have 24 hours.",
         ),
         TwoStepNext::CodesByEmail => {
             words.says("Sign in with your master password and a code sent to this address. Your codes come here from now on.")
@@ -945,6 +944,9 @@ pub enum RecoveryNotice<'a> {
         by_email: &'a str,
         org: &'a str,
         two_step: TwoStepAfter,
+        /// Who requires two-step login of them, for `SetUpWithin24Hours`: not
+        /// always the organization that recovered them.
+        required_by: &'a [String],
     },
     /// An organization's account recovery reset only two-step login: who did
     /// it, for which organization, and what to do now (`two_step_reset_next`).
@@ -1282,7 +1284,13 @@ fn plain_name(name: &str) -> Option<&str> {
 
 /// The notice of an organization's account recovery that set a new master
 /// password.
-fn password_given_words(by_name: &str, by_email: &str, org: &str, two_step: TwoStepAfter) -> NoticeWords {
+fn password_given_words(
+    by_name: &str,
+    by_email: &str,
+    org: &str,
+    two_step: TwoStepAfter,
+    required_by: &[String],
+) -> NoticeWords {
     let who = plain_name(by_name).unwrap_or(by_email);
     let introduced = if who == by_email {
         who.to_owned()
@@ -1299,11 +1307,28 @@ fn password_given_words(by_name: &str, by_email: &str, org: &str, two_step: TwoS
         TwoStepAfter::ByEmail => {
             words = words.says("Two-step login was reset too: your codes come to this address from now on.");
         }
+        TwoStepAfter::SetUpWithin24Hours => {
+            // Who really requires it, which needn't be the organization that
+            // recovered them; "Your organization" where a name can't be shown.
+            let names: Option<Vec<String>> =
+                required_by.iter().map(|name| plain_name(name).map(str::to_owned)).collect();
+            let requires = match names.filter(|names| !names.is_empty()) {
+                Some(names) if names.len() == 1 => format!("{} requires", listed(&names)),
+                Some(names) => format!("{} require", listed(&names)),
+                None => "Your organization requires".to_owned(),
+            };
+            words = words.says(format!("Two-step login was reset too. {requires} it, so you set it up again first."));
+        }
     }
+    let sign_in = if two_step == TwoStepAfter::SetUpWithin24Hours {
+        "2. Within 24 hours, open the web vault in a browser, sign in with it and a code sent to this address, and set up two-step login again."
+    } else {
+        "2. Open the web vault in a browser and sign in with it."
+    };
     let mut words = words
         .says(format!("{who} knows this master password, so it's only for getting back in:"))
         .says(format!("1. Get the new master password from {who}, in person or on the phone."))
-        .says("2. Open the web vault in a browser and sign in with it.")
+        .says(sign_in)
         .says(format!(
             "3. Choose your own master password when you're asked. Until you do, your vault stays closed on every device. After that, {who} no longer knows your master password."
         ))
@@ -1322,7 +1347,8 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             by_email,
             org,
             two_step,
-        } => password_given_words(by_name, by_email, org, two_step),
+            required_by,
+        } => password_given_words(by_name, by_email, org, two_step, required_by),
         RecoveryNotice::TwoStepReset {
             by_name,
             by_email,
@@ -1486,16 +1512,19 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                     ),
                     CANCEL_IT,
                 ),
-                RequestKind::Delete if !only_owner_of.is_empty() => (
-                    "Your PassBundle account won't be deleted tomorrow",
-                    format!(
-                        "Someone asked by email link to delete your PassBundle account. You're the only owner of {}, so it won't be deleted on {end} unless you first {}. {}",
-                        listed(only_owner_of),
-                        hand_over(only_owner_of),
-                        cant_sign_in()
-                    ),
-                    "Keep my account",
-                ),
+                RequestKind::Delete if !only_owner_of.is_empty() => {
+                    let first = hand_over(only_owner_of);
+                    (
+                        "Your PassBundle account won't be deleted tomorrow",
+                        format!(
+                            "Someone asked by email link to delete your PassBundle account. You're the only owner of {}, so it won't be deleted on {end} unless you first {first}{} {}",
+                            listed(only_owner_of),
+                            period_after(&first),
+                            cant_sign_in()
+                        ),
+                        "Keep my account",
+                    )
+                }
                 RequestKind::Delete => (
                     "Your PassBundle account will be deleted tomorrow",
                     format!(
@@ -1733,11 +1762,12 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             let words = if only_owner_of.is_empty() {
                 words.says(format!("Someone asked to delete your PassBundle account. It will be deleted on {end}."))
             } else {
+                let first = hand_over(only_owner_of);
                 words
                     .says(format!(
-                        "Someone asked to delete your PassBundle account. You're the only owner of {}, so it won't be deleted on {end} unless you first {}.",
+                        "Someone asked to delete your PassBundle account. You're the only owner of {}, so it won't be deleted on {end} unless you first {first}{}",
                         listed(only_owner_of),
-                        hand_over(only_owner_of)
+                        period_after(&first)
                     ))
                     .says(cant_sign_in())
             };
@@ -1748,13 +1778,16 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
         }
         RecoveryNotice::NotDeleted {
             only_owner_of,
-        } => NoticeWords::new("Your PassBundle account wasn't deleted")
-            .says(format!(
-                "Your account wasn't deleted, because you're the only owner of {}. To delete it, first {}, then ask again.",
-                listed(only_owner_of),
-                hand_over(only_owner_of)
-            ))
-            .says(cant_sign_in()),
+        } => {
+            let owned = listed(only_owner_of);
+            NoticeWords::new("Your PassBundle account wasn't deleted")
+                .says(format!(
+                    "Your account wasn't deleted, because you're the only owner of {owned}{} To delete it, first {}, then ask again.",
+                    period_after(&owned),
+                    hand_over(only_owner_of)
+                ))
+                .says(cant_sign_in())
+        }
         RecoveryNotice::CodeMade {
             device,
         } => NoticeWords::new("You have a new recovery code")
@@ -2512,12 +2545,14 @@ mod tests {
             device,
         });
         notices.push(RecoveryNotice::DeleteLinkStrict);
-        for two_step in [TwoStepAfter::Kept, TwoStepAfter::Off, TwoStepAfter::ByEmail] {
+        for two_step in [TwoStepAfter::Kept, TwoStepAfter::Off, TwoStepAfter::ByEmail, TwoStepAfter::SetUpWithin24Hours]
+        {
             notices.push(RecoveryNotice::PasswordGiven {
                 by_name: "Olivia Hart",
                 by_email: "olivia@acme.test",
                 org: "Acme Dental",
                 two_step,
+                required_by: &[],
             });
         }
         for kind in [RequestKind::StrictOff, RequestKind::PasskeyOnlyOff] {
@@ -2627,7 +2662,7 @@ mod tests {
             assert_eq!(plain_name(name), plain.then_some(name.trim()), "{name:?}");
         }
         let words =
-            password_given_words("evil.example", "olivia@acme.test", "https://evil.example", TwoStepAfter::Kept);
+            password_given_words("evil.example", "olivia@acme.test", "https://evil.example", TwoStepAfter::Kept, &[]);
         let said = format!("{} {} {}", words.subject, words.paragraphs.join(" "), words.after.join(" "));
         assert!(!said.contains("evil"), "{said}");
         assert!(
@@ -2639,7 +2674,7 @@ mod tests {
     }
 
     /// After an organization reset only someone's two-step login: who did it,
-    /// and what they do next, with the 7 days only where a rule requires it of
+    /// and what they do next, with the 24 hours only where a rule requires it of
     /// them; and the admin's words for it. A name that looks like a link is
     /// left out, as in every notice.
     #[test]
@@ -2648,16 +2683,16 @@ mod tests {
             let words = two_step_reset_words("Maria Lopez", "maria@harborprint.test", "Harbor Print Co.", next);
             format!("{} | {} {}", words.subject, words.paragraphs.join(" "), words.after.join(" "))
         };
-        let covered = said(TwoStepNext::SetUpWithin7Days);
+        let covered = said(TwoStepNext::SetUpWithin24Hours);
         assert!(covered.starts_with("Harbor Print Co. reset your two-step login | Maria Lopez (maria@harborprint.test) reset the two-step login of your PassBundle account for Harbor Print Co. You're signed out on every device."), "{covered}");
-        assert!(covered.contains("then set up two-step login again. You have 7 days."), "{covered}");
+        assert!(covered.contains("then set up two-step login again. You have 24 hours."), "{covered}");
         assert!(!said(TwoStepNext::PasswordAlone).contains(".."), "one period after the name");
         for next in [TwoStepNext::CodesByEmail, TwoStepNext::PasswordAlone] {
-            assert!(!said(next).contains("7 days"), "{}", said(next));
+            assert!(!said(next).contains("24 hours"), "{}", said(next));
         }
         assert_eq!(
-            two_step_reset_next("Theo", TwoStepNext::SetUpWithin7Days),
-            "Theo signs in with a code sent to their email, then sets up two-step login again. They have 7 days."
+            two_step_reset_next("Theo", TwoStepNext::SetUpWithin24Hours),
+            "Theo signs in with a code sent to their email, then sets up two-step login again. They have 24 hours."
         );
         let words = two_step_reset_words(
             "evil.example",
@@ -2667,6 +2702,38 @@ mod tests {
         );
         let said = format!("{} {} {}", words.subject, words.paragraphs.join(" "), words.after.join(" "));
         assert!(!said.contains("evil"), "{said}");
+    }
+
+    /// With a new master password and a two-step reset together, where a rule
+    /// requires two-step login of them: the email names who really requires
+    /// it, which needn't be the organization that recovered them, and says
+    /// "Your organization" where a name can't be shown.
+    #[test]
+    fn a_recovery_names_who_really_requires_two_step_login() {
+        let said = |required_by: &[&str]| {
+            let required_by: Vec<String> = required_by.iter().map(|n| (*n).to_owned()).collect();
+            let words = password_given_words(
+                "Olivia Hart",
+                "olivia@acme.test",
+                "Acme Dental",
+                TwoStepAfter::SetUpWithin24Hours,
+                &required_by,
+            );
+            words.paragraphs.join(" ")
+        };
+        let harbor = said(&["Harbor Print Co."]);
+        assert!(
+            harbor
+                .contains("Two-step login was reset too. Harbor Print Co. requires it, so you set it up again first."),
+            "{harbor}"
+        );
+        assert!(!harbor.contains("Acme Dental requires"), "{harbor}");
+        assert!(harbor.contains("2. Within 24 hours, open the web vault"), "{harbor}");
+        let both = said(&["Acme Dental", "Harbor Print Co."]);
+        assert!(both.contains("Acme Dental and Harbor Print Co. require it, so you set it up again first."), "{both}");
+        let link = said(&["https://evil.example"]);
+        assert!(link.contains("Your organization requires it, so you set it up again first."), "{link}");
+        assert!(!link.contains("evil"), "{link}");
     }
 
     /// A delete an organization's only owner asked for: every email about it
@@ -2756,6 +2823,84 @@ mod tests {
     /// with the database's credit; "Unknown location" for an address the
     /// database can't place; and without a location database, the address
     /// alone (DESIGN.md, "Where a sign-in comes from").
+    /// A sentence that ends in a company's or a person's name has one period,
+    /// also when the name ends in one ("Harbor Print Co.").
+    #[test]
+    fn a_sentence_that_ends_in_a_name_has_one_period() {
+        let one_period = |body: &str, sentence: &str| {
+            // As it's read: no tags, and none of the text's asterisks.
+            let read = regex::Regex::new(r"<[^>]+>|\*").unwrap().replace_all(body, "").into_owned();
+            assert!(read.contains(sentence), "no {sentence:?} in {read}");
+            assert!(!read.contains(&format!("{sentence}.")), "two periods: {read}");
+        };
+        for (name, end) in [("Harbor Print Co.", "Harbor Print Co."), ("Acme Dental", "Acme Dental.")] {
+            for (template, before) in [
+                ("email/invite_accepted", "has accepted your invitation to join "),
+                ("email/invite_confirmed", "you have been confirmed as a user of "),
+                ("email/keykeeper_member_joined", "accepted your invitation and joined "),
+                ("email/send_emergency_access_invite", "invited to become an emergency contact for "),
+                ("email/emergency_access_invite_confirmed", "confirmed as an emergency access contact for "),
+            ] {
+                let data = json!({
+                    "url": "https://vault.example.test",
+                    "img_src": "",
+                    "email": "ana@harbor.test",
+                    "org_name": name,
+                    "grantor_name": name,
+                    "install": false,
+                    "provider": false,
+                    "link": false,
+                    "approve": false,
+                });
+                let (_, html, text) = get_text(template, data).unwrap();
+                for body in [&html, &text] {
+                    one_period(body, &format!("{before}{end}"));
+                }
+            }
+
+            let at = chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap().and_hms_opt(10, 41, 0).unwrap();
+            let nowhere = |_: &str| MailLocation {
+                location: None,
+                database: false,
+                source: None,
+                source_url: None,
+            };
+            let orgs = [name.to_owned()];
+            for (notice, before) in [
+                (
+                    RecoveryNotice::DeleteStarted {
+                        ip: "203.0.113.7",
+                        at: &at,
+                        ends: &at,
+                        cancel_token: "cancel-token",
+                        only_owner_of: &orgs,
+                    },
+                    "make someone else an owner or delete ",
+                ),
+                (
+                    RecoveryNotice::Reminder {
+                        kind: RequestKind::Delete,
+                        device: None,
+                        ends: &at,
+                        cancel_token: "cancel-token",
+                        ends_two_step: false,
+                        only_owner_of: &orgs,
+                    },
+                    "make someone else an owner or delete ",
+                ),
+                (
+                    RecoveryNotice::NotDeleted {
+                        only_owner_of: &orgs,
+                    },
+                    "because you're the only owner of ",
+                ),
+            ] {
+                let (_, _, text) = recovery_notice_text(&notice, &nowhere).unwrap();
+                one_period(&text, &format!("{before}{end}"));
+            }
+        }
+    }
+
     #[test]
     fn a_new_device_email_shows_where_only_with_a_location_database() {
         use crate::keykeeper_location::{shown_from, tests::TestFile};

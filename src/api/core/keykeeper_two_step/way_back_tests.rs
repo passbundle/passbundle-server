@@ -383,27 +383,56 @@ async fn marked_at(user: &User, conn: &DbConn) -> Option<chrono::NaiveDateTime> 
     .await
 }
 
-/// "Has to set up two-step login" stands for 7 days; the same cause again
-/// doesn't move it, a new one sets it anew, and a finished sign-in ends it.
+/// "Has to set up two-step login" stands for as long as its cause lasts: an
+/// admin's reset 24 hours, every other cause 7 days. Another reset starts its
+/// 24 hours again, even while it stands, as its email says; while it stands,
+/// no other cause makes it last longer. Otherwise the same cause again doesn't
+/// move it, a new one sets it anew, and a finished sign-in ends it.
 async fn the_mark_stands_for_a_while(pool: DbPool) {
     let server = server(&pool).await;
     let conn = pool.get().await.unwrap();
     let ben = account("ben@example.test", None, &conn).await;
-    let at = |days: i64| chrono::Utc::now().naive_utc() - chrono::TimeDelta::days(days);
+    let now = chrono::Utc::now().naive_utc();
+    let ago = |hours: i64| now - chrono::TimeDelta::hours(hours);
     let set = async |cause: SetupCause, when: chrono::NaiveDateTime| {
         let id = ben.uuid.clone();
         conn.run(move |conn| SetupMark::set_in(&id, cause, when, conn)).await.unwrap();
     };
-    set(SetupCause::Reset, at(3)).await;
+
+    // An admin's reset.
+    set(SetupCause::Reset, ago(50)).await;
+    let reset = marked_at(&ben, &conn).await;
+    for other in [SetupCause::Rule, SetupCause::SetUpAnswer, SetupCause::Takeover] {
+        set(other, ago(49)).await;
+        assert_eq!(marked_at(&ben, &conn).await, reset, "{other:?} doesn't make a reset's mark last longer");
+    }
+    set(SetupCause::Reset, ago(30)).await;
+    let reset = marked_at(&ben, &conn).await;
+    assert!(reset > Some(ago(50)), "another reset starts its 24 hours again");
+    assert!(!SetupMark::stands(&ben.uuid, &conn).await.unwrap(), "24 hours, no more");
+    // A set-up answer, a known device's sign-in with the master password
+    // alone, never takes its place, even after its 24 hours.
+    set(SetupCause::SetUpAnswer, ago(2)).await;
+    assert_eq!(marked_at(&ben, &conn).await, reset, "a set-up answer after a reset's 24 hours");
+    assert!(!SetupMark::stands(&ben.uuid, &conn).await.unwrap(), "still over");
+
+    // Every other cause: 7 days.
+    set(SetupCause::Rule, ago(1)).await;
     assert!(SetupMark::stands(&ben.uuid, &conn).await.unwrap());
-    let first = marked_at(&ben, &conn).await;
-    set(SetupCause::Reset, at(1)).await;
-    assert_eq!(marked_at(&ben, &conn).await, first, "the same cause doesn't move it");
-    set(SetupCause::Rule, at(8)).await;
-    assert!(marked_at(&ben, &conn).await < first, "a new cause sets it anew");
+    let rule = marked_at(&ben, &conn).await;
+    assert!(rule > Some(ago(30)), "once the reset's mark no longer stands, another cause sets it anew");
+    set(SetupCause::Rule, ago(0)).await;
+    assert_eq!(marked_at(&ben, &conn).await, rule, "the same cause doesn't move it");
+    SetupMark::end(&ben.uuid, &conn).await.unwrap();
+    set(SetupCause::Rule, ago(8 * 24)).await;
     assert!(!SetupMark::stands(&ben.uuid, &conn).await.unwrap(), "7 days, no more");
-    set(SetupCause::Rule, at(0)).await;
-    assert!(SetupMark::stands(&ben.uuid, &conn).await.unwrap(), "the same cause after it ended sets it anew");
+    set(SetupCause::Takeover, ago(0)).await;
+    assert!(SetupMark::stands(&ben.uuid, &conn).await.unwrap(), "a new cause sets it anew");
+
+    // A reset 23 hours ago stands.
+    SetupMark::end(&ben.uuid, &conn).await.unwrap();
+    set(SetupCause::Reset, ago(23)).await;
+    assert!(SetupMark::stands(&ben.uuid, &conn).await.unwrap(), "23 hours");
 
     // A sign-in that finishes ends it: Ben is someone no rule covers, on a
     // server without email, so his new device goes through.
@@ -526,6 +555,65 @@ async fn the_refusal_names_who_can_help(pool: DbPool) {
 }
 
 crate::on_each_database!(names_who_can_help, 4, the_refusal_names_who_can_help);
+
+/// An admin's reset lets a new device in by email for 24 hours, and no
+/// longer. Erin, an admin of Acme Dental, which requires two-step login of
+/// its admins: within the 24 hours her new device gets in, to set it up; after
+/// them it's refused, naming who can help; a new reset lets her in again, so
+/// nobody is stuck.
+async fn a_reset_lets_in_for_24_hours(pool: DbPool) {
+    use crate::db::keykeeper_schema::two_step_setup_marks;
+    use diesel::prelude::*;
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let frank = account("frank@example.test", None, &conn).await;
+    let erin = account("erin@example.test", None, &conn).await;
+    let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    acme.save(&conn).await.unwrap();
+    member_of(&frank, &acme, MembershipType::Owner, &conn).await;
+    member_of(&erin, &acme, MembershipType::Admin, &conn).await;
+    OrgAdminTwoStep::set(&acme.uuid, TwoStepScope::Admins, &conn).await.unwrap();
+    let reset_hours_ago = async |hours: i64| {
+        SetupMark::set(&erin.uuid, SetupCause::Reset, &conn).await.unwrap();
+        let (id, at) = (erin.uuid.clone(), chrono::Utc::now().naive_utc() - chrono::TimeDelta::hours(hours));
+        conn.run(move |conn| {
+            diesel::update(two_step_setup_marks::table.filter(two_step_setup_marks::user_uuid.eq(id)))
+                .set(two_step_setup_marks::set_at.eq(at))
+                .execute(conn)
+        })
+        .await
+        .unwrap();
+    };
+
+    reset_hours_ago(23).await;
+    let first = with_device_token(&server, &erin, "browser-one", None).await;
+    setup_session(&first, "23 hours after the reset");
+    let known = first.1["TwoFactorToken"].as_str().expect("the device token").to_owned();
+
+    reset_hours_ago(25).await;
+    let (status, body) = with_device_token(&server, &erin, "browser-two", None).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body["KeykeeperTwoStepSetup"].is_null(), "25 hours after the reset: {body}");
+    // The browser she used within them has a device token that still gets
+    // past the check.
+    assert_eq!(
+        body["message"],
+        format!("{NOBODY} Sign in on a device you've used before, or ask an owner of Acme Dental for help."),
+        "{body}"
+    );
+    // That browser still gets in to set it up, and its set-up answer doesn't
+    // open the emailed code again for a new one.
+    setup_session(&with_device_token(&server, &erin, "browser-one", Some(&known)).await, "the browser she used");
+    let (status, body) = with_device_token(&server, &erin, "browser-two", None).await;
+    assert_eq!(status, 400, "a new device after the known one's set-up answer: {body}");
+    assert!(body["KeykeeperTwoStepSetup"].is_null(), "{body}");
+
+    // Frank resets it again: in.
+    SetupMark::set(&erin.uuid, SetupCause::Reset, &conn).await.unwrap();
+    setup_session(&with_device_token(&server, &erin, "browser-two", None).await, "after another reset");
+}
+
+crate::on_each_database!(reset_24_hours, 4, a_reset_lets_in_for_24_hours);
 
 /// "Deauthorize sessions" (accounts.rs, `post_sstamp`), and the admin page's
 /// deauthorize, delete every device, and with them what their tokens were
