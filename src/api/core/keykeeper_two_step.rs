@@ -1029,9 +1029,9 @@ impl Watch {
         self.settled(false, conn).await
     }
 
-    /// `settle`, after an admin reset their two-step login: they're signed out
-    /// everywhere, also where they had no method that counts yet and were held
-    /// back to setting one up, and nothing is held back any more.
+    /// `settle`, after an admin reset their two-step login: someone a rule
+    /// covers is signed out everywhere, whatever they had before, or set up
+    /// while the reset was under way, and nothing is held back any more.
     pub async fn settle_reset(self, conn: &DbConn) -> EmptyResult {
         self.settled(true, conn).await
     }
@@ -1047,7 +1047,7 @@ impl Watch {
                 continue;
             }
             let required_by = requirer_names(&now.requirements);
-            if before.qualifying || (reset && AccountRecovery::holds(&user_id, conn).await?.1) {
+            if before.qualifying || reset {
                 end_sessions(&user_id, &required_by, conn).await?;
             } else if newly {
                 hold_sessions(&user_id, &required_by, conn).await?;

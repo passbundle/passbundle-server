@@ -92,14 +92,19 @@ async fn every_session_ends(pool: DbPool) {
 
 crate::on_each_database!(every_session, 6, every_session_ends);
 
-/// Nora has no method that counts, and her web vault is held back since the
-/// rule came on. Another change to her place there leaves it held back; an
-/// owner's reset of her two-step login ends it, with the hold.
+/// Nora has no method that counts. While no rule covers her, a reset ends
+/// nothing. Then the rule comes on, and her web vault is held back: another
+/// change to her place there leaves it so, and an owner's reset of her
+/// two-step login ends it, with the hold.
 async fn a_reset_of_someone_held_back(pool: DbPool) {
     let conn = pool.get().await.unwrap();
     let harbor = Harbor::set_up(&conn).await;
     let server = server(&pool).await;
     let sessions = all_open(&server, &harbor.nora, &conn).await;
+    Watch::user(&harbor.nora.uuid, &conn).await.unwrap().settle_reset(&conn).await.unwrap();
+    for (name, session) in &sessions {
+        assert_eq!(is_held(&server, session, name).await, None, "no rule covers her: {name}");
+    }
     harbor.requires_it(&conn).await;
     let web = &sessions[0].1;
     assert_eq!(is_held(&server, web, "the rule came on").await, Some(json!(WORDS)));
@@ -115,6 +120,52 @@ async fn a_reset_of_someone_held_back(pool: DbPool) {
 }
 
 crate::on_each_database!(reset_while_held, 6, a_reset_of_someone_held_back);
+
+/// An owner starts a reset while Nora is held back, and she finishes setting
+/// two-step login up before it's saved: her new method goes with it, and so
+/// does the session that went on into her vault.
+async fn set_up_while_a_reset_was_under_way(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let harbor = Harbor::set_up(&conn).await;
+    let server = server(&pool).await;
+    let here = signed_in_on(&server, &harbor.nora, LAPTOP, 10, &conn).await;
+    harbor.requires_it(&conn).await;
+
+    let watch = Watch::user(&harbor.nora.uuid, &conn).await.unwrap();
+    sets_up(&server, &here.access).await;
+    assert_eq!(is_held(&server, &here, "it's set up").await, None);
+    reset(&harbor.nora, &conn).await;
+    watch.settle_reset(&conn).await.unwrap();
+    all_over(&server, &[("where she set it up", here)]).await;
+    sets_it_up_next(&server, &harbor.nora, &conn).await;
+}
+
+crate::on_each_database!(set_up_meanwhile, 6, set_up_while_a_reset_was_under_way);
+
+/// Nora's two-step login was reset, and she's back in with her company's single
+/// sign-on, which meets its rule without a method of hers. Another reset ends
+/// that session too.
+async fn a_reset_ends_single_sign_on_too(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let harbor = Harbor::set_up(&conn).await;
+    let server = server(&pool).await;
+    authenticator(&harbor.nora, &conn).await;
+    harbor.requires_it(&conn).await;
+    let resets = async || {
+        let watch = Watch::user(&harbor.nora.uuid, &conn).await.unwrap();
+        reset(&harbor.nora, &conn).await;
+        watch.settle_reset(&conn).await.unwrap();
+    };
+    resets().await;
+
+    let single = single_sign_on(&harbor.org, &harbor.nora(&conn).await, DESKTOP, &conn).await;
+    assert_eq!(is_held(&server, &single, "single sign-on meets it").await, None);
+    resets().await;
+    all_over(&server, &[("single sign-on", single)]).await;
+    sets_it_up_next(&server, &harbor.nora, &conn).await;
+}
+
+crate::on_each_database!(single_sign_on_too, 6, a_reset_ends_single_sign_on_too);
 
 /// The rule comes to cover Nora in the same change that takes her authenticator
 /// app: every session ends.
