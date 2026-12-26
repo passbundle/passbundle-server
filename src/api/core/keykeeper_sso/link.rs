@@ -30,7 +30,10 @@
 // Nothing here creates an account. Someone with no account and no
 // invitation is told to ask for one.
 
-use crate::db::models::{MembershipId, MembershipStatus, UserId};
+use crate::{
+    db::models::{MembershipId, MembershipStatus, UserId},
+    util::period_after,
+};
 
 /// What the decisions need to know about an account.
 #[derive(Clone, Debug)]
@@ -98,13 +101,14 @@ pub enum Refusal {
 impl Refusal {
     /// What the person signing in is told. `org` is the organization's name.
     pub fn message(&self, org: &str) -> String {
+        let end = period_after(org);
         match self {
             Self::NoEmail => "Your Microsoft account has no email address to match to a PassBundle invitation. Ask your administrator to invite you.".to_owned(),
             Self::EmailNotVouched(email) => format!(
                 "Microsoft didn't confirm that {email} is yours, so it can't be matched to a PassBundle invitation. Ask your administrator to verify your email's domain for single sign-on."
             ),
             Self::NoAccount(email) => format!(
-                "There's no PassBundle account or invitation for {email} in {org}. Ask your administrator to invite you."
+                "There's no PassBundle account or invitation for {email} in {org}{end} Ask your administrator to invite you."
             ),
             Self::NotMember(email) => format!(
                 "{email} isn't a member of {org}, so its single sign-on can't sign you in. Ask your administrator to invite you."
@@ -113,13 +117,13 @@ impl Refusal {
             Self::Disabled(_) => "This account has been disabled.".to_owned(),
             Self::MspStaff(_) => "IT provider staff sign in with their email and master password, not a client's single sign-on. If an organization you belong to requires single sign-on, ask its owners to make you an owner there, or to remove you.".to_owned(),
             Self::LinkedToAnother(email) => format!(
-                "{email} is already linked to a different Microsoft account in {org}. Ask your administrator to unlink it."
+                "{email} is already linked to a different Microsoft account in {org}{end} Ask your administrator to unlink it."
             ),
             Self::SignInToLink(email) => format!(
                 "{email} already has a PassBundle account. Sign in with your email and master password, then link your Microsoft account: PassBundle asks you to if {org} requires single sign-on, or open {org}'s menu in your vault and choose Link SSO. After that, single sign-on works."
             ),
             Self::MicrosoftAccountTaken => format!(
-                "That Microsoft account is already linked to another PassBundle account in {org}. Ask your administrator to unlink it."
+                "That Microsoft account is already linked to another PassBundle account in {org}{end} Ask your administrator to unlink it."
             ),
         }
     }
@@ -500,6 +504,33 @@ mod tests {
             microsoft_account_linked_to: None,
         };
         assert_eq!(decide_session(&off), Decision::Refuse(Refusal::TurnedOff("ana@acme.test".into())));
+    }
+
+    /// A sentence that ends in the organization's name has one period, also
+    /// when the name ends in one ("Harbor Print Co.").
+    #[test]
+    fn a_message_that_ends_in_the_organizations_name_has_one_period() {
+        let email = "a@b.test";
+        for (org, end) in [("Harbor Print Co.", "Harbor Print Co."), ("Acme Dental", "Acme Dental.")] {
+            assert_eq!(
+                Refusal::NoAccount(email.into()).message(org),
+                format!(
+                    "There's no PassBundle account or invitation for {email} in {end} Ask your administrator to invite you."
+                )
+            );
+            assert_eq!(
+                Refusal::LinkedToAnother(email.into()).message(org),
+                format!(
+                    "{email} is already linked to a different Microsoft account in {end} Ask your administrator to unlink it."
+                )
+            );
+            assert_eq!(
+                Refusal::MicrosoftAccountTaken.message(org),
+                format!(
+                    "That Microsoft account is already linked to another PassBundle account in {end} Ask your administrator to unlink it."
+                )
+            );
+        }
     }
 
     #[test]

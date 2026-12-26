@@ -509,6 +509,17 @@ pub fn lcase_first(s: &str) -> String {
     }
 }
 
+/// The period of a sentence that ends in `text`, such as a company's name:
+/// none if the text ends in one already ("Harbor Print Co."). Email templates
+/// use it as `{{period_after org_name}}`.
+pub fn period_after(text: &str) -> &'static str {
+    if text.ends_with('.') {
+        ""
+    } else {
+        "."
+    }
+}
+
 pub fn try_parse_string<S, T>(string: Option<S>) -> Option<T>
 where
     S: AsRef<str>,
@@ -1091,10 +1102,19 @@ mod tests {
 }
 
 // Keykeeper: outside the module above, which only builds with `unstable`:
-// what the request log keeps of a path and a query.
+// what the request log keeps of a path and a query, and a sentence's period.
 #[cfg(test)]
 mod keykeeper_tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_ends_in_a_period_ends_the_sentence_itself() {
+        for (name, period) in
+            [("Harbor Print Co.", ""), ("Sam Hill Jr.", ""), ("Acme Dental", "."), ("St. Mary", "."), ("", ".")]
+        {
+            assert_eq!(period_after(name), period, "{name:?}");
+        }
+    }
 
     #[test]
     fn the_log_decides_on_the_path_as_rocket_routes_it() {

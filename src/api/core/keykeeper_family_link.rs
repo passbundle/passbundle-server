@@ -40,6 +40,7 @@ use crate::{
         },
     },
     mail,
+    util::period_after,
 };
 
 pub fn routes() -> Vec<Route> {
@@ -416,7 +417,15 @@ fn already_there(member: &Membership, org: &Organization) -> EmptyResult {
         err!(format!("Your access to {} was turned off. Ask its owners.", org.name))
     }
     // An emailed invitation stays the inviter's: accepting it is how in.
-    err!(format!("You have an emailed invitation to {}. Accept it from the email instead.", org.name))
+    err!(invited_by_email_words(&org.name))
+}
+
+fn invited_by_email_words(family: &str) -> String {
+    format!("You have an emailed invitation to {family}{} Accept it from the email instead.", period_after(family))
+}
+
+fn already_in_words(family: &str) -> String {
+    format!("That address is already in {family}{} Sign in instead.", period_after(family))
 }
 
 /// Can edit in the shared folder the link names, as the install command gives
@@ -511,7 +520,7 @@ pub async fn sign_up(
     } = family;
     if let Some(member) = Membership::find_by_user_and_org(&user.uuid, &org.uuid, conn).await {
         already_there(&member, &org)?;
-        err!(format!("That address is already in {}. Sign in instead.", org.name))
+        err!(already_in_words(&org.name))
     }
     let mut member = Membership::new(user.uuid.clone(), org.uuid.clone(), None);
     member.atype = MembershipType::User as i32;
@@ -1142,6 +1151,18 @@ mod tests {
 
         // Joining again changes nothing.
         assert_eq!(join_family(&ben, &org, &link, Some(6), None, now(), &conn).await.unwrap(), Joined::Already);
+    }
+
+    /// A family's name may end in a period of its own.
+    #[test]
+    fn a_refusal_that_ends_in_the_familys_name_has_one_period() {
+        for (family, end) in [("Harbor Print Co.", "Harbor Print Co."), ("Acme Dental", "Acme Dental.")] {
+            assert_eq!(
+                invited_by_email_words(family),
+                format!("You have an emailed invitation to {end} Accept it from the email instead.")
+            );
+            assert_eq!(already_in_words(family), format!("That address is already in {end} Sign in instead."));
+        }
     }
 
     #[rocket::async_test]

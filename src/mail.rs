@@ -23,7 +23,7 @@ use crate::{
         keykeeper_recovery_sign_ins::SignInHow,
     },
     error::Error,
-    util::upcase_first,
+    util::{period_after, upcase_first},
 };
 
 fn sendmail_transport() -> AsyncSendmailTransport<Tokio1Executor> {
@@ -1400,16 +1400,19 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                     ),
                     CANCEL_IT,
                 ),
-                RequestKind::Delete if !only_owner_of.is_empty() => (
-                    "Your PassBundle account won't be deleted tomorrow",
-                    format!(
-                        "Someone asked by email link to delete your PassBundle account. You're the only owner of {}, so it won't be deleted on {end} unless you first {}. {}",
-                        listed(only_owner_of),
-                        hand_over(only_owner_of),
-                        cant_sign_in()
-                    ),
-                    "Keep my account",
-                ),
+                RequestKind::Delete if !only_owner_of.is_empty() => {
+                    let first = hand_over(only_owner_of);
+                    (
+                        "Your PassBundle account won't be deleted tomorrow",
+                        format!(
+                            "Someone asked by email link to delete your PassBundle account. You're the only owner of {}, so it won't be deleted on {end} unless you first {first}{} {}",
+                            listed(only_owner_of),
+                            period_after(&first),
+                            cant_sign_in()
+                        ),
+                        "Keep my account",
+                    )
+                }
                 RequestKind::Delete => (
                     "Your PassBundle account will be deleted tomorrow",
                     format!(
@@ -1647,11 +1650,12 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             let words = if only_owner_of.is_empty() {
                 words.says(format!("Someone asked to delete your PassBundle account. It will be deleted on {end}."))
             } else {
+                let first = hand_over(only_owner_of);
                 words
                     .says(format!(
-                        "Someone asked to delete your PassBundle account. You're the only owner of {}, so it won't be deleted on {end} unless you first {}.",
+                        "Someone asked to delete your PassBundle account. You're the only owner of {}, so it won't be deleted on {end} unless you first {first}{}",
                         listed(only_owner_of),
-                        hand_over(only_owner_of)
+                        period_after(&first)
                     ))
                     .says(cant_sign_in())
             };
@@ -1662,13 +1666,16 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
         }
         RecoveryNotice::NotDeleted {
             only_owner_of,
-        } => NoticeWords::new("Your PassBundle account wasn't deleted")
-            .says(format!(
-                "Your account wasn't deleted, because you're the only owner of {}. To delete it, first {}, then ask again.",
-                listed(only_owner_of),
-                hand_over(only_owner_of)
-            ))
-            .says(cant_sign_in()),
+        } => {
+            let owned = listed(only_owner_of);
+            NoticeWords::new("Your PassBundle account wasn't deleted")
+                .says(format!(
+                    "Your account wasn't deleted, because you're the only owner of {owned}{} To delete it, first {}, then ask again.",
+                    period_after(&owned),
+                    hand_over(only_owner_of)
+                ))
+                .says(cant_sign_in())
+        }
         RecoveryNotice::CodeMade {
             device,
         } => NoticeWords::new("You have a new recovery code")
@@ -2645,6 +2652,84 @@ mod tests {
     /// with the database's credit; "Unknown location" for an address the
     /// database can't place; and without a location database, the address
     /// alone (DESIGN.md, "Where a sign-in comes from").
+    /// A sentence that ends in a company's or a person's name has one period,
+    /// also when the name ends in one ("Harbor Print Co.").
+    #[test]
+    fn a_sentence_that_ends_in_a_name_has_one_period() {
+        let one_period = |body: &str, sentence: &str| {
+            // As it's read: no tags, and none of the text's asterisks.
+            let read = regex::Regex::new(r"<[^>]+>|\*").unwrap().replace_all(body, "").into_owned();
+            assert!(read.contains(sentence), "no {sentence:?} in {read}");
+            assert!(!read.contains(&format!("{sentence}.")), "two periods: {read}");
+        };
+        for (name, end) in [("Harbor Print Co.", "Harbor Print Co."), ("Acme Dental", "Acme Dental.")] {
+            for (template, before) in [
+                ("email/invite_accepted", "has accepted your invitation to join "),
+                ("email/invite_confirmed", "you have been confirmed as a user of "),
+                ("email/keykeeper_member_joined", "accepted your invitation and joined "),
+                ("email/send_emergency_access_invite", "invited to become an emergency contact for "),
+                ("email/emergency_access_invite_confirmed", "confirmed as an emergency access contact for "),
+            ] {
+                let data = json!({
+                    "url": "https://vault.example.test",
+                    "img_src": "",
+                    "email": "ana@harbor.test",
+                    "org_name": name,
+                    "grantor_name": name,
+                    "install": false,
+                    "provider": false,
+                    "link": false,
+                    "approve": false,
+                });
+                let (_, html, text) = get_text(template, data).unwrap();
+                for body in [&html, &text] {
+                    one_period(body, &format!("{before}{end}"));
+                }
+            }
+
+            let at = chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap().and_hms_opt(10, 41, 0).unwrap();
+            let nowhere = |_: &str| MailLocation {
+                location: None,
+                database: false,
+                source: None,
+                source_url: None,
+            };
+            let orgs = [name.to_owned()];
+            for (notice, before) in [
+                (
+                    RecoveryNotice::DeleteStarted {
+                        ip: "203.0.113.7",
+                        at: &at,
+                        ends: &at,
+                        cancel_token: "cancel-token",
+                        only_owner_of: &orgs,
+                    },
+                    "make someone else an owner or delete ",
+                ),
+                (
+                    RecoveryNotice::Reminder {
+                        kind: RequestKind::Delete,
+                        device: None,
+                        ends: &at,
+                        cancel_token: "cancel-token",
+                        ends_two_step: false,
+                        only_owner_of: &orgs,
+                    },
+                    "make someone else an owner or delete ",
+                ),
+                (
+                    RecoveryNotice::NotDeleted {
+                        only_owner_of: &orgs,
+                    },
+                    "because you're the only owner of ",
+                ),
+            ] {
+                let (_, _, text) = recovery_notice_text(&notice, &nowhere).unwrap();
+                one_period(&text, &format!("{before}{end}"));
+            }
+        }
+    }
+
     #[test]
     fn a_new_device_email_shows_where_only_with_a_location_database() {
         use crate::keykeeper_location::{shown_from, tests::TestFile};
