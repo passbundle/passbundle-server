@@ -1252,9 +1252,46 @@ mod tests {
         assert!(!still_owed("standin", &ana, "cus_turn", now, &conn).await);
         assert!(still_owed("standin", &ana, "cus_turn", answered + TimeDelta::days(1), &conn).await);
         assert!(!still_owed("stripe", &ana, "cus_turn", answered + TimeDelta::days(1), &conn).await);
+
+        // A webhook that comes while the job's look is asking the provider
+        // (after its question went out) isn't lost: the job's look notes
+        // answered only the webhooks that came by its question, so this one
+        // is still owed, and its own look, queued for the lock, goes next.
+        let job_asked = now + TimeDelta::seconds(10);
+        assert!(
+            BillingEvent::record("standin", "evt_turn_3", Some("cus_turn"), job_asked + second, &conn).await.unwrap()
+        );
+        write_provider_answer(&ana, "standin", "cus_turn", Some(&paid), job_asked + second * 2, &conn).await.unwrap();
+        BillingEvent::answered("standin", "cus_turn", job_asked, &conn).await.unwrap();
+        assert!(BillingEvent::owed("standin", "evt_turn_3", &conn).await.unwrap());
+        assert!(still_owed("standin", &ana, "cus_turn", job_asked + second * 3, &conn).await);
     }
 
     crate::on_each_database!(the_jobs_look_decided_at_its_turn, 1, the_jobs_look_is_decided_when_its_its_turn);
+
+    /// A run of the billing job that dies halfway (a panic, or its task
+    /// dropped) lets go of `LOOKING` as it unwinds, so the next tick's run
+    /// goes: tokio's lock isn't poisoned, and its guard goes with the task.
+    #[rocket::async_test]
+    async fn a_run_that_dies_halfway_lets_the_next_one_go() {
+        let died = tokio::spawn(async {
+            let _running = LOOKING.lock().await;
+            panic!("a run of the billing job dies halfway");
+        })
+        .await;
+        assert!(died.is_err_and(|e| e.is_panic()));
+        let (held, holding) = tokio::sync::oneshot::channel();
+        let dropped = tokio::spawn(async move {
+            let _running = LOOKING.lock().await;
+            let _ = held.send(());
+            std::future::pending::<()>().await;
+        });
+        holding.await.unwrap();
+        assert!(LOOKING.try_lock().is_err());
+        dropped.abort();
+        assert!(dropped.await.is_err_and(|e| e.is_cancelled()));
+        assert!(LOOKING.try_lock().is_ok());
+    }
 
     #[test]
     fn someone_may_have_a_plan_looked_at_once_a_minute() {
