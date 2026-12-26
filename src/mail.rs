@@ -850,11 +850,14 @@ fn new_device_check_text(
 }
 
 /// What an organization's account recovery did to two-step login.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TwoStepAfter {
     Kept,
     Off,
     ByEmail,
+    /// Reset where a rule requires it of them: they set it up again first,
+    /// within 24 hours, then choose their own master password.
+    SetUpWithin24Hours,
 }
 
 /// Keykeeper: how someone whose organization reset only their two-step login
@@ -862,8 +865,9 @@ pub enum TwoStepAfter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TwoStepNext {
     /// A rule requires it of them: a code by email, then setting it up again,
-    /// within the 7 days that lets them in by email.
-    SetUpWithin7Days,
+    /// within the 24 hours that an admin's reset lets them in by email
+    /// (`SetupCause::lasts`).
+    SetUpWithin24Hours,
     /// No rule requires it: their master password, and their codes by email
     /// from now on.
     CodesByEmail,
@@ -876,9 +880,9 @@ pub enum TwoStepNext {
 /// their two-step login, as the admin who did it is told, about `name`.
 pub fn two_step_reset_next(name: &str, next: TwoStepNext) -> String {
     match next {
-        TwoStepNext::SetUpWithin7Days => {
+        TwoStepNext::SetUpWithin24Hours => {
             format!(
-                "{name} signs in with a code sent to their email, then sets up two-step login again. They have 7 days."
+                "{name} signs in with a code sent to their email, then sets up two-step login again. They have 24 hours."
             )
         }
         TwoStepNext::CodesByEmail => {
@@ -910,8 +914,8 @@ fn two_step_reset_words(by_name: &str, by_email: &str, org: &str, next: TwoStepN
         "{introduced} reset the two-step login of your PassBundle account for {org}{end} You're signed out on every device."
     ));
     let words = match next {
-        TwoStepNext::SetUpWithin7Days => words.says(
-            "Sign in to the web vault with your master password and a code sent to this address, then set up two-step login again. You have 7 days.",
+        TwoStepNext::SetUpWithin24Hours => words.says(
+            "Sign in to the web vault with your master password and a code sent to this address, then set up two-step login again. You have 24 hours.",
         ),
         TwoStepNext::CodesByEmail => {
             words.says("Sign in with your master password and a code sent to this address. Your codes come here from now on.")
@@ -1299,11 +1303,21 @@ fn password_given_words(by_name: &str, by_email: &str, org: &str, two_step: TwoS
         TwoStepAfter::ByEmail => {
             words = words.says("Two-step login was reset too: your codes come to this address from now on.");
         }
+        TwoStepAfter::SetUpWithin24Hours => {
+            words = words.says(format!(
+                "Two-step login was reset too. {sentence_start} requires it, so you set it up again first."
+            ));
+        }
     }
+    let sign_in = if two_step == TwoStepAfter::SetUpWithin24Hours {
+        "2. Within 24 hours, open the web vault in a browser, sign in with it and a code sent to this address, and set up two-step login again."
+    } else {
+        "2. Open the web vault in a browser and sign in with it."
+    };
     let mut words = words
         .says(format!("{who} knows this master password, so it's only for getting back in:"))
         .says(format!("1. Get the new master password from {who}, in person or on the phone."))
-        .says("2. Open the web vault in a browser and sign in with it.")
+        .says(sign_in)
         .says(format!(
             "3. Choose your own master password when you're asked. Until you do, your vault stays closed on every device. After that, {who} no longer knows your master password."
         ))
@@ -2512,7 +2526,8 @@ mod tests {
             device,
         });
         notices.push(RecoveryNotice::DeleteLinkStrict);
-        for two_step in [TwoStepAfter::Kept, TwoStepAfter::Off, TwoStepAfter::ByEmail] {
+        for two_step in [TwoStepAfter::Kept, TwoStepAfter::Off, TwoStepAfter::ByEmail, TwoStepAfter::SetUpWithin24Hours]
+        {
             notices.push(RecoveryNotice::PasswordGiven {
                 by_name: "Olivia Hart",
                 by_email: "olivia@acme.test",
@@ -2639,7 +2654,7 @@ mod tests {
     }
 
     /// After an organization reset only someone's two-step login: who did it,
-    /// and what they do next, with the 7 days only where a rule requires it of
+    /// and what they do next, with the 24 hours only where a rule requires it of
     /// them; and the admin's words for it. A name that looks like a link is
     /// left out, as in every notice.
     #[test]
@@ -2648,16 +2663,16 @@ mod tests {
             let words = two_step_reset_words("Maria Lopez", "maria@harborprint.test", "Harbor Print Co.", next);
             format!("{} | {} {}", words.subject, words.paragraphs.join(" "), words.after.join(" "))
         };
-        let covered = said(TwoStepNext::SetUpWithin7Days);
+        let covered = said(TwoStepNext::SetUpWithin24Hours);
         assert!(covered.starts_with("Harbor Print Co. reset your two-step login | Maria Lopez (maria@harborprint.test) reset the two-step login of your PassBundle account for Harbor Print Co. You're signed out on every device."), "{covered}");
-        assert!(covered.contains("then set up two-step login again. You have 7 days."), "{covered}");
+        assert!(covered.contains("then set up two-step login again. You have 24 hours."), "{covered}");
         assert!(!said(TwoStepNext::PasswordAlone).contains(".."), "one period after the name");
         for next in [TwoStepNext::CodesByEmail, TwoStepNext::PasswordAlone] {
-            assert!(!said(next).contains("7 days"), "{}", said(next));
+            assert!(!said(next).contains("24 hours"), "{}", said(next));
         }
         assert_eq!(
-            two_step_reset_next("Theo", TwoStepNext::SetUpWithin7Days),
-            "Theo signs in with a code sent to their email, then sets up two-step login again. They have 7 days."
+            two_step_reset_next("Theo", TwoStepNext::SetUpWithin24Hours),
+            "Theo signs in with a code sent to their email, then sets up two-step login again. They have 24 hours."
         );
         let words = two_step_reset_words(
             "evil.example",

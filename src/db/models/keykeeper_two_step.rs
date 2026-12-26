@@ -435,18 +435,41 @@ impl SetupCause {
             Self::SetUpAnswer => "set-up answer",
         }
     }
+
+    /// The cause a kept mark names.
+    fn of_word(word: &str) -> Option<Self> {
+        [Self::Reset, Self::Rule, Self::Removed, Self::Recovery, Self::Takeover, Self::SetUpAnswer]
+            .into_iter()
+            .find(|cause| cause.word() == word)
+    }
+
+    /// How long a mark of this cause stands: an admin's reset, which just took
+    /// away a working second step, 24 hours (NIST SP 800-63A-4's limit for a
+    /// code sent to a validated email address, and what its email says);
+    /// every other cause 7 days.
+    pub fn lasts(self) -> TimeDelta {
+        match self {
+            Self::Reset => TimeDelta::hours(RESET_MARK_HOURS),
+            _ => TimeDelta::days(SETUP_MARK_DAYS),
+        }
+    }
 }
 
 /// "Has to set up two-step login": the server left someone without a method
-/// that counts, where a rule may cover them. For `SETUP_MARK_DAYS`, or until
-/// they finish a sign-in, the new-device check takes a code by email from
-/// them at once, though a rule covers them (keykeeper_new_device). A new
-/// cause sets it anew; the same one again, while it stands, doesn't move it.
-/// See DESIGN.md, "Has to set up two-step login".
+/// that counts, where a rule may cover them. For as long as its cause lasts
+/// (`SetupCause::lasts`), or until they finish a sign-in, the new-device check
+/// takes a code by email from them at once, though a rule covers them
+/// (keykeeper_new_device). An admin's reset always starts its 24 hours again,
+/// and while it stands no other cause makes the mark last longer. Otherwise a
+/// new cause sets it anew, and the same one again, while it stands, doesn't
+/// move it. See DESIGN.md, "Has to set up two-step login".
 pub struct SetupMark;
 
-/// How long the mark stands.
+/// How long the mark stands, but for an admin's reset.
 pub const SETUP_MARK_DAYS: i64 = 7;
+
+/// How long an admin's reset's mark stands.
+pub const RESET_MARK_HOURS: i64 = 24;
 
 impl SetupMark {
     /// Sets the mark, in the caller's transaction.
@@ -456,9 +479,19 @@ impl SetupMark {
             .select((two_step_setup_marks::cause, two_step_setup_marks::set_at))
             .first(conn)
             .optional()?;
-        let live = |at: NaiveDateTime| at >= now - TimeDelta::days(SETUP_MARK_DAYS);
+        let stands =
+            |word: &str, at: NaiveDateTime| SetupCause::of_word(word).is_some_and(|kept| at >= now - kept.lasts());
         match kept {
-            Some((kept, at)) if kept == cause.word() && live(at) => Ok(()),
+            // Its email says 24 hours from now.
+            Some(_) if cause == SetupCause::Reset => {
+                diesel::update(two_step_setup_marks::table.filter(two_step_setup_marks::user_uuid.eq(user)))
+                    .set((two_step_setup_marks::cause.eq(cause.word()), two_step_setup_marks::set_at.eq(now)))
+                    .execute(conn)
+                    .map(drop)
+            }
+            // Nothing makes a standing reset's mark last longer.
+            Some((kept, at)) if kept == SetupCause::Reset.word() && stands(&kept, at) => Ok(()),
+            Some((kept, at)) if kept == cause.word() && stands(&kept, at) => Ok(()),
             Some(_) => diesel::update(two_step_setup_marks::table.filter(two_step_setup_marks::user_uuid.eq(user)))
                 .set((two_step_setup_marks::cause.eq(cause.word()), two_step_setup_marks::set_at.eq(now)))
                 .execute(conn)
@@ -487,17 +520,18 @@ impl SetupMark {
     /// Whether the mark stands for this person now. A read that fails is an
     /// error, never "it doesn't".
     pub async fn stands(user: &UserId, conn: &DbConn) -> ApiResult<bool> {
-        let (user, oldest) = (user.clone(), Utc::now().naive_utc() - TimeDelta::days(SETUP_MARK_DAYS));
-        conn.run(move |conn| {
-            two_step_setup_marks::table
-                .filter(two_step_setup_marks::user_uuid.eq(user))
-                .filter(two_step_setup_marks::set_at.ge(oldest))
-                .count()
-                .get_result::<i64>(conn)
-                .map(|n| n > 0)
-                .map_res("Error reading whether two-step login has to be set up")
-        })
-        .await
+        let (user, now) = (user.clone(), Utc::now().naive_utc());
+        let kept: Option<(String, NaiveDateTime)> = conn
+            .run(move |conn| {
+                two_step_setup_marks::table
+                    .filter(two_step_setup_marks::user_uuid.eq(user))
+                    .select((two_step_setup_marks::cause, two_step_setup_marks::set_at))
+                    .first(conn)
+                    .optional()
+            })
+            .await
+            .map_res("Error reading whether two-step login has to be set up")?;
+        Ok(kept.is_some_and(|(word, at)| SetupCause::of_word(&word).is_some_and(|cause| at >= now - cause.lasts())))
     }
 
     /// A sign-in finished: the mark ends.

@@ -4049,10 +4049,10 @@ async fn recover_account(
 
     // Keykeeper: how they get back in after only a two-step reset, for their
     // email and the admin's answer: where a rule requires two-step login of
-    // them, a code by email and setting it up again within 7 days
+    // them, a code by email and setting it up again within 24 hours
     // ("Has to set up two-step login").
     let next = if !super::keykeeper_two_step::requirements(&user.uuid, &conn).await?.is_empty() {
-        mail::TwoStepNext::SetUpWithin7Days
+        mail::TwoStepNext::SetUpWithin24Hours
     } else if fallback_2fa_email {
         mail::TwoStepNext::CodesByEmail
     } else {

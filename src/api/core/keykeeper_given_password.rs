@@ -197,10 +197,13 @@ pub async fn tell(
         };
         return mail::send_recovery_notice(&member.email, &notice).await;
     }
-    let two_step = match (two_step_reset, codes_by_email) {
-        (false, _) => TwoStepAfter::Kept,
-        (true, false) => TwoStepAfter::Off,
-        (true, true) => TwoStepAfter::ByEmail,
+    let two_step = match (two_step_reset, codes_by_email, next) {
+        (false, ..) => TwoStepAfter::Kept,
+        // Set-up first, within an admin's reset's 24 hours, then their own
+        // master password (keykeeper_hold).
+        (true, _, mail::TwoStepNext::SetUpWithin24Hours) => TwoStepAfter::SetUpWithin24Hours,
+        (true, false, _) => TwoStepAfter::Off,
+        (true, true, _) => TwoStepAfter::ByEmail,
     };
     let notice = RecoveryNotice::PasswordGiven {
         by_name: &by.name,
