@@ -24,11 +24,12 @@ use crate::{
         keykeeper_two_step::{
             cannot_be_skipped_for,
             way_back_tests::{
-                app_signs_in, marked_at, methods_of, new_authenticator, server, setup_session, whole_server,
-                with_device_token, with_session,
+                app_signs_in, marked_at, methods_of, new_authenticator, new_authenticator_with, server, setup_session,
+                whole_server, with_device_token, with_session,
             },
         },
     },
+    auth::{AuthMethod, AuthTokens},
     db::{
         DbPool,
         keykeeper_schema::two_step_setup_marks,
@@ -37,6 +38,7 @@ use crate::{
             MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy, OrgPolicyType, Organization, RecoveryAllowed, SetupCause,
             SetupMark, TwoStepReset, TwoStepScope,
             keykeeper_recovery::{RequestState, StateChange, StateChanged, WaitHours, Waits},
+            keykeeper_recovery_sign_ins::{SessionProof, hold_for_two_step},
             keykeeper_recovery_steps::{CodeEntered, Finished},
         },
         schema::{event, users_organizations},
@@ -974,3 +976,79 @@ async fn a_reset_after_a_finished_recovery(pool: DbPool) {
 }
 
 crate::on_each_database!(reset_after_recovery, 4, a_reset_after_a_finished_recovery);
+
+// ---------------------------------------------------------------------------
+// A web vault held back to setting it up (keykeeper_hold).
+
+/// The web vault this person has open in a browser, signed in with their master
+/// password: its access token.
+async fn has_open(user: &User, browser: &str, conn: &DbConn) -> String {
+    let user = fresh(user, conn).await;
+    let mut device = Device::new(DeviceId::from(browser.to_owned()), user.uuid.clone(), "chrome".to_owned(), 10);
+    let tokens = AuthTokens::new(&device, &user, AuthMethod::Password, Some("web".to_owned()));
+    device.save_signed_in_with(&user, Some(SessionProof::Password), None, conn).await.unwrap();
+    tokens.access_token()
+}
+
+/// What a session's request for their items gets.
+async fn items(server: &Client, access: &str) -> u16 {
+    with_session(server, Method::Get, "/api/ciphers", access, None).await.0
+}
+
+/// An owner whose web vault is held back to setting two-step login up gets
+/// back in with the recovery code, and another one past a lost second step:
+/// that ends the web vault they had open. One opened since, while the rule was
+/// off, and held back as it came on again, ends as they set it up in the
+/// session the recovery led to, with the hold and their mark, though the mark
+/// of a lost second step has no end of its own.
+async fn a_web_vault_held_back_ends_with_it(pool: DbPool) {
+    const LAPTOP: &str = "0b6f2c1d-3e4a-4b5c-8d7e-9f0a1b2c3d4e";
+    const OTHER: &str = "1c7a3d2e-4f5b-4c6d-9e8f-0a1b2c3d4e5f";
+    let server = whole_server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    let acme = requires_it("Acme Dental", &conn).await;
+    let holds = async |user: &User, browser: &str| {
+        let now = Utc::now().naive_utc();
+        let held = hold_for_two_step(&user.uuid, SetupCause::Rule, now, &conn).await.unwrap();
+        assert_eq!(held.kept, [DeviceId::from(browser.to_owned())], "{}", user.email);
+    };
+
+    for (email, lost) in [("held-ana@example.test", false), ("held-bea@example.test", true)] {
+        let user = account(email, Some(&signer), &conn).await;
+        member_of(&user, &acme, MembershipType::Owner, &conn).await;
+        let web = has_open(&user, LAPTOP, &conn).await;
+        assert_eq!(items(&server, &web).await, 200, "{email}");
+        let answer = if lost {
+            authenticator(&user, &conn).await;
+            let (request, token) = loses_it(&user, "browser", &conn).await.unwrap();
+            end_wait(&request.uuid, &conn).await;
+            comes_back(&server, &user, "browser", &request.uuid, &token).await
+        } else {
+            holds(&user, LAPTOP).await;
+            assert_eq!(items(&server, &web).await, 423, "{email}: held back");
+            let (request, session, challenge) = released(&user, RequestSecondStep::NoTwoStep, &conn).await;
+            let data = finish_data(&signer, &user.uuid, &request.uuid, &challenge, 1);
+            refused(with_email(finish_with(&session, &data, &ip(), &conn)).await)
+        };
+        let setup = setup_session(&answer, email);
+        assert_eq!(items(&server, &web).await, 401, "{email}: it ended");
+
+        let since = has_open(&user, OTHER, &conn).await;
+        holds(&user, OTHER).await;
+        assert_eq!(items(&server, &since).await, 423, "{email}: held back since");
+        assert!(marked_at(&user, &conn).await.is_some(), "{email}: has to set it up");
+        let password = if lost {
+            PASSWORD
+        } else {
+            NEW_PASSWORD
+        };
+        let (status, saved) = new_authenticator_with(&server, &setup, password).await;
+        assert_eq!(status, 200, "{email}: {saved}");
+        assert_eq!(items(&server, &since).await, 401, "{email}: set up elsewhere");
+        assert_eq!(AccountRecovery::holds(&user.uuid, &conn).await.unwrap(), (false, false), "{email}");
+        assert_eq!(marked_at(&user, &conn).await, None, "{email}");
+    }
+}
+
+crate::on_each_database!(held_back, 6, a_web_vault_held_back_ends_with_it);

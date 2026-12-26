@@ -123,7 +123,16 @@ fn code_for(key: &str) -> String {
 /// Sets up a new authenticator app in `session`: what saving it answered,
 /// or what refused the session before that.
 pub(in crate::api::core) async fn new_authenticator(server: &Client, session: &str) -> (u16, Value) {
-    let (status, got) = setup(server, session, "get-authenticator", json!({ "masterPasswordHash": PASSWORD })).await;
+    new_authenticator_with(server, session, PASSWORD).await
+}
+
+/// `new_authenticator`, for someone whose master password is `password`.
+pub(in crate::api::core) async fn new_authenticator_with(
+    server: &Client,
+    session: &str,
+    password: &str,
+) -> (u16, Value) {
+    let (status, got) = setup(server, session, "get-authenticator", json!({ "masterPasswordHash": password })).await;
     if status != 200 {
         return (status, got);
     }
