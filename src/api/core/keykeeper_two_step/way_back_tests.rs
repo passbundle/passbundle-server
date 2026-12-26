@@ -456,6 +456,42 @@ async fn the_mark_lets_a_new_device_in(pool: DbPool) {
 
 crate::on_each_database!(mark_lets_in, 4, the_mark_lets_a_new_device_in);
 
+/// The rule that comes to cover someone with no method that counts signs her
+/// out with why: her open web vault hears who requires two-step login, for the
+/// sign-in page to say, and then nothing more. Harbor Print Co.'s name ends
+/// with a period of its own.
+async fn the_rule_s_sign_out_says_who_requires_it(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let olga = account("olga@example.test", None, &conn).await;
+    let harbor = Organization::new("Harbor Print Co.".to_owned(), "billing@example.test", None, None);
+    harbor.save(&conn).await.unwrap();
+    member_of(&olga, &harbor, MembershipType::Owner, &conn).await;
+    let mut vault = crate::api::WS_USERS.open_for_test(&olga.uuid);
+
+    let watch = super::Watch::user(&olga.uuid, &conn).await.unwrap();
+    OrgAdminTwoStep::set(&harbor.uuid, TwoStepScope::Admins, &conn).await.unwrap();
+    watch.settle(&conn).await.unwrap();
+
+    let heard = tokio::time::timeout(std::time::Duration::from_secs(5), vault.recv()).await.unwrap().expect("told");
+    let (kind, payload) = crate::api::notifications::WebSocketUsers::read_for_test(&heard);
+    assert_eq!(kind, 11, "a sign-out");
+    let field =
+        |name: &str| payload.as_map().unwrap().iter().find(|(k, _)| k.as_str() == Some(name)).map(|(_, v)| v.clone());
+    assert_eq!(field("UserId").and_then(|v| v.as_str().map(str::to_owned)), Some(olga.uuid.to_string()));
+    assert_eq!(field("KeykeeperReason").and_then(|v| v.as_str().map(str::to_owned)).as_deref(), Some("setUpTwoStep"));
+    let names: Vec<String> = field("KeykeeperRequiredBy")
+        .and_then(|v| v.as_array().cloned())
+        .expect("who requires it")
+        .iter()
+        .map(|n| n.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["Harbor Print Co."]);
+    assert!(field("Reason").is_none(), "upstream's field stays out: its values skip the sign-out");
+    assert!(vault.recv().await.is_none(), "then the connection closes");
+}
+
+crate::on_each_database!(sign_out_says_who, 4, the_rule_s_sign_out_says_who_requires_it);
+
 /// The refusal names only someone who can really get them in. Erin, an
 /// admin of Acme Dental, isn't enrolled in account recovery, but Frank, an
 /// owner, can change her role or the rule: she's told to ask an owner of Acme

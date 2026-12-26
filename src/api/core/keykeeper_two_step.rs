@@ -932,7 +932,7 @@ impl Watch {
                 } else {
                     SetupCause::Rule
                 };
-                end_sessions(&user_id, Some(cause), conn).await?;
+                end_sessions(&user_id, Some(cause), &requirer_names(&now.requirements), conn).await?;
             }
         }
         Ok(())
@@ -941,9 +941,16 @@ impl Watch {
 
 /// Signs someone out everywhere now: a new security stamp ends every access
 /// token, refresh token, and setup session (User::reset_security_stamp), and
-/// the apps hear it at once where they listen. An account without a master
-/// password yet is left alone, as at sign-in (check_sign_in).
-async fn end_sessions(user_id: &UserId, cause: Option<SetupCause>, conn: &DbConn) -> EmptyResult {
+/// the apps hear it at once where they listen, with who requires two-step
+/// login (`required_by`) for the sign-in page to say (DESIGN.md, "Signed out
+/// by the server"). An account without a master password yet is left alone,
+/// as at sign-in (check_sign_in).
+async fn end_sessions(
+    user_id: &UserId,
+    cause: Option<SetupCause>,
+    required_by: &[String],
+    conn: &DbConn,
+) -> EmptyResult {
     let Some(mut user) = User::find_by_uuid(user_id, conn).await else {
         return Ok(());
     };
@@ -953,7 +960,7 @@ async fn end_sessions(user_id: &UserId, cause: Option<SetupCause>, conn: &DbConn
     // The new stamp by itself, which nothing refuses (keykeeper_stale_saves),
     // and the mark that they have to set it up (SetupMark).
     user.end_sessions_marked(cause, conn).await?;
-    WS_USERS.send_logout(&user, None, conn).await;
+    WS_USERS.send_logout_to_set_up_two_step(&user, required_by, conn).await;
     Ok(())
 }
 
