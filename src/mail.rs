@@ -949,6 +949,9 @@ pub enum RecoveryNotice<'a> {
         by_email: &'a str,
         org: &'a str,
         two_step: TwoStepAfter,
+        /// Who requires two-step login of them, for `SetUpWithin24Hours`: not
+        /// always the organization that recovered them.
+        required_by: &'a [String],
     },
     /// An organization's account recovery reset only two-step login: who did
     /// it, for which organization, and what to do now (`two_step_reset_next`).
@@ -1286,7 +1289,13 @@ fn plain_name(name: &str) -> Option<&str> {
 
 /// The notice of an organization's account recovery that set a new master
 /// password.
-fn password_given_words(by_name: &str, by_email: &str, org: &str, two_step: TwoStepAfter) -> NoticeWords {
+fn password_given_words(
+    by_name: &str,
+    by_email: &str,
+    org: &str,
+    two_step: TwoStepAfter,
+    required_by: &[String],
+) -> NoticeWords {
     let who = plain_name(by_name).unwrap_or(by_email);
     let introduced = if who == by_email {
         who.to_owned()
@@ -1304,9 +1313,16 @@ fn password_given_words(by_name: &str, by_email: &str, org: &str, two_step: TwoS
             words = words.says("Two-step login was reset too: your codes come to this address from now on.");
         }
         TwoStepAfter::SetUpWithin24Hours => {
-            words = words.says(format!(
-                "Two-step login was reset too. {sentence_start} requires it, so you set it up again first."
-            ));
+            // Who really requires it, which needn't be the organization that
+            // recovered them; "Your organization" where a name can't be shown.
+            let names: Option<Vec<String>> =
+                required_by.iter().map(|name| plain_name(name).map(str::to_owned)).collect();
+            let requires = match names.filter(|names| !names.is_empty()) {
+                Some(names) if names.len() == 1 => format!("{} requires", listed(&names)),
+                Some(names) => format!("{} require", listed(&names)),
+                None => "Your organization requires".to_owned(),
+            };
+            words = words.says(format!("Two-step login was reset too. {requires} it, so you set it up again first."));
         }
     }
     let sign_in = if two_step == TwoStepAfter::SetUpWithin24Hours {
@@ -1336,7 +1352,8 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             by_email,
             org,
             two_step,
-        } => password_given_words(by_name, by_email, org, two_step),
+            required_by,
+        } => password_given_words(by_name, by_email, org, two_step, required_by),
         RecoveryNotice::TwoStepReset {
             by_name,
             by_email,
@@ -2533,6 +2550,7 @@ mod tests {
                 by_email: "olivia@acme.test",
                 org: "Acme Dental",
                 two_step,
+                required_by: &[],
             });
         }
         for kind in [RequestKind::StrictOff, RequestKind::PasskeyOnlyOff] {
@@ -2682,6 +2700,38 @@ mod tests {
         );
         let said = format!("{} {} {}", words.subject, words.paragraphs.join(" "), words.after.join(" "));
         assert!(!said.contains("evil"), "{said}");
+    }
+
+    /// With a new master password and a two-step reset together, where a rule
+    /// requires two-step login of them: the email names who really requires
+    /// it, which needn't be the organization that recovered them, and says
+    /// "Your organization" where a name can't be shown.
+    #[test]
+    fn a_recovery_names_who_really_requires_two_step_login() {
+        let said = |required_by: &[&str]| {
+            let required_by: Vec<String> = required_by.iter().map(|n| (*n).to_owned()).collect();
+            let words = password_given_words(
+                "Olivia Hart",
+                "olivia@acme.test",
+                "Acme Dental",
+                TwoStepAfter::SetUpWithin24Hours,
+                &required_by,
+            );
+            words.paragraphs.join(" ")
+        };
+        let harbor = said(&["Harbor Print Co."]);
+        assert!(
+            harbor
+                .contains("Two-step login was reset too. Harbor Print Co. requires it, so you set it up again first."),
+            "{harbor}"
+        );
+        assert!(!harbor.contains("Acme Dental requires"), "{harbor}");
+        assert!(harbor.contains("2. Within 24 hours, open the web vault"), "{harbor}");
+        let both = said(&["Acme Dental", "Harbor Print Co."]);
+        assert!(both.contains("Acme Dental and Harbor Print Co. require it, so you set it up again first."), "{both}");
+        let link = said(&["https://evil.example"]);
+        assert!(link.contains("Your organization requires it, so you set it up again first."), "{link}");
+        assert!(!link.contains("evil"), "{link}");
     }
 
     /// A delete an organization's only owner asked for: every email about it

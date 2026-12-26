@@ -182,6 +182,7 @@ pub async fn tell(
     two_step_reset: bool,
     codes_by_email: bool,
     next: mail::TwoStepNext,
+    required_by: &[String],
 ) -> EmptyResult {
     if !new_password {
         if !two_step_reset {
@@ -210,6 +211,7 @@ pub async fn tell(
         by_email: &by.email,
         org,
         two_step,
+        required_by,
     };
     mail::send_recovery_notice(&member.email, &notice).await
 }
