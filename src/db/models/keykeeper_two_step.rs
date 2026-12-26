@@ -9,7 +9,10 @@ use chrono::{NaiveDateTime, TimeDelta, Utc};
 use diesel::prelude::*;
 
 use crate::{
-    api::{ApiResult, EmptyResult},
+    api::{
+        ApiResult, EmptyResult,
+        core::keykeeper_two_step::{Skipping, skipping_in},
+    },
     db::{
         DbConn, DbConnInner,
         keykeeper_schema::{
@@ -445,28 +448,50 @@ impl SetupCause {
 
     /// How long a mark of this cause stands: an admin's reset, which just took
     /// away a working second step, 24 hours (NIST SP 800-63A-4's limit for a
-    /// code sent to a validated email address, and what its email says);
-    /// every other cause 7 days.
-    pub fn lasts(self) -> TimeDelta {
+    /// code sent to a validated email address, and what its email says); a
+    /// finished recovery without an end (None) for an organization's own owner
+    /// (`own_owner`), whom nobody might be left to reset; every other, and
+    /// everyone else's recovery, 7 days.
+    pub fn lasts(self, own_owner: bool) -> Option<TimeDelta> {
         match self {
-            Self::Reset => TimeDelta::hours(RESET_MARK_HOURS),
-            _ => TimeDelta::days(SETUP_MARK_DAYS),
+            Self::Reset => Some(TimeDelta::hours(RESET_MARK_HOURS)),
+            Self::Recovery if own_owner => None,
+            _ => Some(TimeDelta::days(SETUP_MARK_DAYS)),
         }
+    }
+
+    /// Whether this person's mark of this cause, set at `at`, still stands at
+    /// `now`. Whether they're an organization's own owner is read now, by the
+    /// test that lets them get past a lost second step (`skipping_in`): one
+    /// who has since become an admin, or joined an MSP's staff, has 7 days as
+    /// anyone, since an owner can reset them.
+    fn stands_in(
+        self,
+        user: &UserId,
+        at: NaiveDateTime,
+        now: NaiveDateTime,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<bool> {
+        let own_owner = self == Self::Recovery && matches!(skipping_in(user, conn)?, Skipping::OwnRules(_));
+        Ok(self.lasts(own_owner).is_none_or(|lasts| at >= now - lasts))
     }
 }
 
 /// "Has to set up two-step login": the server left someone without a method
 /// that counts, where a rule may cover them. For as long as its cause lasts
-/// (`SetupCause::lasts`), or until they finish a sign-in, the new-device check
-/// takes a code by email from them at once, though a rule covers them
-/// (keykeeper_new_device). An admin's reset always starts its 24 hours again,
-/// and while it stands no other cause makes the mark last longer; a set-up
-/// answer never takes its place, even after it. Otherwise a new cause sets it
-/// anew, and the same one again, while it stands, doesn't move it. See
-/// DESIGN.md, "Has to set up two-step login".
+/// (`SetupCause::lasts`), or until they finish a sign-in or save a method that
+/// counts in a setup session, the new-device check takes a code by email from
+/// them at once, though a rule covers them (keykeeper_new_device). An admin's
+/// reset always starts its 24 hours again, and while it stands no other cause
+/// makes the mark last longer; a set-up answer never takes its place, even
+/// after it. A finished recovery's has no end for an organization's own owner,
+/// and there only an admin's reset or a legacy contact's takeover takes its
+/// place. Otherwise a new cause sets it anew, and the same one again, while it
+/// stands, doesn't move it. See DESIGN.md, "Has to set up two-step login".
 pub struct SetupMark;
 
-/// How long the mark stands, but for an admin's reset.
+/// How long the mark stands, but for an admin's reset, and an own owner's
+/// finished recovery.
 pub const SETUP_MARK_DAYS: i64 = 7;
 
 /// How long an admin's reset's mark stands.
@@ -480,8 +505,22 @@ impl SetupMark {
             .select((two_step_setup_marks::cause, two_step_setup_marks::set_at))
             .first(conn)
             .optional()?;
-        let stands =
-            |word: &str, at: NaiveDateTime| SetupCause::of_word(word).is_some_and(|kept| at >= now - kept.lasts());
+        let kept_cause = kept.as_ref().and_then(|(word, _)| SetupCause::of_word(word));
+        let stands = match (kept_cause, &kept) {
+            (Some(kept_cause), Some((_, at))) => kept_cause.stands_in(user, *at, now, conn)?,
+            _ => false,
+        };
+        // An own owner's finished recovery has no end, so a set-up answer to a
+        // sign-in given up halfway, or a rule that covers them again, mustn't
+        // give it one. An admin's reset does: its email says 24 hours, and
+        // whoever reset them can again. A takeover makes the account someone
+        // else's.
+        if kept_cause == Some(SetupCause::Recovery)
+            && !matches!(cause, SetupCause::Reset | SetupCause::Takeover)
+            && matches!(skipping_in(user, conn)?, Skipping::OwnRules(_))
+        {
+            return Ok(());
+        }
         match kept {
             // Its email says 24 hours from now.
             Some(_) if cause == SetupCause::Reset => {
@@ -498,8 +537,8 @@ impl SetupMark {
             // them, sets the mark again.
             Some((kept, _)) if kept == SetupCause::Reset.word() && cause == SetupCause::SetUpAnswer => Ok(()),
             // Nothing makes a standing reset's mark last longer.
-            Some((kept, at)) if kept == SetupCause::Reset.word() && stands(&kept, at) => Ok(()),
-            Some((kept, at)) if kept == cause.word() && stands(&kept, at) => Ok(()),
+            Some((kept, _)) if kept == SetupCause::Reset.word() && stands => Ok(()),
+            Some((kept, _)) if kept == cause.word() && stands => Ok(()),
             Some(_) => diesel::update(two_step_setup_marks::table.filter(two_step_setup_marks::user_uuid.eq(user)))
                 .set((two_step_setup_marks::cause.eq(cause.word()), two_step_setup_marks::set_at.eq(now)))
                 .execute(conn)
@@ -529,17 +568,19 @@ impl SetupMark {
     /// error, never "it doesn't".
     pub async fn stands(user: &UserId, conn: &DbConn) -> ApiResult<bool> {
         let (user, now) = (user.clone(), Utc::now().naive_utc());
-        let kept: Option<(String, NaiveDateTime)> = conn
-            .run(move |conn| {
-                two_step_setup_marks::table
-                    .filter(two_step_setup_marks::user_uuid.eq(user))
-                    .select((two_step_setup_marks::cause, two_step_setup_marks::set_at))
-                    .first(conn)
-                    .optional()
-            })
-            .await
-            .map_res("Error reading whether two-step login has to be set up")?;
-        Ok(kept.is_some_and(|(word, at)| SetupCause::of_word(&word).is_some_and(|cause| at >= now - cause.lasts())))
+        conn.run(move |conn| {
+            let kept: Option<(String, NaiveDateTime)> = two_step_setup_marks::table
+                .filter(two_step_setup_marks::user_uuid.eq(&user))
+                .select((two_step_setup_marks::cause, two_step_setup_marks::set_at))
+                .first(conn)
+                .optional()?;
+            match kept.and_then(|(word, at)| Some((SetupCause::of_word(&word)?, at))) {
+                Some((cause, at)) => cause.stands_in(&user, at, now, conn),
+                None => Ok(false),
+            }
+        })
+        .await
+        .map_res("Error reading whether two-step login has to be set up")
     }
 
     /// A sign-in finished: the mark ends.

@@ -31,7 +31,8 @@ use crate::{
         models::{
             Credentials, Device, EventType, User, UserKdfType,
             keykeeper_recovery::{
-                AccountRecovery, RecoveryCode, RecoveryRequest, RecoverySession, RequestKind, RequestState, wrap_form,
+                AccountRecovery, RecoveryCode, RecoveryRequest, RecoverySession, RequestKind, RequestSecondStep,
+                RequestState, wrap_form,
             },
             keykeeper_recovery_sign_ins::{NotMeToken, SignInHow, SignInRecord},
             keykeeper_recovery_steps::{Finish, Finished, Replacement},
@@ -217,7 +218,6 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
     // only what was saved gets its receipt.
     let from = ip.ip.to_string();
     notices::finishing(&user, &request, &from, now, conn).await;
-    let ends_two_step = request.ends_two_step();
     let uuid = user.uuid.clone();
     let finish = Finish {
         request: request.uuid.clone(),
@@ -239,8 +239,15 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
     let Some(user) = User::find_by_uuid(&uuid, conn).await else {
         err!(ENDED)
     };
+    // As it was finished: an admin may have reset two-step login since it was
+    // read here.
+    let Some(request) = RecoveryRequest::find(&request.uuid, conn).await? else {
+        err!(ENDED)
+    };
+    let ends_two_step = request.ends_two_step();
     notices::finished(&user, &request, &from, now, Some(&not_me_token), conn).await;
-    notices::canceled(&user.email, &canceled, CanceledBy::PasswordChange, None).await;
+    super::owners::finished(&request, &from, conn).await;
+    notices::canceled(&user.email, &canceled, CanceledBy::PasswordChange, None, conn).await;
     log_user_event(EventType::UserChangedPassword, &user.uuid, device.atype, &ip.ip, conn).await;
     WS_USERS.send_logout(&user, None, conn).await;
     // Its sessions ended, and the refresh token of a device the account knew
@@ -263,7 +270,13 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
             error!("A finished recovery's two-step rule didn't all go through: {e:#?}");
         }
     }
-    recovered_sign_in(&user, &mut device, data.client_id.clone(), ip, conn).await
+    // It asked for no second step, since the account had none when it started
+    // or it was reset while it waited, and two-step login stays as it is: if
+    // it's on by now, the new master password is saved, and signing in with it
+    // asks for the second step.
+    let asked_for_none = matches!(request.second_step(), Some(RequestSecondStep::NoTwoStep | RequestSecondStep::Reset));
+    let ask_second_step = asked_for_none && super::second_steps(&user.uuid, conn).await.on;
+    recovered_sign_in(&user, &mut device, data.client_id.clone(), ask_second_step, ip, conn).await
 }
 
 /// Why a finish was refused, with nothing saved.

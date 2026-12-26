@@ -821,8 +821,11 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     // The two-step recovery code gets someone a rule covers a setup session
     // whatever methods they have (twofactor_auth). See keykeeper_two_step.
     if data.auth_request.is_none() {
-        keykeeper_two_step::check_sign_in(&user, None, device.atype, by_recovery_code, device_token.as_deref(), conn)
-            .await?;
+        // A finished wait past a lost second step gave the device its token
+        // too (an organization's own owner, whom the rule still covers): it's
+        // known from now on, however far they get with setting it up.
+        let known = device_token.as_deref().or(twofactor_token.as_deref().filter(|_| recovered));
+        keykeeper_two_step::check_sign_in(&user, None, device.atype, by_recovery_code, known, conn).await?;
     }
 
     // Like upstream, an auth request can be used for one login only. Marked after 2FA so a 2FA prompt doesn't use it up.
@@ -924,12 +927,16 @@ async fn authenticated_response(
 /// login checked out. An organization that requires its single sign-on still
 /// sends them there, and a rule that requires two-step login of them gives a
 /// setup session, both as at a password sign-in. The finish keeps the sign-in
-/// in the history itself, and told the person. The device's token from the
-/// new-device check is given only to a sign-in that goes through.
+/// in the history itself, and told the person. The device's token for the
+/// new-device check goes with either: the recovery's wait has passed on it, so
+/// it's known from now on, however far they get with setting up two-step login.
+/// With `ask_second_step` nothing signs in here: it's saved, and the sign-in
+/// that comes next asks for the second step.
 pub async fn recovered_sign_in(
     user: &User,
     device: &mut Device,
     client_id: Option<String>,
+    ask_second_step: bool,
     ip: &ClientIp,
     conn: &DbConn,
 ) -> JsonResult {
@@ -949,9 +956,22 @@ pub async fn recovered_sign_in(
             format!("IP: {}. Username: {}. Recovered; single sign-on required.", ip.ip, user.email)
         )
     }
-    keykeeper_two_step::check_sign_in(user, None, device.atype, false, None, conn).await?;
-    SetupMark::end(&user.uuid, conn).await?;
+    if ask_second_step {
+        let message = "Your new master password is saved. Sign in with it and your second step.";
+        err_json!(
+            json!({
+                "message": message,
+                "error": "invalid_grant",
+                "error_description": message,
+                "KeykeeperAskSecondStep": true,
+                "ErrorModel": { "Message": message, "Object": "error" },
+            }),
+            format!("IP: {}. Username: {}. Recovered; the second step is asked for next.", ip.ip, user.email)
+        )
+    }
     let device_token = KnownDeviceToken::issue(&user.uuid, &device.uuid, Utc::now().naive_utc(), conn).await;
+    keykeeper_two_step::check_sign_in(user, None, device.atype, false, Some(&device_token), conn).await?;
+    SetupMark::end(&user.uuid, conn).await?;
     let auth_tokens = auth::AuthTokens::new(device, user, AuthMethod::Password, client_id);
     let answer = signed_in_answer(
         user,

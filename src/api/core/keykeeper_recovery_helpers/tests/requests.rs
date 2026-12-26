@@ -827,6 +827,81 @@ async fn finish_test(pool: DbPool) {
         .await;
 }
 
+crate::on_each_database!(turned_on_while_waiting, 2, turned_on_while_waiting_test);
+/// Two-step login they turn on while a helper's request waits, on an account
+/// that had none when it started, is asked for when it's done: the new master
+/// password is saved, and nothing signs in. Codes by email, which don't count
+/// here, are asked for too. Without one it signs in as before.
+async fn turned_on_while_waiting_test(pool: DbPool) {
+    crate::auth::signing_key_for_tests();
+    let work = async {
+        let db = pool.get().await.unwrap();
+        let signer = Signer::new();
+        for (name, turned_on) in
+            [("turned-on", Some("authenticator app")), ("turned-on-email", Some("codes by email")), ("left-off", None)]
+        {
+            let ana = person(name, &signer, &db).await;
+            let ben = confirmed(&ana, &format!("{name}-ben"), &db).await;
+            let mut ask = Asking::new(&ana.email);
+            let row = ask.wait(&db).await;
+            assert_eq!(row.second_step(), Some(Step::NoTwoStep));
+            ask.help(&ben, 1, open(), &db).await.unwrap();
+            ask.ask(reveal(1), &db).await.unwrap();
+            let wrap = text(&V["handOff"], "wrap");
+            ask.help(&ben, 1, Help::Approve(Some(wrap.into())), &db).await.unwrap();
+            match turned_on {
+                Some("authenticator app") => authenticator(&ana, &db).await,
+                Some(_) => {
+                    TwoFactor::new(ana.uuid.clone(), TwoFactorType::Email, "{}".to_owned()).save(&db).await.unwrap()
+                }
+                None => (),
+            }
+            end_wait(&ask.id, &db).await;
+            assert_eq!(refused(helper_grant(&ask.fields(), &ip(), &db).await).1["KeykeeperRecovery"]["stage"], "email");
+            let released = ask.enter(&ask.emailed(), &db).await.unwrap();
+            let mut pair = confirmation(1, true).into_inner().pair;
+            pair.server_half = BASE64.encode(&[91; 64]);
+            pair.approval_key = BASE64.encode(&[34; 32]);
+            let key = code(2).2;
+            let hash = recovery::signing::NewValues {
+                request_id: &ask.id,
+                master_password_hash: NEW_PASSWORD,
+                key: &key,
+                kdf: "1:6:64:4",
+                code_proof_hash: "",
+                code_wrap: "",
+            }
+            .with_halves(pair.values());
+            let challenge = text(&released["KeykeeperRecovery"], "challenge");
+            let data: recovery::finishing::FinishData = serde_json::from_value(json!({
+                "masterPasswordHash": NEW_PASSWORD,
+                "key": key,
+                "kdf": {"kdfType": 1, "iterations": 6, "memory": 64, "parallelism": 4},
+                "signature": signer.sign("finish", &ana.uuid, challenge, &hash),
+                "helperHalfWrap": pair.helper_half_wrap,
+                "serverHalf": pair.server_half,
+                "approvalKey": pair.approval_key,
+                "keyWrap": pair.key_wrap,
+                "clientId": "web",
+            }))
+            .unwrap();
+            let session = text(&released, "KeykeeperRecoverySession");
+            let answer = recovery::finishing::finish_with(session, &data, &ip(), &db).await;
+            assert_eq!(state(&row, &db).await, Some(RequestState::Done), "{name}");
+            let saved = User::find_by_uuid(&ana.uuid, &db).await.unwrap();
+            assert!(saved.check_valid_password(NEW_PASSWORD), "{name}");
+            if turned_on.is_none() {
+                assert!(answer.unwrap().into_inner()["access_token"].is_string(), "{name}");
+                continue;
+            }
+            assert!(answer.is_err(), "{name}: nothing signs in");
+            let (_, body) = refused(answer);
+            assert_eq!(body["message"], "Your new master password is saved. Sign in with it and your second step.");
+        }
+    };
+    seal::TEST_KEY.scope(Some(&KEY), SENDS_EMAIL.scope(true, MAIL_WORKS.scope(true, work))).await;
+}
+
 crate::on_each_database!(another_wait, 2, another_wait_test);
 async fn another_wait_test(pool: DbPool) {
     seal::TEST_KEY

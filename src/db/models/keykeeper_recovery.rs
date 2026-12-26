@@ -89,6 +89,10 @@ pub const CANCELED_BY_PASSWORD_CHANGE: &str = "password-change";
 pub const CANCELED_BY_EMAIL_CHANGE: &str = "email-change";
 pub const CANCELED_BY_NOT_ME: &str = "not-me";
 pub const CANCELED_BY_NO_EMAIL: &str = "no-email";
+/// An organization's admin or owner reset the account's two-step login
+/// ("Recover account"), so a lost second step's request isn't needed, and
+/// would later turn off the one set up since.
+pub const CANCELED_BY_TWO_STEP_RESET: &str = "two-step-reset";
 /// An organization's policy, the only thing that cancels a request it
 /// started (`RecoveryRequest::started_by_policy`).
 pub const CANCELED_BY_POLICY: &str = "policy";
@@ -590,6 +594,11 @@ pub enum RequestSecondStep {
     /// added or removed later doesn't change what turning email off does to
     /// it (`RecoveryRequest::needs_email`).
     LostToo,
+    /// It was one of those two until an organization's admin or owner reset
+    /// the account's two-step login. The request goes on, on the date it had,
+    /// and no longer ends with two-step login off: if the account has a second
+    /// step again by its finish, the sign-in asks for it.
+    Reset,
     /// An authenticator app's code (provider 0).
     Authenticator,
     /// A security key or passkey (provider 7).
@@ -602,13 +611,14 @@ impl RequestSecondStep {
             Self::NoTwoStep => "none",
             Self::NotCounted => "not-counted",
             Self::LostToo => "lost-too",
+            Self::Reset => "reset",
             Self::Authenticator => "authenticator",
             Self::SecurityKey => "security-key",
         }
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        [Self::NoTwoStep, Self::NotCounted, Self::LostToo, Self::Authenticator, Self::SecurityKey]
+        [Self::NoTwoStep, Self::NotCounted, Self::LostToo, Self::Reset, Self::Authenticator, Self::SecurityKey]
             .into_iter()
             .find(|step| step.as_str() == text)
     }
@@ -635,21 +645,26 @@ impl RequestSecondStep {
 ///   days with an authenticator app's code (M4); otherwise 7 days or the lost
 ///   second step's wait, whichever is longer.
 /// - A lost second step: its own wait, which may be under 7 days (with a
-///   warning when it's set).
+///   warning when it's set), but not for an organization's own owner while
+///   its rule covers them: the wait taken is then at least 7 days
+///   (keykeeper_recovery_steps, `start_locked`).
 /// - A reset from a device that still unlocks: the code wait, with no floor.
 /// - A delete by the emailed link: 7 days.
 /// - Turning Strict, or its passkey tick, off: 7 days.
+///
+/// A reset of two-step login leaves a request the wait it had.
 pub fn path_hours(kind: RequestKind, second_step: RequestSecondStep, taken: TakenWaits) -> i32 {
     match (kind, second_step) {
-        (RequestKind::Code, RequestSecondStep::NotCounted | RequestSecondStep::LostToo) => {
+        (RequestKind::Code, RequestSecondStep::NotCounted | RequestSecondStep::LostToo | RequestSecondStep::Reset) => {
             taken.code.max(taken.second_step).max(FLOOR_HOURS)
         }
         (RequestKind::Code | RequestKind::PinReset, _) => taken.code,
         (RequestKind::Helper, RequestSecondStep::NoTwoStep | RequestSecondStep::SecurityKey) => taken.helper,
         (RequestKind::Helper, RequestSecondStep::Authenticator) => taken.helper.max(FLOOR_HOURS),
-        (RequestKind::Helper, RequestSecondStep::NotCounted | RequestSecondStep::LostToo) => {
-            taken.second_step.max(FLOOR_HOURS)
-        }
+        (
+            RequestKind::Helper,
+            RequestSecondStep::NotCounted | RequestSecondStep::LostToo | RequestSecondStep::Reset,
+        ) => taken.second_step.max(FLOOR_HOURS),
         (RequestKind::SecondStep, _) => taken.second_step,
         (RequestKind::Delete, _) => DELETE_WAIT_HOURS,
         (RequestKind::StrictOff | RequestKind::PasskeyOnlyOff, _) => STRICT_OFF_WAIT_HOURS,
@@ -890,6 +905,34 @@ impl RecoveryRequest {
 
     pub fn set_second_step(&mut self, second_step: RequestSecondStep) {
         second_step.as_str().clone_into(&mut self.second_step);
+    }
+
+    /// Whether its person said they lost their second step, knowing their
+    /// master password or with the recovery code: the two ways past it that
+    /// an organization's own owner has too while its rule covers them (R2;
+    /// DESIGN.md, "People a two-step rule covers"). Never a helper's.
+    pub fn lost_second_step(&self) -> bool {
+        match self.kind() {
+            Some(RequestKind::SecondStep) => true,
+            Some(RequestKind::Code) => self.second_step() == Some(RequestSecondStep::LostToo),
+            _ => false,
+        }
+    }
+
+    /// Whether an organization's own owner may go on with it while its rule
+    /// covers them: a lost second step whose own wait, as it was when it
+    /// started, is at least 7 days. By the waits it keeps, not its end, which
+    /// an outage moves.
+    pub fn open_to_owners(&self) -> bool {
+        let wait = || {
+            let taken = TakenWaits {
+                code: self.code_wait_hours?,
+                second_step: self.second_step_wait_hours?,
+                helper: self.helper_wait_hours?,
+            };
+            Some(path_hours(self.kind()?, self.second_step()?, taken))
+        };
+        self.lost_second_step() && wait().is_some_and(|hours| hours >= FLOOR_HOURS)
     }
 
     /// Whether `device`, as a copy holding one sign-in session's refresh
