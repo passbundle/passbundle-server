@@ -646,9 +646,15 @@ async fn who_hears_of_it(pool: DbPool) {
     let more = format!("&twoFactorProvider=0&twoFactorToken={}", totp());
     let laptop = app_signs_in(&server, &ana, PASSWORD, "laptop", false, &more).await;
     let access = laptop.1["access_token"].as_str().unwrap_or_else(|| panic!("{}", laptop.1)).to_owned();
+    // Meanwhile she's an admin at another company with the rule, which hears
+    // nothing of it: she isn't its owner.
+    let harbor = requires_it("Harbor Print", &conn).await;
+    let at_harbor = member_of(&ana, &harbor, MembershipType::Admin, &conn).await;
     let cancel = format!("/api/keykeeper/recovery/requests/{}/cancel", request.uuid);
     let (status, body) = with_session(&server, Method::Post, &cancel, &access, None).await;
     assert_eq!(status, 200, "{body}");
+    assert!(logged(&harbor, &conn).await.is_empty(), "she isn't its owner");
+    at_harbor.delete(&conn).await.unwrap();
     assert!(why(finishes(&ana, &request, &token, &conn).await).contains("canceled"), "she canceled it");
     let (second, token) = loses_it(&ana, "browser", &conn).await.unwrap();
     end_wait(&second.uuid, &conn).await;
