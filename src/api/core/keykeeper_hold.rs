@@ -30,7 +30,8 @@ use crate::{
     db::{
         DbConn,
         models::{
-            OrgPolicy, UserId, keykeeper_recovery::AccountRecovery, keykeeper_recovery_sign_ins::end_two_step_hold,
+            OrgPolicy, OrganizationId, UserId, keykeeper_recovery::AccountRecovery,
+            keykeeper_recovery_sign_ins::end_two_step_hold,
         },
     },
 };
@@ -93,25 +94,37 @@ impl Hold {
 /// (401 and 403).
 pub const REFUSED: Status = Status::Locked;
 
-/// Why the person's sessions are held back, if they are: one read of both
-/// marks. A two-step hold whose rule no longer covers them, or that they meet
-/// now (the rule turned off, they left, the organization was deleted, a method
-/// set up elsewhere), ends here, so it never becomes a dead end.
-pub async fn of(user: &UserId, conn: &DbConn) -> ApiResult<Option<Hold>> {
+/// Why a session of the person's is held back, if it is: one read of both
+/// marks. `sso_org` is the organization whose single sign-on started it, as its
+/// token says: one that meets every rule that covers them isn't held back for
+/// two-step login, as it isn't at a sign-in or a refresh (`unmet_in_session`).
+/// A two-step hold whose rule no longer covers them, or that they meet now (the
+/// rule turned off, they left, the organization was deleted, a method set up
+/// elsewhere), ends here, so it never becomes a dead end.
+pub async fn of(user: &UserId, sso_org: Option<&OrganizationId>, conn: &DbConn) -> ApiResult<Option<Hold>> {
     let (given, two_step) = AccountRecovery::holds(user, conn).await?;
     if two_step {
-        match keykeeper_two_step::still_held(user, conn).await? {
-            Some(names) => return Ok(Some(Hold::SetUpTwoStep(names))),
-            None => end_two_step_hold(user, conn).await?,
+        if let Some(names) = keykeeper_two_step::held_in_session(user, sso_org, conn).await? {
+            return Ok(Some(Hold::SetUpTwoStep(names)));
+        }
+        // Over for the account, and not only met by this session's single
+        // sign-on, whose other sessions stay held back.
+        if sso_org.is_none() || keykeeper_two_step::held_in_session(user, None, conn).await?.is_none() {
+            end_two_step_hold(user, conn).await?;
         }
     }
     Ok(given.then_some(Hold::PasswordGiven))
 }
 
-/// Why to refuse a signed-in request, if it is: its person is held back, and it
-/// isn't one of the few the reason's one thing needs.
-pub async fn refuses(request: &Request<'_>, user: &UserId, conn: &DbConn) -> ApiResult<Option<Hold>> {
-    Ok(of(user, conn).await?.filter(|hold| !hold.lets_through(request)))
+/// Why to refuse a signed-in request, if it is: its session is held back, and
+/// it isn't one of the few the reason's one thing needs.
+pub async fn refuses(
+    request: &Request<'_>,
+    user: &UserId,
+    sso_org: Option<&OrganizationId>,
+    conn: &DbConn,
+) -> ApiResult<Option<Hold>> {
+    Ok(of(user, sso_org, conn).await?.filter(|hold| !hold.lets_through(request)))
 }
 
 /// What a refused request carries to the catcher (`held`).
@@ -148,9 +161,13 @@ pub fn held(request: &Request<'_>) -> Json<Value> {
 /// The sync while the vault is held back: who's signed in and the
 /// organizations' policies. None when it isn't, and the sync goes on as
 /// always.
-pub async fn sync(headers: &Headers, conn: &DbConn) -> ApiResult<Option<Json<Value>>> {
+pub async fn sync(
+    headers: &Headers,
+    sso_org: Option<&OrganizationId>,
+    conn: &DbConn,
+) -> ApiResult<Option<Json<Value>>> {
     let user = &headers.user;
-    let Some(hold) = of(&user.uuid, conn).await.map_err(try_again)? else {
+    let Some(hold) = of(&user.uuid, sso_org, conn).await.map_err(try_again)? else {
         return Ok(None);
     };
     let required_by = match &hold {

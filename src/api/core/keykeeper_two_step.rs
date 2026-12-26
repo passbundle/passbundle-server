@@ -775,6 +775,19 @@ async fn counted_sso_orgs(
     })
 }
 
+/// What requires two-step login of this person that this session doesn't meet
+/// (`unmet`): one that `sso_org`'s single sign-on started, by its token
+/// (`kk_sso_org`), counts for that organization while its single sign-on still
+/// signs this account in. What a refresh and the hold (keykeeper_hold) go by.
+pub async fn unmet_in_session(
+    user_id: &UserId,
+    sso_org: Option<&OrganizationId>,
+    conn: &DbConn,
+) -> ApiResult<Vec<Requirement>> {
+    let sso_orgs = counted_sso_orgs(user_id, sso_org, conn).await?;
+    unmet(user_id, &sso_orgs, conn).await
+}
+
 /// Whether a session may refresh: its person still meets the rule (or has no
 /// master password yet; see check_sign_in). A session single sign-on started
 /// counts for that one organization (the session's `kk_sso_org`, set only when
@@ -785,8 +798,7 @@ pub async fn may_refresh(user: &User, sso_org: Option<&OrganizationId>, conn: &D
     if user.password_hash.is_empty() {
         return Ok(true);
     }
-    let sso_orgs = counted_sso_orgs(&user.uuid, sso_org, conn).await?;
-    if unmet(&user.uuid, &sso_orgs, conn).await?.is_empty() {
+    if unmet_in_session(&user.uuid, sso_org, conn).await?.is_empty() {
         return Ok(true);
     }
     // A web vault session held back to setting it up goes on, held back
@@ -877,8 +889,7 @@ const TURN_OFF_REFUSED: &str = "Set up two-step login for your own account befor
 /// setting, an MSP's for its staff, or its default for clients): otherwise a
 /// session that never had a second step could turn it off for good.
 pub async fn require_caller_meets(user: &User, session: &SessionFacts, conn: &DbConn) -> EmptyResult {
-    let sso_orgs = counted_sso_orgs(&user.uuid, session.sso_org.as_ref(), conn).await?;
-    if !unmet(&user.uuid, &sso_orgs, conn).await?.is_empty() {
+    if !unmet_in_session(&user.uuid, session.sso_org.as_ref(), conn).await?.is_empty() {
         err!(TURN_OFF_REFUSED)
     }
     Ok(())
@@ -974,15 +985,18 @@ async fn hold_sessions(user_id: &UserId, cause: SetupCause, required_by: &[Strin
     Ok(())
 }
 
-/// Whether someone's sessions are still held back to setting up two-step
-/// login (keykeeper_hold, `of`): a rule still covers them, and they have no
-/// method that counts. Who requires it, or None once that's over.
-pub async fn still_held(user_id: &UserId, conn: &DbConn) -> ApiResult<Option<Vec<String>>> {
-    let requirements = requirements(user_id, conn).await?;
-    if requirements.is_empty() || has_qualifying(user_id, conn).await {
-        return Ok(None);
-    }
-    Ok(Some(requirer_names(&requirements)))
+/// Who requires two-step login of a session of someone held back to setting it
+/// up (keykeeper_hold, `of`): of those that cover them, the ones this session
+/// doesn't meet. None when it meets them all, with a method that counts, a
+/// single sign-on that does, or no rule that covers them any more, so it isn't
+/// held.
+pub async fn held_in_session(
+    user_id: &UserId,
+    sso_org: Option<&OrganizationId>,
+    conn: &DbConn,
+) -> ApiResult<Option<Vec<String>>> {
+    let unmet = unmet_in_session(user_id, sso_org, conn).await?;
+    Ok((!unmet.is_empty()).then(|| requirer_names(&unmet)))
 }
 
 /// What a request held back to setting up two-step login is told, naming who

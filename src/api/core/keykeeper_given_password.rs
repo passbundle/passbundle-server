@@ -52,7 +52,14 @@ pub const CHOOSE_FIRST: &str = "Your organization gave you a new master password
 // The hold and its sync, for this module's tests, which ask them by these
 // names as they did before the hold had a module of its own.
 #[cfg(test)]
-use super::keykeeper_hold::{REFUSED, sync};
+use super::keykeeper_hold::REFUSED;
+#[cfg(test)]
+async fn sync(
+    headers: &crate::auth::Headers,
+    conn: &DbConn,
+) -> crate::api::ApiResult<Option<rocket::serde::json::Json<serde_json::Value>>> {
+    super::keykeeper_hold::sync(headers, None, conn).await
+}
 
 /// Whether a sign-in may go on, once its password, approval, or single sign-on
 /// checked out. An app says it asks for a new master password with

@@ -177,7 +177,7 @@ async fn websockets_hub(
     }
     // Keykeeper: nor for someone held back, until they've done the one thing
     // first (keykeeper_hold).
-    match crate::api::core::keykeeper_hold::of(&claims.sub, &conn).await {
+    match crate::api::core::keykeeper_hold::of(&claims.sub, claims.kk_sso_org.as_ref(), &conn).await {
         Ok(None) => {}
         Ok(Some(hold)) => err_code!(hold.words(), crate::api::core::keykeeper_hold::REFUSED.code),
         Err(e) => return Err(e.with_msg(crate::auth::NOT_NOW).with_code(503)),

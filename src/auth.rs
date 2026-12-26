@@ -932,7 +932,7 @@ impl<'r> FromRequest<'r> for Headers {
         // two-step rule came to cover sets it up, and someone whose
         // organization gave them their master password chooses their own
         // (keykeeper_hold).
-        match crate::api::core::keykeeper_hold::refuses(request, &user.uuid, &conn).await {
+        match crate::api::core::keykeeper_hold::refuses(request, &user.uuid, claims.kk_sso_org.as_ref(), &conn).await {
             Ok(None) => {}
             Ok(Some(hold)) => return Outcome::Error(crate::api::core::keykeeper_hold::refused(request, hold)),
             Err(e) => return not_now(&e),

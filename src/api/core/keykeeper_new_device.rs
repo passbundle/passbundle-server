@@ -536,7 +536,7 @@ async fn approvers_for(check: &NewDeviceCheck, now: NaiveDateTime, conn: &DbConn
 /// nothing, so it doesn't count either, and the new device isn't told to wait
 /// for it.
 async fn live_approvers(user: &UserId, device: &DeviceId, now: NaiveDateTime, conn: &DbConn) -> bool {
-    if !matches!(keykeeper_hold::of(user, conn).await, Ok(None | Some(Hold::PasswordGiven))) {
+    if !matches!(keykeeper_hold::of(user, None, conn).await, Ok(None | Some(Hold::PasswordGiven))) {
         return false;
     }
     DeviceSession::signed_in(user, now, conn)

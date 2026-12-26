@@ -18,19 +18,20 @@ use super::{
     super::{
         keykeeper_given_password::{CHOOSE_FIRST, tests as given},
         keykeeper_recovery::tests::{PASSWORD, account, ip, member_of},
-        keykeeper_two_step::{SET_UP_FIRST_LETS_THROUGH, Watch},
+        keykeeper_two_step::{SET_UP_FIRST_LETS_THROUGH, Watch, unmet_in_session},
     },
     REFUSED,
 };
 use crate::{
     api::{WS_ANONYMOUS_SUBSCRIPTIONS, WS_USERS, notifications::WebSocketUsers},
+    auth::{AuthMethod, AuthTokens},
     db::{
         DbConn, DbPool,
         keykeeper_schema::two_step_setup_marks,
         models::{
-            AuthRequest, Device, DeviceId, KnownDeviceToken, Membership, MembershipType, NewDeviceCheck,
-            OrgAdminTwoStep, Organization, SetupCause, SetupMark, TwoStepScope, User,
-            keykeeper_recovery::AccountRecovery, keykeeper_recovery_sign_ins::hold_for_two_step,
+            AuthRequest, Device, DeviceId, KnownDeviceToken, Membership, MembershipType, Msp, MspRole, MspStaff,
+            NewDeviceCheck, OrgAdminTwoStep, Organization, SetupCause, SetupMark, SsoConfig, SsoLink, TwoStepScope,
+            User, keykeeper_recovery::AccountRecovery, keykeeper_recovery_sign_ins::hold_for_two_step,
         },
     },
 };
@@ -507,3 +508,115 @@ async fn a_held_web_vault_approves_nothing(pool: DbPool) {
 }
 
 crate::on_each_database!(approves_nothing, 6, a_held_web_vault_approves_nothing);
+
+/// Single sign-on at `org`, which signs `user` in: on, linked, and, for an
+/// open session, the tokens a sign-in with it gives (identity.rs,
+/// `sso_login`), on `device`.
+async fn single_sign_on(org: &Organization, user: &User, device: &str, conn: &DbConn) -> Session {
+    let mut config = SsoConfig::new(org.uuid.clone(), "billing@example.test");
+    (config.enabled, config.identifier) = (true, org.uuid.to_string());
+    (config.tenant_id, config.client_id) = ("tenant".to_owned(), "client".to_owned());
+    config.client_secret = Some("kept encrypted".to_owned());
+    config.save(conn).await.unwrap();
+    let link =
+        SsoLink::new(org.uuid.clone(), "tenant".into(), user.uuid.to_string(), user.uuid.clone(), user.email.clone());
+    assert!(link.insert(conn).await);
+    let mut device = Device::new(DeviceId::from(device.to_owned()), user.uuid.clone(), "firefox".to_owned(), 10);
+    let tokens =
+        AuthTokens::new(&device, user, AuthMethod::Sso, Some("web".to_owned())).with_sso_org(Some(org.uuid.clone()));
+    device.save_signed_in(user, None, conn).await.unwrap();
+    Session {
+        access: tokens.access_token(),
+        refresh: Some(format!("grant_type=refresh_token&client_id=web&refresh_token={}", tokens.refresh_token())),
+    }
+}
+
+/// Whether a session is held back, whoever asks: a request, the sync, and the
+/// live connection say the same.
+async fn is_held(server: &Client, session: &Session, what: &str) -> Option<Value> {
+    let (status, answer) = asked(server, Method::Get, "/api/ciphers", &session.access, None).await;
+    let held = status == REFUSED.code;
+    assert!(held || status == 200, "{what}: {status} {answer}");
+    let (status, sync) = asked(server, Method::Get, "/api/sync", &session.access, None).await;
+    assert_eq!(status, 200, "{what}: {sync}");
+    assert_eq!(sync["keykeeperHeld"].is_string(), held, "{what}: the sync says the same: {sync}");
+    let (live, _) = asked(server, Method::Get, "/notifications/hub", &session.access, None).await;
+    assert_eq!(live == REFUSED.code, held, "{what}: and the live connection: {live}");
+    held.then(|| answer["message"].clone())
+}
+
+/// A session that a company's own single sign-on started meets that company's
+/// rule for its admins, as it does at a sign-in and a refresh, so it carries on
+/// while the same person's master password session is held back. It meets
+/// nobody else's: once Acme Dental requires two-step login of her too, it's
+/// held back, and only Acme Dental is named. And it counts only while that
+/// single sign-on still signs her in.
+async fn a_single_sign_on_that_counts_isn_t_held(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let harbor = Harbor::set_up(&conn).await;
+    let server = server(&pool).await;
+    let typed = signed_in_on(&server, &harbor.nora, LAPTOP, 10, &conn).await;
+    let single = single_sign_on(&harbor.org, &harbor.nora, NEW, &conn).await;
+
+    harbor.requires_it(&conn).await;
+    assert_eq!(is_held(&server, &single, "her company's single sign-on").await, None);
+    assert_eq!(is_held(&server, &typed, "her master password").await, Some(json!(WORDS)));
+    assert_eq!(is_held(&server, &single, "still not, after the other was asked").await, None);
+    assert_eq!(AccountRecovery::holds(&harbor.nora.uuid, &conn).await.unwrap(), (false, true));
+    let single = Session::of(&token(&server, single.refresh.clone().unwrap()).await);
+    assert_eq!(is_held(&server, &single, "after a refresh").await, None);
+
+    // A second company she runs, which requires it too.
+    let acme = Organization::new("Acme Dental".to_owned(), "billing@example.test", None, None);
+    acme.save(&conn).await.unwrap();
+    member_of(&harbor.nora, &acme, MembershipType::Admin, &conn).await;
+    let watch = Watch::user(&harbor.nora.uuid, &conn).await.unwrap();
+    OrgAdminTwoStep::set(&acme.uuid, TwoStepScope::Admins, &conn).await.unwrap();
+    watch.settle(&conn).await.unwrap();
+    let acmes = json!("Acme Dental requires two-step login. Set it up before you go on.");
+    assert_eq!(is_held(&server, &single, "Acme Dental's rule").await, Some(acmes));
+    OrgAdminTwoStep::set(&acme.uuid, TwoStepScope::Off, &conn).await.unwrap();
+    assert_eq!(is_held(&server, &single, "without Acme Dental's rule").await, None);
+
+    // Harbor Print Co. turns its single sign-on off with the session open: a
+    // refresh and the hold decide the same.
+    let mut config = SsoConfig::find(&harbor.org.uuid, &conn).await.unwrap();
+    config.enabled = false;
+    config.save(&conn).await.unwrap();
+    assert_eq!(is_held(&server, &single, "its single sign-on off").await, Some(json!(WORDS)));
+    let single = Session::of(&token(&server, single.refresh.unwrap()).await);
+    assert_eq!(is_held(&server, &single, "and refreshed").await, Some(json!(WORDS)));
+    let unmet = unmet_in_session(&harbor.nora.uuid, Some(&harbor.org.uuid), &conn).await.unwrap();
+    assert_eq!(unmet.len(), 1, "as a refresh decides");
+}
+
+crate::on_each_database!(single_sign_on_counts, 6, a_single_sign_on_that_counts_isn_t_held);
+
+/// Single sign-on doesn't meet the rule for an owner, who can always sign in
+/// with their password, nor for MSP staff, whom no client's single sign-on
+/// signs in: their sessions from it are held back.
+async fn owners_and_msp_staff_are_held(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let mut harbor = Harbor::set_up(&conn).await;
+    let server = server(&pool).await;
+    harbor.member.atype = MembershipType::Owner as i32;
+    harbor.member.save(&conn).await.unwrap();
+    let owner = single_sign_on(&harbor.org, &harbor.nora, LAPTOP, &conn).await;
+    harbor.requires_it(&conn).await;
+    assert_eq!(is_held(&server, &owner, "an owner").await, Some(json!(WORDS)));
+
+    // Staff of an MSP, which requires it of them, and an admin of Harbor Print
+    // Co., whose own requirement her single sign-on meets.
+    let staff = Harbor::set_up_as(&conn, 1).await;
+    let single = single_sign_on(&staff.org, &staff.nora, LAPTOP, &conn).await;
+    let watch = Watch::user(&staff.nora.uuid, &conn).await.unwrap();
+    OrgAdminTwoStep::set(&staff.org.uuid, TwoStepScope::Admins, &conn).await.unwrap();
+    let msp = Msp::new("Northwind IT".to_owned());
+    msp.insert(&conn).await.unwrap();
+    MspStaff::new(msp.uuid.clone(), staff.nora.uuid.clone(), MspRole::Admin).insert(&conn).await.unwrap();
+    watch.settle(&conn).await.unwrap();
+    let northwind = json!("Northwind IT requires two-step login. Set it up before you go on.");
+    assert_eq!(is_held(&server, &single, "MSP staff").await, Some(northwind));
+}
+
+crate::on_each_database!(owners_and_staff, 6, owners_and_msp_staff_are_held);
