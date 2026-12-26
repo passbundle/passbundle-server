@@ -72,14 +72,17 @@ tokio::task_local! {
     /// What another request does, on a connection of its own, while a
     /// finish's notice goes out (`while_finishing`), or between a release's
     /// check and its save (`while_releasing`).
-    static ELSEWHERE: Elsewhere;
+    pub(super) static ELSEWHERE: Elsewhere;
 }
 
 /// Another request's work, which a test has run at one moment of a step.
-type Elsewhere = std::sync::Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+pub(super) type Elsewhere =
+    std::sync::Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// `work`, as another request's (`ELSEWHERE`).
-fn elsewhere<F: Future<Output = ()> + Send + 'static>(work: impl Fn() -> F + Send + Sync + 'static) -> Elsewhere {
+pub(super) fn elsewhere<F: Future<Output = ()> + Send + 'static>(
+    work: impl Fn() -> F + Send + Sync + 'static,
+) -> Elsewhere {
     std::sync::Arc::new(move || Box::pin(work()))
 }
 
@@ -648,7 +651,7 @@ impl OtherWaysIn {
 
 /// What a device sends to finish: the vectors' code `n` as the new one, and a
 /// signature over it all, with the values' hash worked out here.
-fn finish_data(signer: &Signer, user: &UserId, request: &str, challenge: &str, n: usize) -> FinishData {
+pub(super) fn finish_data(signer: &Signer, user: &UserId, request: &str, challenge: &str, n: usize) -> FinishData {
     let (_, proof_hash, wrap) = code(n);
     let key = code(2).2;
     let values = format!(
@@ -2356,7 +2359,7 @@ async fn rows_but_the_clock(conn: &DbConn) -> std::collections::BTreeMap<String,
     rows
 }
 
-async fn save_whole(request: &RecoveryRequest, conn: &DbConn) {
+pub(super) async fn save_whole(request: &RecoveryRequest, conn: &DbConn) {
     let row = request.clone();
     conn.run(move |conn| {
         diesel::update(keykeeper_recovery_requests::table.filter(keykeeper_recovery_requests::uuid.eq(&row.uuid)))

@@ -918,7 +918,7 @@ pub(super) async fn password_emergency_access(
     // Keykeeper: and no device's request to sign in, waiting or approved,
     // outlives it.
     AuthRequest::delete_all_by_user(&grantor_user.uuid, &conn).await?;
-    super::keykeeper_recovery::password_changed(&grantor_user, &canceled).await;
+    super::keykeeper_recovery::password_changed(&grantor_user, &canceled, &conn).await;
 
     // Remove grantor from all organisations unless Owner
     //

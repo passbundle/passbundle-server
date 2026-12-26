@@ -4107,9 +4107,11 @@ async fn recover_account(
     // and puts every one of the member's legacy contacts who asked for access,
     // or was approved, back to confirmed, in the same transaction
     // (keykeeper_recovery::password_changed; DESIGN.md, "Legacy contacts";
-    // `User::save_recovered`). Resetting only two-step login does neither.
+    // `User::save_recovered`). Resetting only two-step login leaves the
+    // contacts alone, cancels a lost second step's request, and takes that
+    // part out of the others (`two_step_was_reset`).
     let cancel = new_master_key.then_some(super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE);
-    let canceled = user.save_recovered(&read, cancel, allowed, two_step, &conn).await?;
+    let requests = user.save_recovered(&read, cancel, allowed, two_step, &conn).await?;
     // Keykeeper: the recovery is saved, so what follows a saved one all runs
     // (the two-step watch, the notices, the sign-out push, the event log),
     // and only then is an error from any of it answered.
@@ -4121,7 +4123,11 @@ async fn recover_account(
         Ok(())
     };
     let settled = watch.settle(&conn).await;
-    super::keykeeper_recovery::password_changed(&user, &canceled).await;
+    if new_master_key {
+        super::keykeeper_recovery::password_changed(&user, &requests.canceled, &conn).await;
+    } else {
+        super::keykeeper_recovery::two_step_reset(&user, &headers.user, &requests, &conn).await;
+    }
 
     nt.send_logout(&user, None, &conn).await;
 

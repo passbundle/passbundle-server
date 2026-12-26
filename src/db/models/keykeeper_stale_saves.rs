@@ -41,7 +41,7 @@ use super::{
     Attachment, AuthRequest, CipherId, EmergencyAccess, EmergencyAccessStatus, Folder, KeyId, Membership, MembershipId,
     MembershipStatus, MembershipType, OrgPolicyType, OrganizationId, Send, TwoFactor, User, UserId,
     keykeeper_recovery::{AccountRecovery, CANCELED_BY_PASSWORD_CHANGE, RecoveryRequest},
-    keykeeper_recovery_steps::{cancel_open, lock_open_requests},
+    keykeeper_recovery_steps::{RequestsAfter, cancel_open, lock_open_requests, two_step_was_reset},
     keykeeper_roles::{self, Permission},
 };
 
@@ -323,6 +323,8 @@ impl User {
     /// approved, goes back to confirmed in the same transaction, as
     /// `save_new_master_key` does, and the account is marked as having a
     /// master password it was given (`AccountRecovery::password_was_given`).
+    /// Two-step login reset alone does to the requests what
+    /// `two_step_was_reset` says.
     pub async fn save_recovered(
         &mut self,
         read: &Credentials,
@@ -330,8 +332,8 @@ impl User {
         allowed: RecoveryAllowed,
         two_step: Option<TwoStepReset>,
         conn: &DbConn,
-    ) -> ApiResult<Vec<RecoveryRequest>> {
-        self.save_with(read, cancel.is_some(), conn, move |user, conn| {
+    ) -> ApiResult<RequestsAfter> {
+        self.save_with(read, cancel.is_some() || two_step.is_some(), conn, move |user, conn| {
             if !allowed.still(conn)? {
                 return Err(diesel::result::Error::QueryBuilderError(Box::new(RecoveryChanged)));
             }
@@ -351,7 +353,14 @@ impl User {
             if cancel.is_some() {
                 EmergencyAccess::back_to_confirmed(&user.uuid, user.updated_at, conn)?;
             }
-            let canceled = cancel_requests(user, cancel, conn)?;
+            let requests = if cancel.is_none() && two_step.is_some() {
+                two_step_was_reset(&user.uuid, user.updated_at, conn)?
+            } else {
+                RequestsAfter {
+                    canceled: cancel_requests(user, cancel, conn)?,
+                    kept: Vec::new(),
+                }
+            };
             // Somebody else set this one and knows it, so the person chooses
             // their own before their vault opens (keykeeper_given_password).
             // After what a new master password clears, and again at each
@@ -359,7 +368,7 @@ impl User {
             if cancel.is_some() {
                 AccountRecovery::password_was_given(&user.uuid, conn)?;
             }
-            Ok(canceled)
+            Ok(requests)
         })
         .await
     }

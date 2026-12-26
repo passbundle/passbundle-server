@@ -21,9 +21,12 @@ mod deleting;
 // three too.
 pub(super) mod finishing;
 mod grants;
+mod owners;
 #[cfg(test)]
 pub(super) use grants::helper_email_code;
 pub(super) mod notices;
+#[cfg(test)]
+mod owner_tests;
 pub(super) mod settings;
 pub(super) mod signing;
 #[cfg(test)]
@@ -46,7 +49,11 @@ use crate::{
     CONFIG,
     api::{
         ApiResult, EmptyResult, WS_USERS,
-        core::{keykeeper_new_device::describe_device, keykeeper_two_step, two_factor::is_twofactor_provider_usable},
+        core::{
+            keykeeper_new_device::describe_device,
+            keykeeper_two_step::{self, Skipping},
+            two_factor::is_twofactor_provider_usable,
+        },
     },
     auth::Headers,
     db::{
@@ -55,10 +62,10 @@ use crate::{
             Credentials, Device, DeviceId, MembershipId, SignUpInvitation, SignedIn, TwoFactor, TwoFactorType, User,
             UserId,
             keykeeper_recovery::{
-                AccountRecovery, CANCELED_BY_KEY_CHANGE, RecoveryCode, RecoveryRequest, RequestKind, RequestSecondStep,
-                RequestState, Strict,
+                AccountRecovery, CANCELED_BY_KEY_CHANGE, FLOOR_HOURS, RecoveryCode, RecoveryRequest, RequestKind,
+                RequestSecondStep, RequestState, Strict,
             },
-            keykeeper_recovery_steps::{DeviceOut, ENDED_DAYS, Ended, KeyChangeRecovery, Started},
+            keykeeper_recovery_steps::{DeviceOut, ENDED_DAYS, Ended, KeyChangeRecovery, RequestsAfter, Started},
             sso_hash, sso_random,
         },
     },
@@ -228,8 +235,41 @@ pub(crate) fn rule_refuses_in(
         return Ok(None);
     }
     keykeeper_two_step::lock_rules_in(&request.user_uuid, conn)?;
-    let names = keykeeper_two_step::required_by_in(&request.user_uuid, conn)?;
-    Ok((!names.is_empty()).then(|| keykeeper_two_step::cannot_be_skipped(&names)))
+    let skipping = keykeeper_two_step::skipping_in(&request.user_uuid, conn)?;
+    Ok((!lets_skip(&skipping, request.open_to_owners()))
+        .then(|| keykeeper_two_step::cannot_be_skipped(&skipping.names())))
+}
+
+/// Whether two-step login's rule lets a way back that skips a second step go
+/// on: where no rule covers its person, or only those of organizations they
+/// own themselves do and it's a way that's open to owners (`open_to_owners`;
+/// DESIGN.md, "People a two-step rule covers").
+fn lets_skip(skipping: &Skipping, open_to_owners: bool) -> bool {
+    match skipping {
+        Skipping::NoRule => true,
+        Skipping::OwnRules(_) => open_to_owners,
+        Skipping::Refused(_) => false,
+    }
+}
+
+/// Two-step login's rule (R2), read again as the wait of a lost second step
+/// starts, in the caller's transaction, which holds the request's lock and
+/// the account's, with what decides it locked as `rule_refuses_in` does. The
+/// least hours it waits (7 days for an organization's own owner, none
+/// otherwise), or what a refusal says. Any other request: none.
+pub(crate) fn rule_at_start_in(
+    request: &RecoveryRequest,
+    conn: &mut DbConnInner,
+) -> diesel::QueryResult<Result<i32, String>> {
+    if !request.lost_second_step() {
+        return Ok(Ok(0));
+    }
+    keykeeper_two_step::lock_rules_in(&request.user_uuid, conn)?;
+    Ok(match keykeeper_two_step::skipping_in(&request.user_uuid, conn)? {
+        Skipping::NoRule => Ok(0),
+        Skipping::OwnRules(_) => Ok(FLOOR_HOURS),
+        Skipping::Refused(names) => Err(keykeeper_two_step::cannot_be_skipped(&names)),
+    })
 }
 
 /// Whether two-step login takes only a passkey or security key (D54's tick),
@@ -419,24 +459,33 @@ impl SignUpWrites {
 
 /// The account's master password was changed, and the requests it canceled
 /// in the same transaction (L3, `User::save_canceling`) are told.
-pub async fn password_changed(user: &User, canceled: &[RecoveryRequest]) {
-    notices::canceled(&user.email, canceled, CanceledBy::PasswordChange, None).await;
+pub async fn password_changed(user: &User, canceled: &[RecoveryRequest], conn: &DbConn) {
+    notices::canceled(&user.email, canceled, CanceledBy::PasswordChange, None, conn).await;
+}
+
+/// An organization's `admin` reset the account's two-step login alone: the
+/// person hears of the requests that canceled, and the organizations that log
+/// it, of those and of the ones that no longer skip the second step.
+pub async fn two_step_reset(user: &User, admin: &User, requests: &RequestsAfter, conn: &DbConn) {
+    notices::tell_canceled(&user.email, &requests.canceled, CanceledBy::TwoStepReset(admin.display_name()), None).await;
+    for request in requests.canceled.iter().chain(&requests.kept) {
+        owners::canceled(request, &admin.uuid, conn).await;
+    }
 }
 
 /// The account's KDF settings were changed from `device`, with the master
 /// password typed for it, which cancels every request as a new one does
 /// (`User::save_canceling`): whoever did it doesn't need a way back in.
-pub async fn kdf_changed(user: &User, device: &Device, canceled: &[RecoveryRequest]) {
+pub async fn kdf_changed(user: &User, device: &Device, canceled: &[RecoveryRequest], conn: &DbConn) {
     let device = describe_device(device.atype, &device.name);
-    notices::canceled(&user.email, canceled, CanceledBy::Device(&device), None).await;
+    notices::canceled(&user.email, canceled, CanceledBy::Device(&device), None, conn).await;
 }
 
 /// The account's email was changed from `old_email`, and both addresses are
 /// told of the requests it canceled in the same transaction.
-pub async fn email_changed(user: &User, old_email: &str, canceled: &[RecoveryRequest]) {
-    for address in [old_email, &user.email] {
-        notices::canceled(address, canceled, CanceledBy::EmailChange, None).await;
-    }
+pub async fn email_changed(user: &User, old_email: &str, canceled: &[RecoveryRequest], conn: &DbConn) {
+    notices::tell_canceled(old_email, canceled, CanceledBy::EmailChange, None).await;
+    notices::canceled(&user.email, canceled, CanceledBy::EmailChange, None, conn).await;
 }
 
 /// What a key change carries for getting back in (DESIGN.md, "A key change
@@ -516,7 +565,7 @@ impl KeyChangeNotices {
             if let Ok(Some(request)) = RecoveryRequest::find(id, conn).await
                 && request.canceled_by.as_deref() == Some(CANCELED_BY_KEY_CHANGE)
             {
-                notices::canceled(&user.email, &[request], CanceledBy::KeyChange, None).await;
+                notices::canceled(&user.email, &[request], CanceledBy::KeyChange, None, conn).await;
             }
         }
         if self.code_stops {
@@ -552,7 +601,7 @@ pub async fn sign_device_out(user: &User, device: &DeviceId, conn: &DbConn) -> E
         DeviceOut::ProvedItself | DeviceOut::Strict | DeviceOut::LinkUsed => Ended::default(),
     };
     crate::api::core::forget_reload_keys(&user.uuid);
-    notices::canceled(&user.email, &ended.canceled, CanceledBy::SignOut, None).await;
+    notices::canceled(&user.email, &ended.canceled, CanceledBy::SignOut, None, conn).await;
     // Every open app of the account syncs, the one signed out among them, which
     // is refused and signs itself out, so a lost phone that's still unlocked
     // stops showing the vault.

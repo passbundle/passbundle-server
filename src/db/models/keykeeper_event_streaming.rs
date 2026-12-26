@@ -1249,7 +1249,7 @@ pub fn backoff(attempts: i32) -> TimeDelta {
 
 /// What kind of thing an event is about, its name in words, and how much a
 /// security team should care, by upstream's event type codes. Codes 1190 to
-/// 1193, 1590, 1591, 1680 to 1684, 1688, 1689, and 1690 to 1698 are ours.
+/// 1193, 1590 to 1594, 1680 to 1684, 1688, 1689, and 1690 to 1698 are ours.
 pub fn describe(code: i32) -> (&'static str, &'static str, &'static str) {
     let (name, severity) = match code {
         1000 => ("Logged in", "low"),
@@ -1332,6 +1332,9 @@ pub fn describe(code: i32) -> (&'static str, &'static str, &'static str) {
         1522 => ("Opened a notice from the organization", "low"),
         1590 => ("Signed in with single sign-on", "low"),
         1591 => ("Single sign-on refused someone", "medium"),
+        1592 => ("Started getting past a lost second step, as an owner", "high"),
+        1593 => ("Getting past a lost second step was canceled, as an owner", "medium"),
+        1594 => ("Got past a lost second step, as an owner", "high"),
         1600 => ("Edited the organization's settings", "medium"),
         1601 => ("Purged the organization's vault", "high"),
         1602 => ("Exported the organization's vault", "high"),

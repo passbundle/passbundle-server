@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::{
     CANCELED, EMAIL_STOPPED, ENDED, NO_EMAIL, NO_SIGNING_KEY, NOT_RIGHT, SECOND_STEP_TOO_OFTEN, STRICT_REFUSED,
-    notices, second_steps, sends_email,
+    lets_skip, notices, second_steps, sends_email,
 };
 use crate::{
     api::{
@@ -382,7 +382,7 @@ async fn begin_with_code(fields: &GrantFields<'_>, asking: &AskingDevice, ip: &C
         // "I lost my second step too" rests on the email code, and never
         // skips a second step an organization requires (L-k, R2). The
         // request keeps that it was chosen (`LostToo`).
-        may_lose_second_step(&user, false, conn).await?;
+        may_lose_second_step(&user, RequestKind::Code, false, conn).await?;
         Some(RequestSecondStep::LostToo)
     } else {
         None
@@ -399,23 +399,26 @@ async fn begin_with_code(fields: &GrantFields<'_>, asking: &AskingDevice, ip: &C
     after_second_step(&user, request, second_step, ip, NOT_RIGHT, conn).await
 }
 
-/// The ways past a lost second step: not on a server that sends no email
-/// (R5), or for someone a two-step rule covers (R2). `password_proven`: the
-/// person signed in with their master password to ask ("I lost my second
-/// step"), not a way back for a forgotten one.
-async fn may_lose_second_step(user: &User, password_proven: bool, conn: &DbConn) -> EmptyResult {
+/// The ways past a lost second step, on a request of `kind`: not on a server
+/// that sends no email (R5), or for someone a two-step rule covers, but for an
+/// organization's own owner, who has them all except a helper's (R2).
+/// `password_proven`: the person signed in with their master password to ask
+/// ("I lost my second step"), not a way back for a forgotten one.
+async fn may_lose_second_step(user: &User, kind: RequestKind, password_proven: bool, conn: &DbConn) -> EmptyResult {
     if !sends_email() {
         err!(NO_EMAIL)
     }
-    no_rule_covers(&user.uuid, password_proven, conn).await
+    may_skip(&user.uuid, kind != RequestKind::Helper, password_proven, conn).await
 }
 
 /// Refuses what skips the second step for someone a two-step rule covers,
-/// saying what's left for them (keykeeper_two_step, `cannot_be_skipped_for`).
-async fn no_rule_covers(user: &UserId, password_proven: bool, conn: &DbConn) -> EmptyResult {
-    let required_by = keykeeper_two_step::required_by(user, conn).await?;
-    if !required_by.is_empty() {
-        err!(keykeeper_two_step::cannot_be_skipped_for(user, &required_by, password_proven, conn).await?)
+/// saying what's left for them (keykeeper_two_step, `cannot_be_skipped_for`),
+/// but for an organization's own owner on a way that's `open_to_owners`
+/// (`lets_skip`).
+async fn may_skip(user: &UserId, open_to_owners: bool, password_proven: bool, conn: &DbConn) -> EmptyResult {
+    let skipping = keykeeper_two_step::skipping(user, conn).await?;
+    if !lets_skip(&skipping, open_to_owners) {
+        err!(keykeeper_two_step::cannot_be_skipped_for(user, &skipping.names(), password_proven, conn).await?)
     }
     Ok(())
 }
@@ -423,20 +426,21 @@ async fn no_rule_covers(user: &UserId, password_proven: bool, conn: &DbConn) -> 
 /// A recovery code's request that got past the second step without one that
 /// counts, and so ends with two-step login off, goes on only while no two-step
 /// rule covers its person, one that came since it started included (R2,
-/// "People a two-step rule covers"). Someone who has no method that counts
-/// here to use instead, such as an admin whose only one is Duo, goes on: they
-/// set one up at their next sign-in.
+/// "People a two-step rule covers"), unless it's an organization's own
+/// owner's (`open_to_owners`). Someone who has no method that counts here to
+/// use instead, such as an admin whose only one is Duo, goes on: they set one
+/// up at their next sign-in.
 pub(super) async fn may_still_skip(request: &RecoveryRequest, conn: &DbConn) -> EmptyResult {
     if request.kind() == Some(RequestKind::Helper) {
         if !matches!(request.second_step(), Some(RequestSecondStep::SecurityKey | RequestSecondStep::Authenticator)) {
-            no_rule_covers(&request.user_uuid, false, conn).await?;
+            may_skip(&request.user_uuid, false, false, conn).await?;
         }
         return Ok(());
     }
     if !request.ends_two_step() || second_steps(&request.user_uuid, conn).await.counting.is_empty() {
         return Ok(());
     }
-    no_rule_covers(&request.user_uuid, false, conn).await
+    may_skip(&request.user_uuid, request.open_to_owners(), false, conn).await
 }
 
 /// The second step that counts here: an authenticator app's code (provider 0)
@@ -458,7 +462,10 @@ async fn pass_second_step(
         let mut asked = second_step_asked(user, &providers, ChallengeFor::SignIn, conn).await?;
         asked["KeykeeperRecovery"] = json!({
             "stage": "second-step",
-            "lostSecondStep": may_lose_second_step(user, false, conn).await.is_ok(),
+            "lostSecondStep": match request.kind() {
+                Some(kind) => may_lose_second_step(user, kind, false, conn).await.is_ok(),
+                None => false,
+            },
         });
         err_json!(asked, "Recovery: second step asked for")
     };
@@ -643,7 +650,7 @@ pub async fn lost_second_step(
         if Strict::of(&user.uuid, conn).await?.on {
             err!(STRICT_REFUSED)
         }
-        may_lose_second_step(user, true, conn).await?;
+        may_lose_second_step(user, RequestKind::SecondStep, true, conn).await?;
         let now = Utc::now().naive_utc();
         let from = ip.ip.to_string();
         let request = RecoveryRequest::asking(&user.uuid, RequestKind::SecondStep, device, &from, now, conn).await?;
@@ -680,13 +687,15 @@ async fn finish_second_step(
     super::clock::catch_up(now, conn).await?;
     refuse_unless_done(RecoveryRequest::may_finish(&request.uuid, now, conn).await?)?;
     // It rests on email (R5), and on no rule covering them, one that came
-    // since the request started included (R2).
+    // since the request started included, or on its being an organization's
+    // own owner's (R2).
     super::email_still_sent(request)?;
-    no_rule_covers(&user.uuid, true, conn).await?;
+    may_skip(&user.uuid, request.open_to_owners(), true, conn).await?;
     let from = ip.ip.to_string();
     notices::finishing(user, request, &from, now, conn).await;
     refuse_unless_done(RecoveryRequest::finish_second_step(&user.uuid, &request.uuid, now, conn).await?)?;
     notices::finished(user, request, &from, now, None, conn).await;
+    super::owners::finished(request, &from, conn).await;
 
     crate::api::core::forget_reload_keys(&user.uuid);
     log_user_event(EventType::UserRecovered2fa, &user.uuid, device.atype, &ip.ip, conn).await;
@@ -753,6 +762,8 @@ pub(super) async fn status(id: &str, data: Json<StatusData>, ip: ClientIp, conn:
         "startedAt": request.started_at.as_ref().map(format_date),
         "endsAt": request.ends_at.as_ref().map(format_date),
         "message": (!open).then(|| why_ended(&request)),
+        // It may have changed since the wait started (an admin's reset).
+        "endsTwoStep": request.ends_two_step(),
         "serverDate": format_date(&Utc::now().naive_utc()),
         "object": "keykeeperRecoveryStatus",
     });
@@ -913,7 +924,7 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
             }
             let steps = second_steps(&user.uuid, conn).await;
             let step = if steps.counting.is_empty() || fields.lost_second_step() {
-                no_rule_covers(&user.uuid, false, conn).await?;
+                may_skip(&user.uuid, false, false, conn).await?;
                 if steps.none() {
                     RequestSecondStep::NoTwoStep
                 } else if steps.counting.is_empty() {
@@ -928,7 +939,7 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
             let (started, canceled) = HelperRequest::start(&request, step, sso_hash(&cancel), conn).await?;
             let row = wait_started(&user, started, &cancel, STRICT_REFUSED, conn).await?;
             let device = notices::device_of(&row).unwrap_or_else(|| "another device".to_owned());
-            notices::canceled(&user.email, &canceled, mail::CanceledBy::Superseded(&device), None).await;
+            notices::canceled(&user.email, &canceled, mail::CanceledBy::Superseded(&device), None, conn).await;
             helpers::requests::prompt(&user, &row, conn).await?;
             waiting_stage(&row, None)
         }

@@ -931,7 +931,7 @@ pub(super) async fn post_password(
     let cancel = Some(super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE);
     let canceled = user.save_new_master_key(&read, cancel, &conn).await?;
     log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
-    super::keykeeper_recovery::password_changed(&user, &canceled).await;
+    super::keykeeper_recovery::password_changed(&user, &canceled, &conn).await;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
@@ -1074,7 +1074,7 @@ pub(super) async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: 
     // same transaction (DESIGN.md, "Legacy contacts").
     let by = crate::db::models::keykeeper_recovery::canceled_by_device(&headers.device.uuid);
     let canceled = user.save_new_master_key(&read, Some(&by), &conn).await?;
-    super::keykeeper_recovery::kdf_changed(&user, &headers.device, &canceled).await;
+    super::keykeeper_recovery::kdf_changed(&user, &headers.device, &canceled, &conn).await;
 
     nt.send_logout(&user, Some(&headers.device), &conn).await;
 
@@ -1605,7 +1605,7 @@ pub(super) async fn post_email(
     // contacts").
     let cancel = Some(super::keykeeper_recovery::CANCELED_BY_EMAIL_CHANGE);
     let canceled = user.save_new_master_key(&read, cancel, &conn).await?;
-    super::keykeeper_recovery::email_changed(&user, &old_email, &canceled).await;
+    super::keykeeper_recovery::email_changed(&user, &old_email, &canceled, &conn).await;
 
     nt.send_logout(&user, None, &conn).await;
 

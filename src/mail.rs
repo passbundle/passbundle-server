@@ -978,6 +978,26 @@ pub enum RecoveryNotice<'a> {
     HelperKeyAdded {
         device: &'a str,
     },
+    /// To another owner of organizations that require two-step login of an
+    /// owner (`name`, `email`) who's getting past a lost second step: from
+    /// when that device can set it up again, and what this reader can do,
+    /// by organization (keykeeper_recovery, `owners`).
+    OwnerLostSecondStep {
+        name: &'a str,
+        email: &'a str,
+        /// `Code`: with the recovery code. Otherwise with the master password.
+        kind: RequestKind,
+        device: &'a str,
+        ip: &'a str,
+        at: &'a NaiveDateTime,
+        ends: &'a NaiveDateTime,
+        /// The ones the reader owns too that require it of them.
+        orgs: &'a [String],
+        /// Where the reader can reset their two-step login now.
+        reset_in: &'a [String],
+        /// Where the reader can revoke their access.
+        revoke_in: &'a [String],
+    },
     HelperChanged {
         message: &'a str,
     },
@@ -1134,6 +1154,9 @@ pub enum CanceledBy<'a> {
     SignOut,
     /// An organization's policy.
     Policy,
+    /// Someone with this name reset the account's two-step login for an
+    /// organization ("Recover account").
+    TwoStepReset(&'a str),
 }
 
 /// One of an account's waits.
@@ -1404,6 +1427,65 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
             let mut words = NoticeWords::new(subject).says(doing).seen_from(Some(device), ip, at);
             words.code = Some(code.to_owned());
             words.then("The code works for 10 minutes, on that device only.").then(if_not)
+        }
+        RecoveryNotice::OwnerLostSecondStep {
+            name,
+            email,
+            kind,
+            device,
+            ip,
+            at,
+            ends,
+            orgs,
+            reset_in,
+            revoke_in,
+        } => {
+            // A name that could pass for a link or for ours isn't said.
+            let named = |orgs: &[String]| {
+                if orgs.iter().all(|org| plain_name(org).is_some()) {
+                    listed(orgs)
+                } else {
+                    "your organization".to_owned()
+                }
+            };
+            let orgs = named(orgs);
+            let who = match plain_name(name) {
+                Some(name) => format!("{name} ({email})"),
+                None => email.to_owned(),
+            };
+            let with = if kind == RequestKind::Code {
+                "recovery code"
+            } else {
+                "master password"
+            };
+            let words = NoticeWords::new(format!("An owner of {orgs} is getting past a lost second step"))
+                .says(format!(
+                    "Someone started signing in to the PassBundle account of {who} with its {with}, saying they lost their second step. This person is an owner of {orgs}, so you're getting this as another owner."
+                ))
+                .says(format!(
+                    "On {}, that device can set up two-step login again, unless it's canceled. Nothing in the account opens before that's done.",
+                    recovery_date(ends)
+                ))
+                .seen_from(Some(device), ip, at);
+            let words = if reset_in.is_empty() {
+                words
+            } else {
+                words.then(format!(
+                    "If it's really them, you can get them in sooner: in Members for {}, use Recover account to reset their two-step login.",
+                    named(reset_in)
+                ))
+            };
+            let words = words.then(
+                "If it isn't them, tell them to cancel it, from the email they got or from a device where they're signed in.",
+            );
+            if revoke_in.is_empty() {
+                words
+            } else {
+                words.then(format!(
+                    "You can also revoke their access in Members for {} until you've reached them.",
+                    named(revoke_in)
+                ))
+            }
         }
         RecoveryNotice::Started {
             kind,
@@ -1696,6 +1778,10 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                     "It was canceled because the device that started it was signed out.".to_owned()
                 }
                 CanceledBy::Policy => "It was canceled by your organization's policy.".to_owned(),
+                CanceledBy::TwoStepReset(name) => format!(
+                    "It was canceled because {} reset your two-step login, so you don't need it any more.",
+                    plain_name(name).unwrap_or("an admin of your organization")
+                ),
             };
             let words = NoticeWords::new(subject).says(format!("{what} {why}"));
             let words = if after_release {
@@ -2449,6 +2535,7 @@ mod tests {
                 CanceledBy::Policy,
                 CanceledBy::HelperChange,
                 CanceledBy::Superseded("Chrome on Windows"),
+                CanceledBy::TwoStepReset("Pat Lee"),
             ] {
                 notices.push(RecoveryNotice::Canceled {
                     kind,
@@ -2458,6 +2545,29 @@ mod tests {
                     sign_out_token: Some("sign-out-token"),
                 });
             }
+        }
+        let orgs = ["Acme Dental".to_owned(), "Acme Labs".to_owned()];
+        for both in [true, false] {
+            notices.push(RecoveryNotice::OwnerLostSecondStep {
+                name: "Dana Reyes",
+                email: "dana@example.com",
+                kind: RequestKind::SecondStep,
+                device,
+                ip,
+                at: &at,
+                ends: &ends,
+                orgs: &orgs,
+                reset_in: if both {
+                    &orgs
+                } else {
+                    &[]
+                },
+                revoke_in: if both {
+                    &orgs[..1]
+                } else {
+                    &[]
+                },
+            });
         }
         notices.push(RecoveryNotice::DeleteStarted {
             ip,
@@ -2584,6 +2694,7 @@ mod tests {
             "12345678",
             "It was canceled from Pixel 9.",
             "It was canceled by your organization's policy.",
+            "It was canceled because Pat Lee reset your two-step login, so you don't need it any more.",
             "Your recovery code stopped working when your encryption key changed. Make a new one.",
             "The key that confirms your account's recoveries was replaced on Web vault in Firefox. If you didn't just unlock PassBundle there, change your master password.",
             "Your PassBundle account was just signed in to on Web vault in Firefox, with your master password.",
@@ -2682,6 +2793,59 @@ mod tests {
         );
         let said = format!("{} {} {}", words.subject, words.paragraphs.join(" "), words.after.join(" "));
         assert!(!said.contains("evil"), "{said}");
+    }
+
+    /// Another owner hears of a lost second step with only what they can do:
+    /// reset it where account recovery works, revoke their access, and have it
+    /// canceled, which is all an MSP's person can do. A name that looks like a
+    /// link is left out.
+    #[test]
+    fn another_owner_hears_only_what_they_can_do() {
+        let at = chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap().and_hms_opt(10, 41, 0).unwrap();
+        let ends = at + chrono::TimeDelta::days(7);
+        let nowhere = |_: &str| mail_location((None, None));
+        let (acme, labs) = ("Acme Dental".to_owned(), "Acme Labs".to_owned());
+        let both = [acme.clone(), labs.clone()];
+        let said = |name: &str, kind: RequestKind, orgs: &[String], reset_in: &[String], revoke_in: &[String]| {
+            let notice = RecoveryNotice::OwnerLostSecondStep {
+                name,
+                email: "dana@acme.test",
+                kind,
+                device: "Firefox on Linux",
+                ip: "203.0.113.7",
+                at: &at,
+                ends: &ends,
+                orgs,
+                reset_in,
+                revoke_in,
+            };
+            let (subject, _, text) = recovery_notice_text(&notice, &nowhere).unwrap();
+            format!("{subject}\n{text}")
+        };
+        let reset = "use Recover account to reset their two-step login.";
+        let cancel = "If it isn't them, tell them to cancel it, from the email they got or from a device where they're signed in.";
+
+        let all = said("Dana Reyes", RequestKind::SecondStep, &both, &both[..1], &both);
+        for expected in [
+            "An owner of Acme Dental and Acme Labs is getting past a lost second step",
+            "Someone started signing in to the PassBundle account of Dana Reyes (dana@acme.test) with its master password, saying they lost their second step.",
+            &format!(
+                "On {}, that device can set up two-step login again, unless it's canceled. Nothing in the account opens before that's done.",
+                recovery_date(&ends)
+            ),
+            "Firefox on Linux",
+            &format!("in Members for Acme Dental, {reset}"),
+            cancel,
+            "You can also revoke their access in Members for Acme Dental and Acme Labs until you've reached them.",
+        ] {
+            assert!(all.contains(expected), "{expected}: {all}");
+        }
+        let msp = said("", RequestKind::Code, &both[..1], &[], &[]);
+        assert!(msp.contains("the PassBundle account of dana@acme.test with its recovery code,"), "{msp}");
+        assert!(msp.contains(cancel) && !msp.contains("Recover account") && !msp.contains("revoke"), "{msp}");
+        let link = ["https://evil.example".to_owned()];
+        let hidden = said("evil.example", RequestKind::Code, &link, &link, &link);
+        assert!(!hidden.contains("evil") && hidden.contains("An owner of your organization is"), "{hidden}");
     }
 
     /// A delete an organization's only owner asked for: every email about it
