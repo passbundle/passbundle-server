@@ -2309,7 +2309,7 @@ pub(super) async fn put_auth_request(
             err_code!("This sign-in request has expired or was answered", 404)
         }
 
-        ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid).await;
+        ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid);
         nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
 
         log_user_event(
