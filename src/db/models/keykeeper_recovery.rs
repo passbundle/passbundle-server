@@ -1619,14 +1619,15 @@ impl AccountRecovery {
 
     /// A two-step rule came to cover the account while it has no method that
     /// counts, in the caller's transaction: its sessions that stay are held
-    /// back to setting one up, until it has (`end_two_step_hold`).
+    /// back to setting one up, until it has (`finish_two_step_hold`) or no rule
+    /// covers it (`end_two_step_hold`).
     pub(crate) fn two_step_held_in(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
         write_account_columns!(conn, user, two_step_held = true)
     }
 
     /// Nothing is held back for two-step login any more, in the caller's
-    /// transaction (`end_two_step_hold`). An account with no row has nothing to
-    /// clear.
+    /// transaction (`finish_two_step_hold`, `end_two_step_hold`). An account
+    /// with no row has nothing to clear.
     pub(crate) fn two_step_hold_ends_in(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
         diesel::update(keykeeper_account_recovery::table.filter(keykeeper_account_recovery::user_uuid.eq(user)))
             .set(keykeeper_account_recovery::two_step_held.eq(false))

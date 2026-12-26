@@ -187,13 +187,18 @@ crate::on_each_database!(takes_nothing, 4, the_code_takes_nothing_until_a_new_me
 
 /// Saving a method that counts in that session takes every old one, the old
 /// code, the remembered devices, and every other session, at once, and
-/// answers with a new code; the old one is refused from then on.
+/// answers with a new code; the old one is refused from then on. No session is
+/// left to hold back to setting one up either (keykeeper_hold).
 async fn saving_takes_everything_at_once(pool: DbPool) {
     let server = server(&pool).await;
     let conn = pool.get().await.unwrap();
     let (ana, _) = ana(&conn).await;
     TwoFactor::new(ana.uuid.clone(), TwoFactorType::Email, "{}".to_owned()).save(&conn).await.unwrap();
     let (_, code_before, stamp_before, _) = as_it_is(&ana, &conn).await;
+    let mut row =
+        AccountRecovery::find(&ana.uuid, &conn).await.unwrap().unwrap_or_else(|| AccountRecovery::new(&ana.uuid));
+    row.two_step_held = true;
+    row.save(&conn).await.unwrap();
 
     let session = setup_session(&with_code(&server, &ana, PASSWORD, CODE, "browser", 10).await, "the code");
     let (status, saved) = new_authenticator(&server, &session).await;
@@ -209,6 +214,7 @@ async fn saving_takes_everything_at_once(pool: DbPool) {
     assert_ne!(stamp, stamp_before, "every other session ended");
     assert!(remembered.iter().all(Option::is_none));
     assert!(TwoStepSetupSession::find(&session, &conn).await.is_none(), "the session ended");
+    assert!(!AccountRecovery::holds(&ana.uuid, &conn).await.unwrap().1, "nothing is held back");
 
     let (status, body) = with_code(&server, &ana, PASSWORD, CODE, "browser", 10).await;
     assert_eq!(status, 400, "{body}");

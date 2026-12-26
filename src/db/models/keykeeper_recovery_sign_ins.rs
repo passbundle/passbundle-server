@@ -1090,7 +1090,7 @@ const fn web_vault(atype: i32) -> bool {
 }
 
 /// What holding an account back to set up two-step login kept and ended
-/// (`hold_for_two_step`).
+/// (`hold_for_two_step`), and what finishing that did (`finish_two_step_hold`).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct HeldSessions {
     /// Web vault devices whose own sign-in session stays, held back.
@@ -1133,9 +1133,9 @@ pub async fn hold_for_two_step(
                 diesel::update(users::table.filter(users::uuid.eq(&user)))
                     .set(users::updated_at.eq(now))
                     .execute(conn)?;
-                let devices: Vec<(DeviceId, i32, Option<String>)> = devices::table
+                let devices: Vec<(DeviceId, i32)> = devices::table
                     .filter(devices::user_uuid.eq(&user))
-                    .select((devices::uuid, devices::atype, devices::push_token))
+                    .select((devices::uuid, devices::atype))
                     .order(devices::uuid)
                     .load(conn)?;
                 let sessions: Vec<(DeviceId, String, Option<DeviceId>, Option<String>)> =
@@ -1149,9 +1149,9 @@ pub async fn hold_for_two_step(
                             keykeeper_device_sessions::proof,
                         ))
                         .load(conn)?;
-                let mut held = HeldSessions::default();
+                let mut kept: Vec<DeviceId> = Vec::new();
                 let mut staying: Vec<String> = Vec::new();
-                for (device, ..) in devices.iter().filter(|(_, atype, _)| web_vault(*atype)) {
+                for (device, _) in devices.iter().filter(|(_, atype)| web_vault(*atype)) {
                     let own = sessions
                         .iter()
                         .filter(|(id, _, by, proof)| id == device && SessionProof::stays(proof.as_deref(), by.as_ref()))
@@ -1159,29 +1159,10 @@ pub async fn hold_for_two_step(
                     let before = staying.len();
                     staying.extend(own);
                     if staying.len() > before {
-                        held.kept.push(device.clone());
+                        kept.push(device.clone());
                     }
                 }
-                for (device, ..) in &devices {
-                    if held.kept.contains(device) || held.ended.contains(device) {
-                        continue;
-                    }
-                    for gone in end_device_but(&user, device, &staying, conn)? {
-                        if !held.ended.contains(&gone) {
-                            held.ended.push(gone);
-                        }
-                    }
-                }
-                held.phones = devices.iter().any(|(device, _, push)| push.is_some() && held.ended.contains(device));
-                // A kept device keeps only the sessions that stay.
-                diesel::delete(
-                    keykeeper_device_sessions::table
-                        .filter(keykeeper_device_sessions::user_uuid.eq(&user))
-                        .filter(keykeeper_device_sessions::device_uuid.eq_any(&held.kept))
-                        .filter(keykeeper_device_sessions::session_hash.ne_all(&staying)),
-                )
-                .execute(conn)?;
-                Ok(held)
+                end_sessions_but(&user, kept, &staying, conn)
             },
         )
     })
@@ -1189,11 +1170,67 @@ pub async fn hold_for_two_step(
     .map_res("Error holding the account back to set up two-step login")
 }
 
-/// Ends the hold (`hold_for_two_step`) once it's over: no rule covers the
-/// account any more, or it has a method that counts. Both are read here, under
-/// the account's lock, so a rule that comes to cover it at that moment isn't
-/// undone: it's seen here, or holds the account back after this.
-pub async fn end_two_step_hold(user: &UserId, conn: &DbConn) -> EmptyResult {
+/// Every session of the account ends but `staying`, by their hashes, in the
+/// caller's transaction, which holds the account's lock. The devices `kept`
+/// stay, with only those sessions; every other one goes (`end_device_but`).
+fn end_sessions_but(
+    user: &UserId,
+    kept: Vec<DeviceId>,
+    staying: &[String],
+    conn: &mut DbConnInner,
+) -> QueryResult<HeldSessions> {
+    // First, so a kept device never goes with one that approved the sessions
+    // it loses here.
+    diesel::delete(
+        keykeeper_device_sessions::table
+            .filter(keykeeper_device_sessions::user_uuid.eq(user))
+            .filter(keykeeper_device_sessions::device_uuid.eq_any(&kept))
+            .filter(keykeeper_device_sessions::session_hash.ne_all(staying)),
+    )
+    .execute(conn)?;
+    let devices: Vec<(DeviceId, Option<String>)> = devices::table
+        .filter(devices::user_uuid.eq(user))
+        .select((devices::uuid, devices::push_token))
+        .order(devices::uuid)
+        .load(conn)?;
+    let mut held = HeldSessions {
+        kept,
+        ..HeldSessions::default()
+    };
+    for (device, _) in &devices {
+        if held.kept.contains(device) || held.ended.contains(device) {
+            continue;
+        }
+        for gone in end_device_but(user, device, staying, conn)? {
+            if !held.ended.contains(&gone) {
+                held.ended.push(gone);
+            }
+        }
+    }
+    held.phones = devices.iter().any(|(device, push)| push.is_some() && held.ended.contains(device));
+    Ok(held)
+}
+
+/// What goes on when someone held back to setting up two-step login has a
+/// method that counts (`finish_two_step_hold`).
+#[derive(Clone, Debug)]
+pub enum GoesOn {
+    /// The signed-in session it was set up in: its device, and its hash.
+    Session(DeviceId, String),
+    /// A sign-in on this device that showed it, whose session is saved next.
+    SignIn(DeviceId),
+    /// None: it was set up before a sign-in finished, in a setup session.
+    Nothing,
+}
+
+/// Ends the hold (`hold_for_two_step`) of someone who has a method that counts
+/// now, and every session of the account but the one that goes on, in one
+/// transaction under the account's lock: the web vaults held back, single
+/// sign-on's, and any saved while the hold came on. Nobody showed the method
+/// there, so each signs in with it. None for an account that isn't held back,
+/// or has no such method, and nothing changes. Where no rule covers it any
+/// more, the hold ends and every session goes on, as in `end_two_step_hold`.
+pub async fn finish_two_step_hold(user: &UserId, goes_on: GoesOn, conn: &DbConn) -> ApiResult<Option<HeldSessions>> {
     use crate::api::core::keykeeper_two_step::{counts, requirements_in};
     let user = user.clone();
     conn.run(move |conn| {
@@ -1201,13 +1238,42 @@ pub async fn end_two_step_hold(user: &UserId, conn: &DbConn) -> EmptyResult {
             conn,
             |conn| super::keykeeper_stale_saves::lock_account(&user, conn),
             |conn| {
-                let over = requirements_in(&user, conn)?.is_empty()
-                    || twofactor::table
-                        .filter(twofactor::user_uuid.eq(&user))
-                        .load::<TwoFactor>(conn)?
-                        .iter()
-                        .any(counts);
-                if over {
+                let held = AccountRecovery::read(&user, conn)?.is_some_and(|row| row.two_step_held);
+                let methods = twofactor::table.filter(twofactor::user_uuid.eq(&user)).load::<TwoFactor>(conn)?;
+                if !held || !methods.iter().any(counts) {
+                    return Ok(None);
+                }
+                AccountRecovery::two_step_hold_ends_in(&user, conn)?;
+                if requirements_in(&user, conn)?.is_empty() {
+                    return Ok(None);
+                }
+                let (kept, staying) = match goes_on {
+                    GoesOn::Session(device, hash) => (vec![device], vec![hash]),
+                    GoesOn::SignIn(device) => (vec![device], Vec::new()),
+                    GoesOn::Nothing => (Vec::new(), Vec::new()),
+                };
+                end_sessions_but(&user, kept, &staying, conn).map(Some)
+            },
+        )
+    })
+    .await
+    .map_res("Error ending the two-step hold")
+}
+
+/// Ends the hold (`hold_for_two_step`) once no rule covers the account any
+/// more: its sessions go on, since nothing asks for a second step then. That's
+/// read here, under the account's lock, so a rule that comes to cover it at
+/// that moment isn't undone: it's seen here, or holds the account back after
+/// this. A method that counts ends it in `finish_two_step_hold` only.
+pub async fn end_two_step_hold(user: &UserId, conn: &DbConn) -> EmptyResult {
+    use crate::api::core::keykeeper_two_step::requirements_in;
+    let user = user.clone();
+    conn.run(move |conn| {
+        write_locked(
+            conn,
+            |conn| super::keykeeper_stale_saves::lock_account(&user, conn),
+            |conn| {
+                if requirements_in(&user, conn)?.is_empty() {
                     AccountRecovery::two_step_hold_ends_in(&user, conn)?;
                 }
                 Ok(())

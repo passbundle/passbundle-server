@@ -30,14 +30,16 @@ use crate::{
         keykeeper_schema::{keykeeper_device_sessions, two_step_setup_marks},
         models::{
             AuthRequest, Device, DeviceId, KnownDeviceToken, Membership, MembershipType, Msp, MspRole, MspStaff,
-            NewDeviceCheck, OrgAdminTwoStep, Organization, SetupCause, SetupMark, SsoConfig, SsoLink, TwoStepScope,
-            User,
+            NewDeviceCheck, OrgAdminTwoStep, Organization, SetupCause, SetupMark, SsoConfig, SsoLink, TwoFactor,
+            TwoFactorType, TwoStepScope, User,
             keykeeper_recovery::AccountRecovery,
             keykeeper_recovery_sign_ins::{SessionProof, hold_for_two_step},
         },
-        schema::users,
+        schema::{devices, users},
     },
 };
+
+mod who_goes_on;
 
 /// What a held request is told.
 const WORDS: &str = "Harbor Print Co. requires two-step login. Set it up before you go on.";
@@ -313,7 +315,11 @@ async fn sets_up(server: &Client, access: &str) -> (Value, String) {
 
 /// An authenticator key's code now.
 fn code(key: &str) -> String {
-    let at = u64::try_from(Utc::now().timestamp()).unwrap();
+    code_at(key, u64::try_from(Utc::now().timestamp()).unwrap())
+}
+
+/// Its code at this time, in seconds.
+fn code_at(key: &str, at: u64) -> String {
     totp_lite::totp_custom::<totp_lite::Sha1>(30, 6, &BASE32.decode(key.to_uppercase().as_bytes()).unwrap(), at)
 }
 

@@ -527,6 +527,24 @@ impl WebSocketUsers {
     /// sign-out sends, by what the save found (`HeldSessions::phones`), since
     /// their devices are gone.
     pub fn send_two_step_hold(&self, user: &User, held: &HeldSessions, required_by: &[String]) {
+        let why = vec![
+            ("KeykeeperReason".into(), "setUpTwoStep".into()),
+            ("KeykeeperRequiredBy".into(), Value::Array(required_by.iter().map(|n| n.as_str().into()).collect())),
+        ];
+        self.send_sessions_ended(user, held, why);
+    }
+
+    /// Keykeeper: someone held back set it up, and only the session they did it
+    /// in goes on (keykeeper_two_step, `end_hold_with_method`). Every other
+    /// connection hears it's signed out, as for any sign-out, and closes. The
+    /// device that goes on is told to sync, and connects again.
+    pub fn send_two_step_set_up(&self, user: &User, ended: &HeldSessions) {
+        self.send_sessions_ended(user, ended, Vec::new());
+    }
+
+    /// The connections of the devices kept are told to sync, the others that
+    /// they're signed out, with why, and every one closes.
+    fn send_sessions_ended(&self, user: &User, held: &HeldSessions, why: Vec<(Value, Value)>) {
         if *NOTIFICATIONS_DISABLED {
             return;
         }
@@ -540,16 +558,7 @@ impl WebSocketUsers {
                 create_update(payload, ut, None)
             };
             let sync = said(Vec::new(), UpdateType::SyncVault);
-            let sign_out = said(
-                vec![
-                    ("KeykeeperReason".into(), "setUpTwoStep".into()),
-                    (
-                        "KeykeeperRequiredBy".into(),
-                        Value::Array(required_by.iter().map(|n| n.as_str().into()).collect()),
-                    ),
-                ],
-                UpdateType::LogOut,
-            );
+            let sign_out = said(why, UpdateType::LogOut);
             // Out of the map, so each closes once it has been given its notice.
             for (_, device, sender) in self.map.remove(user.uuid.as_ref()).map(|(_, open)| open).unwrap_or_default() {
                 give(

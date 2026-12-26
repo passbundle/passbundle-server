@@ -23,9 +23,7 @@ use crate::{
     api::{
         ApiResult, JsonResult,
         core::{
-            keykeeper_device_approval::SignInMethod,
-            keykeeper_hold::{self, Hold},
-            keykeeper_two_step, log_user_event_detail,
+            keykeeper_device_approval::SignInMethod, keykeeper_hold, keykeeper_two_step, log_user_event_detail,
             two_factor::email::obscure_email,
         },
     },
@@ -531,12 +529,12 @@ async fn approvers_for(check: &NewDeviceCheck, now: NaiveDateTime, conn: &DbConn
 /// decides for approvers what when the account's sessions last ended
 /// (`SessionsEnded`) did: ending them ends every device's session, so none
 /// from before is live, and one signed in since has a session of its own.
-/// `SessionsEnded` still says whether the account has signed in before. A web
-/// vault held back to setting up two-step login (keykeeper_hold) approves
-/// nothing, so it doesn't count either, and the new device isn't told to wait
-/// for it.
+/// `SessionsEnded` still says whether the account has signed in before. A
+/// session held back (keykeeper_hold), to setting up two-step login or to
+/// choosing a master password, approves nothing, so it doesn't count either,
+/// and the new device isn't told to wait for it.
 async fn live_approvers(user: &UserId, device: &DeviceId, now: NaiveDateTime, conn: &DbConn) -> bool {
-    if !matches!(keykeeper_hold::of(user, None, conn).await, Ok(None | Some(Hold::PasswordGiven))) {
+    if !matches!(keykeeper_hold::of(user, None, conn).await, Ok(None)) {
         return false;
     }
     DeviceSession::signed_in(user, now, conn)

@@ -97,20 +97,18 @@ pub const REFUSED: Status = Status::Locked;
 /// Why a session of the person's is held back, if it is: one read of both
 /// marks. `sso_org` is the organization whose single sign-on started it, as its
 /// token says: one that meets every rule that covers them isn't held back for
-/// two-step login, as it isn't at a sign-in or a refresh (`unmet_in_session`).
-/// A two-step hold whose rule no longer covers them, or that they meet now (the
-/// rule turned off, they left, the organization was deleted, a method set up
-/// elsewhere), ends here, so it never becomes a dead end.
+/// two-step login, as it isn't at a sign-in or a refresh. A two-step hold whose
+/// rule no longer covers them (it was turned off, they left, the organization
+/// was deleted) ends here, so it never becomes a dead end. One with a method
+/// that counts doesn't: that ends every session it wasn't set up or shown in
+/// too (`end_hold_with_method`), and until then this one waits.
 pub async fn of(user: &UserId, sso_org: Option<&OrganizationId>, conn: &DbConn) -> ApiResult<Option<Hold>> {
     let (given, two_step) = AccountRecovery::holds(user, conn).await?;
     if two_step {
-        if let Some(names) = keykeeper_two_step::held_in_session(user, sso_org, conn).await? {
-            return Ok(Some(Hold::SetUpTwoStep(names)));
-        }
-        // Over for the account, and not only met by this session's single
-        // sign-on, whose other sessions stay held back.
-        if sso_org.is_none() || keykeeper_two_step::held_in_session(user, None, conn).await?.is_none() {
-            end_two_step_hold(user, conn).await?;
+        match keykeeper_two_step::held_in_session(user, sso_org, conn).await? {
+            None => end_two_step_hold(user, conn).await?,
+            Some(names) if names.is_empty() => {}
+            Some(names) => return Ok(Some(Hold::SetUpTwoStep(names))),
         }
     }
     Ok(given.then_some(Hold::PasswordGiven))
@@ -158,9 +156,10 @@ pub fn held(request: &Request<'_>) -> Json<Value> {
     }))
 }
 
-/// The sync while the vault is held back: who's signed in and the
-/// organizations' policies. None when it isn't, and the sync goes on as
-/// always.
+/// The sync while the vault is held back: who's signed in, with their own keys
+/// and their organizations', each sealed to them as in any profile, and the
+/// organizations' policies. No items, folders, collections, or Sends. None when
+/// it isn't held back, and the sync goes on as always.
 pub async fn sync(
     headers: &Headers,
     sso_org: Option<&OrganizationId>,

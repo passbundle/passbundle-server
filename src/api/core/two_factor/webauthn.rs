@@ -346,7 +346,7 @@ async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: SetupHeaders
     // Keykeeper: the two-step recovery code, if this made it (shown once).
     show_recovery_code(&mut answer, made);
     // Keykeeper: a setup session ends here.
-    finish_setup(headers.session.as_ref(), &mut user, &mut answer, &conn).await?;
+    finish_setup(headers.session.as_ref(), headers.goes_on, &mut user, &mut answer, &conn).await?;
     Ok(Json(answer))
 }
 

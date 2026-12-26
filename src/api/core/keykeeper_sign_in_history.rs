@@ -65,6 +65,9 @@ pub struct Shown {
     pub second_step: Option<RequestSecondStep>,
     pub approved_by: Option<DeviceId>,
     pub proof: Option<SessionProof>,
+    /// Whether that second step is a method two-step login rules count
+    /// (keykeeper_two_step, `counts`), just shown, not remembered.
+    pub counted_method: bool,
 }
 
 impl Shown {
@@ -74,14 +77,16 @@ impl Shown {
             second_step,
             approved_by: None,
             proof: None,
+            counted_method: false,
         }
     }
 
-    pub const fn single_sign_on(second_step: Option<RequestSecondStep>) -> Self {
+    pub const fn single_sign_on(second_step: Option<RequestSecondStep>, counted_method: bool) -> Self {
         Self {
             second_step,
             approved_by: None,
             proof: Some(SessionProof::SingleSignOn),
+            counted_method,
         }
     }
 }

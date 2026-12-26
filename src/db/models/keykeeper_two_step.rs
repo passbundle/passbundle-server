@@ -23,7 +23,7 @@ use crate::{
 
 use super::{
     MembershipId, MspId, OrganizationId, TwoFactor, TwoFactorType, UserId,
-    keykeeper_recovery::{RecoveryRequest, Strict},
+    keykeeper_recovery::{AccountRecovery, RecoveryRequest, Strict},
     sso_hash, sso_random,
 };
 
@@ -712,6 +712,8 @@ impl TwoStepSetupSession {
                 ))
                 .execute(conn)?;
             crate::api::core::end_sessions(&user, conn)?;
+            // No session is left to hold back to setting one up.
+            AccountRecovery::two_step_hold_ends_in(&user, conn)?;
             Ok(RecoverySetup::Saved)
         })
         .await
