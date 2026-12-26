@@ -6,9 +6,12 @@ use std::{
 
 use chrono::{NaiveDateTime, Utc};
 use rmpv::Value;
-use rocket::{Route, futures::StreamExt};
-use rocket_ws::{Message, WebSocket};
-use tokio::sync::mpsc::Sender;
+use rocket::{
+    Route,
+    futures::{Sink, SinkExt, Stream, StreamExt},
+};
+use rocket_ws::{Channel, Message, WebSocket};
+use tokio::sync::mpsc::{Receiver, Sender, error::TrySendError};
 
 use crate::{
     CONFIG, Error,
@@ -55,6 +58,13 @@ const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 /// Otherwise half-open connections (client gone without a FIN, e.g. behind a proxy or NAT) are kept forever.
 /// Same as the default `ClientTimeoutInterval` of ASP.NET Core SignalR, which the official server uses.
 const WS_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Keykeeper: close the connection if the client hasn't sent its opening message (`INITIAL_MESSAGE`) after this long.
+/// Same as the default `HandshakeTimeout` of ASP.NET Core SignalR.
+const WS_OPENING_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Keykeeper: how many notices may wait for one connection. One that has this many waiting is closed (`give`).
+const WS_WAITING_NOTICES: usize = 100;
 
 static NOTIFICATIONS_DISABLED: LazyLock<bool> = LazyLock::new(|| !CONFIG.enable_websocket() && !CONFIG.push_enabled());
 
@@ -133,15 +143,14 @@ impl Drop for WSAnonymousEntryMapGuard {
     }
 }
 
-#[expect(tail_expr_drop_order)]
 #[get("/hub?<data..>")]
-async fn websockets_hub<'r>(
+async fn websockets_hub(
     ws: WebSocket,
     data: WsAccessToken,
     ip: ClientIp,
     header_token: WsAccessTokenHeader,
     conn: DbConn,
-) -> Result<rocket_ws::Stream!['r], Error> {
+) -> Result<Channel<'static>, Error> {
     info!("Accepting Rocket WS connection from {}", ip.ip);
 
     let token = if let Some(token) = data.access_token {
@@ -174,84 +183,32 @@ async fn websockets_hub<'r>(
         Err(e) => return Err(e.with_msg(crate::auth::NOT_NOW).with_code(503)),
     }
 
-    let (mut rx, guard) = {
+    let (rx, guard) = {
         let users = Arc::clone(&WS_USERS);
 
         // Add a channel to send messages to this client to the map
         let entry_uuid = uuid::Uuid::new_v4();
-        let (tx, rx) = tokio::sync::mpsc::channel::<Message>(100);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Message>(WS_WAITING_NOTICES);
         users.map.entry(claims.sub.to_string()).or_default().push((entry_uuid, claims.device.clone(), tx));
 
         // Once the guard goes out of scope, the connection will have been closed and the entry will be deleted from the map
         (rx, WSEntryMapGuard::new(users, claims.sub, entry_uuid, ip.ip))
     };
 
-    Ok({
-        rocket_ws::Stream! { ws => {
-            let mut ws = ws;
+    Ok(ws.channel(move |ws| {
+        Box::pin(async move {
             let _guard = guard;
-            let mut interval = tokio::time::interval(WS_PING_INTERVAL);
-            let mut last_received = Instant::now();
-            loop {
-                tokio::select! {
-                    res = ws.next() =>  {
-                        match res {
-                            Some(Ok(message)) => {
-                                // Any message, including a Pong, means the client is still there
-                                last_received = Instant::now();
-
-                                match message {
-                                    // Respond to any pings
-                                    Message::Ping(ping) => yield Message::Pong(ping),
-                                    Message::Pong(_) => {/* Ignored */},
-
-                                    // We should receive an initial message with the protocol and version, and we will reply to it
-                                    Message::Text(ref message) => {
-                                        let msg = message.strip_suffix(RECORD_SEPARATOR as char).unwrap_or(message);
-
-                                        if serde_json::from_str(msg).ok() == Some(INITIAL_MESSAGE) {
-                                            yield Message::binary(INITIAL_RESPONSE);
-                                        }
-                                    }
-
-                                    // Prevent sending anything back when a `Close` Message is received.
-                                    // Just break the loop
-                                    Message::Close(_) => break,
-
-                                    // Just echo anything else the client sends
-                                    _ => yield message,
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-
-                    res = rx.recv() => {
-                        match res {
-                            Some(res) => yield res,
-                            None => break,
-                        }
-                    }
-
-                    _ = interval.tick() => {
-                        // The client stopped responding without closing the connection, drop it
-                        if last_received.elapsed() > WS_CLIENT_TIMEOUT {
-                            break;
-                        }
-                        yield Message::Ping(PING.to_vec());
-                    }
-                }
-            }
-        }}
-    })
+            let (to_client, from_client) = ws.split();
+            keep_open(from_client, to_client, rx, WS_OPENING_TIMEOUT, WS_CLIENT_TIMEOUT).await
+        })
+    }))
 }
 
-#[expect(tail_expr_drop_order)]
 #[get("/anonymous-hub?<token..>")]
-fn anonymous_websockets_hub<'r>(ws: WebSocket, token: String, ip: ClientIp) -> Result<rocket_ws::Stream!['r], Error> {
+fn anonymous_websockets_hub(ws: WebSocket, token: String, ip: ClientIp) -> Result<Channel<'static>, Error> {
     info!("Accepting Anonymous Rocket WS connection from {}", ip.ip);
 
-    let (mut rx, guard) = {
+    let (rx, guard) = {
         let subscriptions = Arc::clone(&WS_ANONYMOUS_SUBSCRIPTIONS);
 
         if !subscriptions.try_reserve(ip.ip) {
@@ -261,7 +218,7 @@ fn anonymous_websockets_hub<'r>(ws: WebSocket, token: String, ip: ClientIp) -> R
         // Add a channel to send messages to this client to the map.
         // Clients reconnect with the same token while a login request is still pending, so keep
         // every subscriber instead of replacing, otherwise the older one takes the newer one down.
-        let (tx, rx) = tokio::sync::mpsc::channel::<Message>(100);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Message>(WS_WAITING_NOTICES);
         let entry_uuid = uuid::Uuid::new_v4();
         subscriptions.map.entry(token.clone()).or_default().push((entry_uuid, tx));
 
@@ -269,64 +226,118 @@ fn anonymous_websockets_hub<'r>(ws: WebSocket, token: String, ip: ClientIp) -> R
         (rx, WSAnonymousEntryMapGuard::new(subscriptions, token, entry_uuid, ip.ip))
     };
 
-    Ok({
-        rocket_ws::Stream! { ws => {
-            let mut ws = ws;
+    Ok(ws.channel(move |ws| {
+        Box::pin(async move {
             let _guard = guard;
-            let mut interval = tokio::time::interval(WS_PING_INTERVAL);
-            let mut last_received = Instant::now();
-            loop {
-                tokio::select! {
-                    res = ws.next() =>  {
-                        match res {
-                            Some(Ok(message)) => {
-                                // Any message, including a Pong, means the client is still there
-                                last_received = Instant::now();
+            let (to_client, from_client) = ws.split();
+            keep_open(from_client, to_client, rx, WS_OPENING_TIMEOUT, WS_CLIENT_TIMEOUT).await
+        })
+    }))
+}
 
-                                match message {
-                                    // Respond to any pings
-                                    Message::Ping(ping) => yield Message::Pong(ping),
-                                    Message::Pong(_) => {/* Ignored */},
+/// Keykeeper: one open connection, of either hub, for as long as it lasts: what the client sends, and the notices for it.
+///
+/// Notices wait until the client's opening message has been answered, then go out in the order they came. A client takes
+/// whatever comes first as that answer: a notice in its place ends the connection, and it's minutes before the client
+/// opens another.
+///
+/// The connection ends when the client closes it or stops answering, when it takes nothing in for `sending`, and once
+/// its sender is gone (`close_devices`, `give`), after the notices sent by then. One whose opening message hasn't come
+/// ends right away then, after `opening` at the latest, and when `WS_WAITING_NOTICES` are waiting and one more comes.
+async fn keep_open<S, C, E>(
+    mut from_client: S,
+    mut to_client: C,
+    mut notices: Receiver<Message>,
+    opening: Duration,
+    sending: Duration,
+) -> Result<(), C::Error>
+where
+    S: Stream<Item = Result<Message, E>> + Unpin,
+    C: Sink<Message> + Unpin,
+{
+    let mut interval = tokio::time::interval(WS_PING_INTERVAL);
+    let opening_ends = tokio::time::Instant::now() + opening;
+    let mut last_received = Instant::now();
+    let mut opened = false;
+    let mut waiting = Vec::new();
+    loop {
+        let messages = tokio::select! {
+            res = from_client.next() => {
+                let Some(Ok(message)) = res else {
+                    return Ok(());
+                };
+                // Any message, including a Pong, means the client is still there
+                last_received = Instant::now();
 
-                                    // We should receive an initial message with the protocol and version, and we will reply to it
-                                    Message::Text(ref message) => {
-                                        let msg = message.strip_suffix(RECORD_SEPARATOR as char).unwrap_or(message);
+                match message {
+                    // Respond to any pings
+                    Message::Ping(ping) => vec![Message::Pong(ping)],
+                    Message::Pong(_) => continue,
 
-                                        if serde_json::from_str(msg).ok() == Some(INITIAL_MESSAGE) {
-                                            yield Message::binary(INITIAL_RESPONSE);
-                                        }
-                                    }
-
-                                    // Prevent sending anything back when a `Close` Message is received.
-                                    // Just break the loop
-                                    Message::Close(_) => break,
-
-                                    // Just echo anything else the client sends
-                                    _ => yield message,
-                                }
-                            }
-                            _ => break,
+                    // We should receive an initial message with the protocol and version, and we will reply to it
+                    Message::Text(ref message) => {
+                        let msg = message.strip_suffix(RECORD_SEPARATOR as char).unwrap_or(message);
+                        if serde_json::from_str(msg).ok() != Some(INITIAL_MESSAGE) {
+                            continue;
                         }
+                        opened = true;
+                        let mut messages = vec![Message::binary(INITIAL_RESPONSE)];
+                        messages.append(&mut waiting);
+                        messages
                     }
 
-                    res = rx.recv() => {
-                        match res {
-                            Some(res) => yield res,
-                            None => break,
-                        }
-                    }
+                    // Prevent sending anything back when a `Close` Message is received.
+                    Message::Close(_) => return Ok(()),
 
-                    _ = interval.tick() => {
-                        // The client stopped responding without closing the connection, drop it
-                        if last_received.elapsed() > WS_CLIENT_TIMEOUT {
-                            break;
-                        }
-                        yield Message::Ping(PING.to_vec());
-                    }
+                    // Just echo anything else the client sends
+                    _ => vec![message],
                 }
             }
-        }}
-    })
+
+            notice = notices.recv() => {
+                let Some(notice) = notice else {
+                    return Ok(());
+                };
+                if !opened {
+                    if waiting.len() == WS_WAITING_NOTICES {
+                        return Ok(());
+                    }
+                    waiting.push(notice);
+                    continue;
+                }
+                vec![notice]
+            }
+
+            () = tokio::time::sleep_until(opening_ends), if !opened => return Ok(()),
+
+            _ = interval.tick() => {
+                // The client stopped responding without closing the connection, drop it
+                if last_received.elapsed() > WS_CLIENT_TIMEOUT {
+                    return Ok(());
+                }
+                vec![Message::Ping(PING.to_vec())]
+            }
+        };
+        for message in messages {
+            match tokio::time::timeout(sending, to_client.send(message)).await {
+                Ok(sent) => sent?,
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+}
+
+/// Keykeeper: gives a connection a notice, and never waits for it. False when it's to be closed: it's gone, or it has
+/// `WS_WAITING_NOTICES` waiting. A client that opens another connection syncs then.
+fn give(connection: &Sender<Message>, notice: &[u8]) -> bool {
+    match connection.try_send(Message::binary(notice)) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            warn!("Closing a WS connection that has {WS_WAITING_NOTICES} notices waiting");
+            false
+        }
+        Err(TrySendError::Closed(_)) => false,
+    }
 }
 
 //
@@ -441,26 +452,22 @@ impl WebSocketUsers {
                 UpdateType::SyncSettings,
                 None,
             );
-            users.send_update(&user_id, &data).await;
+            users.send_update(&user_id, &data);
         });
     }
 
     /// Opens a connection for `user_id`, with what reaches it.
     #[cfg(test)]
-    pub fn open_for_test(&self, user_id: &UserId) -> tokio::sync::mpsc::Receiver<Message> {
+    pub fn open_for_test(&self, user_id: &UserId) -> Receiver<Message> {
         let (sender, receiver) = tokio::sync::mpsc::channel::<Message>(64);
         let device = DeviceId::from(crate::util::get_uuid());
         self.map.entry(user_id.to_string()).or_default().push((uuid::Uuid::new_v4(), device, sender));
         receiver
     }
 
-    async fn send_update(&self, user_id: &UserId, data: &[u8]) {
-        if let Some(user) = self.map.get(user_id.as_ref()).map(|v| v.clone()) {
-            for (_, _, sender) in &user {
-                if let Err(e) = sender.send(Message::binary(data)).await {
-                    error!("Error sending WS update {e}");
-                }
-            }
+    fn send_update(&self, user_id: &UserId, data: &[u8]) {
+        if let Some(mut open) = self.map.get_mut(user_id.as_ref()) {
+            open.retain(|(_, _, sender)| give(sender, data));
         }
     }
 
@@ -477,7 +484,7 @@ impl WebSocketUsers {
         );
 
         if CONFIG.enable_websocket() {
-            self.send_update(&user.uuid, &data).await;
+            self.send_update(&user.uuid, &data);
         }
 
         if CONFIG.push_enabled() {
@@ -498,7 +505,7 @@ impl WebSocketUsers {
         );
 
         if CONFIG.enable_websocket() {
-            self.send_update(&user.uuid, &data).await;
+            self.send_update(&user.uuid, &data);
             // Keykeeper: then every other device's open connection closes:
             // its session ended, so nothing more reaches it.
             if let Some(mut entry) = self.map.get_mut(user.uuid.as_ref()) {
@@ -527,7 +534,7 @@ impl WebSocketUsers {
         );
 
         if CONFIG.enable_websocket() {
-            self.send_update(&folder.user_uuid, &data).await;
+            self.send_update(&folder.user_uuid, &data);
         }
 
         if CONFIG.push_enabled() {
@@ -575,7 +582,7 @@ impl WebSocketUsers {
 
         if CONFIG.enable_websocket() {
             for uuid in user_ids {
-                self.send_update(uuid, &data).await;
+                self.send_update(uuid, &data);
             }
         }
 
@@ -610,7 +617,7 @@ impl WebSocketUsers {
 
         if CONFIG.enable_websocket() {
             for uuid in user_ids {
-                self.send_update(uuid, &data).await;
+                self.send_update(uuid, &data);
             }
         }
         if CONFIG.push_enabled() && user_ids.len() == 1 {
@@ -629,7 +636,7 @@ impl WebSocketUsers {
             Some(device.uuid.clone()),
         );
         if CONFIG.enable_websocket() {
-            self.send_update(user_id, &data).await;
+            self.send_update(user_id, &data);
         }
 
         if CONFIG.push_enabled() {
@@ -654,7 +661,7 @@ impl WebSocketUsers {
             Some(device.uuid.clone()),
         );
         if CONFIG.enable_websocket() {
-            self.send_update(user_id, &data).await;
+            self.send_update(user_id, &data);
         }
 
         if CONFIG.push_enabled() {
@@ -694,17 +701,13 @@ impl AnonymousWebSocketSubscriptions {
         }
     }
 
-    async fn send_update(&self, token: &str, data: &[u8]) {
-        // Clone the senders so the map isn't kept locked while sending.
-        let senders = self.map.get(token).map(|v| v.clone()).unwrap_or_default();
-        for (_, sender) in senders {
-            if let Err(e) = sender.send(Message::binary(data)).await {
-                error!("Error sending WS update {e}");
-            }
+    fn send_update(&self, token: &str, data: &[u8]) {
+        if let Some(mut open) = self.map.get_mut(token) {
+            open.retain(|(_, sender)| give(sender, data));
         }
     }
 
-    pub async fn send_auth_response(&self, user_id: &UserId, auth_request_id: &AuthRequestId) {
+    pub fn send_auth_response(&self, user_id: &UserId, auth_request_id: &AuthRequestId) {
         if !CONFIG.enable_websocket() {
             return;
         }
@@ -713,7 +716,7 @@ impl AnonymousWebSocketSubscriptions {
             UpdateType::AuthRequestResponse,
             user_id,
         );
-        self.send_update(auth_request_id, &data).await;
+        self.send_update(auth_request_id, &data);
     }
 }
 
@@ -812,7 +815,194 @@ pub type AnonymousNotify<'a> = &'a rocket::State<Arc<AnonymousWebSocketSubscript
 
 #[cfg(test)]
 mod keykeeper_tests {
+    use std::{
+        convert::Infallible,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use rocket::futures::{channel::mpsc, poll};
+
     use super::*;
+
+    const OPENING: &str = "{\"protocol\":\"messagepack\",\"version\":1}\u{1e}";
+
+    fn no_one() -> WebSocketUsers {
+        WebSocketUsers {
+            map: Arc::new(dashmap::DashMap::new()),
+        }
+    }
+
+    /// Longer than any test waits.
+    const LONG: Duration = Duration::from_mins(10);
+
+    /// A connection of `user_id`'s as the hub opens it, with this long for its opening message: its end, what the
+    /// client sends, and what reaches the client.
+    fn connect(
+        users: &WebSocketUsers,
+        user_id: &UserId,
+        opening: Duration,
+    ) -> (
+        Pin<Box<impl Future<Output = Result<(), mpsc::SendError>> + use<>>>,
+        mpsc::UnboundedSender<Result<Message, Infallible>>,
+        mpsc::UnboundedReceiver<Message>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Message>(WS_WAITING_NOTICES);
+        let device = DeviceId::from(crate::util::get_uuid());
+        users.map.entry(user_id.to_string()).or_default().push((uuid::Uuid::new_v4(), device, tx));
+        let (client, from_client) = mpsc::unbounded();
+        let (to_client, reached) = mpsc::unbounded();
+        (Box::pin(keep_open(from_client, to_client, rx, opening, LONG)), client, reached)
+    }
+
+    /// Lets a connection do everything there is to do now, however many looks came before (a task has only so many turns
+    /// of its own).
+    async fn look<F: Future + Unpin>(open: &mut F) -> Poll<F::Output> {
+        poll!(tokio::task::unconstrained(open))
+    }
+
+    /// Everything that has reached the client since the last look, without the pings that only ask whether it's there.
+    fn heard(reached: &mut mpsc::UnboundedReceiver<Message>) -> Vec<Vec<u8>> {
+        let mut heard = Vec::new();
+        while let Ok(message) = reached.try_recv() {
+            if !message.is_ping() {
+                heard.push(message.into_data());
+            }
+        }
+        heard
+    }
+
+    /// A notice sent before the client's opening message waits: the answer to that comes first, then the notices, in
+    /// the order they were sent. Nothing here depends on time: each look at the connection does all there is to do.
+    #[rocket::async_test]
+    async fn a_notice_waits_for_the_opening_message() {
+        let (users, ana) = (no_one(), UserId::from("ana".to_owned()));
+        let (mut open, client, mut reached) = connect(&users, &ana, LONG);
+        assert!(look(&mut open).await.is_pending());
+        users.send_update(&ana, b"first");
+        users.send_update(&ana, b"second");
+        assert!(look(&mut open).await.is_pending());
+        assert!(heard(&mut reached).is_empty(), "nothing before the answer");
+
+        client.unbounded_send(Ok(Message::text(OPENING))).unwrap();
+        assert!(look(&mut open).await.is_pending());
+        assert_eq!(heard(&mut reached), [INITIAL_RESPONSE.to_vec(), b"first".to_vec(), b"second".to_vec()]);
+
+        users.send_update(&ana, b"third");
+        assert!(look(&mut open).await.is_pending());
+        assert_eq!(heard(&mut reached), [b"third".to_vec()], "and from then on right away");
+    }
+
+    /// Whoever sends never waits: not for a client that takes nothing in, and not for one that never sends its opening
+    /// message. With as many notices waiting as may wait, each is closed, and the account's other connection gets
+    /// every one right away.
+    #[rocket::async_test]
+    async fn a_full_connection_is_closed_and_no_one_waits_for_it() {
+        let (users, ana) = (no_one(), UserId::from("ana".to_owned()));
+        let (stuck, _stuck_client, _stuck_reached) = connect(&users, &ana, LONG);
+        let (mut silent, _silent_client, mut silent_reached) = connect(&users, &ana, LONG);
+        let (mut open, client, mut reached) = connect(&users, &ana, LONG);
+        client.unbounded_send(Ok(Message::text(OPENING))).unwrap();
+        for n in 0..WS_WAITING_NOTICES {
+            users.send_update(&ana, n.to_string().as_bytes());
+            assert!(look(&mut silent).await.is_pending());
+            assert!(look(&mut open).await.is_pending());
+            assert_eq!(heard(&mut reached).last(), Some(&n.to_string().into_bytes()));
+        }
+        assert_eq!(users.map.get("ana").unwrap().len(), 3);
+        users.send_update(&ana, b"one more");
+        assert!(look(&mut open).await.is_pending());
+        assert_eq!(heard(&mut reached), [b"one more".to_vec()]);
+        assert_eq!(users.map.get("ana").unwrap().len(), 2, "the one that takes nothing in gets no more");
+        assert!(matches!(look(&mut silent).await, Poll::Ready(Ok(()))), "the one that never opened ends");
+        assert!(heard(&mut silent_reached).is_empty());
+        drop(stuck);
+    }
+
+    /// Signed out before its opening message came, a device's connection closes there and then, and hears nothing.
+    #[rocket::async_test]
+    async fn a_device_signed_out_before_it_opened_hears_nothing() {
+        let (users, ana) = (no_one(), UserId::from("ana".to_owned()));
+        let (mut open, _client, mut reached) = connect(&users, &ana, LONG);
+        users.send_update(&ana, b"an update");
+        let device = users.map.get("ana").unwrap()[0].1.clone();
+        users.close_devices(&ana, &[device]);
+        assert!(matches!(look(&mut open).await, Poll::Ready(Ok(()))));
+        assert!(heard(&mut reached).is_empty());
+    }
+
+    /// The same for a sign-in that waits to be approved from another device.
+    #[rocket::async_test]
+    async fn a_full_connection_of_a_sign_in_is_closed() {
+        let subscriptions = AnonymousWebSocketSubscriptions {
+            map: Arc::new(dashmap::DashMap::new()),
+            connections: Arc::new(dashmap::DashMap::new()),
+        };
+        let (full, _waiting) = tokio::sync::mpsc::channel::<Message>(1);
+        let (other, mut to_other) = tokio::sync::mpsc::channel::<Message>(3);
+        for sender in [full, other] {
+            subscriptions.map.entry("request".to_owned()).or_default().push((uuid::Uuid::new_v4(), sender));
+        }
+        for _ in 0..3 {
+            subscriptions.send_update("request", b"approved");
+        }
+        assert_eq!(subscriptions.map.get("request").unwrap().len(), 1);
+        for _ in 0..3 {
+            assert!(to_other.try_recv().is_ok());
+        }
+    }
+
+    /// A client that never sends its opening message, or sends something else, is let go when its time is over. One
+    /// that did stays.
+    #[rocket::async_test]
+    async fn a_client_that_never_opens_is_let_go() {
+        let (users, ana, soon) = (no_one(), UserId::from("ana".to_owned()), Duration::from_millis(50));
+        let (silent, _silent_client, mut silent_reached) = connect(&users, &ana, soon);
+        let (other, other_client, mut other_reached) = connect(&users, &ana, soon);
+        let (mut open, client, mut reached) = connect(&users, &ana, soon);
+        other_client.unbounded_send(Ok(Message::text("{\"protocol\":\"json\",\"version\":1}\u{1e}"))).unwrap();
+        client.unbounded_send(Ok(Message::text(OPENING))).unwrap();
+        assert!(look(&mut open).await.is_pending());
+        users.send_update(&ana, b"a notice");
+        for ended in [silent, other] {
+            assert!(tokio::time::timeout(LONG, ended).await.expect("it ends").is_ok());
+        }
+        assert!(look(&mut open).await.is_pending(), "it's as old as the others");
+        assert_eq!(heard(&mut reached), [INITIAL_RESPONSE.to_vec(), b"a notice".to_vec()]);
+        assert!(heard(&mut silent_reached).is_empty());
+        assert!(heard(&mut other_reached).is_empty());
+    }
+
+    /// A client whose end takes nothing in.
+    struct Stuck;
+
+    impl Sink<Message> for Stuck {
+        type Error = Infallible;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Pending
+        }
+
+        fn start_send(self: Pin<&mut Self>, _: Message) -> Result<(), Infallible> {
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Pending
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Pending
+        }
+    }
+
+    #[rocket::async_test]
+    async fn a_client_that_takes_nothing_in_is_let_go() {
+        let (_client, from_client) = mpsc::unbounded::<Result<Message, Infallible>>();
+        let (_tx, rx) = tokio::sync::mpsc::channel::<Message>(1);
+        let open = keep_open(from_client, Stuck, rx, LONG, Duration::from_millis(50));
+        assert!(tokio::time::timeout(LONG, open).await.expect("it ends").is_ok());
+    }
 
     /// Signing a device out closes its open connections, and only its own:
     /// nothing more reaches it.
@@ -830,7 +1020,7 @@ mod keykeeper_tests {
         }
         users.close_devices(&ana, &[DeviceId::from("phone".to_owned())]);
         assert!(to_phone.recv().await.is_none(), "its stream ends");
-        users.send_update(&ana, b"an update").await;
+        users.send_update(&ana, b"an update");
         assert!(to_laptop.recv().await.is_some());
     }
 
@@ -860,7 +1050,7 @@ mod keykeeper_tests {
             assert!(other.recv().await.is_none(), "then closed");
         }
         assert!(to_laptop.recv().await.is_some());
-        users.send_update(&ana.uuid, b"an update").await;
+        users.send_update(&ana.uuid, b"an update");
         assert!(to_laptop.recv().await.is_some(), "still open");
     }
 }
