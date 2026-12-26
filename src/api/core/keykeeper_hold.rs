@@ -29,7 +29,9 @@ use crate::{
     auth::Headers,
     db::{
         DbConn,
-        models::{OrgPolicy, UserId, keykeeper_recovery::AccountRecovery},
+        models::{
+            OrgPolicy, UserId, keykeeper_recovery::AccountRecovery, keykeeper_recovery_sign_ins::end_two_step_hold,
+        },
     },
 };
 
@@ -100,7 +102,7 @@ pub async fn of(user: &UserId, conn: &DbConn) -> ApiResult<Option<Hold>> {
     if two_step {
         match keykeeper_two_step::still_held(user, conn).await? {
             Some(names) => return Ok(Some(Hold::SetUpTwoStep(names))),
-            None => AccountRecovery::two_step_hold_ends(user, conn).await?,
+            None => end_two_step_hold(user, conn).await?,
         }
     }
     Ok(given.then_some(Hold::PasswordGiven))
@@ -112,15 +114,25 @@ pub async fn refuses(request: &Request<'_>, user: &UserId, conn: &DbConn) -> Api
     Ok(of(user, conn).await?.filter(|hold| !hold.lets_through(request)))
 }
 
-/// The words a refused request carries to the catcher (`held`).
-pub struct HeldWords(pub String);
+/// What a refused request carries to the catcher (`held`).
+struct Refused(Option<Hold>);
+
+/// Keeps why a request was refused for its answer (`held`), and gives the
+/// guard its outcome's words.
+pub fn refused(request: &Request<'_>, hold: Hold) -> (Status, &'static str) {
+    request.local_cache(|| Refused(Some(hold)));
+    (REFUSED, "Held back")
+}
 
 /// The body of `REFUSED`, in upstream's error shape, so an app shows the
-/// words: the reason's, which `Headers` kept for the request.
+/// words: the reason's, which `Headers` kept for the request. The reason's
+/// name too, as the sync has it, so the web vault goes to what comes first.
 #[catch(423)]
 pub fn held(request: &Request<'_>) -> Json<Value> {
-    let words = request.local_cache(|| HeldWords(NEUTRAL.to_owned())).0.as_str();
+    let hold = request.local_cache(|| Refused(None)).0.as_ref();
+    let words = hold.map_or_else(|| NEUTRAL.to_owned(), Hold::words);
     Json(json!({
+        "keykeeperHeld": hold.map(Hold::name),
         "message": words,
         "validationErrors": { "": [words] },
         "errorModel": { "message": words, "object": "error" },

@@ -23,13 +23,14 @@ use super::{
     REFUSED,
 };
 use crate::{
-    api::{WS_ANONYMOUS_SUBSCRIPTIONS, WS_USERS},
+    api::{WS_ANONYMOUS_SUBSCRIPTIONS, WS_USERS, notifications::WebSocketUsers},
     db::{
         DbConn, DbPool,
         keykeeper_schema::two_step_setup_marks,
         models::{
-            AuthRequest, DeviceId, Membership, MembershipType, OrgAdminTwoStep, Organization, TwoStepScope, User,
-            keykeeper_recovery::AccountRecovery,
+            AuthRequest, Device, DeviceId, KnownDeviceToken, Membership, MembershipType, NewDeviceCheck,
+            OrgAdminTwoStep, Organization, SetupCause, SetupMark, TwoStepScope, User,
+            keykeeper_recovery::AccountRecovery, keykeeper_recovery_sign_ins::hold_for_two_step,
         },
     },
 };
@@ -42,6 +43,8 @@ const LAPTOP: &str = "3d5e7a90-6c14-4f2b-8b71-c0a94e6d2f58";
 const EXTENSION: &str = "5b2e9c47-1d3a-4e8f-a6b0-7c9d2e1f4a35";
 const DESKTOP: &str = "9e4c1a6b-3f2d-4b7e-8c5a-1d0f6e2b9a73";
 const APPROVED: &str = "8a1f6c1e-2b7d-4c53-9d0e-5f3a7b2c9e14";
+const PHONE: &str = "2f7b8d15-90ce-4a36-b1f4-6e3c5a0d7b82";
+const NEW: &str = "c4a90e63-5d18-4b72-9f3a-e81b6d2c7f05";
 
 /// Harbor Print Co., and Nora, one of its admins, who has no two-step login.
 struct Harbor {
@@ -127,6 +130,15 @@ impl Session {
     }
 }
 
+/// A sign-in with the master password on a device the account has used before,
+/// which the new-device check knows by its token.
+async fn signed_in_on(server: &Client, user: &User, device: &str, device_type: u8, conn: &DbConn) -> Session {
+    let id = DeviceId::from(device.to_owned());
+    let known = KnownDeviceToken::issue(&user.uuid, &id, Utc::now().naive_utc(), conn).await;
+    let known = format!("&twoFactorProvider=5&twoFactorToken={known}");
+    Session::of(&token(server, password_form(user, PASSWORD, device, device_type, &known)).await)
+}
+
 /// Every kind of session Nora can have before the rule: the web vault she
 /// signed in to with her master password, the extension, the Mac app, a web
 /// vault another device approved, and an API key's.
@@ -134,15 +146,14 @@ async fn every_kind(server: &Client, nora: &User, conn: &DbConn) -> Vec<(&'stati
     let mut sessions = Vec::new();
     for (name, device, device_type) in [("web vault", LAPTOP, 10), ("extension", EXTENSION, 2), ("Mac app", DESKTOP, 7)]
     {
-        sessions
-            .push((name, Session::of(&token(server, password_form(nora, PASSWORD, device, device_type, "")).await)));
+        sessions.push((name, signed_in_on(server, nora, device, device_type, conn).await));
     }
     let mut request = AuthRequest::new(
         nora.uuid.clone(),
         DeviceId::from(APPROVED.to_owned()),
         10,
         address().ip().to_string(),
-        "the access code".to_owned(),
+        "the-access-code".to_owned(),
         "a public key".to_owned(),
     );
     request.approved = Some(true);
@@ -150,7 +161,7 @@ async fn every_kind(server: &Client, nora: &User, conn: &DbConn) -> Vec<(&'stati
     request.response_device_id = Some(DeviceId::from(LAPTOP.to_owned()));
     request.response_date = Some(Utc::now().naive_utc());
     request.save(conn).await.unwrap();
-    let approved = password_form(nora, "the access code", APPROVED, 10, &format!("&authRequest={}", request.uuid));
+    let approved = password_form(nora, "the-access-code", APPROVED, 10, &format!("&authRequest={}", request.uuid));
     sessions.push(("web vault another device approved", Session::of(&token(server, approved).await)));
     let key = format!(
         "grant_type=client_credentials&client_id=user.{}&client_secret={}&scope=api&device_identifier=script-cli-0000-0000-000000000000&device_name=cli&device_type=25",
@@ -225,7 +236,11 @@ async fn the_web_vault_goes_straight_to_set_up(pool: DbPool) {
         let (status, answer) = asked(&server, Method::Get, path, &web.access, None).await;
         assert_eq!(status, REFUSED.code, "{path}: {answer}");
         if !path.starts_with("/notifications/") {
-            assert_eq!(answer["message"], WORDS, "{path}");
+            assert_eq!(
+                (&answer["message"], &answer["keykeeperHeld"]),
+                (&json!(WORDS), &json!("setUpTwoStep")),
+                "{path}"
+            );
         }
     }
     let (status, refreshed) = token(&server, web.refresh.clone().unwrap()).await;
@@ -386,3 +401,109 @@ async fn every_route_is_held(pool: DbPool) {
 }
 
 crate::on_each_database!(all_routes_held, 6, every_route_is_held);
+
+/// What Nora's open apps hear as the rule comes to cover her: the web vault
+/// she signed in to is told to sync, and the extension that it's signed out,
+/// with who requires two-step login. Then both connections close.
+async fn her_apps_hear_it(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let harbor = Harbor::set_up(&conn).await;
+    let server = server(&pool).await;
+    signed_in_on(&server, &harbor.nora, LAPTOP, 10, &conn).await;
+    signed_in_on(&server, &harbor.nora, EXTENSION, 2, &conn).await;
+    let open = |device: &str| WS_USERS.open_on_for_test(&harbor.nora.uuid, DeviceId::from(device.to_owned()));
+    let (mut laptop, mut extension) = (open(LAPTOP), open(EXTENSION));
+
+    harbor.requires_it(&conn).await;
+    let wait = std::time::Duration::from_secs(5);
+    let heard = tokio::time::timeout(wait, laptop.recv()).await.unwrap().expect("told");
+    let (kind, payload) = WebSocketUsers::read_for_test(&heard);
+    assert_eq!(kind, 5, "sync");
+    let says = |payload: &rmpv::Value, name: &str| {
+        payload.as_map().unwrap().iter().find(|(key, _)| key.as_str() == Some(name)).map(|(_, value)| value.clone())
+    };
+    assert!(says(&payload, "KeykeeperReason").is_none(), "{payload}");
+    assert!(laptop.recv().await.is_none(), "then it closes");
+
+    let heard = tokio::time::timeout(wait, extension.recv()).await.unwrap().expect("told");
+    let (kind, payload) = WebSocketUsers::read_for_test(&heard);
+    assert_eq!(kind, 11, "a sign-out");
+    assert_eq!(says(&payload, "KeykeeperReason"), Some("setUpTwoStep".into()));
+    assert_eq!(says(&payload, "KeykeeperRequiredBy"), Some(rmpv::Value::Array(vec!["Harbor Print Co.".into()])));
+    assert!(extension.recv().await.is_none(), "then it closes");
+}
+
+crate::on_each_database!(apps_hear_it, 4, her_apps_hear_it);
+
+/// The sign-out push goes out when a phone that hears pushes went, and only
+/// then: the save says so, since by then the phone's device is gone.
+async fn a_phone_that_went_is_told(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    for (n, push) in [Some("a push address".to_owned()), None].into_iter().enumerate() {
+        let nora = account(&format!("nora{n}@example.test"), None, &conn).await;
+        let mut phone = Device::new(DeviceId::from(PHONE.to_owned()), nora.uuid.clone(), "android".to_owned(), 0);
+        phone.push_token.clone_from(&push);
+        phone.save_signed_in(&nora, None, &conn).await.unwrap();
+        let now = Utc::now().naive_utc();
+        let held = hold_for_two_step(&nora.uuid, SetupCause::Rule, now, &conn).await.unwrap();
+        assert_eq!((held.kept.len(), held.ended.len(), held.phones), (0, 1, push.is_some()));
+        assert!(!Device::check_user_has_push_device(&nora.uuid, &conn).await, "the phone's device is gone");
+    }
+}
+
+crate::on_each_database!(phones_told, 4, a_phone_that_went_is_told);
+
+/// A held web vault never lets another device in. A sign-in waiting for its
+/// approval from before the rule isn't approved from it, by either way of
+/// approving, and a new device isn't told to wait for it, also after a
+/// refresh: while the mark stands, the new device gets in to set two-step
+/// login up (here, on a server that sends no email, without a code), and once
+/// it's over it's refused, as when nothing is signed in anywhere.
+async fn a_held_web_vault_approves_nothing(pool: DbPool) {
+    let conn = pool.get().await.unwrap();
+    let harbor = Harbor::set_up(&conn).await;
+    let server = server(&pool).await;
+    let web = signed_in_on(&server, &harbor.nora, LAPTOP, 10, &conn).await;
+    let new_device = async || token(&server, password_form(&harbor.nora, PASSWORD, NEW, 10, "")).await;
+    let (status, waiting) = new_device().await;
+    let check = &waiting["KeykeeperNewDeviceCheck"];
+    assert_eq!(
+        (status, &check["approvers"]),
+        (400, &json!(true)),
+        "before the rule, her web vault approves: {waiting}"
+    );
+    let (id, number) = (check["id"].as_str().unwrap().to_owned(), check["number"].clone());
+    let request = AuthRequest::new(
+        harbor.nora.uuid.clone(),
+        DeviceId::from(APPROVED.to_owned()),
+        10,
+        address().ip().to_string(),
+        "the-access-code".to_owned(),
+        "a public key".to_owned(),
+    );
+    request.save(&conn).await.unwrap();
+
+    harbor.requires_it(&conn).await;
+    let web = Session::of(&token(&server, web.refresh.clone().unwrap()).await);
+    let approve = format!("/api/keykeeper/new-device-checks/{id}/approve");
+    let (status, answer) = asked(&server, Method::Post, &approve, &web.access, Some(json!({ "number": number }))).await;
+    assert_eq!((status, answer["message"].as_str()), (REFUSED.code, Some(WORDS)));
+    let body = json!({ "deviceIdentifier": LAPTOP, "key": "2.the user key", "requestApproved": true });
+    let approve = format!("/api/auth-requests/{}", request.uuid);
+    let (status, answer) = asked(&server, Method::Put, &approve, &web.access, Some(body)).await;
+    assert_eq!((status, answer["message"].as_str()), (REFUSED.code, Some(WORDS)));
+    let kept = NewDeviceCheck::find(&id, &conn).await.unwrap();
+    assert!(kept.approved_at.is_none() && kept.denied_at.is_none(), "still waiting");
+    assert_ne!(AuthRequest::find_by_uuid(&request.uuid, &conn).await.unwrap().approved, Some(true));
+
+    let (status, answer) = new_device().await;
+    assert_eq!(status, 400, "{answer}");
+    assert!(answer["KeykeeperTwoStepSetup"].is_string(), "in, to set it up: {answer}");
+    SetupMark::end(&harbor.nora.uuid, &conn).await.unwrap();
+    let (status, answer) = new_device().await;
+    assert_eq!(status, 400, "{answer}");
+    assert!(answer["KeykeeperTwoStepSetup"].is_null() && answer["KeykeeperNewDeviceCheck"].is_null(), "{answer}");
+    assert!(answer["message"].as_str().unwrap_or_default().contains("and none is"), "{answer}");
+}
+
+crate::on_each_database!(approves_nothing, 6, a_held_web_vault_approves_nothing);

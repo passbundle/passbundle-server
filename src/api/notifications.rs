@@ -27,7 +27,7 @@ use crate::{
 
 use super::{
     push::push_auth_request, push::push_auth_response, push_cipher_update, push_folder_update, push_logout,
-    push_send_update, push_user_update,
+    push_logout_to_relay, push_send_update, push_user_update,
 };
 
 pub static WS_USERS: LazyLock<Arc<WebSocketUsers>> = LazyLock::new(|| {
@@ -473,8 +473,13 @@ impl WebSocketUsers {
     /// Opens a connection for `user_id`, with what reaches it.
     #[cfg(test)]
     pub fn open_for_test(&self, user_id: &UserId) -> Receiver<Message> {
+        self.open_on_for_test(user_id, DeviceId::from(crate::util::get_uuid()))
+    }
+
+    /// The same, on `device`.
+    #[cfg(test)]
+    pub fn open_on_for_test(&self, user_id: &UserId, device: DeviceId) -> Receiver<Message> {
         let (sender, receiver) = tokio::sync::mpsc::channel::<Message>(64);
-        let device = DeviceId::from(crate::util::get_uuid());
         self.map.entry(user_id.to_string()).or_default().push((uuid::Uuid::new_v4(), device, sender));
         receiver
     }
@@ -511,15 +516,17 @@ impl WebSocketUsers {
     }
 
     /// Keykeeper: a two-step rule held the account back (keykeeper_two_step,
-    /// `hold_sessions`). The devices that went hear why, with who requires it,
-    /// for the sign-in page that the web vault and the extension show (DESIGN.md,
-    /// "Signed out by the server"): fields of ours, not upstream's `Reason`,
-    /// whose values make a client skip the sign-out; a client that doesn't know
-    /// them signs out as for any other. The web vaults kept sync, which the
-    /// server answers held back, and go to set-up. Then each one's open
-    /// connection closes: a held session's isn't taken again until set-up is
-    /// done.
-    pub async fn send_two_step_hold(&self, user: &User, held: &HeldSessions, required_by: &[String], conn: &DbConn) {
+    /// `hold_sessions`), and it's saved. The web vaults kept sync, which the
+    /// server answers held back, and go to set-up. Every other connection hears
+    /// it's signed out and why, with who requires it, for the sign-in page that
+    /// the web vault and the extension show (DESIGN.md, "Signed out by the
+    /// server"): fields of ours, not upstream's `Reason`, whose values make a
+    /// client skip the sign-out; a client that doesn't know them signs out as
+    /// for any other. Then every one of them closes: a held session's isn't
+    /// taken again until set-up is done. The phones that went get the push any
+    /// sign-out sends, by what the save found (`HeldSessions::phones`), since
+    /// their devices are gone.
+    pub fn send_two_step_hold(&self, user: &User, held: &HeldSessions, required_by: &[String]) {
         if *NOTIFICATIONS_DISABLED {
             return;
         }
@@ -527,35 +534,36 @@ impl WebSocketUsers {
             let said = |why: Vec<(Value, Value)>, ut| {
                 let mut payload = vec![
                     ("UserId".into(), user.uuid.to_string().into()),
-                    ("Date".into(), serialize_date(Utc::now().naive_utc())),
+                    ("Date".into(), serialize_date(user.updated_at)),
                 ];
                 payload.extend(why);
                 create_update(payload, ut, None)
             };
-            let why = vec![
-                ("KeykeeperReason".into(), "setUpTwoStep".into()),
-                ("KeykeeperRequiredBy".into(), Value::Array(required_by.iter().map(|n| n.as_str().into()).collect())),
-            ];
-            self.send_update_to(&user.uuid, &held.ended, &said(why, UpdateType::LogOut)).await;
-            self.send_update_to(&user.uuid, &held.kept, &said(Vec::new(), UpdateType::SyncVault)).await;
-            self.close_devices(&user.uuid, &held.ended);
-            self.close_devices(&user.uuid, &held.kept);
-        }
-        if CONFIG.push_enabled() {
-            push_logout(user, None, conn).await;
-        }
-    }
-
-    /// Sends `data` to these devices' open connections only.
-    async fn send_update_to(&self, user_id: &UserId, devices: &[DeviceId], data: &[u8]) {
-        if let Some(user) = self.map.get(user_id.as_ref()).map(|v| v.clone()) {
-            for (_, device, sender) in &user {
-                if devices.contains(device)
-                    && let Err(e) = sender.send(Message::binary(data)).await
-                {
-                    error!("Error sending WS update {e}");
-                }
+            let sync = said(Vec::new(), UpdateType::SyncVault);
+            let sign_out = said(
+                vec![
+                    ("KeykeeperReason".into(), "setUpTwoStep".into()),
+                    (
+                        "KeykeeperRequiredBy".into(),
+                        Value::Array(required_by.iter().map(|n| n.as_str().into()).collect()),
+                    ),
+                ],
+                UpdateType::LogOut,
+            );
+            // Out of the map, so each closes once it has been given its notice.
+            for (_, device, sender) in self.map.remove(user.uuid.as_ref()).map(|(_, open)| open).unwrap_or_default() {
+                give(
+                    &sender,
+                    if held.kept.contains(&device) {
+                        &sync
+                    } else {
+                        &sign_out
+                    },
+                );
             }
+        }
+        if held.phones && CONFIG.push_enabled() {
+            push_logout_to_relay(user, None);
         }
     }
 

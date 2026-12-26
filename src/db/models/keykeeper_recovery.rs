@@ -1619,24 +1619,19 @@ impl AccountRecovery {
 
     /// A two-step rule came to cover the account while it has no method that
     /// counts, in the caller's transaction: its sessions that stay are held
-    /// back to setting one up, until it has (`two_step_hold_ends`).
+    /// back to setting one up, until it has (`end_two_step_hold`).
     pub(crate) fn two_step_held_in(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
         write_account_columns!(conn, user, two_step_held = true)
     }
 
-    /// The account has a method that counts, or no rule covers it any more:
-    /// nothing is held back for two-step login. An account with no row has
-    /// nothing to clear.
-    pub async fn two_step_hold_ends(user: &UserId, conn: &DbConn) -> EmptyResult {
-        let user = user.clone();
-        conn.run(move |conn| {
-            diesel::update(keykeeper_account_recovery::table.filter(keykeeper_account_recovery::user_uuid.eq(user)))
-                .set(keykeeper_account_recovery::two_step_held.eq(false))
-                .execute(conn)
-                .map(drop)
-        })
-        .await
-        .map_res("Error ending the two-step hold")
+    /// Nothing is held back for two-step login any more, in the caller's
+    /// transaction (`end_two_step_hold`). An account with no row has nothing to
+    /// clear.
+    pub(crate) fn two_step_hold_ends_in(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::update(keykeeper_account_recovery::table.filter(keykeeper_account_recovery::user_uuid.eq(user)))
+            .set(keykeeper_account_recovery::two_step_held.eq(false))
+            .execute(conn)
+            .map(drop)
     }
 
     /// Whether the account's master password is one an organization's account

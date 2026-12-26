@@ -934,10 +934,7 @@ impl<'r> FromRequest<'r> for Headers {
         // (keykeeper_hold).
         match crate::api::core::keykeeper_hold::refuses(request, &user.uuid, &conn).await {
             Ok(None) => {}
-            Ok(Some(hold)) => {
-                request.local_cache(|| crate::api::core::keykeeper_hold::HeldWords(hold.words()));
-                return Outcome::Error((crate::api::core::keykeeper_hold::REFUSED, "Held back"));
-            }
+            Ok(Some(hold)) => return Outcome::Error(crate::api::core::keykeeper_hold::refused(request, hold)),
             Err(e) => return not_now(&e),
         }
 

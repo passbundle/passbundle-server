@@ -50,7 +50,8 @@ use crate::{
 };
 
 use super::{
-    Device, DeviceId, SessionsEnded, SetupCause, SetupMark, SignedIn, TwoFactorType, User, UserId, check_signed_in,
+    Device, DeviceId, SessionsEnded, SetupCause, SetupMark, SignedIn, TwoFactor, TwoFactorType, User, UserId,
+    check_signed_in,
     keykeeper_recovery::{
         AccountRecovery, CANCELED_BY_NOT_ME, RecoveryRequest, RequestKind, RequestSecondStep, RequestState,
     },
@@ -1040,6 +1041,9 @@ pub struct HeldSessions {
     pub kept: Vec<DeviceId>,
     /// Devices that went, every session with them.
     pub ended: Vec<DeviceId>,
+    /// Whether one that went hears of a sign-out by push. Read before they
+    /// went, and sent only once it's saved.
+    pub phones: bool,
 }
 
 /// A two-step rule came to cover the account while it has no method that
@@ -1073,9 +1077,9 @@ pub async fn hold_for_two_step(
                 diesel::update(users::table.filter(users::uuid.eq(&user)))
                     .set(users::updated_at.eq(now))
                     .execute(conn)?;
-                let devices: Vec<(DeviceId, i32)> = devices::table
+                let devices: Vec<(DeviceId, i32, Option<String>)> = devices::table
                     .filter(devices::user_uuid.eq(&user))
-                    .select((devices::uuid, devices::atype))
+                    .select((devices::uuid, devices::atype, devices::push_token))
                     .order(devices::uuid)
                     .load(conn)?;
                 let sessions: Vec<(DeviceId, String, Option<DeviceId>)> = keykeeper_device_sessions::table
@@ -1092,12 +1096,12 @@ pub async fn hold_for_two_step(
                         .any(|(id, kind, by)| id == device && kind == SessionKind::SignIn.as_str() && by.is_none())
                 };
                 let mut held = HeldSessions::default();
-                for (device, atype) in &devices {
+                for (device, atype, _) in &devices {
                     if web_vault(*atype) && signed_in_itself(device) {
                         held.kept.push(device.clone());
                     }
                 }
-                for (device, _) in &devices {
+                for (device, ..) in &devices {
                     if held.kept.contains(device) || held.ended.contains(device) {
                         continue;
                     }
@@ -1110,6 +1114,7 @@ pub async fn hold_for_two_step(
                 // One that went with a device that approved it isn't kept.
                 let ended = held.ended.clone();
                 held.kept.retain(|device| !ended.contains(device));
+                held.phones = devices.iter().any(|(device, _, push)| push.is_some() && ended.contains(device));
                 // A kept device keeps only the sign-in sessions it signed in to
                 // itself.
                 diesel::delete(
@@ -1129,6 +1134,35 @@ pub async fn hold_for_two_step(
     })
     .await
     .map_res("Error holding the account back to set up two-step login")
+}
+
+/// Ends the hold (`hold_for_two_step`) once it's over: no rule covers the
+/// account any more, or it has a method that counts. Both are read here, under
+/// the account's lock, so a rule that comes to cover it at that moment isn't
+/// undone: it's seen here, or holds the account back after this.
+pub async fn end_two_step_hold(user: &UserId, conn: &DbConn) -> EmptyResult {
+    use crate::api::core::keykeeper_two_step::{counts, requirements_in};
+    let user = user.clone();
+    conn.run(move |conn| {
+        write_locked(
+            conn,
+            |conn| super::keykeeper_stale_saves::lock_account(&user, conn),
+            |conn| {
+                let over = requirements_in(&user, conn)?.is_empty()
+                    || twofactor::table
+                        .filter(twofactor::user_uuid.eq(&user))
+                        .load::<TwoFactor>(conn)?
+                        .iter()
+                        .any(counts);
+                if over {
+                    AccountRecovery::two_step_hold_ends_in(&user, conn)?;
+                }
+                Ok(())
+            },
+        )
+    })
+    .await
+    .map_res("Error ending the two-step hold")
 }
 
 /// Every session of the account's devices ends, in the caller's transaction:

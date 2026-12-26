@@ -30,7 +30,9 @@
 // the other apps send the person there. A session goes on refreshing only
 // while its person still meets the rule (may_refresh). When a change brings
 // someone under the rule without a method that counts, or takes their last
-// one, every session of theirs ends at once (Watch). An API key doesn't sign
+// one, the web vaults they signed in to are held back to setting one up
+// (keykeeper_hold), and every other session of theirs ends at once (Watch).
+// An API key doesn't sign
 // in someone who doesn't meet it (check_api_key), and for someone it covers,
 // an API key's token isn't taken where admins act (api_key_refused).
 //
@@ -71,7 +73,9 @@ use crate::{
             Msp, MspClient, MspId, MspMembership, MspRole, MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy,
             OrgPolicyType, Organization, OrganizationId, RecoverySetup, RevokedUntilAccepted, SetupCause, SetupMark,
             TwoFactor, TwoFactorType, TwoStepNudgeDismissal, TwoStepScope, TwoStepSetupSession, UnacceptedMembership,
-            User, UserId, keykeeper_recovery::AccountRecovery, keykeeper_recovery_sign_ins::hold_for_two_step,
+            User, UserId,
+            keykeeper_recovery::AccountRecovery,
+            keykeeper_recovery_sign_ins::{end_two_step_hold, hold_for_two_step},
             keykeeper_roles, qualifying_two_step,
         },
     },
@@ -957,15 +961,16 @@ impl Watch {
 /// connections closes. An account without a master password yet is left
 /// alone, as at sign-in (check_sign_in).
 async fn hold_sessions(user_id: &UserId, cause: SetupCause, required_by: &[String], conn: &DbConn) -> EmptyResult {
-    let Some(user) = User::find_by_uuid(user_id, conn).await else {
+    let Some(mut user) = User::find_by_uuid(user_id, conn).await else {
         return Ok(());
     };
     if user.password_hash.is_empty() {
         return Ok(());
     }
-    let held = hold_for_two_step(user_id, cause, Utc::now().naive_utc(), conn).await?;
+    user.updated_at = Utc::now().naive_utc();
+    let held = hold_for_two_step(user_id, cause, user.updated_at, conn).await?;
     super::forget_reload_keys(user_id);
-    WS_USERS.send_two_step_hold(&user, &held, required_by, conn).await;
+    WS_USERS.send_two_step_hold(&user, &held, required_by);
     Ok(())
 }
 
@@ -1096,7 +1101,7 @@ pub async fn finish_setup(
         // the vault once a method counts. Its first method's answer carries
         // the new two-step recovery code, as upstream's does.
         if has_qualifying(&user.uuid, conn).await {
-            AccountRecovery::two_step_hold_ends(&user.uuid, conn).await?;
+            end_two_step_hold(&user.uuid, conn).await?;
             SetupMark::end(&user.uuid, conn).await?;
         }
         return Ok(());
