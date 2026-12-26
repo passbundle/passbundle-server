@@ -1471,7 +1471,7 @@ fn recovery_notice_words(notice: &RecoveryNotice<'_>) -> NoticeWords {
                 words
             } else {
                 words.then(format!(
-                    "If it's really them, you can get them in sooner: in Members for {}, use Recover account to reset their two-step login.",
+                    "If you've talked to them and it's really them, you can get them in sooner: in Members for {}, use Recover account to reset their two-step login.",
                     named(reset_in)
                 ))
             };
@@ -2834,7 +2834,9 @@ mod tests {
                 recovery_date(&ends)
             ),
             "Firefox on Linux",
-            &format!("in Members for Acme Dental, {reset}"),
+            &format!(
+                "If you've talked to them and it's really them, you can get them in sooner: in Members for Acme Dental, {reset}"
+            ),
             cancel,
             "You can also revoke their access in Members for Acme Dental and Acme Labs until you've reached them.",
         ] {
