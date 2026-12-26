@@ -30,7 +30,14 @@ use super::{
     *,
 };
 use crate::{
-    api::{JsonResult, identity_master_password_policy},
+    api::{
+        JsonResult,
+        core::{
+            keykeeper_two_step::way_back_tests::{app_signs_in, methods_of, server},
+            two_factor::email::EmailTokenData,
+        },
+        identity_master_password_policy,
+    },
     auth::ClientIp,
     db::{
         DbPool,
@@ -3814,3 +3821,55 @@ async fn what_email_stopping_does_rests_on_the_request(pool: DbPool) {
 }
 
 crate::on_each_database!(email_stopping_rests_on_the_request, 1, what_email_stopping_does_rests_on_the_request);
+
+/// Two-step login they turn on while a recovery waits, on an account that had
+/// none when it started, is asked for when it's done, by an authenticator app
+/// or by codes by email, which don't count here: the new master password is
+/// saved and nothing signs in, and the next sign-in asks for the second step.
+/// Without one, it signs in as before.
+async fn two_step_set_up_while_a_recovery_waits(pool: DbPool) {
+    let server = server(&pool).await;
+    let conn = pool.get().await.unwrap();
+    let signer = Signer::new();
+    for (email, turned_on) in [
+        ("turned-on-ana@example.test", Some("authenticator app")),
+        ("turned-on-ben@example.test", Some("codes by email")),
+        ("turned-on-cleo@example.test", None),
+    ] {
+        let user = account(email, Some(&signer), &conn).await;
+        let (request, session, challenge) = released(&user, RequestSecondStep::NoTwoStep, &conn).await;
+        match turned_on {
+            Some("authenticator app") => authenticator(&user, &conn).await,
+            Some(_) => {
+                let kept = EmailTokenData::new(email.to_owned(), None).to_json();
+                TwoFactor::new(user.uuid.clone(), TwoFactorType::Email, kept).save(&conn).await.unwrap();
+            }
+            None => (),
+        }
+        let data = finish_data(&signer, &user.uuid, &request.uuid, &challenge, 1);
+        let answer = finish_with(&session, &data, &ip(), &conn).await;
+        assert_eq!(state(&request, &conn).await, Some(RequestState::Done), "{email}");
+        assert!(fresh(&user, &conn).await.check_valid_password(NEW_PASSWORD), "{email}");
+        assert_eq!(methods_of(&user, &conn).await.len(), usize::from(turned_on.is_some()), "{email}: left as it is");
+        if turned_on.is_none() {
+            assert!(answer.unwrap().into_inner()["access_token"].is_string(), "{email}");
+            continue;
+        }
+        assert!(answer.is_err(), "{email}: nothing signs in");
+        let (status, body) = refused(answer);
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(
+            body["message"], "Your new master password is saved. Sign in with it and your second step.",
+            "{email}"
+        );
+        assert_eq!(body["KeykeeperAskSecondStep"], true, "{email}: for the page to say it's saved");
+        let next = app_signs_in(&server, &user, NEW_PASSWORD, "new", false, "").await;
+        assert_eq!(next.0, 400, "{email}: {}", next.1);
+        assert!(next.1["access_token"].is_null(), "{email}: {}", next.1);
+        if turned_on == Some("authenticator app") {
+            assert_eq!(next.1["TwoFactorProviders"][0], "0", "{}", next.1);
+        }
+    }
+}
+
+crate::on_each_database!(turned_on_while_waiting, 4, two_step_set_up_while_a_recovery_waits);

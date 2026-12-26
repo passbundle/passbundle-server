@@ -270,10 +270,12 @@ pub async fn finish_with(token: &str, data: &FinishData, ip: &ClientIp, conn: &D
             error!("A finished recovery's two-step rule didn't all go through: {e:#?}");
         }
     }
-    // Its second step was reset while it waited: if the account has one again,
-    // the new master password is saved, and signing in with it asks for it.
-    let ask_second_step =
-        request.second_step() == Some(RequestSecondStep::Reset) && super::second_steps(&user.uuid, conn).await.on;
+    // It asked for no second step, since the account had none when it started
+    // or it was reset while it waited, and two-step login stays as it is: if
+    // it's on by now, the new master password is saved, and signing in with it
+    // asks for the second step.
+    let asked_for_none = matches!(request.second_step(), Some(RequestSecondStep::NoTwoStep | RequestSecondStep::Reset));
+    let ask_second_step = asked_for_none && super::second_steps(&user.uuid, conn).await.on;
     recovered_sign_in(&user, &mut device, data.client_id.clone(), ask_second_step, ip, conn).await
 }
 

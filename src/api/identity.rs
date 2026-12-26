@@ -921,7 +921,17 @@ pub async fn recovered_sign_in(
         )
     }
     if ask_second_step {
-        err!("Your new master password is saved. Sign in with it and your second step.")
+        let message = "Your new master password is saved. Sign in with it and your second step.";
+        err_json!(
+            json!({
+                "message": message,
+                "error": "invalid_grant",
+                "error_description": message,
+                "KeykeeperAskSecondStep": true,
+                "ErrorModel": { "Message": message, "Object": "error" },
+            }),
+            format!("IP: {}. Username: {}. Recovered; the second step is asked for next.", ip.ip, user.email)
+        )
     }
     let device_token = KnownDeviceToken::issue(&user.uuid, &device.uuid, Utc::now().naive_utc(), conn).await;
     keykeeper_two_step::check_sign_in(user, None, device.atype, false, Some(&device_token), conn).await?;
