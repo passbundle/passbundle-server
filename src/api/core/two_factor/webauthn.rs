@@ -19,7 +19,7 @@ use crate::{
     api::{
         EmptyResult, JsonResult, PasswordOrOtpData,
         core::{
-            keykeeper_two_step::{SetupHeaders, finish_setup},
+            keykeeper_two_step::{SetupHeaders, finish_recovery_setup, finish_setup},
             log_user_event,
             two_factor::{VerificationTokenData, generate_recover_code, show_recovery_code},
         },
@@ -29,7 +29,7 @@ use crate::{
     db::{
         DbConn,
         models::{
-            EventType, TwoFactor, TwoFactorType, UserId, keykeeper_recovery::AccountRecovery,
+            EventType, TwoFactor, TwoFactorType, TwoStepSetupSession, UserId, keykeeper_recovery::AccountRecovery,
             keykeeper_recovery_steps::KeysRemoved,
         },
     },
@@ -134,7 +134,7 @@ async fn get_webauthn(data: Json<PasswordOrOtpData>, headers: SetupHeaders, conn
 
     data.validate(&user, false, &conn).await?;
 
-    let (enabled, registrations) = get_webauthn_registrations(&user.uuid, &conn).await?;
+    let (enabled, registrations) = setup_registrations(headers.session.as_ref(), &user.uuid, &conn).await?;
     let keys: Vec<i32> = registrations.iter().map(|r| r.id).collect();
     let registrations_json: Vec<Value> = registrations.iter().map(WebauthnRegistration::to_json).collect();
 
@@ -154,8 +154,7 @@ async fn generate_webauthn_challenge(
     conn: DbConn,
 ) -> JsonResult {
     let user = headers.user;
-
-    let (enabled, registrations) = get_webauthn_registrations(&user.uuid, &conn).await?;
+    let (enabled, registrations) = setup_registrations(headers.session.as_ref(), &user.uuid, &conn).await?;
     let keys: Vec<i32> = registrations.iter().map(|r| r.id).collect();
     let creds = registrations
         .into_iter()
@@ -280,8 +279,8 @@ impl From<PublicKeyCredentialCopy> for PublicKeyCredential {
 async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: SetupHeaders, conn: DbConn) -> JsonResult {
     let data: EnableWebauthnData = data.into_inner();
     let mut user = headers.user;
-
-    let mut registrations: Vec<_> = get_webauthn_registrations(&user.uuid, &conn).await?.1;
+    let mut registrations: Vec<_> = setup_registrations(headers.session.as_ref(), &user.uuid, &conn).await?.1;
+    let recovery = headers.session.as_ref().is_some_and(TwoStepSetupSession::is_recovery);
     let keys: Vec<i32> = registrations.iter().map(|r| r.id).collect();
     two_factor::validate_webauthn(&data.user_verification_token, &user.uuid, &keys, !keys.is_empty())?;
 
@@ -308,10 +307,32 @@ async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: SetupHeaders
         credential,
     });
 
-    // Save the registrations and return them
-    TwoFactor::new(user.uuid.clone(), TwoFactorType::Webauthn, serde_json::to_string(&registrations)?)
-        .save(&conn)
+    // Keykeeper: a setup session the two-step recovery code started saves the
+    // new key in the one transaction that takes every old method
+    // (`finish_recovery_setup`).
+    let method = TwoFactor::new(user.uuid.clone(), TwoFactorType::Webauthn, serde_json::to_string(&registrations)?);
+    if recovery {
+        let mut answer = json!({
+            "webAuthn": json!({
+                "enabled": true,
+                "keys": registrations.iter().map(WebauthnRegistration::to_json).collect::<Vec<Value>>(),
+            }),
+        });
+        finish_recovery_setup(
+            headers.session.as_ref(),
+            &user,
+            headers.device_type,
+            &headers.ip,
+            method,
+            &mut answer,
+            &conn,
+        )
         .await?;
+        return Ok(Json(answer));
+    }
+
+    // Save the registrations and return them
+    method.save(&conn).await?;
     let made = generate_recover_code(&mut user, &conn).await;
 
     log_user_event(EventType::UserUpdated2fa, &user.uuid, headers.device_type, &headers.ip.ip, &conn).await;
@@ -405,6 +426,16 @@ pub(in crate::api::core) async fn inner_delete_webauthns(
         KeysRemoved::Done => {}
         KeysRemoved::LastKeyStays => err!(crate::api::core::keykeeper_recovery::LAST_KEY_STAYS),
         KeysRemoved::Changed => err!("Your passkeys or security keys changed meanwhile. Reload and try again."),
+        KeysRemoved::LastMethodStays => {
+            err!(
+                crate::api::core::keykeeper_two_step::last_method_stays(
+                    &user.uuid,
+                    crate::api::core::keykeeper_two_step::LastMethod::Key,
+                    conn
+                )
+                .await?
+            )
+        }
     }
     if keys.is_empty() {
         log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, conn).await;
@@ -436,6 +467,21 @@ pub(in crate::api::core) async fn inner_delete_webauthns(
             "keys": keys.iter().map(WebauthnRegistration::to_json).collect::<Vec<Value>>(),
         }),
     })))
+}
+
+/// Keykeeper: the keys a setup shows, excludes, and adds to: the account's,
+/// or none for a setup session the two-step recovery code started, which
+/// never shows the old ones and replaces them all (DESIGN.md, "The two-step
+/// recovery code where a company requires two-step login").
+async fn setup_registrations(
+    session: Option<&TwoStepSetupSession>,
+    user_id: &UserId,
+    conn: &DbConn,
+) -> Result<(bool, Vec<WebauthnRegistration>), Error> {
+    if session.is_some_and(TwoStepSetupSession::is_recovery) {
+        return Ok((false, Vec::new()));
+    }
+    get_webauthn_registrations(user_id, conn).await
 }
 
 pub async fn get_webauthn_registrations(

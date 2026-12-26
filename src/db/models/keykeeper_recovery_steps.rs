@@ -334,6 +334,8 @@ pub struct Finish {
 /// method, the code itself, and (with the account's sessions, which the
 /// caller ends) the remembered devices.
 fn turn_two_step_off(user: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+    // Where a rule covers them, they have to set it up again (SetupMark).
+    super::SetupMark::set_in(user, super::SetupCause::Recovery, chrono::Utc::now().naive_utc(), conn)?;
     diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(user))).execute(conn)?;
     diesel::update(users::table.filter(users::uuid.eq(user)))
         .set(users::totp_recover.eq(None::<String>))
@@ -385,6 +387,29 @@ pub enum KeysRemoved {
     /// They changed since the request read them (another key added or
     /// removed): nothing was saved.
     Changed,
+    /// A two-step rule covers the person, and this was their last method
+    /// that counts: it stays until they add another (`last_counted_in`).
+    LastMethodStays,
+}
+
+/// Whether what `gone` names going would leave someone a two-step rule covers
+/// without a method that counts, in the caller's transaction, which holds the
+/// account's lock: the rules are read under their own locks after it, as
+/// every transaction that locks a person and then their organizations takes
+/// them (keykeeper_two_step, `lock_rules_in`), so a rule turned on or a role
+/// given at that moment is waited for and seen, and a second removal at the
+/// same moment sees what the first left.
+fn last_counted_in(
+    owner: &UserId,
+    gone: impl Fn(&super::TwoFactor) -> bool,
+    conn: &mut DbConnInner,
+) -> QueryResult<bool> {
+    crate::api::core::keykeeper_two_step::lock_rules_in(owner, conn)?;
+    if crate::api::core::keykeeper_two_step::requirements_in(owner, conn)?.is_empty() {
+        return Ok(false);
+    }
+    let methods: Vec<super::TwoFactor> = twofactor::table.filter(twofactor::user_uuid.eq(owner)).load(conn)?;
+    Ok(!methods.iter().filter(|m| !gone(m)).any(crate::api::core::keykeeper_two_step::counts))
 }
 
 /// Ends every other way into the account that was there before it was
@@ -1682,6 +1707,7 @@ impl AccountRecovery {
             }
             match kept {
                 None if Strict::read(&owner, conn)?.passkey_only => Ok(KeysRemoved::LastKeyStays),
+                None if last_counted_in(&owner, |m| m.atype == webauthn, conn)? => Ok(KeysRemoved::LastMethodStays),
                 None => {
                     diesel::delete(row()).execute(conn)?;
                     Ok(KeysRemoved::Done)
@@ -1691,6 +1717,43 @@ impl AccountRecovery {
                     Ok(KeysRemoved::Done)
                 }
             }
+        })
+        .await
+    }
+
+    /// Removes the account's method of `atype` (an authenticator app, or Duo),
+    /// as the request read it (`read`, its data; None to take it as it is),
+    /// under the account's lock, unless a two-step rule covers the person and
+    /// it's their last method that counts (`last_counted_in`). With `new`,
+    /// the method is replaced by it instead (Duo with someone's own Duo
+    /// application, which doesn't count), under the same rule.
+    pub async fn remove_counted_method(
+        user: &UserId,
+        atype: crate::db::models::TwoFactorType,
+        read: Option<String>,
+        new: Option<super::TwoFactor>,
+        conn: &DbConn,
+    ) -> ApiResult<KeysRemoved> {
+        let owner = user.clone();
+        let atype = atype as i32;
+        RecoveryRequest::account_locked(user, conn, move |conn| {
+            let row = || twofactor::table.filter(twofactor::user_uuid.eq(&owner)).filter(twofactor::atype.eq(atype));
+            let stored: Option<super::TwoFactor> = row().first(conn).optional()?;
+            if read.is_some() && stored.as_ref().map(|s| &s.data) != read.as_ref() {
+                return Ok(KeysRemoved::Changed);
+            }
+            // Only a method that counts going, with nothing that counts in its
+            // place, can be someone's last.
+            let goes = stored.as_ref().is_some_and(crate::api::core::keykeeper_two_step::counts)
+                && !new.as_ref().is_some_and(crate::api::core::keykeeper_two_step::counts);
+            if goes && last_counted_in(&owner, |m| m.atype == atype, conn)? {
+                return Ok(KeysRemoved::LastMethodStays);
+            }
+            diesel::delete(row()).execute(conn)?;
+            if let Some(new) = &new {
+                diesel::insert_into(twofactor::table).values(new).execute(conn)?;
+            }
+            Ok(KeysRemoved::Done)
         })
         .await
     }

@@ -7,7 +7,11 @@ use serde_json::Value;
 use crate::{
     api::{ApiResult, EmptyResult},
     crypto,
-    db::{DbConn, keykeeper_schema::keykeeper_device_sessions, schema::devices},
+    db::{
+        DbConn,
+        keykeeper_schema::{keykeeper_device_sessions, known_device_tokens},
+        schema::devices,
+    },
     error::MapResult,
     util::{format_date, get_uuid},
 };
@@ -243,10 +247,20 @@ impl Device {
         // Keykeeper: and with them, every web vault tab's reload key
         // (keykeeper_reload_keys).
         crate::api::core::forget_reload_keys(user_uuid);
+        // Keykeeper: and in the same transaction, every device token of the
+        // account stops matching, so each device removed here ("Deauthorize
+        // sessions", the admin page's deauthorize and disable) is a new device
+        // to the new-device check again, its token or not. The rows stay, so
+        // the account still counts as one that has signed in
+        // (KnownDeviceToken::any).
         conn.run(move |conn| {
-            diesel::delete(devices::table.filter(devices::user_uuid.eq(user_uuid)))
-                .execute(conn)
-                .map_res("Error removing devices for user")
+            conn.transaction(|conn| {
+                diesel::update(known_device_tokens::table.filter(known_device_tokens::user_uuid.eq(user_uuid)))
+                    .set(known_device_tokens::token_hash.eq(""))
+                    .execute(conn)?;
+                diesel::delete(devices::table.filter(devices::user_uuid.eq(user_uuid))).execute(conn)
+            })
+            .map_res("Error removing devices for user")
         })
         .await
     }

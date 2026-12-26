@@ -180,29 +180,39 @@ pub async fn tell(
     org: &str,
     new_password: bool,
     two_step_reset: bool,
-    codes_by_email: bool,
+    next: mail::TwoStepNext,
+    required_by: &[String],
 ) -> EmptyResult {
     if !new_password {
-        return mail::send_admin_account_recovery(
-            &member.email,
-            member.display_name(),
+        if !two_step_reset {
+            return Ok(());
+        }
+        // Keykeeper: who did it, and what to do now (DESIGN.md, "Recover
+        // account, and what comes next").
+        let notice = RecoveryNotice::TwoStepReset {
+            by_name: &by.name,
+            by_email: &by.email,
             org,
-            false,
-            two_step_reset,
-            codes_by_email,
-        )
-        .await;
+            next,
+        };
+        return mail::send_recovery_notice(&member.email, &notice).await;
     }
-    let two_step = match (two_step_reset, codes_by_email) {
+    // `next` says whether their codes come by email from now on
+    // (`CodesByEmail`, only where no rule requires two-step login of them).
+    let two_step = match (two_step_reset, next) {
         (false, _) => TwoStepAfter::Kept,
-        (true, false) => TwoStepAfter::Off,
-        (true, true) => TwoStepAfter::ByEmail,
+        // Set-up first, within an admin's reset's 24 hours, then their own
+        // master password (keykeeper_hold).
+        (true, mail::TwoStepNext::SetUpWithin24Hours) => TwoStepAfter::SetUpWithin24Hours,
+        (true, mail::TwoStepNext::CodesByEmail) => TwoStepAfter::ByEmail,
+        (true, mail::TwoStepNext::PasswordAlone) => TwoStepAfter::Off,
     };
     let notice = RecoveryNotice::PasswordGiven {
         by_name: &by.name,
         by_email: &by.email,
         org,
         two_step,
+        required_by,
     };
     mail::send_recovery_notice(&member.email, &notice).await
 }

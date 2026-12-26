@@ -6,7 +6,7 @@ use webauthn_rs_proto::{AttestationFormat, RegisteredExtensions};
 
 use crate::{
     api::{ApiResult, EmptyResult, core::two_factor::webauthn::WebauthnRegistration},
-    db::{DbConn, schema::twofactor},
+    db::{DbConn, DbConnInner, schema::twofactor},
     error::MapResult,
 };
 
@@ -176,6 +176,11 @@ impl TwoFactor {
                 .map_res("Error deleting twofactors")
         })
         .await
+    }
+
+    /// Keykeeper: `delete_all_by_user`, in the caller's transaction.
+    pub fn delete_all_by_user_in(user_uuid: &UserId, conn: &mut DbConnInner) -> QueryResult<()> {
+        diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(user_uuid))).execute(conn).map(drop)
     }
 
     pub async fn migrate_u2f_to_webauthn(conn: &DbConn) -> EmptyResult {

@@ -14,13 +14,18 @@ use crate::{
         DbConn, DbConnInner,
         keykeeper_schema::{
             msp_staff_two_step, org_admin_two_step, revoked_until_accepted, two_step_nudge_dismissals,
-            two_step_setup_sessions, unaccepted_memberships,
+            two_step_setup_marks, two_step_setup_sessions, unaccepted_memberships,
         },
+        schema::{twofactor, users},
     },
     error::MapResult,
 };
 
-use super::{MembershipId, MspId, OrganizationId, TwoFactorType, UserId, sso_hash, sso_random};
+use super::{
+    MembershipId, MspId, OrganizationId, TwoFactor, TwoFactorType, UserId,
+    keykeeper_recovery::{RecoveryRequest, Strict},
+    sso_hash, sso_random,
+};
 
 /// The second steps that count for a role two-step login is required of: an
 /// authenticator app, a security key or passkey, and Duo. Email codes don't:
@@ -399,6 +404,157 @@ fn hides_since(at: NaiveDateTime, since: NaiveDateTime) -> bool {
 /// How long a setup session lasts.
 pub const TWO_STEP_SETUP_MINUTES: i64 = 15;
 
+/// Why someone has to set up two-step login (`SetupMark`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupCause {
+    /// An organization's admin reset their two-step login ("Recover account").
+    Reset,
+    /// The rule came to cover them without a method that counts: turned on,
+    /// joining, or a role it covers.
+    Rule,
+    /// Their own last method that counts was removed.
+    Removed,
+    /// A recovery ended with two-step login off.
+    Recovery,
+    /// A legacy contact took over their account, which turns two-step login
+    /// off.
+    Takeover,
+    /// A sign-in that passed the new-device check was answered with a session
+    /// to set it up.
+    SetUpAnswer,
+}
+
+impl SetupCause {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Reset => "reset",
+            Self::Rule => "rule",
+            Self::Removed => "removed",
+            Self::Recovery => "recovery",
+            Self::Takeover => "takeover",
+            Self::SetUpAnswer => "set-up answer",
+        }
+    }
+
+    /// The cause a kept mark names.
+    fn of_word(word: &str) -> Option<Self> {
+        [Self::Reset, Self::Rule, Self::Removed, Self::Recovery, Self::Takeover, Self::SetUpAnswer]
+            .into_iter()
+            .find(|cause| cause.word() == word)
+    }
+
+    /// How long a mark of this cause stands: an admin's reset, which just took
+    /// away a working second step, 24 hours (NIST SP 800-63A-4's limit for a
+    /// code sent to a validated email address, and what its email says);
+    /// every other cause 7 days.
+    pub fn lasts(self) -> TimeDelta {
+        match self {
+            Self::Reset => TimeDelta::hours(RESET_MARK_HOURS),
+            _ => TimeDelta::days(SETUP_MARK_DAYS),
+        }
+    }
+}
+
+/// "Has to set up two-step login": the server left someone without a method
+/// that counts, where a rule may cover them. For as long as its cause lasts
+/// (`SetupCause::lasts`), or until they finish a sign-in, the new-device check
+/// takes a code by email from them at once, though a rule covers them
+/// (keykeeper_new_device). An admin's reset always starts its 24 hours again,
+/// and while it stands no other cause makes the mark last longer; a set-up
+/// answer never takes its place, even after it. Otherwise a new cause sets it
+/// anew, and the same one again, while it stands, doesn't move it. See
+/// DESIGN.md, "Has to set up two-step login".
+pub struct SetupMark;
+
+/// How long the mark stands, but for an admin's reset.
+pub const SETUP_MARK_DAYS: i64 = 7;
+
+/// How long an admin's reset's mark stands.
+pub const RESET_MARK_HOURS: i64 = 24;
+
+impl SetupMark {
+    /// Sets the mark, in the caller's transaction.
+    pub fn set_in(user: &UserId, cause: SetupCause, now: NaiveDateTime, conn: &mut DbConnInner) -> QueryResult<()> {
+        let kept: Option<(String, NaiveDateTime)> = two_step_setup_marks::table
+            .filter(two_step_setup_marks::user_uuid.eq(user))
+            .select((two_step_setup_marks::cause, two_step_setup_marks::set_at))
+            .first(conn)
+            .optional()?;
+        let stands =
+            |word: &str, at: NaiveDateTime| SetupCause::of_word(word).is_some_and(|kept| at >= now - kept.lasts());
+        match kept {
+            // Its email says 24 hours from now.
+            Some(_) if cause == SetupCause::Reset => {
+                diesel::update(two_step_setup_marks::table.filter(two_step_setup_marks::user_uuid.eq(user)))
+                    .set((two_step_setup_marks::cause.eq(cause.word()), two_step_setup_marks::set_at.eq(now)))
+                    .execute(conn)
+                    .map(drop)
+            }
+            // A set-up answer never takes a reset's place, standing or over:
+            // the row stays only while no sign-in has finished, so it's this
+            // reset's, and a known device's sign-in with the master password
+            // alone mustn't open the emailed code again. That device still
+            // gets in to set it up; a new reset, or a rule that newly covers
+            // them, sets the mark again.
+            Some((kept, _)) if kept == SetupCause::Reset.word() && cause == SetupCause::SetUpAnswer => Ok(()),
+            // Nothing makes a standing reset's mark last longer.
+            Some((kept, at)) if kept == SetupCause::Reset.word() && stands(&kept, at) => Ok(()),
+            Some((kept, at)) if kept == cause.word() && stands(&kept, at) => Ok(()),
+            Some(_) => diesel::update(two_step_setup_marks::table.filter(two_step_setup_marks::user_uuid.eq(user)))
+                .set((two_step_setup_marks::cause.eq(cause.word()), two_step_setup_marks::set_at.eq(now)))
+                .execute(conn)
+                .map(drop),
+            None => diesel::insert_into(two_step_setup_marks::table)
+                .values((
+                    two_step_setup_marks::user_uuid.eq(user),
+                    two_step_setup_marks::cause.eq(cause.word()),
+                    two_step_setup_marks::set_at.eq(now),
+                ))
+                .execute(conn)
+                .map(drop),
+        }
+    }
+
+    /// Sets the mark, in a transaction of its own.
+    pub async fn set(user: &UserId, cause: SetupCause, conn: &DbConn) -> EmptyResult {
+        let user = user.clone();
+        conn.run(move |conn| {
+            conn.transaction(|conn| Self::set_in(&user, cause, Utc::now().naive_utc(), conn))
+                .map_res("Error keeping that two-step login has to be set up")
+        })
+        .await
+    }
+
+    /// Whether the mark stands for this person now. A read that fails is an
+    /// error, never "it doesn't".
+    pub async fn stands(user: &UserId, conn: &DbConn) -> ApiResult<bool> {
+        let (user, now) = (user.clone(), Utc::now().naive_utc());
+        let kept: Option<(String, NaiveDateTime)> = conn
+            .run(move |conn| {
+                two_step_setup_marks::table
+                    .filter(two_step_setup_marks::user_uuid.eq(user))
+                    .select((two_step_setup_marks::cause, two_step_setup_marks::set_at))
+                    .first(conn)
+                    .optional()
+            })
+            .await
+            .map_res("Error reading whether two-step login has to be set up")?;
+        Ok(kept.is_some_and(|(word, at)| SetupCause::of_word(&word).is_some_and(|cause| at >= now - cause.lasts())))
+    }
+
+    /// A sign-in finished: the mark ends.
+    pub async fn end(user: &UserId, conn: &DbConn) -> EmptyResult {
+        let user = user.clone();
+        conn.run(move |conn| {
+            diesel::delete(two_step_setup_marks::table.filter(two_step_setup_marks::user_uuid.eq(user)))
+                .execute(conn)
+                .map(drop)
+                .map_res("Error ending that two-step login has to be set up")
+        })
+        .await
+    }
+}
+
 /// A setup session: what a sign-in gets instead of a login when the person's
 /// role requires two-step login and they haven't set up a method that counts.
 /// It isn't a login token, so only the endpoints that set up two-step login
@@ -414,6 +570,43 @@ pub struct TwoStepSetupSession {
     /// The device type the sign-in came from, for the events setup logs.
     pub device_type: i32,
     pub created_at: NaiveDateTime,
+    /// For a session the two-step recovery code started, for someone a rule
+    /// covers (`generate_recovery`): the account's security stamp, a hash of
+    /// its two-step methods (`methods_hash_in`), and the code's hash, as they
+    /// were then. Its save goes through only while all three still are
+    /// (`finish_recovery`). None for any other setup session.
+    pub recovery_stamp: Option<String>,
+    pub recovery_methods: Option<String>,
+    pub recovery_code: Option<String>,
+}
+
+/// What the account's two-step login is now, as one hash: each method's type,
+/// whether it's on, and its data, in type order. Upstream's challenges, kept
+/// beside them as rows of their own (types from 1000), aren't methods, and a
+/// security key's setup writes one, so they're left out.
+pub fn methods_hash_in(user: &UserId, conn: &mut DbConnInner) -> QueryResult<String> {
+    let rows: Vec<(i32, bool, String)> = twofactor::table
+        .filter(twofactor::user_uuid.eq(user))
+        .filter(twofactor::atype.lt(1000))
+        .select((twofactor::atype, twofactor::enabled, twofactor::data))
+        .order(twofactor::atype)
+        .load(conn)?;
+    let mut all = String::new();
+    for (atype, enabled, data) in rows {
+        use std::fmt::Write as _;
+        let _ = write!(all, "{atype}\0{enabled}\0{}\0", sso_hash(&data));
+    }
+    Ok(sso_hash(&all))
+}
+
+/// How a save from a setup session the recovery code started ended.
+pub enum RecoverySetup {
+    /// Saved: the new method and the new code are the account's.
+    Saved,
+    /// Nothing saved: the session ended, or the account's security stamp, its
+    /// methods, or its code changed since it began, or Strict's tick for only
+    /// a passkey or security key was turned on.
+    Changed,
 }
 
 impl TwoStepSetupSession {
@@ -425,8 +618,103 @@ impl TwoStepSetupSession {
             user_uuid,
             device_type,
             created_at: Utc::now().naive_utc(),
+            recovery_stamp: None,
+            recovery_methods: None,
+            recovery_code: None,
         };
         (token, row)
+    }
+
+    /// A setup session the two-step recovery code started for someone a rule
+    /// covers: nothing is taken yet, and what decides its save is read now
+    /// (`finish_recovery`), in one transaction. Only while the account's
+    /// security stamp and code are still the ones the sign-in checked the
+    /// code on (`checked`): a code made again meanwhile ties no session to
+    /// itself.
+    pub async fn generate_recovery(
+        checked: &super::User,
+        device_type: i32,
+        conn: &DbConn,
+    ) -> ApiResult<(String, Self)> {
+        let (token, mut row) = Self::generate(checked.uuid.clone(), device_type);
+        let user = checked.uuid.clone();
+        let (stamp, code, methods) = conn
+            .run(move |conn| {
+                conn.transaction(|conn| {
+                    let (stamp, code): (String, Option<String>) = users::table
+                        .filter(users::uuid.eq(&user))
+                        .select((users::security_stamp, users::totp_recover))
+                        .first(conn)?;
+                    Ok::<_, diesel::result::Error>((stamp, code, methods_hash_in(&user, conn)?))
+                })
+            })
+            .await
+            .map_res("Error starting two-step login setup")?;
+        let still = stamp == checked.security_stamp && code.is_some() && code == checked.totp_recover;
+        let Some(code) = code.filter(|_| still) else {
+            err!("Two-step token is invalid. Try again.")
+        };
+        row.recovery_stamp = Some(stamp);
+        row.recovery_methods = Some(methods);
+        row.recovery_code = Some(code);
+        Ok((token, row))
+    }
+
+    /// Whether the two-step recovery code started it (`generate_recovery`).
+    pub fn is_recovery(&self) -> bool {
+        self.recovery_code.is_some()
+    }
+
+    /// The save of a setup session the recovery code started, all in one
+    /// transaction under the locks of the account's open requests and of the
+    /// account: only while the session is live and the account's security
+    /// stamp, methods, and code are as when it began, and Strict's tick for
+    /// only a passkey or security key is off. Then every method goes and
+    /// `method` takes their place, the code is replaced with `new_code_hash`,
+    /// and the account's sessions end (a new stamp, its devices' refresh
+    /// tokens and remembered two-step login, and every setup session, this
+    /// one included).
+    pub async fn finish_recovery(
+        &self,
+        method: TwoFactor,
+        new_code_hash: String,
+        conn: &DbConn,
+    ) -> ApiResult<RecoverySetup> {
+        let session = self.clone();
+        let user = self.user_uuid.clone();
+        let oldest = Self::oldest();
+        RecoveryRequest::account_locked(&self.user_uuid, conn, move |conn| {
+            let live = two_step_setup_sessions::table
+                .filter(two_step_setup_sessions::session_hash.eq(&session.session_hash))
+                .filter(two_step_setup_sessions::created_at.ge(oldest))
+                .count()
+                .get_result::<i64>(conn)?
+                > 0;
+            let (stamp, code): (String, Option<String>) = users::table
+                .filter(users::uuid.eq(&user))
+                .select((users::security_stamp, users::totp_recover))
+                .first(conn)?;
+            let unchanged = live
+                && session.recovery_stamp.as_deref() == Some(stamp.as_str())
+                && session.recovery_code.is_some()
+                && session.recovery_code == code
+                && session.recovery_methods.as_deref() == Some(methods_hash_in(&user, conn)?.as_str());
+            if !unchanged || Strict::read(&user, conn)?.passkey_only {
+                return Ok(RecoverySetup::Changed);
+            }
+            diesel::delete(twofactor::table.filter(twofactor::user_uuid.eq(&user))).execute(conn)?;
+            diesel::insert_into(twofactor::table).values(&method).execute(conn)?;
+            diesel::update(users::table.filter(users::uuid.eq(&user)))
+                .set((
+                    users::totp_recover.eq(Some(new_code_hash)),
+                    users::security_stamp.eq(crate::util::get_uuid()),
+                    users::updated_at.eq(Utc::now().naive_utc()),
+                ))
+                .execute(conn)?;
+            crate::api::core::end_sessions(&user, conn)?;
+            Ok(RecoverySetup::Saved)
+        })
+        .await
     }
 
     fn oldest() -> NaiveDateTime {

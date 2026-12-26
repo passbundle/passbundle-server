@@ -21,17 +21,18 @@ use crate::{
     db::{
         DbConn,
         models::{
-            EmergencyAccess, EmergencyAccessType, Membership, MembershipStatus, MembershipType, MspStaff, OrgPolicy,
-            OrgPolicyType, Organization, OrganizationId, ResetPasswordDataModel, StrictPolicyData, StrictRule, UserId,
-            WayBackReminder, exempt_from_member_policies,
-            keykeeper_recovery::{RecoveryCode, Strict},
+            DeviceType, EmergencyAccess, EmergencyAccessType, Membership, MembershipStatus, MembershipType, MspStaff,
+            OrgPolicy, OrgPolicyType, Organization, OrganizationId, ResetPasswordDataModel, StrictPolicyData,
+            StrictRule, TwoFactor, User, UserId, WayBackReminder, exempt_from_member_policies,
+            keykeeper_recovery::{AccountRecovery, RecoveryCode, Strict, Waits},
             keykeeper_recovery_helpers::Entry as Helper,
+            keykeeper_recovery_sign_ins::DeviceSession,
         },
     },
 };
 
 pub fn routes() -> Vec<Route> {
-    routes![get_way_back, dismiss_reminder]
+    routes![get_way_back, dismiss_reminder, get_own_recovery]
 }
 
 /// Something that gets someone back in without their master password.
@@ -218,6 +219,154 @@ fn way_back_json(found: &WaysBack, remind: bool) -> Value {
     })
 }
 
+/// What someone is told who uses "Recover account" on themselves, which
+/// nobody may (organizations.rs, `recover_account`), and what their own row in
+/// Members says: where to change a master password they know. Then, only to a
+/// session whose person proved who they are (`proved`), the ways back in that
+/// are really theirs if they forgot it, each only when it would work for them:
+/// their recovery code or a recovery helper (not with Strict), someone else in
+/// an organization who can recover them there, a legacy contact who can take
+/// over, and a PassBundle app still signed in that can set a new one (not with
+/// Strict), with how long the waits take. With two-step login on, its own
+/// recovery code too. The one place both decide it. See DESIGN.md, "Nobody
+/// recovers their own account".
+pub(super) async fn own_recovery_refused(user: &User, proved: bool, conn: &DbConn) -> ApiResult<String> {
+    let start =
+        "You can't recover your own account. If you know your master password, change it in Settings, Security.";
+    if !proved {
+        return Ok(start.to_owned());
+    }
+    let mail = CONFIG.mail_enabled();
+    let found = ways_back(&user.uuid, mail, conn).await?;
+    // The recovery code's wait, which a new master password from an app that
+    // still unlocks takes too (`path_hours`).
+    let wait = waits_for(Waits::of(&user.uuid, conn).await?.taken(Utc::now().naive_utc()).code);
+    let mut ways = Vec::new();
+    if found.ways.contains(&Way::Code) && !found.strict {
+        ways.push(format!("use your recovery code{wait}"));
+    }
+    if found.ways.contains(&Way::Helper) && !found.strict {
+        ways.push("ask one of your recovery helpers".to_owned());
+    }
+    for (name, who) in others_who_recover(&user.uuid, mail, conn).await? {
+        ways.push(format!("ask {who} of {name} to recover your account"));
+    }
+    if found.ways.contains(&Way::LegacyContact) {
+        ways.push("ask your legacy contact to take over your account".to_owned());
+    }
+    if !found.strict && app_still_signed_in(user, conn).await? {
+        ways.push(format!(
+            "set a new one in a PassBundle app where you're still signed in, if it unlocks with your face, fingerprint, Windows Hello, or a PIN{wait}"
+        ));
+    }
+    let forgot = match ways.as_slice() {
+        [] => "nobody else can recover it for you".to_owned(),
+        [one] => one.clone(),
+        [rest @ .., last] => {
+            let between = if ways.iter().any(|way| way.contains(',')) {
+                "; "
+            } else {
+                ", "
+            };
+            format!("{}{between}or {last}", rest.join(between))
+        }
+    };
+    let mut words = format!("{start} If you forgot it, {forgot}.");
+    let two_step = TwoFactor::find_by_user(&user.uuid, conn).await.iter().any(|method| method.atype < 1000);
+    if two_step && user.totp_recover.is_some() {
+        words.push_str(
+            " If you lost your two-step login method, sign out, then use your two-step recovery code when you sign in.",
+        );
+    }
+    Ok(words)
+}
+
+/// ", which takes 3 days", for a wait of `hours`; nothing for none.
+fn waits_for(hours: i32) -> String {
+    match hours {
+        ..=0 => String::new(),
+        24 => ", which takes a day".to_owned(),
+        hours if hours % 24 == 0 => format!(", which takes {} days", hours / 24),
+        1 => ", which takes an hour".to_owned(),
+        hours => format!(", which takes {hours} hours"),
+    }
+}
+
+/// The organizations where someone else can recover this person's account
+/// now, as `ways_back` counts them, with who can there, as
+/// `check_reset_password_applicable_and_permissions` allows it: another owner
+/// for an owner; for an admin, an owner, or another admin too; for anyone
+/// else, an owner or an admin, where there is one.
+async fn others_who_recover(user: &UserId, mail: bool, conn: &DbConn) -> ApiResult<Vec<(String, &'static str)>> {
+    let mut found = Vec::new();
+    if MspStaff::is_staff_anywhere(user, conn).await {
+        return Ok(found);
+    }
+    for member in Membership::find_confirmed_by_user(user, conn).await {
+        if is_msp_membership(&member.uuid, conn).await
+            || !account_recovery_on(&member.org_uuid, mail, conn).await?
+            || !another_can_reset(&member, conn).await?
+        {
+            continue;
+        }
+        let enrolled = match &member.reset_password_key {
+            Some(key) => check_recovery_key(&member.org_uuid, key, conn).await.is_ok(),
+            None => false,
+        };
+        if !enrolled {
+            continue;
+        }
+        let mut admin = false;
+        for other in Membership::find_confirmed_by_org(&member.org_uuid, conn).await? {
+            if other.user_uuid != *user
+                && other.atype == MembershipType::Admin as i32
+                && !is_msp_membership(&other.uuid, conn).await
+            {
+                admin = true;
+            }
+        }
+        let who = match (member.atype, admin) {
+            (atype, _) if atype == MembershipType::Owner as i32 => "another owner",
+            (atype, true) if atype == MembershipType::Admin as i32 => "an owner or another admin",
+            (_, true) => "an owner or admin",
+            (_, false) => "an owner",
+        };
+        let name = Organization::find_by_uuid(&member.org_uuid, conn).await.map(|o| o.name).unwrap_or_default();
+        found.push((name, who));
+    }
+    Ok(found)
+}
+
+/// Whether one of PassBundle's apps (a phone's or a computer's, not a
+/// browser's) still has a session of this person's and they have the signing
+/// key a new master password from it needs (DESIGN.md, "A device that still
+/// unlocks").
+async fn app_still_signed_in(user: &User, conn: &DbConn) -> ApiResult<bool> {
+    let signs = AccountRecovery::find(&user.uuid, conn).await?.is_some_and(|row| row.signing_key.is_some());
+    if !signs {
+        return Ok(false);
+    }
+    let apps = [
+        DeviceType::Android as i32,
+        DeviceType::Ios as i32,
+        DeviceType::WindowsDesktop as i32,
+        DeviceType::MacOsDesktop as i32,
+        DeviceType::LinuxDesktop as i32,
+    ];
+    Ok(DeviceSession::signed_in(&user.uuid, Utc::now().naive_utc(), conn)
+        .await?
+        .iter()
+        .any(|device| apps.contains(&device.atype)))
+}
+
+/// The words for someone's own row in Members, where "Recover account" is
+/// off for them: the server's refusal of it, decided in the same place.
+#[get("/keykeeper/own-recovery")]
+async fn get_own_recovery(headers: Headers, signed_in: SignInMethod, conn: DbConn) -> JsonResult {
+    let message = own_recovery_refused(&headers.user, signed_in.proved_who_they_are(), &conn).await?;
+    Ok(Json(json!({ "message": message, "object": "keykeeperOwnRecovery" })))
+}
+
 /// "No thanks" to the reminder, on every device. Only from a session that is
 /// shown it, so one another device approved can't quiet it for the person.
 #[post("/keykeeper/way-back/dismiss")]
@@ -228,6 +377,9 @@ async fn dismiss_reminder(headers: Headers, signed_in: SignInMethod, conn: DbCon
     WayBackReminder::dismiss(&headers.user.uuid, Utc::now().naive_utc(), &conn).await?;
     Ok(Json(json!({ "remind": false })))
 }
+
+#[cfg(test)]
+mod own_recovery_tests;
 
 #[cfg(test)]
 mod tests {

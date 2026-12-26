@@ -31,8 +31,8 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Device, DeviceId, DeviceType, EventType, KnownDeviceToken, NewDeviceCheck, SessionsEnded, User, UserId,
-            keykeeper_recovery_sign_ins::DeviceSession, sso_hash,
+            Device, DeviceId, DeviceType, EventType, KnownDeviceToken, NewDeviceCheck, SessionsEnded, SetupMark, User,
+            UserId, keykeeper_recovery_sign_ins::DeviceSession, sso_hash,
         },
     },
     mail,
@@ -92,9 +92,11 @@ pub async fn check_sign_in(s: SignIn<'_>, conn: &DbConn) -> ApiResult<Option<Str
     let user = &s.user.uuid;
     let device = s.device;
 
-    // A device that has finished a sign-in and shows its token is known.
-    if !device.is_new()
-        && let Some(token) = s.remembered
+    // A device that shows its token is known: one that has finished a
+    // sign-in, or one whose sign-in passed this check and was answered with a
+    // session to set up two-step login or to link single sign-on, which
+    // carried the token.
+    if let Some(token) = s.remembered
         && KnownDeviceToken::matches(user, &device.uuid, token, conn).await
     {
         return Ok(None);
@@ -147,15 +149,20 @@ pub async fn check_sign_in(s: SignIn<'_>, conn: &DbConn) -> ApiResult<Option<Str
     };
 
     let approvers = live_approvers(user, &device.uuid, now, conn).await;
-    let covered = !keykeeper_two_step::requirements(user, conn).await?.is_empty();
+    // Someone a rule covers gets no code by email, unless the server left them
+    // with no method that counts and they have to set one up (SetupMark):
+    // then the check treats them exactly as people no rule covers.
+    let covered = email_refused(user, conn).await?;
 
     let mut check = if let Some(check) = open {
         check
     } else {
         {
             if !approvers && covered {
+                // Naming only who can really get them in (DESIGN.md, "When
+                // the new-device check refuses").
                 err!(
-                    "Your organization requires two-step login, so this new device needs approval from a device where you're signed in, and none is. Sign in on a device you've used before.",
+                    keykeeper_two_step::refused_sentence(user, &device.uuid, conn).await?,
                     format!(
                         "New-device check: no device can approve for {}, and email codes don't count",
                         s.user.email
@@ -198,6 +205,17 @@ pub async fn check_sign_in(s: SignIn<'_>, conn: &DbConn) -> ApiResult<Option<Str
     });
     body["KeykeeperNewDeviceCheck"]["token"] = json!(token);
     err_json!(body, format!("New-device check for {}: waiting for approval", s.user.email))
+}
+
+/// Whether no code by email is offered to this person: someone a rule covers
+/// (email codes don't count for them), unless they have to set up two-step
+/// login (SetupMark), who is then treated exactly as people no rule covers.
+/// The mark is read only for someone a rule covers.
+async fn email_refused(user: &UserId, conn: &DbConn) -> ApiResult<bool> {
+    if keykeeper_two_step::requirements(user, conn).await?.is_empty() {
+        return Ok(false);
+    }
+    Ok(!SetupMark::stands(user, conn).await?)
 }
 
 /// Upstream's message for a sign-in its new device verification holds, so
@@ -529,7 +547,7 @@ async fn status(data: Json<CheckToken>, ip: ClientIp, conn: DbConn) -> JsonResul
     if check.approved_at != before {
         check.save(&conn).await?;
     }
-    let covered = !keykeeper_two_step::requirements(&user.uuid, &conn).await?.is_empty();
+    let covered = email_refused(&user.uuid, &conn).await?;
     let approvers = approvers_for(&check, now, &conn).await;
     let mut state = state_json(&check, approvers, covered, now);
     if check.code_sends > 0 {
@@ -549,7 +567,7 @@ async fn email(data: Json<CheckToken>, ip: ClientIp, conn: DbConn) -> JsonResult
     if !check.is_waiting(now) {
         err!("This sign-in isn't waiting for approval anymore.")
     }
-    let covered = !keykeeper_two_step::requirements(&user.uuid, &conn).await?.is_empty();
+    let covered = email_refused(&user.uuid, &conn).await?;
     let approvers = approvers_for(&check, now, &conn).await;
     let device = describe_device(check.device_type, &check.device_name);
     let check_ip: IpAddr = check.ip.parse().unwrap_or(ip.ip);

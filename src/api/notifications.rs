@@ -456,6 +456,20 @@ impl WebSocketUsers {
         });
     }
 
+    /// What one message that reached a connection says: its type and payload.
+    #[cfg(test)]
+    pub fn read_for_test(message: &Message) -> (i64, Value) {
+        let data = message.clone().into_data();
+        // The size bytes first (serialize).
+        let start = data.iter().position(|b| b & 0x80 == 0).expect("a size") + 1;
+        let frame = rmpv::decode::read_value(&mut &data[start..]).expect("MessagePack");
+        let update = frame.as_array().and_then(|f| f.get(4)?.as_array()?.first()).expect("an update");
+        let field = |name: &str| {
+            update.as_map().and_then(|m| m.iter().find(|(k, _)| k.as_str() == Some(name))).map(|(_, v)| v.clone())
+        };
+        (field("Type").and_then(|t| t.as_i64()).expect("a type"), field("Payload").expect("a payload"))
+    }
+
     /// Opens a connection for `user_id`, with what reaches it.
     #[cfg(test)]
     pub fn open_for_test(&self, user_id: &UserId) -> Receiver<Message> {
@@ -493,16 +507,39 @@ impl WebSocketUsers {
     }
 
     pub async fn send_logout(&self, user: &User, acting_device: Option<&Device>, conn: &DbConn) {
+        self.send_logout_saying(user, acting_device, Vec::new(), conn).await;
+    }
+
+    /// Keykeeper: `send_logout` for someone a two-step rule now covers who has
+    /// no method that counts, with why for the apps that listen: the web vault
+    /// and the extension keep it for the sign-in page, which names who
+    /// requires it (DESIGN.md, "Signed out by the server"). Their own fields,
+    /// not upstream's `Reason`, whose values make a client skip the sign-out;
+    /// a client that doesn't know them signs out as for any other.
+    pub async fn send_logout_to_set_up_two_step(&self, user: &User, required_by: &[String], conn: &DbConn) {
+        let why = vec![
+            ("KeykeeperReason".into(), "setUpTwoStep".into()),
+            ("KeykeeperRequiredBy".into(), Value::Array(required_by.iter().map(|n| n.as_str().into()).collect())),
+        ];
+        self.send_logout_saying(user, None, why, conn).await;
+    }
+
+    async fn send_logout_saying(
+        &self,
+        user: &User,
+        acting_device: Option<&Device>,
+        why: Vec<(Value, Value)>,
+        conn: &DbConn,
+    ) {
         // Skip any processing if both WebSockets and Push are not active
         if *NOTIFICATIONS_DISABLED {
             return;
         }
         let acting_device_id = acting_device.map(|d| d.uuid.clone());
-        let data = create_update(
-            vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.updated_at))],
-            UpdateType::LogOut,
-            acting_device_id,
-        );
+        let mut payload =
+            vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.updated_at))];
+        payload.extend(why);
+        let data = create_update(payload, UpdateType::LogOut, acting_device_id);
 
         if CONFIG.enable_websocket() {
             self.send_update(&user.uuid, &data);

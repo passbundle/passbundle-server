@@ -195,6 +195,24 @@ async fn before_removing(user: &UserId, conn: &DbConn) -> ApiResult<super::keyke
     read.await.map_err(crate::api::identity::try_again)
 }
 
+/// Keykeeper: what a removal under the account's lock came to
+/// (`AccountRecovery::remove_counted_method`), as the request answers it.
+async fn removal_said(
+    removed: crate::db::models::keykeeper_recovery_steps::KeysRemoved,
+    kept: super::keykeeper_two_step::LastMethod,
+    user: &UserId,
+    conn: &DbConn,
+) -> EmptyResult {
+    use crate::db::models::keykeeper_recovery_steps::KeysRemoved;
+    match removed {
+        KeysRemoved::Done => Ok(()),
+        KeysRemoved::LastMethodStays => err!(super::keykeeper_two_step::last_method_stays(user, kept, conn).await?),
+        KeysRemoved::LastKeyStays | KeysRemoved::Changed => {
+            err!("Your two-step login changed meanwhile. Reload and try again.")
+        }
+    }
+}
+
 /// Call after a 2FA provider, or one of its keys, was removed. No remembered device may keep skipping
 /// the providers that are left, and once every provider is gone the 2FA policy applies.
 pub async fn check_2fa_state(user: &User, device_type: i32, ip: &std::net::IpAddr, conn: &DbConn) -> EmptyResult {

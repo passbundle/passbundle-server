@@ -16,9 +16,10 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            AuthRequest, Cipher, ContactColumn, ContactRead, Credentials, EMERGENCY_ACCESS_TIMEOUT_RANGE,
-            EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, EmergencyAccessType, Invitation, Membership,
-            MembershipType, MspStaff, OrgPolicy, SignedIn, TwoFactor, User, UserId,
+            AuthRequest, Cipher, ContactColumn, ContactRead, Credentials, Device, EMERGENCY_ACCESS_TIMEOUT_RANGE,
+            EmergencyAccess, EmergencyAccessId, EmergencyAccessStatus, EmergencyAccessType, Invitation,
+            KnownDeviceToken, Membership, MembershipType, MspStaff, OrgPolicy, SetupCause, SetupMark, SignedIn,
+            TwoFactor, User, UserId,
         },
     },
     mail,
@@ -814,6 +815,28 @@ async fn takeover_emergency_access(
     Ok(Json(result))
 }
 
+/// Keykeeper: what a legacy contact's takeover writes with the grantor's new
+/// master password, in its transaction: two-step login off, as upstream
+/// turns it off, since it would otherwise hold the contact's sign-in; and a
+/// device token for the account, for `contact_device`, the device the
+/// contact's own session is on, which the takeover's answer carries, so the
+/// contact's sign-in to the account from there isn't a new device
+/// (KnownDeviceToken::issue_for_takeover_in). In the same transaction, so
+/// none of it is written without the new master password, and a refused save
+/// leaves everything as it was.
+pub(super) fn taken_over_in(
+    grantor: &User,
+    contact_device: &Device,
+    conn: &mut crate::db::DbConnInner,
+) -> diesel::QueryResult<String> {
+    let now = Utc::now().naive_utc();
+    TwoFactor::delete_all_by_user_in(&grantor.uuid, conn)?;
+    // Where a rule covers the grantor, they have to set two-step login up
+    // again (SetupMark).
+    SetupMark::set_in(&grantor.uuid, SetupCause::Takeover, now, conn)?;
+    KnownDeviceToken::issue_for_takeover_in(&grantor.uuid, contact_device, now, conn)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct EmergencyAccessPasswordData {
@@ -833,7 +856,7 @@ pub(super) async fn password_emergency_access(
     headers: Headers,
     signed_in: SignInMethod,
     conn: DbConn,
-) -> EmptyResult {
+) -> JsonResult {
     check_emergency_access_enabled()?;
     proved_session(&signed_in)?;
 
@@ -878,20 +901,24 @@ pub(super) async fn password_emergency_access(
     // Keykeeper: and a new API key, so nothing signs in with the old one.
     grantor_user.api_key = Some(crate::crypto::generate_api_key());
     // Keykeeper: saved in one transaction with every request to get back in
-    // canceled (keykeeper_recovery::password_changed), and every one of the
-    // grantor's legacy contacts back to confirmed, this one included: no
-    // approval outlives the takeover, and another needs its wait again
-    // (DESIGN.md, "Legacy contacts").
-    let canceled = grantor_user
-        .save_new_master_key(&read, Some(super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE), &conn)
+    // canceled (keykeeper_recovery::password_changed), every one of the
+    // grantor's legacy contacts back to confirmed, this one included (no
+    // approval outlives the takeover, and another needs its wait again), and
+    // what `taken_over_in` writes: all of it, or nothing (DESIGN.md, "Legacy
+    // contacts").
+    let contact_device = headers.device;
+    let (canceled, device_token) = grantor_user
+        .save_new_master_key_with(
+            &read,
+            Some(super::keykeeper_recovery::CANCELED_BY_PASSWORD_CHANGE),
+            &conn,
+            |grantor, conn| taken_over_in(grantor, &contact_device, conn),
+        )
         .await?;
     // Keykeeper: and no device's request to sign in, waiting or approved,
     // outlives it.
     AuthRequest::delete_all_by_user(&grantor_user.uuid, &conn).await?;
     super::keykeeper_recovery::password_changed(&grantor_user, &canceled).await;
-
-    // Disable TwoFactor providers since they will otherwise block logins
-    TwoFactor::delete_all_by_user(&grantor_user.uuid, &conn).await?;
 
     // Remove grantor from all organisations unless Owner
     //
@@ -914,7 +941,9 @@ pub(super) async fn password_emergency_access(
             super::keykeeper_offboarding::after_leaving(&member, &conn).await?;
         }
     }
-    Ok(())
+    // Keykeeper: the contact's device keeps its token for the account, as
+    // from a set-up answer, in upstream's `TwoFactorToken` field.
+    Ok(Json(json!({ "TwoFactorToken": device_token, "object": "keykeeperTakeover" })))
 }
 
 // endregion

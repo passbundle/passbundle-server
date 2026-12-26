@@ -382,7 +382,7 @@ async fn begin_with_code(fields: &GrantFields<'_>, asking: &AskingDevice, ip: &C
         // "I lost my second step too" rests on the email code, and never
         // skips a second step an organization requires (L-k, R2). The
         // request keeps that it was chosen (`LostToo`).
-        may_lose_second_step(&user, conn).await?;
+        may_lose_second_step(&user, false, conn).await?;
         Some(RequestSecondStep::LostToo)
     } else {
         None
@@ -400,19 +400,22 @@ async fn begin_with_code(fields: &GrantFields<'_>, asking: &AskingDevice, ip: &C
 }
 
 /// The ways past a lost second step: not on a server that sends no email
-/// (R5), or for someone a two-step rule covers (R2).
-async fn may_lose_second_step(user: &User, conn: &DbConn) -> EmptyResult {
+/// (R5), or for someone a two-step rule covers (R2). `password_proven`: the
+/// person signed in with their master password to ask ("I lost my second
+/// step"), not a way back for a forgotten one.
+async fn may_lose_second_step(user: &User, password_proven: bool, conn: &DbConn) -> EmptyResult {
     if !sends_email() {
         err!(NO_EMAIL)
     }
-    no_rule_covers(&user.uuid, conn).await
+    no_rule_covers(&user.uuid, password_proven, conn).await
 }
 
-/// Refuses what skips the second step for someone a two-step rule covers.
-async fn no_rule_covers(user: &UserId, conn: &DbConn) -> EmptyResult {
+/// Refuses what skips the second step for someone a two-step rule covers,
+/// saying what's left for them (keykeeper_two_step, `cannot_be_skipped_for`).
+async fn no_rule_covers(user: &UserId, password_proven: bool, conn: &DbConn) -> EmptyResult {
     let required_by = keykeeper_two_step::required_by(user, conn).await?;
     if !required_by.is_empty() {
-        err!(keykeeper_two_step::cannot_be_skipped(&required_by))
+        err!(keykeeper_two_step::cannot_be_skipped_for(user, &required_by, password_proven, conn).await?)
     }
     Ok(())
 }
@@ -426,14 +429,14 @@ async fn no_rule_covers(user: &UserId, conn: &DbConn) -> EmptyResult {
 pub(super) async fn may_still_skip(request: &RecoveryRequest, conn: &DbConn) -> EmptyResult {
     if request.kind() == Some(RequestKind::Helper) {
         if !matches!(request.second_step(), Some(RequestSecondStep::SecurityKey | RequestSecondStep::Authenticator)) {
-            no_rule_covers(&request.user_uuid, conn).await?;
+            no_rule_covers(&request.user_uuid, false, conn).await?;
         }
         return Ok(());
     }
     if !request.ends_two_step() || second_steps(&request.user_uuid, conn).await.counting.is_empty() {
         return Ok(());
     }
-    no_rule_covers(&request.user_uuid, conn).await
+    no_rule_covers(&request.user_uuid, false, conn).await
 }
 
 /// The second step that counts here: an authenticator app's code (provider 0)
@@ -455,7 +458,7 @@ async fn pass_second_step(
         let mut asked = second_step_asked(user, &providers, ChallengeFor::SignIn, conn).await?;
         asked["KeykeeperRecovery"] = json!({
             "stage": "second-step",
-            "lostSecondStep": may_lose_second_step(user, conn).await.is_ok(),
+            "lostSecondStep": may_lose_second_step(user, false, conn).await.is_ok(),
         });
         err_json!(asked, "Recovery: second step asked for")
     };
@@ -640,7 +643,7 @@ pub async fn lost_second_step(
         if Strict::of(&user.uuid, conn).await?.on {
             err!(STRICT_REFUSED)
         }
-        may_lose_second_step(user, conn).await?;
+        may_lose_second_step(user, true, conn).await?;
         let now = Utc::now().naive_utc();
         let from = ip.ip.to_string();
         let request = RecoveryRequest::asking(&user.uuid, RequestKind::SecondStep, device, &from, now, conn).await?;
@@ -679,7 +682,7 @@ async fn finish_second_step(
     // It rests on email (R5), and on no rule covering them, one that came
     // since the request started included (R2).
     super::email_still_sent(request)?;
-    no_rule_covers(&user.uuid, conn).await?;
+    no_rule_covers(&user.uuid, true, conn).await?;
     let from = ip.ip.to_string();
     notices::finishing(user, request, &from, now, conn).await;
     refuse_unless_done(RecoveryRequest::finish_second_step(&user.uuid, &request.uuid, now, conn).await?)?;
@@ -910,7 +913,7 @@ pub async fn helper_grant(fields: &GrantFields<'_>, ip: &ClientIp, conn: &DbConn
             }
             let steps = second_steps(&user.uuid, conn).await;
             let step = if steps.counting.is_empty() || fields.lost_second_step() {
-                no_rule_covers(&user.uuid, conn).await?;
+                no_rule_covers(&user.uuid, false, conn).await?;
                 if steps.none() {
                     RequestSecondStep::NoTwoStep
                 } else if steps.counting.is_empty() {

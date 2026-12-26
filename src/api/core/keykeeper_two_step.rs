@@ -66,10 +66,11 @@ use crate::{
     db::{
         DbConn, DbConnInner,
         models::{
-            Device, EventType, Membership, MembershipId, MembershipStatus, MembershipType, Msp, MspClient, MspId,
-            MspMembership, MspRole, MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy, Organization,
-            OrganizationId, RevokedUntilAccepted, TwoFactor, TwoFactorType, TwoStepNudgeDismissal, TwoStepScope,
-            TwoStepSetupSession, UnacceptedMembership, User, UserId, keykeeper_roles, qualifying_two_step,
+            Device, DeviceId, EventType, KnownDeviceToken, Membership, MembershipId, MembershipStatus, MembershipType,
+            Msp, MspClient, MspId, MspMembership, MspRole, MspStaff, MspStaffTwoStep, OrgAdminTwoStep, OrgPolicy,
+            OrgPolicyType, Organization, OrganizationId, RecoverySetup, RevokedUntilAccepted, SetupCause, SetupMark,
+            TwoFactor, TwoFactorType, TwoStepNudgeDismissal, TwoStepScope, TwoStepSetupSession, UnacceptedMembership,
+            User, UserId, keykeeper_roles, qualifying_two_step,
         },
     },
     error::MapResult,
@@ -381,7 +382,7 @@ pub async fn has_qualifying(user_id: &UserId, conn: &DbConn) -> bool {
 /// passkey, with at least one key left; or Duo with this server's own Duo
 /// account. Duo with someone's own Duo application doesn't, since they set its
 /// policy, which can let a sign-in through without a second step.
-fn counts(tf: &TwoFactor) -> bool {
+pub(crate) fn counts(tf: &TwoFactor) -> bool {
     if !tf.enabled || !qualifying_two_step(tf.atype) {
         return false;
     }
@@ -460,7 +461,8 @@ pub async fn required_by(user_id: &UserId, conn: &DbConn) -> ApiResult<Vec<Strin
 }
 
 /// What someone a two-step rule covers is told where a way back would skip
-/// their second step (R2).
+/// their second step (R2): only that, which is true for anyone. Where it's
+/// said before anything starts, `cannot_be_skipped_for` says what's left.
 pub fn cannot_be_skipped(names: &[String]) -> String {
     let verb = if names.len() == 1 {
         "requires"
@@ -468,7 +470,31 @@ pub fn cannot_be_skipped(names: &[String]) -> String {
         "require"
     };
     let names = names_phrase(names);
-    format!("{names} {verb} two-step login, so it can't be skipped. Ask an admin of {names} for help.")
+    format!("{names} {verb} two-step login, so it can't be skipped.")
+}
+
+/// `cannot_be_skipped`, said to this person before a way back starts, with
+/// only what's true for them: their two-step recovery code where they've
+/// proven their master password (`password_proven`: "I lost my second step"
+/// from a sign-in), since it works to the end there where a rule requires
+/// two-step login (DESIGN.md, "The two-step recovery code where a company
+/// requires two-step login") but needs the master password, which the ways
+/// back for a forgotten one don't have and whose second step it isn't; and
+/// who could really get them in (`who_can_help`).
+pub async fn cannot_be_skipped_for(
+    user_id: &UserId,
+    names: &[String],
+    password_proven: bool,
+    conn: &DbConn,
+) -> ApiResult<String> {
+    let start = cannot_be_skipped(names);
+    let code = password_proven && User::find_by_uuid(user_id, conn).await.is_some_and(|u| u.totp_recover.is_some());
+    Ok(match (code, who_can_help(user_id, conn).await?) {
+        (true, Some(who)) => format!("{start} Use your two-step recovery code, or ask {who}."),
+        (true, None) => format!("{start} Use your two-step recovery code."),
+        (false, Some(who)) => format!("{start} Ask {who}."),
+        (false, None) => start,
+    })
 }
 
 /// "Acme Dental requires two-step login." and the like. Not "for your role":
@@ -496,8 +522,20 @@ pub async fn check_sign_in(
     user: &User,
     sso_org: Option<&OrganizationId>,
     device_type: i32,
+    by_recovery_code: bool,
+    device_token: Option<&str>,
     conn: &DbConn,
 ) -> EmptyResult {
+    // The two-step recovery code got someone a rule covers past two-step
+    // login, and took nothing: a setup session, whatever methods they have,
+    // whose save takes the old ones (`finish_recovery_setup`).
+    if by_recovery_code {
+        let names = requirer_names(&requirements(&user.uuid, conn).await?);
+        let (token, row) = TwoStepSetupSession::generate_recovery(user, device_type, conn).await?;
+        row.insert(conn).await?;
+        recovery_setup_started(user, conn).await;
+        return setup_answer(user, &names, &token, None);
+    }
     if user.password_hash.is_empty() {
         return Ok(());
     }
@@ -507,23 +545,161 @@ pub async fn check_sign_in(
         return Ok(());
     }
     let names = requirer_names(&unmet);
-    let required = required_sentence(&names);
     let (token, row) = TwoStepSetupSession::generate(user.uuid.clone(), device_type);
     row.insert(conn).await?;
+    // A device that passed the new-device check is told to set it up: until
+    // they do, that check takes an emailed code from them, so a set-up given
+    // up halfway, or one the apps send to the web vault, never leaves them
+    // refused on every device (SetupMark).
+    if device_token.is_some() {
+        SetupMark::set(&user.uuid, SetupCause::SetUpAnswer, conn).await?;
+    }
+    setup_answer(user, &names, &token, device_token)
+}
+
+/// The last method that counts, which stays (`last_method_stays`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastMethod {
+    /// An authenticator app, whose window shows the code to scan with
+    /// another phone.
+    Authenticator,
+    Duo,
+    /// The last passkey or security key.
+    Key,
+}
+
+/// What someone a rule covers is told, in the window where they pressed it,
+/// when the last method that counts would go (keykeeper_recovery_steps,
+/// `KeysRemoved::LastMethodStays`): to add another first, of a kind they can
+/// add; and for an authenticator app, that a new phone scans the code the
+/// window shows, or, with the old phone lost, that the two-step recovery code
+/// sets up a new one so the old one stops working. Nobody with only a security
+/// key reads about a phone
+/// (DESIGN.md, "Your last method stays while a rule covers you").
+pub async fn last_method_stays(user_id: &UserId, kept: LastMethod, conn: &DbConn) -> ApiResult<String> {
+    let names = requirer_names(&requirements(user_id, conn).await?);
+    let verb = if names.len() == 1 {
+        "requires"
+    } else {
+        "require"
+    };
+    let then = match kept {
+        LastMethod::Authenticator => {
+            "Add a passkey or a security key first. New phone? Scan the code above with it. Lost the old one? Sign out, then use your two-step recovery code when you sign in, so the old one stops working."
+        }
+        LastMethod::Duo => "Add a passkey, a security key, or an authenticator app first.",
+        LastMethod::Key => "Add another passkey or security key, or an authenticator app, first.",
+    };
+    Ok(format!("{} {verb} two-step login, so this can't be turned off yet. {then}", names_phrase(&names)))
+}
+
+/// Who can get someone a rule covers in, when the new-device check refuses
+/// them (no device can approve, and no code by email for them): only people
+/// who really can, for this person. Someone who can reset their two-step
+/// login with "Recover account" (they're enrolled in account recovery there,
+/// it's on and the server sends email, and the other is an owner, or an
+/// admin for someone who isn't an owner); otherwise another owner of an
+/// organization that requires it, or another admin of an MSP that does, who
+/// can change their role or the rule. None when nobody can.
+pub async fn who_can_help(user_id: &UserId, conn: &DbConn) -> ApiResult<Option<String>> {
+    let mut help = None;
+    for requirement in requirements(user_id, conn).await? {
+        match requirement {
+            Requirement::Organization {
+                org,
+                name,
+                through_msp: false,
+                ..
+            } => {
+                let Some(member) = Membership::find_by_user_and_org(user_id, &org, conn).await else {
+                    continue;
+                };
+                let others: Vec<Membership> = Membership::find_by_org(&org, conn)
+                    .await
+                    .into_iter()
+                    .filter(|m| m.user_uuid != *user_id && m.status == MembershipStatus::Confirmed as i32)
+                    .collect();
+                let owner = others.iter().any(|m| m.atype == MembershipType::Owner as i32);
+                let admin = others.iter().any(|m| m.atype == MembershipType::Admin as i32);
+                let they_run_it = member.atype == MembershipType::Owner as i32;
+                let recovers = CONFIG.mail_enabled()
+                    && member.reset_password_key.is_some()
+                    && !MspStaff::is_staff_anywhere(user_id, conn).await
+                    && super::keykeeper_plan_limits::company_features_on(&org, conn).await?
+                    && OrgPolicy::find_by_org_and_type(&org, OrgPolicyType::ResetPassword, conn)
+                        .await
+                        .is_some_and(|p| p.enabled);
+                if recovers && (owner || (admin && !they_run_it)) {
+                    let who = if they_run_it || !admin {
+                        "an owner"
+                    } else if owner {
+                        "an owner or admin"
+                    } else {
+                        "an admin"
+                    };
+                    return Ok(Some(format!("{who} of {name} to reset your two-step login")));
+                }
+                if owner && help.is_none() {
+                    help = Some(format!("an owner of {name} for help"));
+                }
+            }
+            Requirement::MspStaff {
+                msp,
+                name,
+            } => {
+                let admin = MspStaff::find_by_msp(&msp, conn)
+                    .await
+                    .iter()
+                    .any(|s| s.user_uuid != *user_id && s.role() == Some(MspRole::Admin));
+                if admin && help.is_none() {
+                    help = Some(format!("an admin of {name} for help"));
+                }
+            }
+            Requirement::Organization {
+                ..
+            } => {}
+        }
+    }
+    Ok(help)
+}
+
+/// What the new-device check says when it refuses someone a rule covers on
+/// `device`, saying only what's true for them: to sign in on a device
+/// they've used before only while another device of theirs still has a token
+/// that gets it past the check (a device they used with two-step login has
+/// none), and whom to ask only when someone can really help (`who_can_help`).
+pub async fn refused_sentence(user_id: &UserId, device: &DeviceId, conn: &DbConn) -> ApiResult<String> {
+    let start = "Your organization requires two-step login, so this new device needs approval from a device where you're signed in, and none is.";
+    let elsewhere = KnownDeviceToken::any_other_working(user_id, device, conn).await?;
+    Ok(match (elsewhere, who_can_help(user_id, conn).await?) {
+        (true, Some(who)) => format!("{start} Sign in on a device you've used before, or ask {who}."),
+        (true, None) => format!("{start} Sign in on a device you've used before."),
+        (false, Some(who)) => format!("{start} Ask {who}."),
+        (false, None) => start.to_owned(),
+    })
+}
+
+/// The answer that gives a sign-in a setup session instead of a login, with
+/// the device's token when the sign-in passed the new-device check
+/// (`device_token`), which the apps keep as from a finished sign-in, so the
+/// next sign-in from this device isn't a new one.
+fn setup_answer(user: &User, names: &[String], token: &str, device_token: Option<&str>) -> EmptyResult {
+    let required = required_sentence(names);
     let message = format!(
         "{required} Set it up in the web vault at {} (an authenticator app, a security key or passkey, or Duo), then sign in again.",
         CONFIG.domain()
     );
-    err_json!(
-        json!({
-            "error": "invalid_grant",
-            "error_description": message,
-            "KeykeeperTwoStepSetup": token,
-            "KeykeeperTwoStepRequiredBy": names,
-            "ErrorModel": { "Message": message, "Object": "error" },
-        }),
-        format!("Two-step login required for {}; started a setup session.", user.email)
-    )
+    let mut body = json!({
+        "error": "invalid_grant",
+        "error_description": message,
+        "KeykeeperTwoStepSetup": token,
+        "KeykeeperTwoStepRequiredBy": names,
+        "ErrorModel": { "Message": message, "Object": "error" },
+    });
+    if let Some(device_token) = device_token {
+        body["TwoFactorToken"] = json!(device_token);
+    }
+    err_json!(body, format!("Two-step login required for {}; started a setup session.", user.email))
 }
 
 /// The rule for a sign-in with a device's approval
@@ -751,7 +927,12 @@ impl Watch {
                 Device::clear_twofactor_remember_by_user(&user_id, conn).await?;
             }
             if !now.qualifying && !now.requirements.is_empty() && (newly || before.qualifying) {
-                end_sessions(&user_id, conn).await?;
+                let cause = if before.qualifying {
+                    SetupCause::Removed
+                } else {
+                    SetupCause::Rule
+                };
+                end_sessions(&user_id, Some(cause), &requirer_names(&now.requirements), conn).await?;
             }
         }
         Ok(())
@@ -760,18 +941,26 @@ impl Watch {
 
 /// Signs someone out everywhere now: a new security stamp ends every access
 /// token, refresh token, and setup session (User::reset_security_stamp), and
-/// the apps hear it at once where they listen. An account without a master
-/// password yet is left alone, as at sign-in (check_sign_in).
-async fn end_sessions(user_id: &UserId, conn: &DbConn) -> EmptyResult {
+/// the apps hear it at once where they listen, with who requires two-step
+/// login (`required_by`) for the sign-in page to say (DESIGN.md, "Signed out
+/// by the server"). An account without a master password yet is left alone,
+/// as at sign-in (check_sign_in).
+async fn end_sessions(
+    user_id: &UserId,
+    cause: Option<SetupCause>,
+    required_by: &[String],
+    conn: &DbConn,
+) -> EmptyResult {
     let Some(mut user) = User::find_by_uuid(user_id, conn).await else {
         return Ok(());
     };
     if user.password_hash.is_empty() {
         return Ok(());
     }
-    // The new stamp by itself, which nothing refuses (keykeeper_stale_saves).
-    user.end_sessions_now(conn).await?;
-    WS_USERS.send_logout(&user, None, conn).await;
+    // The new stamp by itself, which nothing refuses (keykeeper_stale_saves),
+    // and the mark that they have to set it up (SetupMark).
+    user.end_sessions_marked(cause, conn).await?;
+    WS_USERS.send_logout_to_set_up_two_step(&user, required_by, conn).await;
     Ok(())
 }
 
@@ -877,6 +1066,65 @@ pub async fn finish_setup(
     Ok(())
 }
 
+/// The email that a setup session the two-step recovery code started has
+/// begun, at most once an hour for an account: nothing has changed yet.
+async fn recovery_setup_started(user: &User, conn: &DbConn) {
+    let _ = conn;
+    if !CONFIG.mail_enabled() || !crate::ratelimit::recovery_setup_email_due(&user.uuid) {
+        return;
+    }
+    if let Err(e) = crate::mail::send_two_step_recovery_started(&user.email, &chrono::Utc::now().naive_utc()).await {
+        error!("Error sending the email that the two-step recovery code was used: {e:#?}");
+    }
+}
+
+/// What refuses the save of a setup session the recovery code started, when
+/// something it began with changed.
+pub const RECOVERY_SETUP_CHANGED: &str = "Your account's two-step login changed since you signed in with your recovery code, so nothing was saved. Sign in again.";
+
+/// The save of a setup session the two-step recovery code started
+/// (`check_sign_in`): `method`, a new method that counts, takes the place of
+/// every old one, with a new two-step recovery code, all in one transaction
+/// (TwoStepSetupSession::finish_recovery), which the answer carries. Then the
+/// events, the email that two-step login was recovered, and the push that
+/// signs the account's apps out. Refused with nothing saved when anything it
+/// began with changed. True when the session is one of these, so the caller
+/// saves nothing itself.
+pub async fn finish_recovery_setup(
+    session: Option<&TwoStepSetupSession>,
+    user: &User,
+    device_type: i32,
+    ip: &ClientIp,
+    method: TwoFactor,
+    answer: &mut Value,
+    conn: &DbConn,
+) -> ApiResult<bool> {
+    let Some(session) = session.filter(|s| s.is_recovery()) else {
+        return Ok(false);
+    };
+    if !counts(&method) {
+        err!("That doesn't count for the two-step login your organization requires. Choose another method.")
+    }
+    let made = new_recovery_code();
+    if matches!(session.finish_recovery(method, made.hash, conn).await?, RecoverySetup::Changed) {
+        err!(RECOVERY_SETUP_CHANGED)
+    }
+    super::forget_reload_keys(&user.uuid);
+    super::keykeeper_recovery::second_step_set_up(&user.uuid, conn).await;
+    for event in [EventType::UserRecovered2fa, EventType::UserUpdated2fa] {
+        super::log_user_event(event, &user.uuid, device_type, &ip.ip, conn).await;
+    }
+    if CONFIG.mail_enabled()
+        && let Err(e) =
+            crate::mail::send_recover_twofactor(&user.email, &ip.ip.to_string(), &chrono::Utc::now().naive_utc()).await
+    {
+        error!("Error sending two-step login recovered email: {e:#?}");
+    }
+    WS_USERS.send_logout(user, None, conn).await;
+    answer["keykeeperRecoveryCode"] = json!(made.code);
+    Ok(true)
+}
+
 /// What the web vault's setup page shows: whose rule it is, the account, and
 /// which methods this server can set up. And whether the person has a method
 /// that counts, which the web vault also asks a signed-in session before
@@ -884,11 +1132,19 @@ pub async fn finish_setup(
 /// or an MSP).
 #[get("/keykeeper/two-step-setup")]
 async fn setup_info(headers: SetupHeaders, conn: DbConn) -> JsonResult {
-    let unmet = unmet(&headers.user.uuid, &[], &conn).await?;
+    // A setup session the two-step recovery code started sets up a new method
+    // whatever the old ones are: it names everyone who requires it, and the
+    // old methods don't count for it.
+    let recovery = headers.session.as_ref().is_some_and(TwoStepSetupSession::is_recovery);
+    let required = if recovery {
+        requirements(&headers.user.uuid, &conn).await?
+    } else {
+        unmet(&headers.user.uuid, &[], &conn).await?
+    };
     Ok(Json(json!({
         "email": headers.user.email,
-        "requiredBy": requirer_names(&unmet),
-        "qualifying": has_qualifying(&headers.user.uuid, &conn).await,
+        "requiredBy": requirer_names(&required),
+        "qualifying": !recovery && has_qualifying(&headers.user.uuid, &conn).await,
         "hasMasterPassword": !headers.user.password_hash.is_empty(),
         "methods": {
             "authenticator": true,
@@ -1623,6 +1879,9 @@ async fn dismiss_nudge(headers: Headers, conn: DbConn) -> JsonResult {
     TwoStepNudgeDismissal::dismiss(&headers.user.uuid, &conn).await?;
     Ok(Json(nudge_json(None)))
 }
+
+#[cfg(test)]
+mod way_back_tests;
 
 #[cfg(test)]
 mod tests {

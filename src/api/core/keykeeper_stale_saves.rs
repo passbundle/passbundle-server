@@ -1199,7 +1199,7 @@ mod checks {
             SignInMethod::master_password(),
             pool.get().await.unwrap(),
         );
-        assert_eq!(answer(taken.await), Ok(()));
+        assert_eq!(answer(taken.await.map(drop)), Ok(()));
         let mia = User::find_by_uuid(&kit.mia.uuid, &conn).await.unwrap();
         assert!(mia.check_valid_password("takeover-hash"));
         assert_eq!((mia.akey.as_str(), mia.private_key.as_deref()), ("takeover:user-key", Some("new:private-key")));

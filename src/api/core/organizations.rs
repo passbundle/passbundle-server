@@ -34,7 +34,10 @@ use crate::{
     util::{NumberOrString, convert_json_key_lcase_first},
 };
 
-use super::accounts::{AuthenticationData, UnlockData};
+use super::{
+    accounts::{AuthenticationData, UnlockData},
+    keykeeper_device_approval::SignInMethod,
+};
 
 /// Upstream's answers to a change that would leave an organization without a
 /// confirmed owner.
@@ -3945,21 +3948,23 @@ async fn put_recover_account(
     org_id: OrganizationId,
     member_id: MembershipId,
     headers: AdminHeaders,
+    signed_in: SignInMethod,
     data: Json<OrganizationUserRecoverAccountRequest>,
     conn: DbConn,
     nt: Notify<'_>,
-) -> EmptyResult {
-    recover_account(org_id, member_id, headers, data.into_inner(), conn, nt).await
+) -> JsonResult {
+    recover_account(org_id, member_id, headers, signed_in, data.into_inner(), conn, nt).await
 }
 
 async fn recover_account(
     org_id: OrganizationId,
     member_id: MembershipId,
     headers: AdminHeaders,
+    signed_in: SignInMethod,
     req: OrganizationUserRecoverAccountRequest,
     conn: DbConn,
     nt: Notify<'_>,
-) -> EmptyResult {
+) -> JsonResult {
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
     }
@@ -3970,6 +3975,20 @@ async fn recover_account(
     let Some(member) = Membership::find_by_uuid_and_org(&member_id, &org.uuid, &conn).await else {
         err!("User to reset isn't member of required organization")
     };
+
+    // Keykeeper: nobody recovers their own account here, its master password
+    // or its two-step login, whatever the request says and whoever they are
+    // there (an owner, an admin, a custom role, an MSP's person in a
+    // client): anyone at their open vault could otherwise set a new master
+    // password without the one they have. Refused before anything else is
+    // read or changed, saying where they go instead (DESIGN.md, "Nobody
+    // recovers their own account").
+    if member.user_uuid == headers.user.uuid {
+        err!(
+            super::keykeeper_way_back::own_recovery_refused(&headers.user, signed_in.proved_who_they_are(), &conn)
+                .await?
+        )
+    }
 
     let Some(mut user) = User::find_by_uuid(&member.user_uuid, &conn).await else {
         err!("User not found")
@@ -4028,6 +4047,19 @@ async fn recover_account(
         None
     };
 
+    // Keykeeper: how they get back in after only a two-step reset, for their
+    // email and the admin's answer: where a rule requires two-step login of
+    // them, a code by email and setting it up again within 24 hours
+    // ("Has to set up two-step login").
+    let required_by = super::keykeeper_two_step::required_by(&user.uuid, &conn).await?;
+    let next = if !required_by.is_empty() {
+        mail::TwoStepNext::SetUpWithin24Hours
+    } else if fallback_2fa_email {
+        mail::TwoStepNext::CodesByEmail
+    } else {
+        mail::TwoStepNext::PasswordAlone
+    };
+
     // Sending email first ensure working email configuration and the resulting user notification.
     // Also this might add some protection against security flaws and misuse
     // Keykeeper: who did it, and what to do now (keykeeper_given_password).
@@ -4037,7 +4069,8 @@ async fn recover_account(
         &org.name,
         req.reset_master_password,
         req.reset_two_factor,
-        fallback_2fa_email,
+        next,
+        &required_by,
     )
     .await
     {
@@ -4102,7 +4135,13 @@ async fn recover_account(
     }
 
     enforced?;
-    settled
+    settled?;
+    // Keykeeper: with only two-step login reset, what the person does next,
+    // for the admin to tell them (DESIGN.md, "Recover account, and what comes
+    // next"). Older clients read nothing from it.
+    let reset_only_two_step = req.reset_two_factor && !req.reset_master_password;
+    let next = reset_only_two_step.then(|| mail::two_step_reset_next(user.display_name(), next));
+    Ok(Json(json!({ "next": next, "object": "keykeeperRecovered" })))
 }
 
 #[get("/organizations/<org_id>/users/<member_id>/reset-password-details")]

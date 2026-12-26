@@ -10,7 +10,7 @@ use chrono::NaiveDateTime;
 use diesel::prelude::*;
 
 use crate::{
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     db::{
         DbConn, DbConnInner,
         keykeeper_schema::{known_device_tokens, new_device_checks, sessions_ended},
@@ -19,7 +19,7 @@ use crate::{
     error::MapResult,
 };
 
-use super::{DeviceId, UserId, sso_hash, sso_random};
+use super::{Device, DeviceId, UserId, sso_hash, sso_random};
 
 /// One sign-in waiting for the new-device check.
 #[derive(Clone, Debug, Identifiable, Queryable, Insertable, AsChangeset)]
@@ -156,30 +156,73 @@ impl KnownDeviceToken {
     /// second is the one kept.
     pub async fn issue(user_uuid: &UserId, device_uuid: &DeviceId, now: NaiveDateTime, conn: &DbConn) -> String {
         let token = sso_random();
-        let hash = sso_hash(&token);
-        let (user_uuid, device_uuid) = (user_uuid.clone(), device_uuid.clone());
-        let saved = conn
-            .run(move |conn| {
-                crate::on_its_database!(
-                    conn,
-                    diesel::insert_into(known_device_tokens::table)
-                        .values((
-                            known_device_tokens::user_uuid.eq(&user_uuid),
-                            known_device_tokens::device_uuid.eq(&device_uuid),
-                            known_device_tokens::token_hash.eq(&hash),
-                            known_device_tokens::created_at.eq(now),
-                        ))
-                        .on_conflict((known_device_tokens::user_uuid, known_device_tokens::device_uuid))
-                        .do_update()
-                        .set((known_device_tokens::token_hash.eq(&hash), known_device_tokens::created_at.eq(now)))
-                        .execute(conn)
-                )
-            })
-            .await;
-        if let Err(e) = saved {
+        let (user_uuid, device_uuid, hash) = (user_uuid.clone(), device_uuid.clone(), sso_hash(&token));
+        if let Err(e) = conn.run(move |conn| Self::keep_in(&user_uuid, &device_uuid, &hash, now, conn)).await {
             error!("Error keeping a device's token: {e:#?}");
         }
         token
+    }
+
+    /// The token's hash, kept for the account's device, in the caller's
+    /// transaction (`issue`).
+    fn keep_in(
+        user_uuid: &UserId,
+        device_uuid: &DeviceId,
+        hash: &str,
+        now: NaiveDateTime,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<()> {
+        crate::on_its_database!(
+            conn,
+            diesel::insert_into(known_device_tokens::table)
+                .values((
+                    known_device_tokens::user_uuid.eq(user_uuid),
+                    known_device_tokens::device_uuid.eq(device_uuid),
+                    known_device_tokens::token_hash.eq(hash),
+                    known_device_tokens::created_at.eq(now),
+                ))
+                .on_conflict((known_device_tokens::user_uuid, known_device_tokens::device_uuid))
+                .do_update()
+                .set((known_device_tokens::token_hash.eq(hash), known_device_tokens::created_at.eq(now)))
+                .execute(conn)
+        )
+        .map(drop)
+    }
+
+    /// A legacy contact's takeover of `user_uuid`, in the transaction that
+    /// saves its new master password: a token for the contact's own device,
+    /// the one their session is on as this server knows it (never one the
+    /// request names), so signing in to the account from it isn't a new
+    /// device. The device is the account's from then on: listed with its
+    /// devices (one that hasn't finished a sign-in, unless the account has it
+    /// already), and its token goes as any other's does, with "Sign out this
+    /// device", "Deauthorize sessions", or a recovery. See DESIGN.md, "Legacy
+    /// contacts".
+    pub fn issue_for_takeover_in(
+        user_uuid: &UserId,
+        contact_device: &Device,
+        now: NaiveDateTime,
+        conn: &mut DbConnInner,
+    ) -> QueryResult<String> {
+        let mut device = Device::new(
+            contact_device.uuid.clone(),
+            user_uuid.clone(),
+            contact_device.name.clone(),
+            contact_device.atype,
+        );
+        device.created_at = now;
+        device.updated_at = now;
+        crate::on_its_database!(
+            conn,
+            diesel::insert_into(devices::table)
+                .values(&device)
+                .on_conflict((devices::uuid, devices::user_uuid))
+                .do_nothing()
+                .execute(conn)
+        )?;
+        let token = sso_random();
+        Self::keep_in(user_uuid, &contact_device.uuid, &sso_hash(&token), now, conn)?;
+        Ok(token)
     }
 
     /// Whether this is the account's device's current token.
@@ -196,6 +239,24 @@ impl KnownDeviceToken {
             })
             .await;
         kept.is_some_and(|hash| crate::crypto::ct_eq(hash, sso_hash(token)))
+    }
+
+    /// Whether a device of the account other than `device` has a token that
+    /// still works: one that would pass the new-device check now. A device
+    /// "Deauthorize sessions" removed has none (`Device::delete_all_by_user`).
+    pub async fn any_other_working(user_uuid: &UserId, device_uuid: &DeviceId, conn: &DbConn) -> ApiResult<bool> {
+        let (user_uuid, device_uuid) = (user_uuid.clone(), device_uuid.clone());
+        conn.run(move |conn| {
+            known_device_tokens::table
+                .filter(known_device_tokens::user_uuid.eq(user_uuid))
+                .filter(known_device_tokens::device_uuid.ne(device_uuid))
+                .filter(known_device_tokens::token_hash.ne(""))
+                .count()
+                .get_result::<i64>(conn)
+                .map(|n| n > 0)
+                .map_res("Error reading the account's known devices")
+        })
+        .await
     }
 
     /// Whether any device of the account was ever given a token: it got in

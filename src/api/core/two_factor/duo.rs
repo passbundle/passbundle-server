@@ -4,7 +4,7 @@ use rocket::{Route, serde::json::Json};
 use crate::{
     api::{
         ApiResult, EmptyResult, JsonResult, PasswordOrOtpData,
-        core::keykeeper_two_step::{SetupHeaders, finish_setup},
+        core::keykeeper_two_step::{SetupHeaders, finish_recovery_setup, finish_setup},
         core::log_user_event,
         core::two_factor::{VerificationTokenData, generate_recover_code, show_recovery_code},
     },
@@ -12,7 +12,9 @@ use crate::{
     crypto,
     db::{
         DbConn,
-        models::{EventType, TwoFactor, TwoFactorType, User, UserId},
+        models::{
+            EventType, TwoFactor, TwoFactorType, TwoStepSetupSession, User, UserId, keykeeper_recovery::AccountRecovery,
+        },
     },
     error::MapResult,
     http_client::make_http_request,
@@ -51,7 +53,15 @@ async fn get_duo(data: Json<PasswordOrOtpData>, headers: SetupHeaders, conn: DbC
 
     data.validate(&user, false, &conn).await?;
 
-    let (enabled, duo) = match get_user_duo_data(&user.uuid, &conn).await {
+    // Keykeeper: a setup session the two-step recovery code started shows
+    // nothing of the Duo the account has (DESIGN.md, "The two-step recovery
+    // code where a company requires two-step login").
+    let status = if headers.session.as_ref().is_some_and(TwoStepSetupSession::is_recovery) {
+        DuoStatus::Disabled(false)
+    } else {
+        get_user_duo_data(&user.uuid, &conn).await
+    };
+    let (enabled, duo) = match status {
         DuoStatus::Global(_) => (true, Some(DuoData::secret())),
         DuoStatus::User(data) => (true, Some(data.obscure())),
         DuoStatus::Disabled(true) => (false, Some(DuoData::msg(DISABLED_MESSAGE_DEFAULT))),
@@ -130,6 +140,32 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: SetupHeaders, conn: Db
             )
         }
     }
+    // Keykeeper: a setup session the two-step recovery code started saves this
+    // server's Duo in the one transaction that takes every old method
+    // (`finish_recovery_setup`).
+    if headers.session.as_ref().is_some_and(TwoStepSetupSession::is_recovery) {
+        let method = TwoFactor::new(user.uuid.clone(), TwoFactorType::Duo, String::new());
+        let data = DuoData::secret();
+        let mut answer = json!({
+            "duo": json!({
+                "enabled": true,
+                "host": data.host,
+                "clientSecret": data.sk,
+                "clientId": data.ik,
+            }),
+        });
+        finish_recovery_setup(
+            headers.session.as_ref(),
+            &user,
+            headers.device_type,
+            &headers.ip,
+            method,
+            &mut answer,
+            &conn,
+        )
+        .await?;
+        return Ok(Json(answer));
+    }
     let watch = crate::api::core::keykeeper_two_step::Watch::user(&user.uuid, &conn).await?;
 
     let (data, data_str) = if check_duo_fields_custom(&data) {
@@ -143,7 +179,12 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: SetupHeaders, conn: Db
 
     let type_ = TwoFactorType::Duo;
     let twofactor = TwoFactor::new(user.uuid.clone(), type_, data_str);
-    twofactor.save(&conn).await?;
+    // Keykeeper: one's own Duo application doesn't count, so it doesn't take
+    // the place of the server's Duo as someone's last method that counts
+    // while a two-step rule covers them (under the account's lock).
+    let saved =
+        AccountRecovery::remove_counted_method(&user.uuid, TwoFactorType::Duo, None, Some(twofactor), &conn).await?;
+    super::removal_said(saved, crate::api::core::keykeeper_two_step::LastMethod::Duo, &user.uuid, &conn).await?;
 
     let made = generate_recover_code(&mut user, &conn).await;
 
@@ -186,7 +227,12 @@ async fn disable_duo(data: Json<VerificationTokenData>, headers: Headers, conn: 
 
         two_factor::validate_duo(&data.user_verification_token, &user.uuid, duo.as_ref(), true)?;
 
-        twofactor.delete(&conn).await?;
+        // Keykeeper: under the account's lock, and never someone's last
+        // method that counts while a two-step rule covers them.
+        let removed =
+            AccountRecovery::remove_counted_method(&user.uuid, TwoFactorType::Duo, Some(twofactor.data), None, &conn)
+                .await?;
+        super::removal_said(removed, crate::api::core::keykeeper_two_step::LastMethod::Duo, &user.uuid, &conn).await?;
         log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
     }
 
