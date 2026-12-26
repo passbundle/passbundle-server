@@ -413,30 +413,38 @@ pub async fn look(billing: &Billing, whose: &PlanOwner, customer: &str, conn: &D
     look_held(billing, whose, customer, conn).await
 }
 
-/// The billing job's look, decided on at `since`: none if the provider has
-/// answered about the plan since then, which a webhook's look or an earlier
-/// run of the job still going may have done while this one waited its turn.
-/// The schedule starts a run on each tick without waiting for the last.
-async fn look_unless_answered_since(
-    billing: &Billing,
-    whose: &PlanOwner,
-    customer: &str,
-    since: NaiveDateTime,
-    conn: &DbConn,
-) -> Looked {
+/// The billing job's look at `customer`, decided again once it's its turn
+/// (`still_owed`, with `ONE_AT_A_TIME` held): none if nothing about it is
+/// owed a look any more. What the job read before waiting its turn may be
+/// stale: a webhook's look writes the plan, then notes its webhooks answered,
+/// and a run that began between the two read them as still owed, and the
+/// plan's answer as older than the run, so it asked the provider a second
+/// time.
+async fn look_if_still_owed(billing: &Billing, whose: &PlanOwner, customer: &str, conn: &DbConn) -> Looked {
     let _one = ONE_AT_A_TIME.lock().await;
-    if let Ok(Some(row)) = Plan::find(whose, conn).await
-        && answered_since(row.checked_at, since)
-    {
+    if !still_owed(billing.name, whose, customer, Utc::now().naive_utc(), conn).await {
         return Looked::Answered;
     }
     look_held(billing, whose, customer, conn).await
 }
 
-/// Whether the provider's last answer, at `checked_at`, came at or after
-/// `since`.
-fn answered_since(checked_at: Option<NaiveDateTime>, since: NaiveDateTime) -> bool {
-    checked_at.is_some_and(|checked_at| checked_at >= since)
+/// Whether `customer`, paying for `whose` plan, is owed a look at `now`, read
+/// as it is now: a webhook about it still waits for one, or the plan
+/// `provider` set is due one (`due_a_look`). When either can't be read, it
+/// is, so a look is never lost to a failed read.
+async fn still_owed(provider: &str, whose: &PlanOwner, customer: &str, now: NaiveDateTime, conn: &DbConn) -> bool {
+    if BillingEvent::owed_for(provider, customer, conn).await.unwrap_or(true) {
+        return true;
+    }
+    match Plan::find(whose, conn).await {
+        Ok(Some(row)) => {
+            row.set_by == SetBy::Provider.as_str()
+                && row.provider.as_deref() == Some(provider)
+                && due_a_look(row.checked_at, row.until, now)
+        }
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 /// `look`, with `ONE_AT_A_TIME` held.
@@ -526,12 +534,15 @@ const KEEP_EVENTS_FOR: TimeDelta = TimeDelta::days(35);
 
 /// Whether the provider is asked again about a plan it set, last answered at
 /// `checked_at` and good through `until`, at `now`: once its last answer is a
-/// day old, and once `until` has passed since that answer.
+/// day old, and once `until` has passed since that answer. An answer given at
+/// `until` itself already says what came after: a plan the server ended the
+/// moment it first saw nothing paid has both at that moment, and asking again
+/// a second later asked the provider for nothing new.
 pub fn due_a_look(checked_at: Option<NaiveDateTime>, until: Option<NaiveDateTime>, now: NaiveDateTime) -> bool {
     let Some(checked_at) = checked_at else {
         return true;
     };
-    checked_at <= now - TimeDelta::days(1) || until.is_some_and(|until| until < now && checked_at <= until)
+    checked_at <= now - TimeDelta::days(1) || until.is_some_and(|until| until < now && checked_at < until)
 }
 
 /// The billing job (BILLING_LOOK_SCHEDULE): asks the provider again about
@@ -542,6 +553,13 @@ pub fn due_a_look(checked_at: Option<NaiveDateTime>, until: Option<NaiveDateTime
 /// many, while the plans' `checkedAt` on the admin page says since when.
 pub async fn look_again_job(pool: DbPool) {
     let Some(billing) = billing() else {
+        return;
+    };
+    // Keykeeper: one run at a time. The schedule starts one on each tick
+    // without waiting for the last, so with a slow provider runs would pile
+    // up, each holding a database connection while it waits its turn.
+    let Ok(_running) = LOOKING.try_lock() else {
+        debug!("The billing job's last run is still going, so this one was left out.");
         return;
     };
     let Ok(conn) = pool.get().await else {
@@ -586,7 +604,7 @@ pub async fn look_again_job(pool: DbPool) {
 
     let mut unanswered_for_a_day = 0_usize;
     for (customer, (whose, since)) in asking {
-        if look_unless_answered_since(billing, &whose, &customer, now, &conn).await == Looked::Failed
+        if look_if_still_owed(billing, &whose, &customer, &conn).await == Looked::Failed
             && since <= now - TELL_THE_OPERATOR_AFTER
         {
             unanswered_for_a_day += 1;
@@ -599,6 +617,9 @@ pub async fn look_again_job(pool: DbPool) {
         );
     }
 }
+
+/// Keykeeper: held while a run of the billing job is going (`look_again_job`).
+static LOOKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// When each plan was last looked at because someone asked, so it's at most
 /// once a minute for each.
@@ -1171,21 +1192,105 @@ mod tests {
         let checked = now - TimeDelta::hours(2);
         assert!(!due_a_look(Some(checked), Some(now), now));
         assert!(due_a_look(Some(checked), Some(now - second), now));
-        assert!(due_a_look(Some(checked), Some(checked), now));
-        // Answered since it passed: the answer already says what came after.
+        assert!(due_a_look(Some(checked), Some(checked + second), now));
+        // Answered when it passed, or since: the answer already says what came
+        // after. A plan ended the moment nothing paid was first seen has both
+        // at that moment, and isn't asked about again a second later.
+        assert!(!due_a_look(Some(checked), Some(checked), now));
         assert!(!due_a_look(Some(checked), Some(checked - second), now));
         assert!(!due_a_look(Some(checked), Some(now + TimeDelta::days(30)), now));
     }
 
-    #[test]
-    fn the_job_leaves_a_plan_answered_after_it_began() {
-        let began = chrono::NaiveDate::from_ymd_opt(2026, 11, 16).unwrap().and_hms_opt(12, 0, 0).unwrap();
-        // A webhook's look, or another run's, answered while this run waited.
-        assert!(answered_since(Some(began), began));
-        assert!(answered_since(Some(began + TimeDelta::seconds(3)), began));
-        // Answered before the run began, or never: the run asks.
-        assert!(!answered_since(Some(began - TimeDelta::seconds(1)), began));
-        assert!(!answered_since(None, began));
+    /// The billing job decides each look once it's its turn, from the state
+    /// then. A webhook's look writes the provider's answer, then notes its
+    /// webhooks answered; a run that began between the two read the webhook
+    /// as still owed and the answer as older than the run, and asked the
+    /// provider a second time (billing.spec.ts, "a webhook that never came",
+    /// failed on a slow runner with a second look at a customer nothing was
+    /// owed for). Decided at its turn, nothing is owed.
+    async fn the_jobs_look_is_decided_when_its_its_turn(pool: DbPool) {
+        let conn = pool.get().await.unwrap();
+        let mut user = crate::db::models::User::new(&format!("{}@example.test", crate::util::get_uuid()), None);
+        user.create(&conn).await.unwrap();
+        let ana = PlanOwner::User(user.uuid.clone());
+        let now = Utc::now().naive_utc();
+        let second = TimeDelta::seconds(1);
+        assert!(
+            BillingCustomer::record("standin", "cus_turn", &ana, now - TimeDelta::seconds(60), &conn).await.unwrap()
+        );
+
+        // A webhook comes, and its look writes the provider's answer.
+        let came = now - TimeDelta::seconds(10);
+        assert!(BillingEvent::record("standin", "evt_turn", Some("cus_turn"), came, &conn).await.unwrap());
+        let paid = ProviderAnswer::new(
+            PlanName::Premium,
+            Standing::Until,
+            Some(now + TimeDelta::days(365)),
+            true,
+            Billed::Prepaid,
+            None,
+        )
+        .unwrap();
+        let answered = now - TimeDelta::seconds(5);
+        write_provider_answer(&ana, "standin", "cus_turn", Some(&paid), answered, &conn).await.unwrap();
+        // A run begins now, after that answer, and before the webhook is
+        // noted answered: what it reads says a look is owed.
+        assert!(
+            BillingEvent::pending("standin", &conn).await.unwrap().iter().any(|(customer, _)| customer == "cus_turn")
+        );
+        assert!(still_owed("standin", &ana, "cus_turn", now, &conn).await);
+        // The webhook's look notes it answered; then the run's turn comes:
+        // nothing is owed, so the provider isn't asked again.
+        BillingEvent::answered("standin", "cus_turn", came + second, &conn).await.unwrap();
+        assert!(!still_owed("standin", &ana, "cus_turn", now, &conn).await);
+
+        // A webhook that came after the answer is owed its look; a day on,
+        // the plan is due one; a plan another provider set never is here.
+        assert!(BillingEvent::record("standin", "evt_turn_2", Some("cus_turn"), now, &conn).await.unwrap());
+        assert!(still_owed("standin", &ana, "cus_turn", now, &conn).await);
+        BillingEvent::answered("standin", "cus_turn", now, &conn).await.unwrap();
+        assert!(!still_owed("standin", &ana, "cus_turn", now, &conn).await);
+        assert!(still_owed("standin", &ana, "cus_turn", answered + TimeDelta::days(1), &conn).await);
+        assert!(!still_owed("stripe", &ana, "cus_turn", answered + TimeDelta::days(1), &conn).await);
+
+        // A webhook that comes while the job's look is asking the provider
+        // (after its question went out) isn't lost: the job's look notes
+        // answered only the webhooks that came by its question, so this one
+        // is still owed, and its own look, queued for the lock, goes next.
+        let job_asked = now + TimeDelta::seconds(10);
+        assert!(
+            BillingEvent::record("standin", "evt_turn_3", Some("cus_turn"), job_asked + second, &conn).await.unwrap()
+        );
+        write_provider_answer(&ana, "standin", "cus_turn", Some(&paid), job_asked + second * 2, &conn).await.unwrap();
+        BillingEvent::answered("standin", "cus_turn", job_asked, &conn).await.unwrap();
+        assert!(BillingEvent::owed("standin", "evt_turn_3", &conn).await.unwrap());
+        assert!(still_owed("standin", &ana, "cus_turn", job_asked + second * 3, &conn).await);
+    }
+
+    crate::on_each_database!(the_jobs_look_decided_at_its_turn, 1, the_jobs_look_is_decided_when_its_its_turn);
+
+    /// A run of the billing job that dies halfway (a panic, or its task
+    /// dropped) lets go of `LOOKING` as it unwinds, so the next tick's run
+    /// goes: tokio's lock isn't poisoned, and its guard goes with the task.
+    #[rocket::async_test]
+    async fn a_run_that_dies_halfway_lets_the_next_one_go() {
+        let died = tokio::spawn(async {
+            let _running = LOOKING.lock().await;
+            panic!("a run of the billing job dies halfway");
+        })
+        .await;
+        assert!(died.is_err_and(|e| e.is_panic()));
+        let (held, holding) = tokio::sync::oneshot::channel();
+        let dropped = tokio::spawn(async move {
+            let _running = LOOKING.lock().await;
+            let _ = held.send(());
+            std::future::pending::<()>().await;
+        });
+        holding.await.unwrap();
+        assert!(LOOKING.try_lock().is_err());
+        dropped.abort();
+        assert!(dropped.await.is_err_and(|e| e.is_cancelled()));
+        assert!(LOOKING.try_lock().is_ok());
     }
 
     #[test]
